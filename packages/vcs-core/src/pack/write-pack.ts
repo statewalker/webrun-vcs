@@ -10,7 +10,7 @@
  *    too becomes an OFS delta with the base's new offset (or stays a REF delta); a delta whose
  *    base is neither written nor a have of a thin pack is written whole;
  *  - the delta search (off by default): git's windowed search over the candidates sorted by
- *    type, name hash and size, window 10 and depth 50, with `encodeGitDelta`. Only the window's
+ *    type, name hash and size, window 10 and depth 50, with `encodeGitDelta` (diff-delta.c). Only the window's
  *    objects are held, each under a size cap; blobs over `bigFileThreshold` are not searched;
  *  - the depth limit holds for reused chains too (git's break_delta_chains): a stored chain
  *    deeper than it is broken by writing an object whole, and the search never turns the base
@@ -21,9 +21,14 @@
 import { type ProgressMonitor, startProgress } from "@statewalker/vcs-utils";
 import { deflate, deflatePako } from "@statewalker/vcs-utils/compression";
 import {
+  createDenseDeltaIndex,
   createGitDeltaIndex,
+  type DenseDeltaIndex,
+  denseDeltaIndexBytes,
+  encodeDenseDelta,
   encodeGitDelta,
   type GitDeltaIndex,
+  gitDeltaIndexBytes,
 } from "@statewalker/vcs-utils/diff";
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
@@ -107,6 +112,12 @@ export interface DeltaSearchOptions {
   windowMemory?: number;
   /** Bytes of computed deltas kept until written; others are computed again. Default 16 MiB. */
   deltaCacheSize?: number;
+  /**
+   * The delta encoder: `"git"` (default) is diff-delta.c exactly, so deltas, and which pairs
+   * git's size limit accepts, are native git's; `"dense"` indexes every source position of
+   * small sources and finds smaller deltas than git (other bases, smaller packs).
+   */
+  deltaIndex?: "git" | "dense";
 }
 
 export interface WritePackOptions {
@@ -413,7 +424,7 @@ export async function* writePack(
         }
       }
     } else if (p.deltaBase) {
-      const d = p.delta ?? (await recomputeDelta(objects, p));
+      const d = p.delta ?? (await recomputeDelta(objects, p, coderOf(search || {})));
       p.delta = undefined;
       baseId = p.deltaBase.id;
       kind = deltaKind(p.deltaBase.have ? undefined : p.deltaBase, ofsDelta);
@@ -628,32 +639,80 @@ async function load(objects: PackObjectSource, id: ObjectId): Promise<Uint8Array
   return data;
 }
 
-async function recomputeDelta(objects: PackObjectSource, p: Planned): Promise<Uint8Array> {
+/** The delta encoder of the search: git's diff-delta.c, or the denser index (smaller deltas). */
+interface DeltaCoder {
+  index(base: Uint8Array): unknown;
+  indexBytes(index: unknown): number;
+  encode(index: unknown, target: Uint8Array, maxSize?: number): Uint8Array | undefined;
+}
+
+const GIT_CODER: DeltaCoder = {
+  index: (base) => createGitDeltaIndex(base),
+  indexBytes: (i) => gitDeltaIndexBytes(i as GitDeltaIndex),
+  encode: (i, t, max) => encodeGitDelta(i as GitDeltaIndex, t, max),
+};
+
+const DENSE_CODER: DeltaCoder = {
+  index: (base) => createDenseDeltaIndex(base),
+  indexBytes: (i) => denseDeltaIndexBytes(i as DenseDeltaIndex),
+  encode: (i, t, max) => encodeDenseDelta(i as DenseDeltaIndex, t, max),
+};
+
+const coderOf = (o: DeltaSearchOptions) => (o.deltaIndex === "dense" ? DENSE_CODER : GIT_CODER);
+
+async function recomputeDelta(
+  objects: PackObjectSource,
+  p: Planned,
+  coder: DeltaCoder,
+): Promise<Uint8Array> {
   const base = await load(objects, (p.deltaBase as Planned).id);
   const target = await load(objects, p.id);
-  const d = encodeGitDelta(createGitDeltaIndex(base), target);
+  const d = coder.encode(coder.index(base), target);
   if (!d) throw new Error(`delta of ${p.id} could not be computed again`);
   return d;
 }
 
+/** git's `struct unpacked`: a slot of the search window. */
 interface WindowEntry {
   p: Planned;
   /** read on first use */
   data?: Uint8Array;
-  index?: GitDeltaIndex;
+  index?: unknown;
   bytes: number;
+  /** the slot's depth (git's `n->depth`): its delta chain once the search made it a delta */
+  depth: number;
+  /** the delta chosen so far (git's DELTA / DELTA_SIZE) */
+  base?: WindowEntry;
+  delta?: Uint8Array;
 }
 
 /** git's default core.bigFileThreshold, the limit of pack-objects' delta candidates. */
 const GIT_BIG_FILE_THRESHOLD = 512 * 2 ** 20;
 
 /**
- * git's find_deltas: candidates sorted by type, name hash, haves first and size (largest first), each tried
- * against the previous `window` ones of its type; the smallest delta within git's size limit
- * wins. Objects reused as deltas are neither targets nor bases; an object with reused deltas on
- * it becomes a delta only where their chains stay within the depth limit. Contents are read
- * when a delta is first tried with them, and a target stored whole in the pack its base is in
- * is not tried again (git's try_delta under reused deltas).
+ * try_delta's `max_size` before the comparison with 0, in git's unsigned arithmetic: a target
+ * below twice the hash length (SHA-256 blobs of 50 to 63 bytes) wraps `trg_size / 2 - rawsz`
+ * around, which leaves no limit at all.
+ */
+function scaledMaxSize(base: number, maxDepth: number, srcDepth: number, refDepth: number) {
+  if (base >= 0) return Math.floor((base * (maxDepth - srcDepth)) / (maxDepth - refDepth + 1));
+  const wrapped =
+    (((2n ** 64n + BigInt(base)) * BigInt(maxDepth - srcDepth)) % 2n ** 64n) /
+    BigInt(maxDepth - refDepth + 1);
+  return Number(wrapped);
+}
+
+/**
+ * git's find_deltas (builtin/pack-objects.c, single-threaded): candidates sorted as
+ * type_size_sort (type, name hash and size descending, haves first), each tried by try_delta
+ * against the previous `window` slots, most recent first, until one of another type; each
+ * accepted delta replaces the one before (its `max_size` is the previous delta's size, scaled
+ * by the depths), and the best base then moves up in the window, after the target, while a
+ * target at the depth limit leaves the window at once. Objects reused as deltas are neither
+ * targets nor bases; an object with reused deltas on it gets a lower depth limit (git's
+ * check_delta_limit). Contents are read when a delta is first tried with them, and a target
+ * stored whole in the pack its base is in is not tried again (git's try_delta under reused
+ * deltas).
  */
 async function searchDeltas(
   objects: PackObjectSource,
@@ -668,12 +727,13 @@ async function searchDeltas(
   progressBigFileThreshold?: number,
 ) {
   const windowSize = o.window ?? 10;
-  const maxDepth = o.depth ?? 50;
+  const depth = o.depth ?? 50;
   const maxObjectSize = Math.min(o.maxObjectSize ?? 16 * 2 ** 20, bigFileThreshold);
   const gitBigFileThreshold = progressBigFileThreshold ?? GIT_BIG_FILE_THRESHOLD;
   const windowMemory = o.windowMemory ?? 256 * 2 ** 20;
+  const coder = coderOf(o);
   let cacheLeft = o.deltaCacheSize ?? 16 * 2 ** 20;
-  if (windowSize <= 0 || maxDepth <= 0) return;
+  if (windowSize <= 0 || depth <= 0) return;
 
   // haves only as bases for objects of the same type and name (git's preferred bases by path)
   const names = new Set(order.map((p) => p.nameHash));
@@ -698,14 +758,17 @@ async function searchDeltas(
         if (size > maxObjectSize) unsearched++;
       }
     }
-    if (size > maxObjectSize || (!p.have && size < MIN_DELTA_TARGET)) continue;
+    // prepare_pack lists no object under 50 bytes, the receiver's ones included
+    if (size > maxObjectSize || size < MIN_DELTA_TARGET) continue;
     candidates.push(p);
   }
   const rank = new Map(candidates.map((p, i) => [p, i]));
+  // type_size_sort: every key descending (the type's order only groups them), then the list
+  // order
   candidates.sort(
     (a, b) =>
-      TYPE_CODE[a.type as ObjectTypeString] - TYPE_CODE[b.type as ObjectTypeString] ||
-      a.nameHash - b.nameHash ||
+      TYPE_CODE[b.type as ObjectTypeString] - TYPE_CODE[a.type as ObjectTypeString] ||
+      (b.nameHash > a.nameHash ? 1 : b.nameHash < a.nameHash ? -1 : 0) ||
       // the receiver's objects first: bases for what follows (git's preferred_base)
       Number(b.have) - Number(a.have) ||
       (islands ? islands.compare(a.id, b.id) : 0) ||
@@ -719,7 +782,11 @@ async function searchDeltas(
     gitTargets > 0 && gitListed > 1
       ? startProgress(progress, "Compressing objects", gitTargets)
       : startProgress(undefined, "");
-  const window: WindowEntry[] = [];
+  // ll_find_deltas passes window + 1: the target's slot and `window` bases
+  const slots = windowSize + 1;
+  const array: (WindowEntry | undefined)[] = new Array(slots);
+  let idx = 0;
+  let count = 0;
   let held = 0;
   /** An entry's content, read the first time a delta is tried with it (git's try_delta). */
   const dataOf = async (w: WindowEntry): Promise<Uint8Array> => {
@@ -730,68 +797,97 @@ async function searchDeltas(
     }
     return w.data;
   };
+  /** try_delta: -1 for another type (the search stops), 1 when `src` gives the best delta yet. */
+  const tryDelta = async (trg: WindowEntry, src: WindowEntry, maxDepth: number) => {
+    const p = trg.p;
+    if (src.p.type !== p.type) return -1;
+    // a delta between two objects of one pack, the target stored whole, was tried (and
+    // discarded) when that pack was written; a have is always tried
+    if (p.wholeIn !== undefined && p.wholeIn === src.p.wholeIn && !src.p.have) return 0;
+    if (src.depth >= maxDepth) return 0;
+    const trgSize = p.size as number;
+    const srcSize = src.p.size as number;
+    const maxSize = trg.delta
+      ? scaledMaxSize(trg.delta.length, maxDepth, src.depth, trg.depth)
+      : scaledMaxSize(Math.floor(trgSize / 2) - rawLength, maxDepth, src.depth, 1);
+    if (maxSize <= 0) return 0;
+    const sizeDiff = srcSize < trgSize ? trgSize - srcSize : 0;
+    if (sizeDiff >= maxSize) return 0;
+    if (trgSize < Math.floor(srcSize / 32)) return 0;
+    if (islands && !islands.sameIsland(p.id, src.p.id)) return 0;
+    const data = await dataOf(trg);
+    const base = await dataOf(src);
+    if (src.index === undefined) {
+      src.index = coder.index(base);
+      const extra = coder.indexBytes(src.index);
+      src.bytes += extra;
+      held += extra;
+    }
+    const d = coder.encode(src.index, data, maxSize);
+    if (!d) return 0;
+    // prefer only shallower same-sized deltas
+    if (trg.delta && d.length === trg.delta.length && src.depth + 1 >= trg.depth) return 0;
+    trg.delta = d;
+    trg.base = src;
+    trg.depth = src.depth + 1;
+    return 1;
+  };
   for (const p of candidates) {
-    const me: WindowEntry = { p, bytes: 0 };
+    const old = array[idx];
+    if (old) held -= old.bytes;
+    const n: WindowEntry = { p, bytes: 0, depth: 0 };
+    array[idx] = n;
+    while (held > windowMemory && count > 1) {
+      const tail = (idx + slots - count) % slots;
+      held -= (array[tail] as WindowEntry).bytes;
+      array[tail] = undefined;
+      count--;
+    }
+    // no delta is computed to create objects not packed (the receiver's)
     if (!p.have) {
-      let best: { base: WindowEntry; delta: Uint8Array } | undefined;
-      for (let i = window.length - 1; i >= 0; i--) {
-        const w = window[i] as WindowEntry;
-        if (w.p.type !== p.type) continue;
-        // a delta between two objects of one pack, the target stored whole, was tried (and
-        // discarded) when that pack was written; a have is always tried
-        if (p.wholeIn !== undefined && p.wholeIn === w.p.wholeIn && !w.p.have) continue;
-        // try_delta: never across islands
-        if (islands && !islands.sameIsland(p.id, w.p.id)) continue;
-        // the reused deltas on p get as much deeper as p does
-        if (w.p.depth + 1 + (p.reusedAbove ?? 0) > maxDepth) continue;
-        // git's try_delta size limit, tighter for bases deep in a chain
-        const trgSize = p.size as number;
-        const srcSize = w.p.size as number;
-        let maxSize: number;
-        let refDepth: number;
-        if (!best) {
-          // try_delta: trg_size / 2 - the_hash_algo->rawsz
-          maxSize = Math.floor(trgSize / 2) - rawLength;
-          refDepth = 1;
-        } else {
-          maxSize = best.delta.length;
-          refDepth = p.depth;
-        }
-        maxSize = Math.floor((maxSize * (maxDepth - w.p.depth)) / (maxDepth - refDepth + 1));
-        if (maxSize <= 0) continue;
-        const sizeDiff = srcSize < trgSize ? trgSize - srcSize : 0;
-        if (sizeDiff >= maxSize) continue;
-        if (trgSize < srcSize / 32) continue;
-        const data = await dataOf(me);
-        const base = await dataOf(w);
-        if (!w.index) {
-          w.index = createGitDeltaIndex(base);
-          const extra = w.index.start.byteLength + w.index.pos.byteLength * 2;
-          w.bytes += extra;
-          held += extra;
-        }
-        const d = encodeGitDelta(w.index, data, maxSize);
-        if (d && d.length <= maxSize && (!best || d.length < best.delta.length)) {
-          best = { base: w, delta: d };
-          p.depth = w.p.depth + 1;
-        }
-      }
-      if (best) {
-        // a whole reused copy is replaced by the smaller delta
-        p.reuse = undefined;
-        p.deltaBase = best.base.p;
-        p.depth = best.base.p.depth + 1;
-        if (best.delta.length <= cacheLeft) {
-          p.delta = best.delta;
-          cacheLeft -= best.delta.length;
+      // the reused deltas on p get as much deeper as p does
+      const maxDepth = depth - (p.reusedAbove ?? 0);
+      let bestBase = -1;
+      if (maxDepth > 0) {
+        for (let j = slots - 1; j > 0; j--) {
+          let other = idx + j;
+          if (other >= slots) other -= slots;
+          const m = array[other];
+          if (!m) break;
+          const ret = await tryDelta(n, m, maxDepth);
+          if (ret < 0) break;
+          if (ret > 0) bestBase = other;
         }
       }
       compressing.tick();
+      if (n.base && n.delta) {
+        // a whole reused copy is replaced by the delta
+        p.reuse = undefined;
+        p.deltaBase = n.base.p;
+        p.depth = n.depth;
+        if (n.delta.length <= cacheLeft) {
+          p.delta = n.delta;
+          cacheLeft -= n.delta.length;
+        }
+        n.delta = undefined;
+        n.base = undefined;
+        // a target already at the depth limit is pointless in the window: its slot is reused
+        if (maxDepth <= n.depth) continue;
+        // move the best base up in the window, after the target, to keep it longer
+        const swap = array[bestBase];
+        let dist = (slots + idx - bestBase) % slots;
+        let dst = bestBase;
+        while (dist--) {
+          const from = (dst + 1) % slots;
+          array[dst] = array[from];
+          dst = from;
+        }
+        array[dst] = swap;
+      }
     }
-    window.push(me);
-    while (window.length > windowSize || (held > windowMemory && window.length > 1)) {
-      held -= (window.shift() as WindowEntry).bytes;
-    }
+    idx++;
+    if (count + 1 < slots) count++;
+    if (idx >= slots) idx = 0;
   }
   if (unsearched > 0) compressing.tick(unsearched);
   compressing.stop();
