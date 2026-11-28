@@ -124,6 +124,11 @@ async function openRepo(repo, gitDir) {
 
 async function child(op, work) {
   const t0 = performance.now();
+  let cpu0 = process.cpuUsage();
+  const cpuMs = () => {
+    const c = process.cpuUsage(cpu0);
+    return (c.user + c.system) / 1000;
+  };
   let bytes = 0;
   if (op === "export") {
     const { history, serialization } = await openRepo(join(work, "src.git"), ".");
@@ -176,13 +181,14 @@ async function child(op, work) {
       // a clone without checkout first, timed apart from the checkout
       await g.clone().setURI(join(work, "src.git")).setLocal(false).setNoCheckout(true).call();
       const t = performance.now();
+      cpu0 = process.cpuUsage();
       await g.reset().setMode(ResetMode.HARD).setRef("HEAD").call();
-      process.stdout.write(JSON.stringify({ op: performance.now() - t, bytes }));
+      process.stdout.write(JSON.stringify({ op: performance.now() - t, cpu: cpuMs(), bytes }));
       return;
     }
     await g.clone().setURI(join(work, "src.git")).setLocal(false).call();
   }
-  process.stdout.write(JSON.stringify({ op: performance.now() - t0, bytes }));
+  process.stdout.write(JSON.stringify({ op: performance.now() - t0, cpu: cpuMs(), bytes }));
 }
 
 // ---- driver -----------------------------------------------------------------------------
@@ -267,6 +273,7 @@ async function main() {
   const rows = [];
   for (const op of only) {
     const ours = [];
+    const oursCpu = [];
     const native = [];
     for (let i = 0; i < (prof ? 1 : runs); i++) {
       const flags = prof ? ["--cpu-prof", "--cpu-prof-dir", resolve(prof)] : [];
@@ -283,14 +290,16 @@ async function main() {
         { env: ENV, maxBuffer: 1 << 26 },
       );
       if (r.status !== 0) throw new Error(`${op}: ${r.stderr}`);
-      ours.push(JSON.parse(r.stdout.toString()).op);
+      const out = JSON.parse(r.stdout.toString());
+      ours.push(out.op);
+      oursCpu.push(out.cpu);
       if (!prof) native.push(timeNative(op, work));
     }
     rows.push({ op, ours: median(ours), native: prof ? Number.NaN : median(native) });
     console.log(
-      `${op.padEnd(9)} ours ${(median(ours) / 1000).toFixed(2).padStart(7)} s   native ${(
-        median(native.length ? native : [Number.NaN]) / 1000
-      )
+      `${op.padEnd(9)} ours ${(median(ours) / 1000).toFixed(2).padStart(7)} s (cpu ${(
+        median(oursCpu) / 1000
+      ).toFixed(2)} s)   native ${(median(native.length ? native : [Number.NaN]) / 1000)
         .toFixed(2)
         .padStart(7)} s`,
     );
