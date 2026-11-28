@@ -20,6 +20,7 @@ import { createPromisorFetcher, promisorOf } from "./commands/promisor-remote.js
 import {
   bundleRemoteOf,
   httpSessionSettings,
+  localLazyFetchOf,
   openResolvedRemote,
   type PreparedRemote,
   prepareRemote,
@@ -367,6 +368,13 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
         const namespace = hostEnvironmentOf(this._workingCopy)?.namespace;
         return namespace ? { namespace } : {};
       })(),
+      // GIT_NO_LAZY_FETCH=0: a local remote's upload-pack fetches what it lacks
+      ...localLazyFetchOf(hostEnvironmentOf(this._workingCopy), {
+        transports: this.getTransports(),
+        ...(this.credentialHelper ? { credentialHelper: this.credentialHelper } : {}),
+        ...(this.timeout !== undefined ? { timeout: this.timeout } : {}),
+        ...(this.warningCallback ? { warningCallback: this.warningCallback } : {}),
+      }),
     };
   }
 

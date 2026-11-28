@@ -18,6 +18,7 @@ import {
   type HistoryWithOperations,
   type ObjectQuarantine,
   objectFormatOf,
+  PromisorFetchError,
   parseObjectFilter,
   type Ref,
   resolveObjectFilter,
@@ -274,6 +275,11 @@ function createRepositoryFacadeFromHistory(
       } catch (error) {
         // the walk dies before any pack byte (it lists everything first): pack-objects' death
         if (error instanceof TreeDepthError) throw new PackObjectsError(error.message);
+        // a promisor object neither held nor fetched (upload-pack's GIT_NO_LAZY_FETCH, or a
+        // lazy fetch that failed): promisor_remote_get_direct's death, after its warnings
+        if (error instanceof PromisorFetchError) {
+          throw new PackObjectsError(error.message, { lines: error.warnings });
+        }
         throw error;
       }
     },
