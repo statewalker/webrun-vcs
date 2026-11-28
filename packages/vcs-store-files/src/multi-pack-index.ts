@@ -106,6 +106,18 @@ export interface MultiPackIndexWriteOptions extends MultiPackIndexOptions {
   /** `--incremental` (2.5x): a new layer of the chain in `multi-pack-index.d/` */
   incremental?: boolean;
   /**
+   * `--no-write-chain-file` (false, 2.55+, with `incremental` only): the layer is written into
+   * `multi-pack-index.d/` and its checksum printed on stdout, but the chain file is neither
+   * written nor locked, and no stale file is removed (repack's compaction steps write it last)
+   */
+  writeChainFile?: boolean;
+  /**
+   * `--base=<checksum>` (2.55+, with `writeChainFile: false` only): the layer of the chain the new
+   * one goes on (`none`: a root layer); objects and packs of that layer and those below it are
+   * left out, as the default (the chain's tip) leaves out every layer's
+   */
+  base?: string;
+  /**
    * Writes the midx bitmap of the new midx (before the midx itself is put in place); default
    * `multi-pack-index-<checksum>.bitmap` as git's write_midx_bitmap writes it.
    */
@@ -268,9 +280,10 @@ async function clearMidxFilesAfterWrite(
   incremental: boolean,
 ): Promise<void> {
   await clearIncrementalMultiPackIndex(c.files, c.packDir, hashes);
+  // clear_midx_files_ext once per hash, each keeping its own: of several hashes none survives
   const keep = new Set<string>();
-  for (const ext of ["bitmap", "rev", "midx"])
-    for (const h of hashes) keep.add(`multi-pack-index-${h}.${ext}`);
+  if (new Set(hashes).size === 1)
+    for (const ext of ["bitmap", "rev", "midx"]) keep.add(`multi-pack-index-${hashes[0]}.${ext}`);
   for (const name of await listPackDir(c.files, c.packDir)) {
     if (!name.startsWith("multi-pack-index-")) continue;
     if (!/\.(bitmap|rev|midx)$/.test(name) || keep.has(name)) continue;
@@ -321,6 +334,9 @@ async function writeInternal(
   const incremental = options.incremental ?? false;
   if (incremental && c.compatibility === "2.43")
     throw new Error("multi-pack-index write --incremental needs git 2.47 or later");
+  const usage = usageError(c, options, incremental, "--base without --no-write-chain-file");
+  if (usage) return usage;
+  const noChain = incremental && options.writeChainFile === false;
   const toInclude = options.stdinPacks ? new Set(options.stdinPacks) : undefined;
   const drop = options.packsToDrop;
   const wantRev = options.bitmap ?? false;
@@ -354,6 +370,21 @@ async function writeInternal(
     }
   }
   if (incremental) reuse = undefined;
+  if (options.base !== undefined) {
+    const found = findBase(c, base, options.base);
+    if (typeof found === "string") {
+      c.stderr.push(found);
+      return done(failure(c));
+    }
+    base = found;
+  }
+  // a bitmap over the base layers needs their reverse indexes (load_midx_revindex)
+  if (incremental && wantRev)
+    for (let m = base; m; m = m.base)
+      if (!m.revIndex) {
+        c.stderr.push(`error: could not load reverse index for MIDX ${m.checksum}`);
+        return done(failure(c));
+      }
 
   const packs: PackInfo[] = [];
   if (reuse) {
@@ -535,6 +566,8 @@ async function writeInternal(
       return done(failure(c));
     }
     hashes = [...layers.map((m) => m.checksum), encoded.checksum];
+    // --no-write-chain-file: git holds no lock, so it prints the checksum and clears nothing
+    if (noChain) return { ...done(0, encoded.checksum), stdout: `${encoded.checksum}\n` };
     await writeLocked(
       c,
       joinPath(MIDX_CHAIN_DIR, MIDX_CHAIN_FILE),
@@ -552,12 +585,12 @@ async function writeInternal(
  * `midx.version` as git reads it (`repo_config_get_int`: the last value, with k/m/g units): 1 or
  * 2, else git's fatal line.
  */
-async function readMidxVersion(c: Ctx): Promise<number | string> {
+async function readMidxVersion(c: Ctx, fallback = 1): Promise<number | string> {
   const config = await createWorkingCopyConfig(configFilesApiOf(c.files), c.gitDir, undefined, {
     ...(c.environment ? { environment: c.environment } : {}),
   });
   const last = config.getAllWithOrigin("midx.version").at(-1);
-  if (!last) return 1;
+  if (!last) return fallback;
   const value = last.text ?? String(last.value);
   const m = /^\s*([-+]?\d+)([kmg]?)\s*$/i.exec(value);
   // git names the file of a value read from one (die_bad_number)
@@ -639,6 +672,263 @@ function cmpName(idxOrPackName: string, idxName: string): number {
   const a = stripExt(stripExt(idxOrPackName, ".idx"), ".pack");
   const b = stripExt(idxName, ".idx");
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * builtin/multi-pack-index.c's option checks (usage errors, exit 129: git's line, not its usage
+ * text): `--no-write-chain-file` needs `--incremental`, and (write) `--base` needs
+ * `--no-write-chain-file`.
+ */
+function usageError(
+  c: Ctx,
+  options: { writeChainFile?: boolean; base?: string },
+  incremental: boolean,
+  baseRule?: string,
+): MultiPackIndexCommandResult | undefined {
+  const fail = (line: string) => ({ exitCode: 129, stdout: "", stderr: [...c.stderr, line] });
+  if (options.writeChainFile === false && !incremental)
+    return fail("error: cannot use --no-write-chain-file without --incremental");
+  if (baseRule && options.base !== undefined && options.writeChainFile !== false)
+    return fail(`error: cannot use ${baseRule}`);
+  return undefined;
+}
+
+/**
+ * write_midx_internal's `--base`: `none` (a root layer), else the layer of that checksum at or
+ * below `from` (`could not find base MIDX` otherwise).
+ */
+function findBase(
+  _c: Ctx,
+  from: MultiPackIndex | undefined,
+  wanted: string,
+): MultiPackIndex | undefined | string {
+  if (wanted === "none") return undefined;
+  for (let m = from; m; m = m.base) if (m.checksum === wanted) return m;
+  return `error: could not find base MIDX '${wanted}'`;
+}
+
+export interface MultiPackIndexCompactOptions extends MultiPackIndexOptions {
+  /** the oldest layer compacted (its checksum) */
+  from: string;
+  /** the newest layer compacted (its checksum); `from` must be below it */
+  to: string;
+  /**
+   * `--incremental`: the compacted layer goes into the chain in place of `from`..`to`; without
+   * it the result is a plain `multi-pack-index` of those layers' packs (the chain removed)
+   */
+  incremental?: boolean;
+  /** `--no-write-chain-file` (with `incremental`): print the layer's checksum, chain untouched */
+  writeChainFile?: boolean;
+  /** `--base=<checksum>`: the layer the compacted one goes on (default `from`'s base; `none`) */
+  base?: string;
+  /** `--bitmap`: `RIDX` and `BTMP`, each layer's preferred pack first (no layer bitmap yet) */
+  bitmap?: boolean;
+}
+
+/**
+ * `git multi-pack-index compact [--incremental] [--bitmap] [--base=<c>] [--no-write-chain-file]
+ * <from> <to>` (git 2.54+; `--base` and `--no-write-chain-file` 2.55+): builtin/multi-pack-index.c's
+ * cmd_multi_pack_index_compact and midx-write.c's write_midx_internal with `MIDX_WRITE_COMPACT`.
+ * The layers `from`..`to` become one (version 2 by default: its packs keep the layers' order,
+ * bases first, and with `bitmap` each layer's preferred pack first), byte for byte as git writes
+ * it; with `incremental` the chain then lists `from`'s base layers, the new layer, and the
+ * layers above `to`, unchanged (their object positions are the same).
+ *
+ * ```typescript
+ * const chain = ["<L0>", "<L1>", "<L2>"];
+ * await multiPackIndexCompact({ files, from: chain[0], to: chain[1], incremental: true });
+ * ```
+ *
+ * Unlike git no bitmap is written for the new layer (incremental bitmaps are not supported).
+ */
+export async function multiPackIndexCompact(
+  options: MultiPackIndexCompactOptions,
+): Promise<MultiPackIndexCommandResult> {
+  const c = await ctxOf(options);
+  try {
+    return await compactInternal(c, options);
+  } catch (e) {
+    if (e instanceof MultiPackIndexError && e.fatal) {
+      c.stderr.push(...e.lines);
+      return { exitCode: 128, stdout: "", stderr: c.stderr };
+    }
+    throw e;
+  }
+}
+
+async function compactInternal(
+  c: Ctx,
+  options: MultiPackIndexCompactOptions,
+): Promise<MultiPackIndexCommandResult> {
+  if (c.compatibility === "2.43")
+    throw new Error("multi-pack-index compact needs git 2.54 or later");
+  const incremental = options.incremental ?? false;
+  const usage = usageError(c, options, incremental);
+  if (usage) return usage;
+  const noChain = incremental && options.writeChainFile === false;
+  const wantRev = options.bitmap ?? false;
+  const done = (exitCode: number, written?: string): MultiPackIndexCommandResult => ({
+    exitCode,
+    stdout: "",
+    stderr: c.stderr,
+    ...(written ? { written } : {}),
+  });
+  const die = (line: string) => {
+    c.stderr.push(line);
+    return done(128);
+  };
+
+  const loaded = await loadMultiPackIndex(c.files, c.packDir, c);
+  c.stderr.push(...loaded.errors);
+  if (loaded.fatal) return done(128);
+  const tip = loaded.midx;
+  let from: MultiPackIndex | undefined;
+  let to: MultiPackIndex | undefined;
+  for (let m = tip; m && !(from && to); m = m.base) {
+    if (!from && m.checksum === options.from) from = m;
+    if (!to && m.checksum === options.to) to = m;
+  }
+  if (!from) return die(`fatal: could not find MIDX: ${options.from}`);
+  if (!to) return die(`fatal: could not find MIDX: ${options.to}`);
+  if (from === to) return die("fatal: MIDX compaction endpoints must be unique");
+  for (let m: MultiPackIndex | undefined = from; m; m = m.base)
+    if (m === to) return die(`fatal: MIDX ${options.from} must be an ancestor of ${options.to}`);
+
+  // write_midx_internal: version 2 unless midx.version says otherwise
+  const version = await readMidxVersion(c, 2);
+  if (typeof version === "string") return die(version);
+  if (version !== 2) return die("fatal: cannot perform MIDX compaction with v1 format");
+  // the existing midx is ignored on a checksum mismatch (git then crashes on it as ctx.m)
+  if (tip && !tip.checksumValid())
+    c.stderr.push("warning: ignoring existing multi-pack-index; checksum mismatch");
+
+  let base: MultiPackIndex | undefined = from.base;
+  if (options.base !== undefined) {
+    const found = findBase(c, base, options.base);
+    if (typeof found === "string") {
+      c.stderr.push(found);
+      return done(failure(c));
+    }
+    base = found;
+  }
+  if (incremental && wantRev)
+    for (let m = base; m; m = m.base)
+      if (!m.revIndex) {
+        c.stderr.push(`error: could not load reverse index for MIDX ${m.checksum}`);
+        return done(failure(c));
+      }
+
+  // fill_packs_from_midx_range: layer by layer (bases first), each layer's preferred pack first
+  // when the order is the bitmaps' (a bitmap asked for), its other packs in layer order
+  const layers: MultiPackIndex[] = [];
+  for (let m: MultiPackIndex | undefined = to; m && m !== from.base; m = m.base) layers.unshift(m);
+  const infos: PackInfo[] = [];
+  const slotOf = new Map<number, number>();
+  for (const m of layers) {
+    let preferredId = m.numPacksInBase;
+    if (wantRev) {
+      const first = m.revIndex?.[0];
+      if (first === undefined) return die("fatal: could not determine preferred pack");
+      preferredId = m.packIntIdAt(first);
+    }
+    const ids = [preferredId];
+    for (let i = m.numPacksInBase; i < m.numPacksInBase + m.numPacks; i++)
+      if (i !== preferredId) ids.push(i);
+    for (const id of ids) {
+      const info = await openPackInfo(c, m.packNameAt(id));
+      if (typeof info === "string") {
+        c.stderr.push(`error: could not load pack ${id}`);
+        return done(failure(c));
+      }
+      slotOf.set(id, infos.length);
+      infos.push(info);
+    }
+  }
+
+  // the entries: every object of the layers compacted, from the pack the layer selected it from
+  const perPack = infos.map(() => ({ ids: [] as ObjectId[], offsets: [] as number[] }));
+  for (const m of layers)
+    for (let pos = m.numObjectsInBase; pos < m.numObjectsInBase + m.numObjects; pos++) {
+      const slot = slotOf.get(m.packIntIdAt(pos)) as number;
+      const e = perPack[slot] as { ids: ObjectId[]; offsets: number[] };
+      e.ids.push(m.idAt(pos));
+      e.offsets.push(m.offsetAt(pos));
+    }
+  const sources: MidxPackSource[] = infos.map((p, k) => {
+    const e = perPack[k] as { ids: ObjectId[]; offsets: number[] };
+    return {
+      name: p.name,
+      mtime: p.mtime,
+      count: e.ids.length,
+      idAt: (i) => e.ids[i] as ObjectId,
+      offsetAt: (i) => e.offsets[i] as number,
+    };
+  });
+  const total = sources.reduce((s, p) => s + p.count, 0);
+  let wantRevIndex = wantRev;
+  if (wantRev && total === 0) {
+    c.stderr.push("warning: refusing to write multi-pack .bitmap without any objects");
+    wantRevIndex = false;
+  }
+  let encoded: ReturnType<typeof encodeMultiPackIndex>;
+  try {
+    encoded = encodeMultiPackIndex({
+      packs: sources,
+      compact: true,
+      revIndex: wantRevIndex,
+      bitmappedPacks: true,
+      version,
+      ...(incremental && base ? { baseObjects: base.numObjects + base.numObjectsInBase } : {}),
+      objectFormat: c.objectFormat,
+    });
+  } catch (e) {
+    if (e instanceof MultiPackIndexError) {
+      c.stderr.push(...e.lines);
+      return done(failure(c));
+    }
+    throw e;
+  }
+
+  if (!incremental) {
+    if (wantRevIndex) {
+      const midx = parseMultiPackIndex(encoded.bytes, `${c.packDir}/${MIDX_FILE}`, undefined, {
+        objectFormat: c.objectFormat,
+      });
+      try {
+        await writeMidxBitmap(c, midx);
+      } catch (e) {
+        if (!(e instanceof BitmapClosureError)) throw e;
+        c.stderr.push(`warning: ${e.message}`, "error: could not write multi-pack bitmap");
+        return done(failure(c));
+      }
+    }
+    await writeLocked(c, MIDX_FILE, encoded.bytes);
+    await clearMidxFilesAfterWrite(c, [encoded.checksum], false);
+    return done(0, encoded.checksum);
+  }
+
+  const dir = `${c.packDir}/${MIDX_CHAIN_DIR}`;
+  const tmp = joinPath(dir, `tmp_midx_${Math.random().toString(36).slice(2, 8)}`);
+  await c.files.write(tmp, [encoded.bytes]);
+  if (!(await c.files.move(tmp, joinPath(dir, `multi-pack-index-${encoded.checksum}.midx`)))) {
+    await c.files.remove(tmp).catch(() => false);
+    c.stderr.push("error: unable to rename new multi-pack-index layer");
+    return done(failure(c));
+  }
+  if (noChain) return { ...done(0, encoded.checksum), stdout: `${encoded.checksum}\n` };
+  // the chain: the new layer's bases, the new layer, then the layers above `to`
+  const below: string[] = [];
+  for (let m = base; m; m = m.base) below.unshift(m.checksum);
+  const above: string[] = [];
+  for (let m = tip; m && m !== to; m = m.base) above.unshift(m.checksum);
+  const hashes = [...below, encoded.checksum, ...above];
+  await writeLocked(
+    c,
+    joinPath(MIDX_CHAIN_DIR, MIDX_CHAIN_FILE),
+    new TextEncoder().encode(hashes.map((h) => `${h}\n`).join("")),
+  );
+  await clearMidxFilesAfterWrite(c, hashes, true);
+  return done(0, encoded.checksum);
 }
 
 /** `git multi-pack-index verify`: midx.c's verify_midx_file (exit 1 on any report). */
