@@ -151,6 +151,14 @@ export interface GitHostEnvironment {
    */
   noLazyFetch?: boolean;
   /**
+   * `$GIT_NAMESPACE` as given (gitnamespaces(7)): the ref namespace a local transport's
+   * in-process upload-pack and receive-pack serve, as git's spawned ones inherit the variable
+   * and serve `refs/namespaces/<ns>/` (`get_git_namespace`; a bad value is their
+   * `bad git namespace path` death), and the receive hooks of such a push see it. git's own
+   * client commands are unaffected.
+   */
+  namespace?: string;
+  /**
    * `$GIT_SMART_HTTP` as a boolean (git's `git_env_bool`, default true): false makes an HTTP
    * fetch ask for `info/refs` without `?service=`, so it speaks the dumb protocol (remote-curl's
    * `discover_refs`)

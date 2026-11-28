@@ -139,6 +139,7 @@ export interface NodeGitHostEnvironment {
   attrSource?: string;
   noReplaceObjects?: boolean;
   noLazyFetch?: boolean;
+  namespace?: string;
   smartHttp?: boolean;
   breakingChanges?: boolean;
   indexVersion?: string;
@@ -582,6 +583,8 @@ export function createNodeGitHostEnvironment(
     // git: set to anything (even empty) turns replace refs off
     ...(env.GIT_NO_REPLACE_OBJECTS !== undefined ? { noReplaceObjects: true } : {}),
     ...(env.GIT_NO_LAZY_FETCH !== undefined ? { noLazyFetch: envBool(env.GIT_NO_LAZY_FETCH) } : {}),
+    // the ref namespace a local transport's upload-pack/receive-pack serve (inherited)
+    ...(env.GIT_NAMESPACE ? { namespace: env.GIT_NAMESPACE } : {}),
     ...(env.GIT_SMART_HTTP !== undefined ? { smartHttp: envBool(env.GIT_SMART_HTTP) } : {}),
     ...(options.breakingChanges ? { breakingChanges: true } : {}),
     // the object format of a new repository (validate_hash_algorithm), as given

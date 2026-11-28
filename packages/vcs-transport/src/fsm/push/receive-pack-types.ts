@@ -55,6 +55,12 @@ export interface ReceivePackHookContext {
   /** The client's address of an HTTP push (http-backend's `REMOTE_ADDR`), if known */
   readonly remoteAddr?: string;
   /**
+   * The ref namespace the push is served in, as given (`GIT_NAMESPACE`, not its
+   * `refs/namespaces/...` prefix), undefined without one: git's receive-pack runs with the
+   * variable set (inherited, or `git --namespace` setting it), so every hook it runs sees it
+   */
+  readonly namespace?: string;
+  /**
    * The repository as the push sees it, as git gives hooks `GIT_QUARANTINE_PATH` and the
    * quarantine as an alternate object directory: from the import of the pack until its objects
    * are published (pre-receive, update), it reads the quarantined objects, then the
@@ -425,6 +431,8 @@ export interface ReceivePackConfig {
   remoteUser?: string;
   /** The client's address of an HTTP push (for the hooks: `REMOTE_ADDR`) */
   remoteAddr?: string;
+  /** The ref namespace served, as given (for the hooks: `GIT_NAMESPACE`) */
+  namespaceName?: string;
   /** Logs hook failures that cannot reach the client */
   logger?: ReceivePackLogger;
 
