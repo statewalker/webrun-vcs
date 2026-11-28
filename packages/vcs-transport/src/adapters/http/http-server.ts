@@ -1355,6 +1355,8 @@ export async function handleReceivePack(
       repoPath: context.repoPath,
       ...(context.remoteUser !== undefined ? { remoteUser: context.remoteUser } : {}),
       ...(context.remoteAddr !== undefined ? { remoteAddr: context.remoteAddr } : {}),
+      // GIT_NAMESPACE as given, for the hooks receive-pack runs
+      ...(view.namespace ? { namespaceName: options.namespace } : {}),
       // a push refused as a whole is a 403, its body unread
       authorizeFailure: "fatal",
       // a pack refused once the head is out is read and dropped (at most the body limit):

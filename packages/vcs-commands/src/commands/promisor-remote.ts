@@ -236,6 +236,8 @@ export function createPromisorFetcher(
           ...(options.credentialHelper ? { credentialHelper: options.credentialHelper } : {}),
           // a local promisor's upload-pack runs the protected uploadpack.packObjectsHook
           localHooks: (remote) => remoteHookSession(workingCopy, remote, { localPush: true }),
+          // the child fetch's local upload-pack inherits GIT_NAMESPACE
+          ...(environment?.namespace ? { namespace: environment.namespace } : {}),
         },
         async (connection) => {
           try {
