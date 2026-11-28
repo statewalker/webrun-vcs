@@ -6,7 +6,7 @@
  * rebase.c's `rebase_parse_value` reads them. Remotes are local (`.`, a path).
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -15,6 +15,7 @@ import type { PullCommand } from "../src/index.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
 import { NATIVE_25X, PullTwins } from "./pull-native-support.js";
 import { gitRun } from "./status-native-support.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
 
@@ -51,7 +52,7 @@ describeGit(
       root = mkdtempSync(join(tmpdir(), "pull-rebase-modes-native-"));
       t = new PullTwins(root);
     });
-    afterAll(() => rmSync(root, { recursive: true, force: true }));
+    afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
     /** t5520's `--rebase` setup: `to-rebase` (file2) at before-rebase, `copy` changed `file`. */
     const beforeRebase = (dir: string) => {
@@ -330,6 +331,24 @@ describeGit(
           (p) => p.setRemote(".").setRemoteBranchName("copy"),
         );
         expect(native.status).toBe(128);
+      });
+    }
+
+    for (const [flag, rebase] of [
+      ["--rebase", true],
+      ["--no-rebase", false],
+    ] as const) {
+      it(`pull ${flag} reads no invalid pull.rebase (config_get_rebase only without the option)`, async () => {
+        const { native } = await twin(
+          `${flag} over pull.rebase=invalid`,
+          (dir) => {
+            beforePreserve(dir);
+            t.git(dir, "config", "pull.rebase", "invalid");
+          },
+          [flag, ".", "copy"],
+          (p) => p.setRebase(rebase).setRemote(".").setRemoteBranchName("copy"),
+        );
+        expect(native.status).toBe(0);
       });
     }
 

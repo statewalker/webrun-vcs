@@ -534,7 +534,8 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
       if (this.rebase !== undefined && ff === FastForwardMode.FF_ONLY) ff = FastForwardMode.FF;
     }
     // git's pull.c: the option, else the configuration
-    const configured = this.configRebase(localBranchName);
+    // config_get_rebase only without --rebase / --no-rebase (`if (opt_rebase < 0)`)
+    const configured = this.rebase === undefined ? this.configRebase(localBranchName) : undefined;
     let rebase: PullRebaseMode = this.rebase ?? configured ?? false;
     const rebaseUnspecified = this.rebase === undefined && configured === undefined;
 
