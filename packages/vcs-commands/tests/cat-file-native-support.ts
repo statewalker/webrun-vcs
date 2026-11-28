@@ -70,6 +70,15 @@ export function catFileArgs(
       case "--unordered":
         command.setUnordered(true);
         break;
+      case "--textconv":
+        command.setMode("textconv");
+        break;
+      case "--filters":
+        command.setMode("filters");
+        break;
+      case "--path":
+        command.setPath(value as string);
+        break;
       case "--use-mailmap":
       case "--mailmap":
         command.setUseMailmap(true);
