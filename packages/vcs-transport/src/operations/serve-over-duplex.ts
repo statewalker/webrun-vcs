@@ -403,6 +403,8 @@ export async function serveOverDuplex(options: ServeOverDuplexOptions): Promise<
     currentBranch: options.currentBranch,
     receivePack: {
       hooks: options.hooks,
+      // GIT_NAMESPACE as given, for the hooks receive-pack runs
+      ...(namespace ? { namespaceName: options.namespace } : {}),
       maxCommands: options.maxCommands,
       keepAliveMs: options.receiveKeepAliveMs ?? options.keepAliveMs,
       ...(options.maxInputSize ? { maxInputSize: options.maxInputSize } : {}),

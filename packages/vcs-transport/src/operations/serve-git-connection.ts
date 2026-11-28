@@ -116,6 +116,11 @@ export interface ServedRequestContext {
   remoteUser?: string;
   /** The client's address (http-backend's `REMOTE_ADDR`) */
   remoteAddr?: string;
+  /**
+   * The ref namespace served, as given (`GIT_NAMESPACE`, which receive-pack and every hook
+   * it runs inherit), when the request is served in one
+   */
+  namespace?: string;
 }
 
 /** What a client asked for. */
@@ -752,7 +757,13 @@ export async function serveGitService(
           : {}),
         ...(version === 1 ? { announceVersion1: true } : {}),
       });
-    const result = served.around ? await served.around(servedService, serve) : await serve();
+    const result = served.around
+      ? await served.around(
+          servedService,
+          serve,
+          settings.namespace ? { namespace: settings.namespace } : undefined,
+        )
+      : await serve();
     return { ...result, request };
   } finally {
     if (options.closeDuplex !== false) await closeQuietly(duplex);
