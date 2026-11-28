@@ -339,6 +339,16 @@ export interface ReceivePackConfig {
    */
   maxInputSize?: number;
   /**
+   * Largest object a pushed pack may hold, in bytes (JGit's `ReceivePack.setMaxObjectSizeLimit`;
+   * git has no such setting, so no git config key sets it): an entry whose header declares more,
+   * a delta whose result would be more, or a repository object over it needed as a thin pack's
+   * base refuses the pack. As git reports its child's death, the unpack status is
+   * `index-pack abnormal exit` or `unpack-objects abnormal exit` by {@link unpackLimit}, every
+   * command `unpacker error`, nothing of the pack kept; no line goes to the progress channel
+   * (git has none to give). Absent: the import's own limit (1 GiB).
+   */
+  maxObjectSize?: number;
+  /**
    * git's `receive.unpackLimit` (else `transfer.unpackLimit`; see
    * `ServerConfigSettings.unpackLimit`): a pushed pack of at least this many objects is kept
    * as a pack (index-pack), a smaller one unpacked into loose objects (unpack-objects); 0 keeps

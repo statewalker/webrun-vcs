@@ -565,6 +565,12 @@ export interface ReceivePackHost {
    * repository reads them as git does
    */
   confineFiles?: boolean;
+  /**
+   * The largest object a pushed pack may hold (`ReceivePackConfig.maxObjectSize`, JGit's
+   * `ReceivePack.setMaxObjectSizeLimit`): the caller's choice, never read from the
+   * repository's config (git has no such setting). Absent: the import's 1 GiB.
+   */
+  maxObjectSize?: number;
 }
 
 /**
@@ -664,6 +670,8 @@ export async function receivePackSettingsOf(
       ? { advertiseAtomic: settings.advertiseAtomic }
       : {}),
     ...(settings.maxInputSize !== undefined ? { maxInputSize: settings.maxInputSize } : {}),
+    // the caller's per-object limit (no git config key)
+    ...(host.maxObjectSize !== undefined ? { maxObjectSize: host.maxObjectSize } : {}),
     // receive.certNonceSeed, receive.certNonceSlop: signed pushes, their signature checked with
     // the repository's gpg.* through the host's verifier
     ...(settings.certNonceSeed !== undefined ? { certNonceSeed: settings.certNonceSeed } : {}),

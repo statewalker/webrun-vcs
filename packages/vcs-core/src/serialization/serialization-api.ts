@@ -70,6 +70,13 @@ export interface PackImportOptions {
    */
   unpackLimit?: number;
   /**
+   * Largest object accepted, by its entry header, by a delta's result and as a delta base taken
+   * from the repository (the import's `maxObjectSize`, default 1 GiB): a pack holding a larger
+   * one is refused with `ObjectTooLargeError` and nothing of it is kept. JGit's
+   * `ReceivePack.setMaxObjectSizeLimit`; git has no such limit.
+   */
+  maxObjectSize?: number;
+  /**
    * Called for every received object once it is stored (unpacked) or its pack resolved (kept),
    * with its entry in the pack: what git's index-pack checks with `--strict` (see
    * `PackEntryInfo`)

@@ -199,6 +199,7 @@ export class PushCommand extends TransportCommand<PushResult> {
   private useBitmaps?: boolean;
   private pushOptions: string[] = [];
   private receivePack?: string;
+  private localReceiveMaxObjectSize?: number;
   private prune = false;
   private streamRequestBody?: boolean;
   /** Leases (an entry without a ref: every other pushed ref at its tracking value) */
@@ -649,6 +650,24 @@ export class PushCommand extends TransportCommand<PushResult> {
   }
 
   /**
+   * The largest object a local repository's receive-pack (run in process for a path remote)
+   * takes in the pushed pack, in bytes: a pack holding a larger one is refused as git reports
+   * its child's death (`unpack index-pack abnormal exit` / `unpack-objects abnormal exit`,
+   * every ref `unpacker error`). JGit's `ReceivePack.setMaxObjectSizeLimit`; git has no such
+   * setting, so no config key gives it. Absent: 1 GiB. A remote server applies its own.
+   *
+   * @example
+   * ```ts
+   * await git.push().setRemote("../bare.git").setLocalReceiveMaxObjectSize(1 << 20).call();
+   * ```
+   */
+  setLocalReceiveMaxObjectSize(bytes: number | undefined): this {
+    this.checkCallable();
+    this.localReceiveMaxObjectSize = bytes;
+    return this;
+  }
+
+  /**
    * Execute the push.
    *
    * Runs the transport's push client (git's send-pack): the refspecs are mapped onto the
@@ -877,6 +896,9 @@ export class PushCommand extends TransportCommand<PushResult> {
           host: {
             ...(environment ? { environment } : {}),
             compatibility: this.hooks.compatibility,
+            ...(this.localReceiveMaxObjectSize !== undefined
+              ? { maxObjectSize: this.localReceiveMaxObjectSize }
+              : {}),
           },
           // receive-pack's config warnings reach the shared stderr
           onWarning: (line) => receiveWarnings.push(line),

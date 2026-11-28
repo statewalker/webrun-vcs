@@ -9,7 +9,7 @@ import type { ObjectId } from "../common/id/index.js";
 import type { GitObjects, ObjectQuarantine } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
 import type { InstalledPack, InstallPackOptions } from "./index-pack.js";
-import { PackError } from "./index-pack.js";
+import { ObjectTooLargeError } from "./index-pack.js";
 import {
   type UnpackObjectsOptions,
   type UnpackResult,
@@ -182,7 +182,11 @@ async function importStream(
       if (!obj) return undefined;
       if (obj.size > maxObjectSize) {
         await obj.content[Symbol.asyncIterator]().return?.();
-        throw new PackError(`base ${id} is larger than the limit of ${maxObjectSize}`);
+        throw new ObjectTooLargeError(
+          `base ${id} is larger than the limit of ${maxObjectSize}`,
+          obj.size,
+          maxObjectSize,
+        );
       }
       const data = new Uint8Array(obj.size);
       let o = 0;
