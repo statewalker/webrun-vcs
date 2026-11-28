@@ -499,12 +499,15 @@ function sshPublicKeyBlob(text: string): Uint8Array | undefined {
  * (a command's {@link HookSession}).
  */
 export interface SigningKeyHost {
-  /** Runs a program with its arguments in the directory git runs in (the worktree top) */
-  runShellCommand(
+  /**
+   * Runs an argv without a shell in the directory git runs in (the worktree top), as git's
+   * `pipe_command` with `use_shell = 0` runs it (`HookSession.runArgv`): `startError` is git's
+   * line for a program it cannot start
+   */
+  runArgv(
     name: string,
-    command: string,
-    args: string[],
-  ): Promise<{ exitCode: number; stdout: string; stderr: string } | undefined>;
+    argv: readonly string[],
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; startError?: string } | undefined>;
   /** That directory on the host, where the repository's files have one */
   hostWorkingDirectory(): Promise<string | undefined>;
 }
@@ -544,12 +547,16 @@ async function defaultSshSigningKey(
       128,
     );
   }
-  const [program = "", ...args] = argv;
+  const program = argv[0] ?? "";
   const messages: string[] = [];
   // pipe_command of an empty program: execvp("") fails, start_command names no program
-  let ran: { exitCode: number; stdout: string; stderr: string } | undefined;
+  let ran: { exitCode: number; stdout: string; stderr: string; startError?: string } | undefined;
   if (program === "") messages.push("error: cannot run : No such file or directory");
-  else ran = await host?.runShellCommand("gpg.ssh.defaultKeyCommand", program, args);
+  else {
+    // pipe_command with use_shell = 0: execvp of the split words, no shell
+    ran = await host?.runArgv("gpg.ssh.defaultKeyCommand", argv);
+    if (ran?.startError !== undefined) messages.push(ran.startError);
+  }
   const stdout = ran?.stdout ?? "";
   const stderr = ran?.stderr ?? "";
   if (ran?.exitCode === 0) {
