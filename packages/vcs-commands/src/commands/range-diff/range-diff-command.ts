@@ -20,6 +20,7 @@ import type { ObjectId } from "@statewalker/vcs-core";
 
 import { GitApiError } from "../../errors/index.js";
 import { GitCommand } from "../../git-command.js";
+import { RemoteConfigStore } from "../../remote-config/index.js";
 import { bytesToLatin1, latin1ToBytes } from "../apply/latin1.js";
 import { readDiffColorSettings } from "../diff-color-config.js";
 import { type LogDiffMerges, type LogOutputOptions, mergesMode } from "../log-output.js";
@@ -83,26 +84,28 @@ export function rangeDiffNotesOptions(
 /**
  * What the `git log` reading a range is told of merges by range-diff's `--diff-merges` and
  * `--remerge-diff` (git 2.48, passed through in order): diff-merges.c's `func_by_opt` over each
- * value, the last one winning (`m`/`on` is `-m`, which follows `log.diffMerges`). Undefined
- * for none given (merges left out); a value git refuses throws the log's death.
+ * value, the last one winning (`m`/`on` is `-m`, which follows `log.diffMerges`, given as
+ * `configured`). `fullHistory` is whether any value turned `simplify_history` off
+ * (`set_separate` and `set_remerge_diff`, which no later value turns back on). Undefined for
+ * none given (merges left out); a value git refuses throws the log's death.
  */
 export function rangeDiffMergesOptions(
   given: readonly string[],
-): Pick<LogOutputOptions, "diffMerges" | "m"> | undefined {
-  let options: Pick<LogOutputOptions, "diffMerges" | "m"> | undefined;
+  configured?: string,
+): { log: Pick<LogOutputOptions, "diffMerges" | "m">; fullHistory: boolean } | undefined {
+  let log: Pick<LogOutputOptions, "diffMerges" | "m"> | undefined;
+  let fullHistory = false;
   for (const value of given) {
-    if (value === "m" || value === "on") {
-      options = { m: true };
-      continue;
-    }
-    const mode = mergesMode(value);
-    if (mode === undefined)
+    const byDefault = value === "m" || value === "on";
+    const mode = byDefault ? (configured ? mergesMode(configured) : "separate") : mergesMode(value);
+    if (mode === undefined && !byDefault)
       throw new GitApiError(`fatal: invalid value for '--diff-merges': '${value}'`, {
         exitCode: 128,
       });
-    options = { diffMerges: mode };
+    if (mode === "separate" || mode === "first-parent" || mode === "remerge") fullHistory = true;
+    log = byDefault ? { m: true } : { diffMerges: mode };
   }
-  return options;
+  return log ? { log, fullHistory } : undefined;
 }
 
 /** What reads the patches of a range and prints the pairs (shared with format-patch). */
@@ -189,9 +192,15 @@ export abstract class RangeDiffBase<T> extends GitCommand<T> {
     for (const arg of run.logArgs ?? []) log.addArgument(arg);
     let bytes: Uint8Array;
     try {
-      const merges = includeMerges ? rangeDiffMergesOptions(run.diffMerges ?? []) : undefined;
+      const merges = includeMerges
+        ? rangeDiffMergesOptions(
+            run.diffMerges ?? [],
+            RemoteConfigStore.from(this._workingCopy).value("log.diffMerges"),
+          )
+        : undefined;
+      if (merges?.fullHistory) log.setFullHistory(true);
       bytes = await log.callLogBytes({
-        ...merges,
+        ...merges?.log,
         patch: true,
         pretty: "medium",
         decorate: "no",

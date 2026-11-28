@@ -288,6 +288,30 @@ describeGit("git range-diff as native git (t3206-range-diff)", () => {
       ["--no-color", "--diff-merges=c", "--diff-merges=1", `${clean}...${conflict}`],
       ["--no-color", "--diff-merges=1", "unmodified", clean, conflict],
       ["--no-color", "--diff-merges=separate", "--stat", "main", clean, conflict],
+      // a value turning history simplification off keeps it off (set_separate)
+      [
+        "--no-color",
+        "-s",
+        "--diff-merges=1",
+        "--diff-merges=c",
+        "main",
+        clean,
+        conflict,
+        "--",
+        "renamed-file",
+      ],
+      ["--no-color", "-s", "--diff-merges=c", "main", clean, conflict, "--", "renamed-file"],
+      [
+        "--no-color",
+        "-s",
+        "--diff-merges=on",
+        "--diff-merges=off",
+        "main",
+        clean,
+        conflict,
+        "--",
+        "renamed-file",
+      ],
       // without the option merges are left out, as before
       ["--no-color", `${clean}...${conflict}`],
     ]);
