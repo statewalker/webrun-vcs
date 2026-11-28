@@ -9,7 +9,7 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createBasePathResolver,
@@ -55,7 +55,14 @@ function nativeAsync(dir: string, args: string[]): Promise<Outcome> {
       err += d.toString("latin1");
     });
     child.stdin.end();
-    child.on("close", (status) => resolve({ status: status ?? -1, out: Buffer.concat(out), err }));
+    // a signal as the shell reports it: 128 + its number (SIGPIPE: 141)
+    child.on("close", (status, signal) =>
+      resolve({
+        status: status ?? (signal ? 128 + constants.signals[signal] : -1),
+        out: Buffer.concat(out),
+        err,
+      }),
+    );
   });
 }
 
@@ -233,6 +240,32 @@ describeGit("git archive --remote (native twins)", () => {
     expect(verbose.ours.status).toBe(0);
     expect(verbose.ours.out.equals(verbose.native.out)).toBe(true);
     expect(verbose.ours.err).toBe(verbose.native.err);
+  });
+
+  // upload-archive.c's MAX_ARGS (statewalker/webrun-vcs#516): the writer dies reading the
+  // 65th argument; git's message says ">63" (MAX_ARGS - 1, its argv[0] counted)
+  it("dies on a 65th argument whatever the request's size, as git's upload-archive", async () => {
+    const long = `--prefix=${"x".repeat(17000)}/`;
+    // over 1 MiB before the 65th argument; what the writer leaves unread fits a pipe
+    const args = [...Array.from({ length: 64 }, () => long), "--prefix=y/", "HEAD"];
+    const { native, ours: our } = await localTwins(".", args);
+    expect(native.status).toBe(1);
+    expect(native.err).toContain("remote: fatal: Too many options (>63)        \n");
+    expect(our.status).toBe(1);
+    expect(our.out.length).toBe(0);
+    expect(sortedLines(our.err)).toEqual(sortedLines(native.err));
+  });
+
+  it("dies by SIGPIPE when the arguments left unread overflow the pipe, as git", async () => {
+    const long = `--prefix=${"x".repeat(60000)}/`;
+    // the writer stops at the 65th argument: the 240 KB after it never fit git's pipe, so
+    // the client's write fails once upload-archive exits
+    const args = [...Array.from({ length: 64 }, () => "--prefix=y/"), long, long, long, long];
+    const { native, ours: our } = await localTwins(".", [...args, "HEAD"]);
+    expect(native.status).toBe(141);
+    expect(our.status).toBe(141);
+    expect(our.out.length).toBe(0);
+    expect(sortedLines(our.err)).toEqual(sortedLines(native.err));
   });
 
   describe("over git://", () => {
