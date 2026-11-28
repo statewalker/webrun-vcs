@@ -239,7 +239,7 @@ describeGit("git status in color, native twins", () => {
       [["--short"], "short"],
       [["--short", "-z"], "short"],
       [["--porcelain"], "porcelain"],
-    ] as const) {
+    ] as [string[], "short" | "porcelain" | undefined][]) {
       const command = (await openRepo(root, dir)).commit().setCompatibility(colorCompatibility);
       if (format) command.setStatusFormat(format);
       if (args.includes("-z")) command.setNullTermination(true);
