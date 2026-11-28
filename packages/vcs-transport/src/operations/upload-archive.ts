@@ -62,9 +62,10 @@ export interface ServeUploadArchiveResult {
   /** The arguments the client sent */
   args?: string[];
   /**
-   * What git's upload-archive dies with on its own stderr (`sent error to the client: ...`):
-   * set whenever the writer failed, even when the client was gone by then (nothing more is
-   * sent to it, as git's upload-archive dies silently on EPIPE)
+   * What git's upload-archive dies with on its own stderr (`sent error to the client: ...`)
+   * when the writer failed. Absent once the client is gone, whatever the writer did: git's
+   * upload-archive writes to the client with `write_or_die`, so a hung-up client kills it by
+   * SIGPIPE before `error_clnt` prints anything (statewalker/webrun-vcs#516)
    */
   error?: string;
 }
@@ -157,17 +158,18 @@ export async function serveUploadArchive(
     }
   }
   await pending.catch(() => {});
-  const error = exitCode !== 0 ? `fatal: sent error to the client: ${ARCHIVER_DIED}` : undefined;
-  if (!gone) {
-    try {
-      if (error) await send(encodeSidebandPacket(3, encoder.encode(ARCHIVER_DIED)));
-      else await send(encodeFlush());
-    } catch {
-      // the client is gone
-    }
-  }
-  if (error) return { success: false, args, error };
+  // a gone client: git's write_or_die has already killed upload-archive (SIGPIPE), silently
   if (gone) return { success: false, args };
+  try {
+    if (exitCode !== 0) await send(encodeSidebandPacket(3, encoder.encode(ARCHIVER_DIED)));
+    else await send(encodeFlush());
+  } catch {
+    // the client went away before the band-3 error: SIGPIPE again, nothing printed
+    return { success: false, args };
+  }
+  if (exitCode !== 0) {
+    return { success: false, args, error: `fatal: sent error to the client: ${ARCHIVER_DIED}` };
+  }
   return { success: true, args };
 }
 

@@ -108,29 +108,44 @@ describe("upload-archive follow-ups (statewalker/webrun-vcs#516)", () => {
     };
   }
 
-  it("reports the writer's failure even when the client is gone", async () => {
+  // git's upload-archive writes to the client with write_or_die: once the client is gone it
+  // dies by SIGPIPE before error_clnt prints "sent error to the client" (native wins over
+  // the issue's brief here)
+  it("reports nothing when the writer fails after the client is gone, as git", async () => {
     const duplex = hungUp([encodePacket("argument HEAD\n"), encodeFlush()]);
     const result = await serveUploadArchive(duplex, async (_args, sink) => {
       await sink.stdout(enc.encode("A")).catch(() => {});
       throw new Error("not a tree object");
     });
-    expect(result.success).toBe(false);
-    expect(result.args).toEqual(["HEAD"]);
-    expect(result.error).toBe(
-      "fatal: sent error to the client: git upload-archive: archiver died with error",
-    );
+    expect(result).toEqual({ success: false, args: ["HEAD"] });
   });
 
-  it("reports a writer's non-zero exit when the client is gone", async () => {
+  it("reports nothing when the writer exits non-zero after the client is gone", async () => {
     const duplex = hungUp([encodePacket("argument HEAD\n"), encodeFlush()]);
     const result = await serveUploadArchive(duplex, async (_args, sink) => {
       await sink.stdout(enc.encode("A")).catch(() => {});
       return 128;
     });
-    expect(result.success).toBe(false);
-    expect(result.error).toBe(
-      "fatal: sent error to the client: git upload-archive: archiver died with error",
-    );
+    expect(result).toEqual({ success: false, args: ["HEAD"] });
+  });
+
+  it("reports nothing when the client hangs up before the band-3 error", async () => {
+    // writes: ACK, the stderr line; the band-3 error is the third and fails
+    let writes = 0;
+    const duplex: Duplex = {
+      async *[Symbol.asyncIterator]() {
+        yield* [encodePacket("argument HEAD\n"), encodeFlush()];
+      },
+      write() {
+        writes++;
+        if (writes > 2) return Promise.reject(new Error("EPIPE"));
+      },
+    };
+    const result = await serveUploadArchive(duplex, async (_args, sink) => {
+      await sink.stderr("fatal: not a tree object\n");
+      return 128;
+    });
+    expect(result).toEqual({ success: false, args: ["HEAD"] });
   });
 
   it("gives no error when the writer succeeded but the client went away", async () => {
