@@ -265,6 +265,12 @@ describeGit("promisor-remote capability (t5710) against native git", () => {
         .join(" ")} 2>/dev/null\n`,
     );
     chmodSync(join(root, "proxy"), 0o755);
+    // git daemon without GIT_NO_LAZY_FETCH: its upload-pack sets it to 1 (git 2.45+)
+    writeFileSync(
+      join(root, "proxy-nolazy"),
+      `#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec ${join(root, "proxy")} "$@"\n`,
+    );
+    chmodSync(join(root, "proxy-nolazy"), 0o755);
     const template = join(root, "template");
     git(root, "init", "-q", "-b", "main", template);
     for (const n of [1, 2, 3]) {
@@ -977,6 +983,204 @@ describeGit("promisor-remote capability (t5710) against native git", () => {
       const t = await serverTwins(lopClient("All"), [["promisor.advertise", "false"]]);
       expect(t.ours.advertised).toEqual([]);
       expect(t.native.advertised).toEqual([]);
+    });
+
+    /**
+     * t5710's subsequent fetch under `promisor.advertise=false`, served: a clone, then a pull
+     * of the commit adding `bar`, which only lop holds. Native upload-pack sets
+     * `GIT_NO_LAZY_FETCH=1` unless its environment sets the variable, so it fetches `bar` from
+     * lop itself only under `GIT_NO_LAZY_FETCH=0` (t5710's run) and fails the pull otherwise;
+     * ours lazily fetches only when the operator opts in (`servedRepositoryOf`'s `lazyFetch`).
+     */
+    async function subsequentServerTwins(lazy: boolean) {
+      const k = counter++;
+      mkdirSync(join(root, `host${k}`));
+      git(join(root, `host${k}`), "init", "-q");
+      const host = await ours(`host${k}`);
+      const resolveRepository = createBasePathResolver({
+        files: createNodeFilesApi({ rootDir: root }),
+        exportAll: true,
+        openRepository: async (gitDir) => {
+          const opened = await openLocalRemote(host.workingCopy, `..${gitDir}`).catch(
+            () => undefined,
+          );
+          return (
+            opened &&
+            servedRepositoryOf(
+              opened,
+              lazy ? { lazyFetch: { transports: createDefaultTransports() } } : {},
+            )
+          );
+        },
+      });
+      const served = await startTcpServer((duplex) =>
+        serveGitConnection({ duplex, resolveRepository }),
+      );
+      const proxy = join(root, lazy ? "proxy" : "proxy-nolazy");
+      const run = async (url: string, dir: string, extra: Record<string, string>) => {
+        freshServer();
+        const c = join(root, dir);
+        const clone = await gitAsync(
+          root,
+          root,
+          [
+            "clone",
+            ...lopClient("All").flatMap((v) => ["-c", v]),
+            "--filter=blob:limit=5k",
+            url,
+            dir,
+          ],
+          env(extra),
+        );
+        expect(clone.status, clone.stderr).toBe(0);
+        freshServer([["promisor.advertise", "false"]], "server2.pristine");
+        const pull = await gitAsync(root, c, ["pull", "-q", "origin"], env(extra));
+        return {
+          status: pull.status,
+          stderr: pull.stderr
+            .split("\n")
+            .filter((l) => l.length > 0)
+            // the abort's NUL: git 2.43 and ours send it, 2.5x not
+            .map((l) => l.replace(/127\.0\.0\.1:\d+/g, "localhost").replace(/\0$/, "")),
+          head: git(c, "rev-parse", "HEAD").trim(),
+          missing: missingOnServer(),
+        };
+      };
+      try {
+        const native = await run("git://localhost/server", `ln${k}`, {
+          GIT_PROXY_COMMAND: proxy,
+          SERVER_TRACE: join(root, `ln${k}.server-trace`),
+        });
+        const oursRun = await run(`git://127.0.0.1:${served.port}/server`, `lo${k}`, {});
+        return { native, ours: oursRun };
+      } finally {
+        await served.close();
+      }
+    }
+
+    it(`t5710-promisor-remote-capability.sh: "subsequent fetch from a client when promisor.advertise is false" (our server, lazy fetch opted in)`, async () => {
+      const t = await subsequentServerTwins(true);
+      expect(t.native.status).toBe(0);
+      expect(t.native.head).toBe(git(join(root, "template"), "rev-parse", "HEAD").trim());
+      // the server fetched bar from lop itself
+      expect(t.native.missing).toEqual([largeOid]);
+      expect(t.ours).toEqual(t.native);
+    });
+
+    it(`t5710-promisor-remote-capability.sh: "subsequent fetch from a client when promisor.advertise is false" (our server, no lazy fetch)`, async () => {
+      const t = await subsequentServerTwins(false);
+      expect(t.native.status).not.toBe(0);
+      expect([...t.native.missing].sort()).toEqual([largeOid, barOid].sort());
+      expect(t.ours).toEqual(t.native);
+    });
+  });
+
+  describe("local remote: our in-process upload-pack, native git's", () => {
+    /**
+     * t5710's subsequent fetch under `promisor.advertise=false` from a path: git's local
+     * transport spawns upload-pack, which inherits the client's `GIT_NO_LAZY_FETCH`. A clone,
+     * then a pull of the commit adding `bar`, with the variable at 0 or unset.
+     */
+    async function subsequentLocalTwins(lazy: boolean) {
+      const variables = (extra: Record<string, string> = {}) => (lazy ? env(extra) : { ...extra });
+      const outcome = async (side: "n" | "o") => {
+        freshServer();
+        const dir = `${side}l${counter++}`;
+        const c = join(root, dir);
+        let ourGit: Git | undefined;
+        if (side === "n") {
+          const r = await gitAsync(
+            root,
+            root,
+            [
+              "clone",
+              "--no-local",
+              ...lopClient("All").flatMap((v) => ["-c", v]),
+              "--filter=blob:limit=5k",
+              join(root, "server"),
+              dir,
+            ],
+            variables(),
+          );
+          expect(r.status, r.stderr).toBe(0);
+        } else {
+          mkdirSync(c);
+          git(c, "init", "-q");
+          ourGit = await openOurs(
+            root,
+            createNodeGitHostEnvironment({ env: testEnv(root, variables()) }),
+            undefined,
+            dir,
+          );
+          await ourGit
+            .clone()
+            .setURI(join(root, "server"))
+            .setLocal(false)
+            .setConfig(lopClient("All"))
+            .setFilter("blob:limit=5k")
+            .call();
+        }
+        freshServer([["promisor.advertise", "false"]], "server2.pristine");
+        let status: number | null;
+        let fatal: string[];
+        if (side === "n") {
+          const r = await gitAsync(root, c, ["pull", "-q", "origin"], variables());
+          status = r.status;
+          // the progress band's lines without git's "remote: " and its padding
+          fatal = r.stderr
+            .split("\n")
+            .filter((l) => l.length > 0)
+            .map((l) => l.replace(/^remote: ((warning|fatal): .*?) *$/, "$1"))
+            // the abort's NUL: git 2.43 and ours send it, 2.5x not
+            .map((l) => l.replace(/\0$/, ""));
+        } else {
+          const progress: string[] = [];
+          let failure: string[] = [];
+          try {
+            await (
+              await openOurs(
+                root,
+                createNodeGitHostEnvironment({ env: testEnv(root, variables()) }),
+                undefined,
+                dir,
+              )
+            )
+              .pull()
+              .setRemote("origin")
+              .setProgressMessageCallback((m) => progress.push(m))
+              .call();
+            status = 0;
+          } catch (error) {
+            status = 1;
+            failure = error instanceof Error ? error.message.split("\n") : [];
+          }
+          // pack-objects' stderr on the progress band, then what the local transport printed
+          fatal = [...progress, ...failure];
+        }
+        return {
+          status,
+          fatal,
+          head: git(c, "rev-parse", "HEAD").trim(),
+          missing: missingOnServer(),
+        };
+      };
+      const native = await outcome("n");
+      const oursOutcome = await outcome("o");
+      return { native, ours: oursOutcome };
+    }
+
+    it(`t5710-promisor-remote-capability.sh: "subsequent fetch from a client when promisor.advertise is false" (local remote, GIT_NO_LAZY_FETCH=0)`, async () => {
+      const t = await subsequentLocalTwins(true);
+      expect(t.native.status).toBe(0);
+      expect(t.native.missing).toEqual([largeOid]);
+      expect(t.ours).toEqual(t.native);
+    });
+
+    it(`t5710-promisor-remote-capability.sh: "subsequent fetch from a client when promisor.advertise is false" (local remote, GIT_NO_LAZY_FETCH unset)`, async () => {
+      const t = await subsequentLocalTwins(false);
+      expect(t.native.status).not.toBe(0);
+      expect([...t.native.missing].sort()).toEqual([largeOid, barOid].sort());
+      expect(t.ours).toEqual(t.native);
     });
   });
 });
