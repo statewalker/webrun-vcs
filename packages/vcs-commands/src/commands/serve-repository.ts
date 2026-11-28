@@ -4,7 +4,6 @@
  * receive-pack read from it.
  */
 
-import { historyWithoutLazyFetch } from "@statewalker/vcs-core";
 import { readProtectedConfig } from "@statewalker/vcs-store-files";
 import {
   createRepositoryFacade,
@@ -29,6 +28,7 @@ import {
   servedUseBitmaps,
   withReceiveTransactionHook,
 } from "./local-transport.js";
+import { type ServedLazyFetchOptions, withServedLazyFetch } from "./served-lazy-fetch.js";
 
 /** Options of {@link servedRepositoryOf}. */
 export interface ServedRepositoryOptions {
@@ -53,6 +53,15 @@ export interface ServedRepositoryOptions {
    * host's hook runner in the git directory (`packObjectsHookOf`); `false` runs none
    */
   packObjectsHook?: "protected" | false;
+  /**
+   * Lets upload-pack fetch the absent promisor objects a pack needs from the served
+   * repository's own promisor remotes, through these transports, as git's upload-pack does
+   * when its environment sets `GIT_NO_LAZY_FETCH=0`. Off by default, as git's (`could not
+   * fetch <id> from promisor remote`); never read from the repository's config. The fetch
+   * carries no static credentials or headers: the promisor URLs are the repository's
+   * configuration.
+   */
+  lazyFetch?: ServedLazyFetchOptions;
 }
 
 /** What the served repository's config decides: left to `serveGitService`'s layering. */
@@ -137,7 +146,11 @@ export async function servedRepositoryOf(
   }
   return {
     repository: createRepositoryFacade({
-      history: historyWithoutLazyFetch(remote.history),
+      // upload-pack reads absent promisor objects through the store's promisor, whose
+      // fetcher refuses them (GIT_NO_LAZY_FETCH) or fetches them (`lazyFetch`) only while an
+      // upload-pack runs (`around`); receive-pack never fetches (no fetcher installed, and
+      // its connectivity walk excludes promisor objects without reading them)
+      history: remote.history,
       // git's pack.useBitmaps (pack-objects reads it from the served repository)
       useBitmaps: servedUseBitmaps(remote),
       // a sparse:oid filter's patterns
@@ -158,10 +171,10 @@ export async function servedRepositoryOf(
       return uploadArchive ? { uploadArchive } : {};
     })(),
     around: <T>(service: string, serve: () => Promise<T>, client?: ServedRequestContext) => {
-      // a served partial clone never fetches lazily (upload-pack's GIT_NO_LAZY_FETCH,
-      // receive-pack's rev-list --exclude-promisor-objects): the facade reads through the
-      // history's view without lazy fetch
-      if (service !== "git-receive-pack") return serve();
+      // upload-pack's GIT_NO_LAZY_FETCH, unless the operator opted in
+      if (service !== "git-receive-pack") {
+        return withServedLazyFetch(remote, options.lazyFetch, hooks?.hostEnvironment, serve);
+      }
       if (!hooks?.enabled) return serve();
       // the client's variables (http-backend's REMOTE_USER, ...) reach the
       // reference-transaction hook too, as every child of receive-pack inherits them
