@@ -132,11 +132,12 @@ function firstPieceOf(input: string): string {
 class CleanInteractiveSession {
   private out = "";
   private del: string[];
-  private readonly width: number;
+  /** term_columns(); git's pretty_print_dels and menus leave copts.width 0 (term_columns - 1) */
+  private readonly termColumns: number;
 
   constructor(private readonly options: CleanInteractiveOptions) {
     this.del = [...options.items];
-    this.width = (options.columns ?? 80) - 1;
+    this.termColumns = options.columns ?? 80;
   }
 
   private quote(item: string): string {
@@ -147,7 +148,7 @@ class CleanInteractiveSession {
     this.out += printColumns(
       this.del.map((item) => this.quote(item)),
       layoutColopts(this.options.layout ?? { layout: "column", dense: false }),
-      { indent: "  ", padding: 2, width: this.width },
+      { indent: "  ", padding: 2, termColumns: this.termColumns },
     );
   }
 
@@ -312,7 +313,7 @@ class CleanInteractiveSession {
         titles.map((_, i) => label(i, chosen[i] === 1)),
         // pretty_print_menus: always in rows
         COL_ENABLED | COL_ROW,
-        { indent: "  ", padding: 2, width: this.width },
+        { indent: "  ", padding: 2, termColumns: this.termColumns },
       );
       const prompt = `${opts.prompt}${opts.singleton ? "> " : ">> "}`;
       this.out += prompt;
