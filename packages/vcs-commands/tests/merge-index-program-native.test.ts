@@ -440,6 +440,58 @@ git read-tree -i -m base ten two
     });
   });
 
+  describe("merge-one-file's `test -f`, arguments and unreadable blobs", () => {
+    const MOF = ["merge-index", "git-merge-one-file", "-a"];
+
+    it("a symbolic link deleted by them, unchanged ours, is removed", async () => {
+      await twins(
+        `o=$(blob target)\nprintf x >target && git add target\nln -s target link\n${stages(["120000 $o 1\tlink", "120000 $o 2\tlink"])}`,
+        MOF,
+      );
+    });
+
+    it("added by them over an untracked symbolic link to a file", async () => {
+      await twins(
+        `b=$(blob theirs)\nprintf a >a && git add a\nln -s a f\n${stages(["100644 $b 3\tf"])}`,
+        MOF,
+      );
+    });
+
+    it("added by them over a dangling symbolic link", async () => {
+      await twins(`b=$(blob theirs)\nln -s nowhere f\n${stages(["100644 $b 3\tf"])}`, MOF);
+    });
+
+    it("bad ids and modes given to merge-one-file directly", async () => {
+      const id = spawnSync("git", ["hash-object", "--stdin"], { input: "x", env: env() })
+        .stdout.toString()
+        .trim();
+      const setup = "blob x >/dev/null\n";
+      await twins(setup, ["merge-one-file", "", "nothex", "", "f", "", "100644", ""]);
+      await twins(setup, ["merge-one-file", "", id, "", "f", "", "xyz", ""]);
+      await twins(setup, ["merge-one-file", "", id, "", "f", "", "100644junk", ""]);
+      await twins(setup, ["merge-one-file", "", id, "", "f", "", "0100644", ""]);
+      await twins(setup, ["merge-one-file", "", id.toUpperCase(), "", "f", "", "100644", ""]);
+    });
+
+    it("a stage blob the repository lacks", async () => {
+      const missing = "1111111111111111111111111111111111111111";
+      await twins(
+        `o=$(blob '${BASE}')\nb=$(blob '${BASE.replace("10\n", "ten\n")}')\nprintf '${BASE.replace(/\n/g, "\\n")}' >f\n${stages(["100644 $o 1\tf", `100644 $o 2\tf`, "100644 $b 3\tf"])}git update-index --index-info <<EOF\n100644 ${missing} 1\tf\nEOF\n`,
+        MOF,
+      );
+      await twins(`o=$(blob base)\n`, [
+        "merge-one-file",
+        "",
+        missing,
+        "4c7f4d3e2b6e3fa1c86bd3b8e7cf6e2b6a43b2c1",
+        "g",
+        "",
+        "100644",
+        "100644",
+      ]);
+    });
+  });
+
   describe("a custom merge program", () => {
     const program = `cat >log.sh <<'EOF'
 #!/bin/sh

@@ -18,6 +18,8 @@
 
 import { type Blobs, EMPTY_BLOB_ID, type ObjectId } from "@statewalker/vcs-core";
 import { type ConflictStyle, mergeLines } from "@statewalker/vcs-utils";
+import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { collect } from "@statewalker/vcs-utils/streams";
 import type { Worktree } from "@statewalker/vcs-working-tree";
 
 import { CheckoutIndexFailedError, UpdateIndexFailedError } from "../errors/index.js";
@@ -72,6 +74,8 @@ export type OneFilePlan =
       output: string[];
       errors: string[];
       content: Uint8Array;
+      /** Ours could not be unpacked: `cat` of its empty name fails after the checkout */
+      oursMissing?: boolean;
       /** The blob `content` is when it is ours unchanged */
       contentId?: ObjectId;
       message: string;
@@ -135,59 +139,59 @@ export async function planOneFile(
     if (modes.includes(",160000,")) {
       return fail(`ERROR: ${path}: Not merging conflicting submodule changes.`);
     }
-    const ours = await readBlob(ctx.blobs, s2);
-    const theirs = await readBlob(ctx.blobs, s3);
-    const n1 = ctx.tempName();
-    const n2 = ctx.tempName();
-    const temporary = [
-      { name: n1, content: ours },
-      { name: n2, content: theirs },
-    ];
     const errors: string[] = [];
-    let base: { name: string; content: Uint8Array } | undefined;
+    // `$(git unpack-file <id>)`: a temporary file holding the blob, or "" when unpack-file
+    // dies on a blob it cannot read
+    const unpack = async (
+      id: string,
+    ): Promise<{ name: string; content: Uint8Array } | undefined> => {
+      if (!(await ctx.blobs.has(id))) {
+        errors.push(`fatal: unable to read blob object ${id}`);
+        return undefined;
+      }
+      const content = await readBlob(ctx.blobs, id);
+      return { name: ctx.tempName(), content };
+    };
+    const src1 = await unpack(s2);
+    const src2 = await unpack(s3);
+    let orig: { name: string; content: Uint8Array } | undefined;
     if (!s1) {
       output.push(`Added ${path} in both, but differently.`);
-      // the base is `$(git hash-object /dev/null)`, which nothing stored: unpack-file dies
-      const empty = ctx.blobs.objectFormat?.emptyBlobId ?? EMPTY_BLOB_ID;
-      if (await ctx.blobs.has(empty)) base = { name: ctx.tempName(), content: new Uint8Array(0) };
-      else errors.push(`fatal: unable to read blob object ${empty}`);
+      // the base is `$(git hash-object /dev/null)`, which nothing may have stored
+      orig = await unpack(ctx.blobs.objectFormat?.emptyBlobId ?? EMPTY_BLOB_ID);
     } else {
       output.push(`Auto-merging ${path}`);
-      base = { name: ctx.tempName(), content: await readBlob(ctx.blobs, s1) };
+      orig = await unpack(s1);
     }
-    if (base) temporary.push(base);
-    let content = ours;
-    let contentId: ObjectId | undefined = s2;
-    let failed = false;
-    if (!base) {
-      // `git merge-file <ours> "" <theirs>`
-      errors.push("error: Could not stat : No such file or directory");
-      failed = true;
-    } else {
-      // merge-file reads its files in order and stops at the first binary one
-      const binary = [
-        [ours, n1],
-        [base.content, base.name],
-        [theirs, n2],
-      ].find(([c]) => isBinaryContent(c as Uint8Array));
-      if (binary) {
-        errors.push(`error: Cannot merge binary files: ${binary[1] as string}`);
-        failed = true;
-      } else {
-        const merged = mergeLines(base.content, ours, theirs, {
-          oursLabel: n1,
-          baseLabel: base.name,
-          theirsLabel: n2,
-          style: ctx.style,
-          algorithm: "myers",
-          level: "zealous-alnum",
-        });
-        content = merged.content;
-        contentId = undefined;
-        failed = merged.conflicts > 0;
-      }
+    const temporary = [src1, src2, orig].filter((t) => t !== undefined);
+    let content = src1?.content ?? new Uint8Array(0);
+    let contentId: ObjectId | undefined = src1 ? s2 : undefined;
+    let failed = true;
+    // `git merge-file <src1> <orig> <src2>` reads its files in order and stops at the first
+    // it cannot read or that is binary
+    const files = [src1, orig, src2];
+    const refused = files.findIndex((f) => !f || isBinaryContent(f.content));
+    if (refused >= 0) {
+      const f = files[refused];
+      errors.push(
+        f
+          ? `error: Cannot merge binary files: ${f.name}`
+          : "error: Could not stat : No such file or directory",
+      );
+    } else if (src1 && src2 && orig) {
+      const merged = mergeLines(orig.content, src1.content, src2.content, {
+        oursLabel: src1.name,
+        baseLabel: orig.name,
+        theirsLabel: src2.name,
+        style: ctx.style,
+        algorithm: "myers",
+        level: "zealous-alnum",
+      });
+      content = merged.content;
+      contentId = undefined;
+      failed = merged.conflicts > 0;
+      src1.content = content;
     }
-    temporary[0] = { name: n1, content };
     let message = failed || !s1 ? "content conflict" : "";
     if (m6 !== m7) {
       message = `${message ? `${message}, ` : ""}permissions conflict: ${m5}->${m6},${m7}`;
@@ -198,6 +202,7 @@ export async function planOneFile(
       errors,
       content,
       ...(contentId ? { contentId } : {}),
+      ...(src1 ? {} : { oursMissing: true }),
       message,
       temporary,
     };
@@ -333,10 +338,23 @@ export async function runMergeOneFile(
   for (const line of plan.output) out.line(line);
   const removeFromIndex = () =>
     child(out, () => host.updateIndex().setRemove().addPath(path).call());
-  const addToIndex = (mode: string, id: string) =>
-    child(out, () =>
-      host.updateIndex().setAdd().addCacheInfo(Number.parseInt(mode, 8), id, path).call(),
+  const hexLength = host.blobs.objectFormat?.hexLength ?? 40;
+  const addToIndex = async (mode: string, id: string): Promise<number> => {
+    // update-index's `--cacheinfo <mode> <id> <path>`: `strtoul_ui(mode, 8)` then
+    // `get_oid_hex(id)`, dying with the argument that failed
+    const refuse = (arg: string) => {
+      out.error(`fatal: git update-index: --cacheinfo cannot add ${arg}`);
+      return 128;
+    };
+    const octal = /^[ \t\n\v\f\r]*\+?([0-7]+)$/.exec(mode);
+    const value = octal ? Number.parseInt(octal[1] as string, 8) : Number.NaN;
+    if (!octal || value > 0xffffffff) return refuse(mode);
+    const hex = id.slice(0, hexLength);
+    if (hex.length !== hexLength || !/^[0-9a-fA-F]+$/.test(hex)) return refuse(id);
+    return child(out, () =>
+      host.updateIndex().setAdd().addCacheInfo(value, hex.toLowerCase(), path).call(),
     );
+  };
   const checkout = (stage?: 2) =>
     child(out, () => {
       const cmd = host.checkoutIndex().setForce().addPath(path);
@@ -376,6 +394,14 @@ export async function runMergeOneFile(
         }
         return out.done(1);
       }
+      if (plan.oursMissing) {
+        // `cat ""` fails: the script exits with the temporary files left
+        out.error("cat: '': No such file or directory");
+        for (const t of plan.temporary) {
+          await worktree.writeContent(t.name, t.content, { raw: true, mode: 0o100600 });
+        }
+        return out.done(1);
+      }
       const mode = (await worktree.getEntry(path))?.mode ?? 0o100644;
       await worktree.writeContent(path, plan.content, { raw: true, mode: Number(mode) });
       if (plan.message) {
@@ -387,10 +413,33 @@ export async function runMergeOneFile(
   }
 }
 
-/** The shell's `test -f`: a regular file (a link counts as what it names, here as none). */
+/**
+ * The shell's `test -f`: a regular file, a symbolic link followed to what it names (relative
+ * targets resolved inside the worktree, at most 40 links; an absolute target, which the
+ * worktree cannot reach portably, counts as no file).
+ */
 async function isRegularFile(worktree: Worktree, path: string): Promise<boolean> {
-  const entry = await worktree.getEntry(path).catch(() => undefined);
-  return !!entry && !entry.isDirectory && (Number(entry.mode) & 0o170000) === 0o100000;
+  let current = path;
+  for (let links = 0; links <= 40; links++) {
+    const entry = await worktree.getEntry(current).catch(() => undefined);
+    if (!entry || entry.isDirectory) return false;
+    const type = Number(entry.mode) & 0o170000;
+    if (type === 0o100000) return true;
+    if (type !== 0o120000) return false;
+    const target = decodeGitPath(await collect(worktree.readContent(current)));
+    if (!target || target.startsWith("/")) return false;
+    const parts = current.split("/").slice(0, -1);
+    for (const part of target.split("/")) {
+      if (part === "" || part === ".") continue;
+      if (part === "..") {
+        if (parts.length === 0) return false;
+        parts.pop();
+      } else parts.push(part);
+    }
+    if (parts.length === 0) return false;
+    current = parts.join("/");
+  }
+  return false;
 }
 
 async function removeIfEmpty(worktree: Worktree, dir: string): Promise<boolean> {
