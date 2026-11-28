@@ -40,6 +40,7 @@ import type {
   GitlinkHeadState,
   IgnoreManager,
   IgnoreMatch,
+  IgnoreMatchOptions,
   IgnoreNode,
   NestedRepositoryState,
   NewHasher,
@@ -64,6 +65,7 @@ import {
   hashWorktreeFile,
   MemoryCheckout,
   MemoryWorkingCopy,
+  rawPathSteps,
   smudgeContent,
   type WorkingCopy,
   withoutCommandLineConfig,
@@ -132,6 +134,8 @@ export class FileWorktree implements Worktree {
   private ignoreCaseReader?: () => boolean;
   /** Reads a `.gitignore` the worktree lacks from its skip-worktree index entry */
   private skipWorktreeIgnoreReader?: (path: string) => Promise<string | undefined>;
+  /** Directories whose `.gitignore` rules were read from a skip-worktree index entry */
+  private readonly ignoreRulesFromIndex = new Set<string>();
   private readonly rootFiles: WorktreeFilesApi;
   /** The FilesApi of the batch in progress (`withLstatCache` view), if any */
   private scoped?: WorktreeFilesApi;
@@ -478,6 +482,8 @@ export class FileWorktree implements Worktree {
     else if (this.skipWorktreeIgnoreReader) {
       text = await this.skipWorktreeIgnoreReader(path).catch(() => undefined);
     }
+    if (result.kind !== "file" && text !== undefined) this.ignoreRulesFromIndex.add(dir);
+    else this.ignoreRulesFromIndex.delete(dir);
     if (this.ignoreManager.setIgnoreFile) this.ignoreManager.setIgnoreFile(dir, text);
     else if (text !== undefined) this.ignoreManager.addIgnoreFile(dir, text);
     return result;
@@ -851,12 +857,64 @@ export class FileWorktree implements Worktree {
     return this.ignoreManager.isIgnored(path, kind === "directory");
   }
 
-  async ignoreMatch(path: string, asDirectory = false): Promise<IgnoreMatch | undefined> {
+  async ignoreMatch(
+    path: string,
+    asDirectory = false,
+    options?: IgnoreMatchOptions,
+  ): Promise<IgnoreMatch | undefined> {
+    if (options?.asWritten && this.ignoreManager.matchingPatternAsWritten) {
+      return this.ignoreMatchAsWritten(path, asDirectory, options.hostTop);
+    }
     await this.loadIgnoresFor(path, this.batchIgnores ?? new Set<string>());
     if (!this.ignoreManager.matchingPattern) return undefined;
     const isDirectory =
       asDirectory || (await this.kindOrError(joinPath(this.rootPath, path))) === "directory";
     return this.ignoreManager.matchingPattern(path, isDirectory);
+  }
+
+  /**
+   * `last_matching_pattern` of a path as written: each raw leading directory reads the
+   * `.gitignore` the operating system opens for it from the top (`sub/../.gitignore` is the
+   * top's), and none where it lands outside the worktree, beyond a name that is no directory
+   * (a link included: never followed), or on a skip-worktree entry git would look up under
+   * the raw name (`read_skip_worktree_file_from_index` finds no `sub/../.gitignore`).
+   */
+  private async ignoreMatchAsWritten(
+    path: string,
+    asDirectory: boolean,
+    hostTop: string | undefined,
+  ): Promise<IgnoreMatch | undefined> {
+    const loaded = this.batchIgnores ?? new Set<string>();
+    await this.loadIgnoresFor("", loaded);
+    const trimmed = path.replace(/\/+$/, "");
+    const steps = rawPathSteps(trimmed, hostTop);
+    const leadingCount = path.endsWith("/") ? steps.length : steps.length - 1;
+    const opened = new Map<string, string | undefined>([["", ""]]);
+    // whether every name so far opened as a directory (lstat, never through a link)
+    let open = true;
+    let isDirectory = asDirectory;
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i] as (typeof steps)[number];
+      const lands = step.inside !== undefined || step.above;
+      let directory: boolean;
+      if (!open || !lands) directory = false;
+      else if (step.above || step.inside === "") directory = true;
+      else if (step.name === "." || step.name === ".." || step.name === "") directory = true;
+      else {
+        const kind = await this.kindOrError(joinPath(this.rootPath, step.inside as string));
+        directory = kind === "directory";
+      }
+      if (!directory) open = false;
+      if (i === steps.length - 1 && directory) isDirectory = true;
+      if (i < leadingCount) opened.set(step.raw, open ? step.inside : undefined);
+    }
+    for (const [raw, dir] of opened) {
+      if (dir === undefined) continue;
+      await this.loadIgnoresFor(dir, loaded, this.files, true);
+      if (raw !== dir && this.ignoreRulesFromIndex.has(dir)) opened.set(raw, undefined);
+    }
+    const manager = this.ignoreManager;
+    return manager.matchingPatternAsWritten?.(path, isDirectory, (raw) => opened.get(raw));
   }
 
   // ========== Writing ==========
@@ -2217,6 +2275,8 @@ export class FileWorktree implements Worktree {
       const indexPath = relativePath ? `${relativePath}/.gitignore` : ".gitignore";
       text = await this.skipWorktreeIgnoreReader(indexPath).catch(() => undefined);
     }
+    if (!opened && text !== undefined) this.ignoreRulesFromIndex.add(relativePath);
+    else this.ignoreRulesFromIndex.delete(relativePath);
     if (this.ignoreManager.setIgnoreFile) this.ignoreManager.setIgnoreFile(relativePath, text);
     else if (text !== undefined) this.ignoreManager.addIgnoreFile(relativePath, text);
   }
