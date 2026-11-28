@@ -52,6 +52,7 @@ import {
   refTransactionHookOf,
 } from "./git-hooks.js";
 import { ReadTreeCommand } from "./read-tree-command.js";
+import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
 import { checkSignatureWith } from "./signature-check.js";
 import { signingConfigFromEntries } from "./signing.js";
 import { StatusCommand } from "./status-command.js";
@@ -233,19 +234,30 @@ export async function withLocalUploadPack<T>(
      * (gitnamespaces(7)); a bad value is its death
      */
     namespace?: string;
+    /**
+     * The client's `GIT_NO_LAZY_FETCH=0`, which the spawned upload-pack inherits: it fetches
+     * the absent promisor objects a pack needs from the remote's promisor remotes, through
+     * the client's transports (never its static credentials); else refused as git's
+     */
+    lazyFetch?: ServedLazyFetchOptions;
   } = {},
 ): Promise<T> {
   checkLocalNamespace(options.namespace, (options.protocolVersion ?? 2) === 2);
   const head = await remote.history.refs.get("HEAD").catch(() => undefined);
   const settings = serverSettingsOf(remote);
   const [client, server] = createDuplexPair();
-  // upload-pack never fetches lazily (GIT_NO_LAZY_FETCH): it reads through the history's
-  // view without lazy fetch, as receive-pack does (rev-list --exclude-promisor-objects)
+  // upload-pack's GIT_NO_LAZY_FETCH (set unless inherited): absent promisor objects are
+  // refused with git's warning and death, or fetched under the client's GIT_NO_LAZY_FETCH=0
+  const history = await uploadPackHistory(
+    remote,
+    options.lazyFetch,
+    options.lazyFetch?.environment,
+  );
   const serving = (async () =>
     serveOverDuplex({
       duplex: server,
       repository: createRepositoryFacade({
-        history: historyWithoutLazyFetch(remote.history),
+        history,
         useBitmaps: servedUseBitmaps(remote),
         sparseFilterPatterns: sparseFilterMatcher,
         maxTreeDepth: servedMaxTreeDepth(remote),
@@ -288,7 +300,7 @@ export async function withLocalUploadPack<T>(
     try {
       return await run(connection);
     } catch (error) {
-      throw packFailure(error) ?? error;
+      throw packFailure(error) ?? (await packObjectsDeath(error, serving)) ?? error;
     } finally {
       await connection.close();
     }
@@ -296,6 +308,38 @@ export async function withLocalUploadPack<T>(
     await client.close?.();
     await serving.catch(() => undefined);
   }
+}
+
+/**
+ * pack-objects died before the pack's first byte (its stderr already relayed on the
+ * progress band, upload-pack's abort on band 3: `PackObjectsError`): the lines git's local
+ * transport prints after that, upload-pack's own (on the shared stderr: create_pack_file's
+ * error, a failed `uploadpack.packObjectsHook`'s own, then its death), the abort as the client
+ * shows it, and index-pack finding no pack.
+ */
+async function packObjectsDeath(
+  error: unknown,
+  serving: Promise<{ error?: string }>,
+): Promise<TransportError | undefined> {
+  const abort = "aborting due to possible repository corruption on the remote side.";
+  if (!(error instanceof Error) || error.name !== "ServerError") return undefined;
+  if (!error.message.startsWith(abort)) return undefined;
+  const served = await serving.catch(() => undefined);
+  const reported = served?.error;
+  if (reported === undefined) return undefined;
+  const died = reported.startsWith("fatal: ")
+    ? "error: git upload-pack: git-pack-objects died with error."
+    : `error: ${reported}`;
+  return new TransportError(
+    [
+      died,
+      `fatal: git upload-pack: ${abort}`,
+      `remote: ${abort}`,
+      "fatal: protocol error: bad pack header",
+    ].join("\n"),
+    undefined,
+    { cause: error },
+  );
 }
 
 /**

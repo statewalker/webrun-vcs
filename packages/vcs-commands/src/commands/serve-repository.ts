@@ -29,6 +29,7 @@ import {
   servedUseBitmaps,
   withReceiveTransactionHook,
 } from "./local-transport.js";
+import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
 
 /** Options of {@link servedRepositoryOf}. */
 export interface ServedRepositoryOptions {
@@ -53,6 +54,15 @@ export interface ServedRepositoryOptions {
    * host's hook runner in the git directory (`packObjectsHookOf`); `false` runs none
    */
   packObjectsHook?: "protected" | false;
+  /**
+   * Lets upload-pack fetch the absent promisor objects a pack needs from the served
+   * repository's own promisor remotes, through these transports, as git's upload-pack does
+   * when its environment sets `GIT_NO_LAZY_FETCH=0`. Off by default, as git's (`could not
+   * fetch <id> from promisor remote`); never read from the repository's config. The fetch
+   * carries no static credentials or headers: the promisor URLs are the repository's
+   * configuration.
+   */
+  lazyFetch?: ServedLazyFetchOptions;
 }
 
 /** What the served repository's config decides: left to `serveGitService`'s layering. */
@@ -135,16 +145,25 @@ export async function servedRepositoryOf(
     const hook = await packObjectsHookOf(hooks);
     if (hook) settings.packObjectsHook = hook;
   }
-  return {
-    repository: createRepositoryFacade({
-      history: historyWithoutLazyFetch(remote.history),
+  const facadeOf = (history: typeof remote.history) =>
+    createRepositoryFacade({
+      history,
       // git's pack.useBitmaps (pack-objects reads it from the served repository)
       useBitmaps: servedUseBitmaps(remote),
       // a sparse:oid filter's patterns
       sparseFilterPatterns: sparseFilterMatcher,
       // core.maxTreeDepth (pack-objects' walk)
       maxTreeDepth: servedMaxTreeDepth(remote),
-    }),
+    });
+  // receive-pack never fetches lazily (rev-list --exclude-promisor-objects): the history's
+  // view without lazy fetch
+  const plain = historyWithoutLazyFetch(remote.history);
+  // upload-pack: a view of its own refusing absent promisor objects as git's under its
+  // GIT_NO_LAZY_FETCH, or fetching them when the operator opted in (`lazyFetch`)
+  const forUploadPack = await uploadPackHistory(remote, options.lazyFetch, hooks?.hostEnvironment);
+  return {
+    repository: facadeOf(plain),
+    ...(forUploadPack !== plain ? { uploadPackRepository: facadeOf(forUploadPack) } : {}),
     refStore: createTransportRefStore(remote.history.refs),
     config: remote.config ?? EMPTY_CONFIG,
     settings: settings as GitServeSettings,
@@ -158,9 +177,6 @@ export async function servedRepositoryOf(
       return uploadArchive ? { uploadArchive } : {};
     })(),
     around: <T>(service: string, serve: () => Promise<T>, client?: ServedRequestContext) => {
-      // a served partial clone never fetches lazily (upload-pack's GIT_NO_LAZY_FETCH,
-      // receive-pack's rev-list --exclude-promisor-objects): the facade reads through the
-      // history's view without lazy fetch
       if (service !== "git-receive-pack") return serve();
       if (!hooks?.enabled) return serve();
       // the client's variables (http-backend's REMOTE_USER, ...) reach the
