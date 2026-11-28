@@ -350,6 +350,23 @@ describeGit(
       expect(theirs.length).toBe(compatibility === "2.43" ? 0 : 1);
     });
 
+    it("pull --rebase under 2.43 compatibility: its rebase gives none either", async () => {
+      // no hook runner: only the pull's own compatibility tells its rebase which git it is
+      const t = twins({ local: AUTO });
+      const g = await openOurs(
+        t.ours,
+        createNodeGitHostEnvironment({ env: environment(t.ours, { local: AUTO }) }),
+      );
+      const result = await g
+        .pull()
+        .setRemote(".")
+        .setRefSpecs("topic")
+        .setRebase(true)
+        .setCompatibility("2.43")
+        .call();
+      expect(warningBlocks(result.rebaseResult?.warnings ?? [])).toEqual([]);
+    });
+
     it("no other command warns (status, checkout)", async () => {
       const t = twins({ local: AUTO });
       const theirs = nativeBlocks(t.native, { local: AUTO }, [
