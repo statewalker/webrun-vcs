@@ -599,8 +599,8 @@ async function readWhole(
  * `git repo structure [--format=(table|lines|nul) | -z] [--[no-]progress]`: the references
  * by kind and the objects reachable from them (path-walk.c's walk over every ref, as git
  * walks it, so ties of the largest objects go to the object git meets first), with their
- * inflated and on-disk sizes (a packed object's entry, a loose object's file; an object only
- * an alternate holds counts 0 bytes on disk).
+ * inflated and on-disk sizes (a packed object's entry, a loose object's file, in the
+ * repository or its alternates: `objectDiskInfoOf`).
  */
 export class RepoStructureCommand extends PlumbingCommand {
   private format = "table";
@@ -782,7 +782,7 @@ export class RepoStructureCommand extends PlumbingCommand {
     }
 
     const info = await objectDiskInfoOf(this.workingCopy);
-    // an object only an alternate holds counts 0 bytes on disk
+    // an object no pack or loose file holds counts 0 bytes on disk
     const disk = async (id: ObjectId) => (await info.diskSize(id)) ?? 0;
     const check = (largest: Largest, id: ObjectId, value: number) => {
       if (value > largest.value || largest.id === undefined) {

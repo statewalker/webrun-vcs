@@ -1,8 +1,9 @@
 /**
  * What an object takes on disk, as git's `odb_read_object_info_extended` reports it through
  * `disk_sizep`: a packed object's entry (from its offset to the next entry's, or to the pack's
- * trailer for the last), else its loose file's size. Packs are asked first, in the pack set's
- * lookup order, then the loose file, as git looks objects up.
+ * trailer for the last), else its loose file's size. Packs are asked first (the repository's
+ * own in the pack set's lookup order, then its alternates'), then the loose files (its own,
+ * then its alternates'), as git's `oid_object_info_extended` looks objects up.
  *
  * `git repo structure` (its disk sizes) and `git rev-list --disk-usage` share it.
  */
@@ -29,8 +30,7 @@ export interface ObjectDiskInfo {
 }
 
 /**
- * The on-disk measures of the objects of `workingCopy`'s own object directory (not its
- * alternates').
+ * The on-disk measures of the objects of `workingCopy`'s object directory and its alternates.
  *
  * @example
  * ```typescript
@@ -41,7 +41,25 @@ export interface ObjectDiskInfo {
 export async function objectDiskInfoOf(workingCopy: WorkingCopy): Promise<ObjectDiskInfo> {
   const objectsFile = await commonGitFileOf(workingCopy, "objects");
   const packSet = workingCopy.history.packs;
-  const packs = ((await packSet?.packs().catch(() => [])) ?? []) as OffsetPack[];
+  const packs = [...((await packSet?.packs().catch(() => [])) ?? [])] as OffsetPack[];
+  /** The objects directory of each pack and of each loose source, own first */
+  const packDirs = new Map<OffsetPack, string>();
+  const looseDirs: string[] = [];
+  if (objectsFile) {
+    for (const pack of packs) packDirs.set(pack, objectsFile.path);
+    looseDirs.push(objectsFile.path);
+    const alternates =
+      (await workingCopy.history.objects?.alternates?.list().catch(() => [])) ?? [];
+    for (const alternate of alternates) {
+      const own = ((await alternate.packs.packs().catch(() => [])) ?? []) as OffsetPack[];
+      for (const pack of own) {
+        if (packDirs.has(pack)) continue;
+        packs.push(pack);
+        packDirs.set(pack, alternate.objectsDir);
+      }
+      looseDirs.push(alternate.objectsDir);
+    }
+  }
   const trailer = objectFormatOf(workingCopy.history.objects).rawLength;
   const sorted = new Map<OffsetPack, Float64Array>();
   const packSizes = new Map<OffsetPack, number>();
@@ -59,8 +77,9 @@ export async function objectDiskInfoOf(workingCopy: WorkingCopy): Promise<Object
     let size = packSizes.get(pack);
     if (size === undefined) {
       size = 0;
-      if (objectsFile) {
-        const path = joinPath(objectsFile.path, "pack", `${packNameOf(pack)}.pack`);
+      const dir = packDirs.get(pack);
+      if (objectsFile && dir !== undefined) {
+        const path = joinPath(dir, "pack", `${packNameOf(pack)}.pack`);
         size = (await objectsFile.files.stats(path))?.size ?? 0;
       }
       packSizes.set(pack, size);
@@ -95,10 +114,12 @@ export async function objectDiskInfoOf(workingCopy: WorkingCopy): Promise<Object
           lo < offsets.length ? (offsets[lo] as number) : (await packSizeOf(pack)) - trailer;
         return next - offset;
       }
-      if (!objectsFile) return undefined;
-      const path = joinPath(objectsFile.path, id.slice(0, 2), id.slice(2));
-      const stats = await objectsFile.files.stats(path).catch(() => undefined);
-      return stats?.kind === "file" ? stats.size : undefined;
+      for (const dir of looseDirs) {
+        const path = joinPath(dir, id.slice(0, 2), id.slice(2));
+        const stats = await objectsFile?.files.stats(path).catch(() => undefined);
+        if (stats?.kind === "file") return stats.size;
+      }
+      return undefined;
     },
   };
 }
