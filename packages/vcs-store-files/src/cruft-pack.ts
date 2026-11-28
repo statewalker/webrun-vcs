@@ -190,6 +190,12 @@ export async function writeCruftPacks(o: CruftPackInput): Promise<CruftPackResul
       writeReverseIndex: o.writeReverseIndex,
       mtimes,
     });
+    // generated_pack_install: a cruft pack written under a name already there loses the `.rev`
+    // it did not write
+    if (o.writeReverseIndex === false) {
+      const rev = joinPath(o.gitDir, "objects", "pack", `pack-${installed.packId}.rev`);
+      if ((await files.stats(rev))?.kind === "file") await files.remove(rev);
+    }
     if (maxSize !== undefined && group.length > 1) {
       const size = (
         await files.stats(joinPath(o.gitDir, "objects", "pack", `pack-${installed.packId}.pack`))
