@@ -5,7 +5,8 @@
  * own in the pack set's lookup order, then its alternates'), then the loose files (its own,
  * then its alternates'), as git's `oid_object_info_extended` looks objects up.
  *
- * `git repo structure` (its disk sizes) and `git rev-list --disk-usage` share it.
+ * `git repo structure` (its disk sizes), `git rev-list --disk-usage`, and the
+ * `%(objectsize:disk)`/`%(deltabase)` atoms of `cat-file` and the ref filter share it.
  */
 
 import {
@@ -27,6 +28,13 @@ interface OffsetPack extends Pack {
 export interface ObjectDiskInfo {
   /** The bytes `id` takes on disk; undefined when neither a pack nor a loose file holds it. */
   diskSize(id: ObjectId): Promise<number | undefined>;
+  /**
+   * `delta_base_oid`: the base of `id`'s pack entry when it is stored as a delta (an
+   * OFS_DELTA's base named through the idx, a REF_DELTA's as written), read from the entry's
+   * header (the delta is never applied); the format's null id for a whole entry or a loose
+   * object; undefined when neither a pack nor a loose file holds it.
+   */
+  deltaBase(id: ObjectId): Promise<ObjectId | undefined>;
 }
 
 /**
@@ -60,7 +68,8 @@ export async function objectDiskInfoOf(workingCopy: WorkingCopy): Promise<Object
       looseDirs.push(alternate.objectsDir);
     }
   }
-  const trailer = objectFormatOf(workingCopy.history.objects).rawLength;
+  const format = objectFormatOf(workingCopy.history.objects);
+  const trailer = format.rawLength;
   const sorted = new Map<OffsetPack, Float64Array>();
   const packSizes = new Map<OffsetPack, number>();
   const offsetsOf = (pack: OffsetPack): Float64Array => {
@@ -96,6 +105,14 @@ export async function objectDiskInfoOf(workingCopy: WorkingCopy): Promise<Object
     }
     return undefined;
   };
+  const looseSize = async (id: ObjectId): Promise<number | undefined> => {
+    for (const dir of looseDirs) {
+      const path = joinPath(dir, id.slice(0, 2), id.slice(2));
+      const stats = await objectsFile?.files.stats(path).catch(() => undefined);
+      if (stats?.kind === "file") return stats.size;
+    }
+    return undefined;
+  };
   return {
     async diskSize(id) {
       const packed = packedEntry(id);
@@ -114,12 +131,15 @@ export async function objectDiskInfoOf(workingCopy: WorkingCopy): Promise<Object
           lo < offsets.length ? (offsets[lo] as number) : (await packSizeOf(pack)) - trailer;
         return next - offset;
       }
-      for (const dir of looseDirs) {
-        const path = joinPath(dir, id.slice(0, 2), id.slice(2));
-        const stats = await objectsFile?.files.stats(path).catch(() => undefined);
-        if (stats?.kind === "file") return stats.size;
+      return looseSize(id);
+    },
+    async deltaBase(id) {
+      const packed = packedEntry(id);
+      if (packed) {
+        const entry = await packed.pack.entry(id);
+        if (entry) return entry.kind === 6 || entry.kind === 7 ? entry.baseId : format.nullId;
       }
-      return undefined;
+      return (await looseSize(id)) === undefined ? undefined : format.nullId;
     },
   };
 }
