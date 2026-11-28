@@ -742,7 +742,9 @@ export class HistorySplitCommand extends HistoryCommandBase {
  * When HEAD's branch (or a detached HEAD) moves to another tree, the index and worktree
  * follow as `git checkout` would switch them (builtin/history.c's `update_worktree`, a
  * two-way unpack-trees): local changes in the way refuse the whole drop before any ref
- * moves, `--dry-run` included. A replay that conflicts changes nothing.
+ * moves, `--dry-run` included (untracked files in the way are found only by the switch
+ * itself, after the refs moved, as git's dry run without update finds none). A replay that
+ * conflicts changes nothing.
  *
  * @example
  * ```typescript
@@ -865,7 +867,15 @@ export class HistoryDropCommand extends HistoryCommandBase {
       },
       delta.from,
       delta.to,
-      { action: "checkout", operation: "drop", targetTree: move.toTree, checkOnly },
+      {
+        action: "checkout",
+        operation: "drop",
+        targetTree: move.toTree,
+        checkOnly,
+        // the dry run is unpack-trees without update: untracked files in the way are not
+        // looked for, so git refuses them only in the real switch, after the refs moved
+        ...(checkOnly ? { update: false } : {}),
+      },
     );
     return refused ? refused.message.split("\n") : undefined;
   }

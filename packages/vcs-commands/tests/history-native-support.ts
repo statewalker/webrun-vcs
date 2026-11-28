@@ -1053,6 +1053,14 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
       },
     );
 
+    itDrop("drop: an untracked file in the way is refused after the refs moved", async () => {
+      // update_worktree's dry run has no update, so only the real switch sees the file
+      const dir = linear();
+      ok(dir, "rm", "-q", "--cached", "second.t");
+      const t = twins(dir);
+      await drop(t, ["HEAD~"]);
+    });
+
     itDrop("drop: a merging replay, a staged path the switch refuses, a reflog", async () => {
       // the dropped commit and a descendant touch one file in separate hunks
       const dir = repository();
