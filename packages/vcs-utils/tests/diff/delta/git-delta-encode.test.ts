@@ -61,8 +61,8 @@ describe("encodeGitDelta", () => {
 
 /**
  * diff-delta.c ported exactly: the deltas are git's bytes. Expectations come from git's own
- * `test-tool delta -d <from> <data> <out>` (2.43; diff-delta.c has not changed since); with
- * `$GIT_TEST_TOOL` set, more inputs are compared with it directly.
+ * `test-tool delta -d <from> <data> <out>` (2.43; diff-delta.c has not changed since);
+ * vcs-commands' `delta-encode-native.test.ts` compares more inputs with `$GIT_TEST_TOOL`.
  */
 describe("encodeGitDelta is git's create_delta", () => {
   const big = (n: number, s: string) =>
@@ -97,52 +97,5 @@ describe("encodeGitDelta is git's create_delta", () => {
     const index = createGitDeltaIndex(base);
     expect(encodeGitDelta(index, target, whole.length)).toEqual(whole);
     expect(encodeGitDelta(index, target, whole.length - 1)).toBeUndefined();
-  });
-
-  const testTool = process.env.GIT_TEST_TOOL;
-  it.skipIf(!testTool)("matches $GIT_TEST_TOOL delta -d byte for byte", async () => {
-    const { execFileSync } = await import("node:child_process");
-    const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const dir = mkdtempSync(join(tmpdir(), "git-delta-"));
-    try {
-      const cases: [Uint8Array, Uint8Array][] = [[big(1, "t"), big(1, "b")]];
-      for (let k = 0; k < 40; k++) {
-        const base = random(1000 + k * 997, k + 1);
-        const t = new Uint8Array(base.length + 50);
-        t.set(base.subarray(0, 300));
-        t.set(random(50, k + 99), 300);
-        t.set(base.subarray(300), 350);
-        for (let j = 0; j < k; j++) t[(j * 131) % t.length] ^= 1;
-        cases.push([base, t]);
-        // repetitive sources: identical consecutive blocks and culled buckets
-        const rep = new Uint8Array(5000 + k * 1000);
-        for (let i = 0; i < rep.length; i++) rep[i] = ((i % (k + 3)) * 7) & 0xff;
-        const rep2 = rep.slice();
-        rep2[k * 10] ^= 0xff;
-        cases.push([rep, rep2]);
-      }
-      // a copy over 0x10000 bytes
-      const long = random(200_000, 5);
-      cases.push([long, long]);
-      for (const [a, b] of cases) {
-        writeFileSync(join(dir, "a"), a);
-        writeFileSync(join(dir, "b"), b);
-        execFileSync(testTool as string, [
-          "delta",
-          "-d",
-          join(dir, "a"),
-          join(dir, "b"),
-          join(dir, "d"),
-        ]);
-        const native = new Uint8Array(readFileSync(join(dir, "d")));
-        const ours = encodeGitDelta(createGitDeltaIndex(a), b) as Uint8Array;
-        expect(ours.length).toBe(native.length);
-        expect(Buffer.from(ours).equals(Buffer.from(native))).toBe(true);
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });
