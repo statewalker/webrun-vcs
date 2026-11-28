@@ -95,6 +95,8 @@ async function ours(dir: string, args: string[]): Promise<Outcome> {
     else if (a.startsWith("--notes=")) command.addNotes(a.slice(8));
     else if (a.startsWith("--abbrev=")) command.setAbbrev(Number(a.slice(9)));
     else if (a.startsWith("--max-memory=")) command.setMaxMemory(a.slice(13));
+    else if (a.startsWith("--diff-merges=")) command.setDiffMerges(a.slice(14));
+    else if (a === "--remerge-diff") command.setRemergeDiff(true);
     else if (a.startsWith("--creation-factor=")) command.setCreationFactor(Number(a.slice(18)));
     else if (a.startsWith("--submodule=")) {
       // the outer diff's: no submodules in it
@@ -226,6 +228,115 @@ describeGit("git range-diff as native git (t3206-range-diff)", () => {
       g.close();
       expect([size, `${error}\n`]).toEqual([size, n.stderr]);
     }
+  });
+
+  it('t3206-range-diff.sh "--diff-merges"', async () => {
+    const version = git(root, ["--version"]).replace(/^git version /, "");
+    const [major, minor] = version.split(".").map(Number) as [number, number];
+    const dir = join(root, "diff-merges");
+    git(root, ["clone", "-q", repo, dir]);
+    for (const b of ["unmodified", "renamed-file"]) git(dir, ["branch", "-q", b, `origin/${b}`]);
+    const tree = git(dir, ["merge-tree", "unmodified", "renamed-file"]);
+    const clean = git(
+      dir,
+      ["commit-tree", "-m", "merge", "-p", "unmodified", "-p", "renamed-file", tree],
+      ticked(),
+    );
+    const conflict = git(
+      dir,
+      ["commit-tree", "-m", "merge", "-p", "unmodified", "-p", "renamed-file^", tree],
+      ticked(),
+    );
+    if (major < 2 || (major === 2 && minor < 48)) {
+      // no --diff-merges before 2.48: git's unknown-option refusal (exit 129)
+      const n = spawnSync("git", ["range-diff", "--diff-merges=1", `${clean}...${conflict}`], {
+        cwd: dir,
+        env: env(),
+        encoding: "latin1",
+      });
+      const g = await open(dir);
+      const error = await g
+        .rangeDiff()
+        .setCompatibility("2.43")
+        .setDiffMerges("1")
+        .addArgument(`${clean}...${conflict}`)
+        .call()
+        .then(
+          () => undefined,
+          (e: Error & { exitCode?: number }) => [e.exitCode, e.message],
+        );
+      g.close();
+      expect(error).toEqual([n.status, n.stderr.split("\n")[0]]);
+      return;
+    }
+    const cases = [
+      "1",
+      "first-parent",
+      "separate",
+      "c",
+      "cc",
+      "dense-combined",
+      "r",
+      "m",
+      "on",
+      "off",
+      "none",
+    ].map((f) => ["--no-color", `--diff-merges=${f}`, `${clean}...${conflict}`]);
+    await expectSame(dir, [
+      ...cases,
+      ["--no-color", "--remerge-diff", `${clean}...${conflict}`],
+      ["--no-color", "--diff-merges=c", "--diff-merges=1", `${clean}...${conflict}`],
+      ["--no-color", "--diff-merges=1", "unmodified", clean, conflict],
+      ["--no-color", "--diff-merges=separate", "--stat", "main", clean, conflict],
+      // a value turning history simplification off keeps it off (set_separate)
+      [
+        "--no-color",
+        "-s",
+        "--diff-merges=1",
+        "--diff-merges=c",
+        "main",
+        clean,
+        conflict,
+        "--",
+        "renamed-file",
+      ],
+      ["--no-color", "-s", "--diff-merges=c", "main", clean, conflict, "--", "renamed-file"],
+      [
+        "--no-color",
+        "-s",
+        "--diff-merges=on",
+        "--diff-merges=off",
+        "main",
+        clean,
+        conflict,
+        "--",
+        "renamed-file",
+      ],
+      // without the option merges are left out, as before
+      ["--no-color", `${clean}...${conflict}`],
+    ]);
+    // `on` and `m` follow log.diffMerges
+    git(dir, ["config", "log.diffMerges", "first-parent"]);
+    await expectSame(dir, [["--no-color", "--diff-merges=on", `${clean}...${conflict}`]]);
+    git(dir, ["config", "--unset", "log.diffMerges"]);
+    // an invalid value: the log's death, then range-diff's error (exit 255)
+    const n = spawnSync("git", ["range-diff", "--diff-merges=xyz", `${clean}...${conflict}`], {
+      cwd: dir,
+      env: env(),
+      encoding: "latin1",
+    });
+    const g = await open(dir);
+    const error = await g
+      .rangeDiff()
+      .setDiffMerges("xyz")
+      .addArgument(`${clean}...${conflict}`)
+      .call()
+      .then(
+        () => undefined,
+        (e: Error & { exitCode?: number }) => [e.exitCode, `${e.message}\n`],
+      );
+    g.close();
+    expect(error).toEqual([n.status, n.stderr]);
   });
 
   it('t3206-range-diff.sh "range-diff compares notes by default", "range-diff with --no-notes", "range-diff with multiple --notes", "range-diff with --notes=custom does not show default notes"', async () => {
