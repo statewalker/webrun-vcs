@@ -541,18 +541,76 @@ interface ApproxTm extends Tm {
   isdst: number;
 }
 
-/** The standard and the summer offsets (seconds east of UTC) of the year `seconds` is in. */
-function yearOffsets(seconds: number): { std: number; dst: number } {
-  const year = new Date(seconds * 1000).getUTCFullYear();
-  const jan = localOffsetAt(Date.UTC(year, 0, 1) / 1000);
-  const jul = localOffsetAt(Date.UTC(year, 6, 1) / 1000);
-  return { std: Math.min(jan, jul), dst: Math.max(jan, jul) };
+const WEEK = 7 * 24 * 60 * 60;
+/** glibc's `mktime` looks for a time of the asked `tm_isdst` in strides of this many seconds */
+const MKTIME_STRIDE = 601200;
+/** ... as far as this many strides either way (`duration_max / 2 + stride`) */
+const MKTIME_STRIDES = Math.trunc((536454000 / 2 + MKTIME_STRIDE) / MKTIME_STRIDE);
+
+/**
+ * The local offsets at steps of `stride` seconds around `seconds`, and `localtime_r`'s
+ * `tm_isdst` guessed for each of the middle `radius` steps either side.
+ *
+ * No web API tells tzdata's `isdst` flag, so it is read from the offsets: an offset is
+ * summer time when a lower one comes both before it and after it within a year (the zone
+ * alternates), or when it was such a summer offset a year before (the last summer of a zone
+ * that then keeps its summer offset for good, as Turkey in 2016, is still flagged summer
+ * time). A one-way change, as America/Caracas's from -04:30 to -04:00 in 2016, is a change
+ * of the standard offset. Known differences with glibc are in the zones whose flag
+ * disagrees with that reading (Africa/Casablanca's negative summer time, Europe/Moscow's
+ * permanent summer offset of 2011 and 2014, the day Pacific/Apia skipped in 2011).
+ */
+function offsetsAround(
+  seconds: number,
+  stride: number,
+  radius: number,
+): { offset: (step: number) => number; isdst: (step: number) => 0 | 1 } {
+  // a year and a little more, and the step a year back
+  const yearSteps = Math.ceil((366 * 24 * 60 * 60) / stride);
+  const yearBack = Math.round((365 * 24 * 60 * 60) / stride);
+  const reach = radius + yearBack + yearSteps;
+  const offsets: number[] = [];
+  for (let step = -reach; step <= reach; step++) {
+    offsets.push(localOffsetAt(seconds + step * stride));
+  }
+  const offset = (step: number) => offsets[step + reach] ?? 0;
+  const alternates = (step: number): boolean => {
+    const here = offset(step);
+    let before = false;
+    for (let k = 1; k <= yearSteps && !before; k++) before = offset(step - k) < here;
+    if (!before) return false;
+    for (let k = 1; k <= yearSteps; k++) if (offset(step + k) < here) return true;
+    return false;
+  };
+  const isdst = (step: number): 0 | 1 => {
+    if (alternates(step)) return 1;
+    const back = step - yearBack;
+    return offset(back) === offset(step) && alternates(back) ? 1 : 0;
+  };
+  return { offset, isdst };
+}
+
+/**
+ * `localtime_r`'s `tm_isdst` at `seconds` in the local timezone: 1 in summer time, else 0.
+ * Read from the zone's offsets (no web API exposes tzdata's flag), so it follows glibc in
+ * zones with ordinary summer time and treats a one-way change of the standard offset
+ * (America/Caracas, 2016) as no summer time.
+ *
+ * @example
+ * ```typescript
+ * // TZ=Europe/Berlin
+ * localTimeIsDst(Date.UTC(2016, 6, 15) / 1000); // 1
+ * // TZ=America/Caracas: -04:30 until 2016-05-01, then -04:00
+ * localTimeIsDst(Date.UTC(2016, 6, 15) / 1000); // 0
+ * ```
+ */
+export function localTimeIsDst(seconds: number): 0 | 1 {
+  return offsetsAround(seconds, WEEK, 0).isdst(0);
 }
 
 /** `localtime_r`: the local fields of `seconds`, `tm_isdst` included. */
 function localtime(seconds: number): ApproxTm {
   const d = new Date(seconds * 1000);
-  const { std, dst } = yearOffsets(seconds);
   return {
     year: d.getFullYear() - 1900,
     mon: d.getMonth(),
@@ -561,16 +619,17 @@ function localtime(seconds: number): ApproxTm {
     min: d.getMinutes(),
     sec: d.getSeconds(),
     wday: d.getDay(),
-    isdst: dst !== std && localOffsetAt(seconds) === dst ? 1 : 0,
+    isdst: localTimeIsDst(seconds),
   };
 }
 
 /**
  * glibc's `mktime`: the local fields as seconds since the epoch, out-of-range fields
- * carried. `tm_isdst` is honoured as glibc honours it: a time on the other side of a
- * summer-time change from what `isdst` says, or in the hour a spring-forward change skips,
- * is read in the offset `isdst` names (git's approxidate keeps now's `tm_isdst`, so "june"
- * asked in November is an hour off).
+ * carried. `tm_isdst` is honoured as glibc honours it: when the time found has another
+ * `tm_isdst` than asked (the other side of a summer-time change, or the hour a
+ * spring-forward change skips), the wall time is read in the offset of the nearest time,
+ * a week at a time back then forward, that has the `tm_isdst` asked (git's approxidate
+ * keeps now's `tm_isdst`, so "june" asked in November is an hour off).
  */
 function mktime(tm: ApproxTm): number {
   const d = new Date(0);
@@ -579,14 +638,20 @@ function mktime(tm: ApproxTm): number {
   const wall = Math.floor(d.getTime() / 1000);
   const t = mktimeLocal(wall);
   if (tm.isdst < 0) return t;
-  const { std, dst } = yearOffsets(t);
-  if (std === dst) return t;
-  // a time in a spring-forward gap names no instant: glibc reads it in the offset `isdst`
-  // names (`2:30` on the day the clocks skip it is 1:30 standard time when isdst is 1)
-  if (t + localOffsetAt(t) !== wall) return wall - (tm.isdst > 0 ? dst : std);
-  const actual = localOffsetAt(t) === dst ? 1 : 0;
-  if (actual === (tm.isdst > 0 ? 1 : 0)) return t;
-  return wall - (tm.isdst > 0 ? dst : std);
+  const want = tm.isdst > 0 ? 1 : 0;
+  // a time in a spring-forward gap names no instant: it is read in the offset of the
+  // nearest time with the tm_isdst asked, whatever the instant found says
+  const inGap = t + localOffsetAt(t) !== wall;
+  const around = offsetsAround(t, MKTIME_STRIDE, MKTIME_STRIDES);
+  if (!inGap && around.isdst(0) === want) return t;
+  // a gap left by a change of the standard offset (America/Caracas, 2016-05-01 02:30) with
+  // the tm_isdst asked on both sides: glibc's search swings between them forever and fails
+  if (inGap && around.isdst(-1) === want && around.isdst(1) === want) return -1;
+  for (let stride = 1; stride <= MKTIME_STRIDES; stride++) {
+    if (around.isdst(-stride) === want) return wall - around.offset(-stride);
+    if (around.isdst(stride) === want) return wall - around.offset(stride);
+  }
+  return t;
 }
 
 /** git's `update_tm`: the missing fields from `now`, `sec` seconds back; `tm` refilled. */
