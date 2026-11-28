@@ -16,6 +16,7 @@ import {
   type NegotiatorCommit,
   type NegotiatorSource,
   nextFlush,
+  oidsetOrder,
   PktStream,
   type UploadPackConnection,
 } from "../../src/fetch-client/index.js";
@@ -335,9 +336,10 @@ describe("fetchPack negotiation against a scripted server", () => {
       g,
       request([main[9] as string, other[599] as string]),
     );
-    const fresh = rounds.map((r, i) => r.haves.filter((h) => i === 0 || h !== main[9]).length);
-    // every response ACKs m9 again (in_vain back to 0); the request adding 256 haves reaches
-    // MAX_IN_VAIN by itself and says done, as git's send_fetch_request decides
+    // every acknowledged commit is replayed (git's `common` oidset), not counted as fresh
+    const fresh = rounds.map((r, i) => r.haves.filter((h) => i === 0 || !main.includes(h)).length);
+    // every response ACKs the replayed m9..m0 again (in_vain back to 0); the request adding
+    // 256 haves reaches MAX_IN_VAIN by itself and says done, as git's send_fetch_request decides
     expect(fresh).toEqual([16, 32, 64, 128, 256]);
     expect(rounds.map((r) => r.done)).toEqual([false, false, false, false, true]);
     expect(result.stats.haves).toBe(496);
@@ -360,14 +362,57 @@ describe("fetchPack negotiation against a scripted server", () => {
       request([main[9] as string, other[599] as string]),
     );
     expect(MAX_IN_VAIN).toBe(256);
-    const fresh = rounds.map((r, i) => r.haves.filter((h) => i === 0 || h !== main[9]).length);
+    const fresh = rounds.map((r, i) => r.haves.filter((h) => i === 0 || !main.includes(h)).length);
     expect(fresh).toEqual([16, 32, 64, 128, 256]);
     expect(rounds.at(-1)?.done).toBe(true);
     expect(result.stats.haves).toBe(16 + 32 + 64 + 128 + 256);
-    // the first round found m9 (and with it m8..m0, never offered again); later rounds repeat it
+    // the first round's haves m9..m0 were all acknowledged; later rounds repeat each of them
+    // first, in git's oidset order of their acknowledgments (add_common), and offer none anew
     expect(rounds[0]?.haves.slice(0, 10)).toEqual([...main].reverse());
-    for (const r of rounds.slice(1)) expect(r.haves[0]).toBe(main[9]);
-    expect(rounds.slice(1).every((r) => !r.haves.includes(main[8] as string))).toBe(true);
+    for (const r of rounds.slice(1))
+      expect(r.haves.slice(0, 10)).toEqual(oidsetOrder([...main].reverse()));
+    expect(rounds.slice(1).every((r) => r.haves.slice(10).every((h) => !main.includes(h)))).toBe(
+      true,
+    );
+  });
+
+  it("v2: --negotiation-include haves open every round, commits only, their ancestry never offered", async () => {
+    const g = new Graph();
+    const o = g.chain("o", 40, 0);
+    const notACommit = oid("blob");
+    const { connection, rounds } = fakeServer({ version: 2, stateless: true, has: new Set() });
+    await fetchPack(
+      connection,
+      g,
+      request([o[39] as string], { negotiationIncludes: [o[20] as string, notACommit] }),
+    );
+    // have_sent made o20..o0 common: the negotiator offers o39..o21 alone
+    expect(rounds.map((r) => r.haves[0])).toEqual([o[20], o[20], o[20]]);
+    expect(rounds.map((r) => r.haves.length)).toEqual([17, 4, 1]);
+    expect(rounds.map((r) => r.done)).toEqual([false, false, true]);
+    expect(rounds.flatMap((r) => r.haves)).not.toContain(notACommit);
+    expect(rounds.flatMap((r) => r.haves).filter((h) => h === o[19])).toEqual([]);
+  });
+
+  it("v0: --negotiation-include haves go once, first, non-commits too, and count towards the first flush", async () => {
+    const g = new Graph();
+    const o = g.chain("o", 40, 0);
+    const notACommit = oid("blob");
+    for (const stateless of [false, true]) {
+      const { connection, rounds } = fakeServer({ version: 0, stateless, has: new Set() });
+      await fetchPack(
+        connection,
+        g,
+        request([o[39] as string], { negotiationIncludes: [o[20] as string, notACommit] }),
+      );
+      const all = rounds.flatMap((r) => r.haves);
+      expect(all.filter((h) => h === o[20])).toHaveLength(1);
+      expect(all).toContain(notACommit);
+      expect(oidsetOrder([o[20] as string, notACommit])).toContain(all[0]);
+      // 2 includes and 14 of the negotiator's fill the first batch of 16
+      expect(rounds[0]?.haves).toHaveLength(16);
+      expect(all).toHaveLength(2 + 19);
+    }
   });
 
   it("v2: the server's ready ends negotiation without done", async () => {
