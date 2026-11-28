@@ -11,7 +11,9 @@ import {
   createRepositoryFacade,
   createTransportRefStore,
   type Duplex,
+  GitNamespaceError,
   type GitServeSettings,
+  gitNamespacePrefix,
   openDuplexConnection,
   openDuplexReceivePackConnection,
   type PackObjectsHook,
@@ -194,6 +196,23 @@ export async function openLocalRemote(
 }
 
 /**
+ * The death of a local upload-pack or receive-pack started under a `GIT_NAMESPACE` git
+ * refuses (`get_git_namespace`'s `bad git namespace path "<ns>"`), as a git 2.5x client shows
+ * it: then its own death, which for a v2 fetch is its ls-refs reader's (`v2`).
+ */
+function checkLocalNamespace(namespace: string | undefined, v2 = false): void {
+  try {
+    gitNamespacePrefix(namespace);
+  } catch (error) {
+    if (error instanceof GitNamespaceError) {
+      const client = v2 ? "fatal: expected flush after ref listing" : COULD_NOT_READ;
+      throw new TransportError(`fatal: ${error.message}\n${client}`);
+    }
+    throw error;
+  }
+}
+
+/**
  * Runs `run` over a connection to upload-pack serving a local repository (opened by
  * {@link openLocalRemote}) with protocol v2, git's default `protocol.version` (v0 when the
  * option says 0, v1 when it says 1), as git's local transport runs `git-upload-pack '<path>'`,
@@ -209,8 +228,14 @@ export async function withLocalUploadPack<T>(
      * global files only: `packObjectsHookOf(hooks, { commandLine: false })`)
      */
     packObjectsHook?: PackObjectsHook;
+    /**
+     * `$GIT_NAMESPACE`, which the spawned upload-pack inherits: it serves that namespace
+     * (gitnamespaces(7)); a bad value is its death
+     */
+    namespace?: string;
   } = {},
 ): Promise<T> {
+  checkLocalNamespace(options.namespace, (options.protocolVersion ?? 2) === 2);
   const head = await remote.history.refs.get("HEAD").catch(() => undefined);
   const settings = serverSettingsOf(remote);
   const [client, server] = createDuplexPair();
@@ -255,6 +280,8 @@ export async function withLocalUploadPack<T>(
       // uploadpack.packObjectsHook (protected configuration, never the repository's)
       ...(options.packObjectsHook ? { packObjectsHook: options.packObjectsHook } : {}),
       ...(head && "target" in head ? { currentBranch: head.target } : {}),
+      // GIT_NAMESPACE (inherited): the namespace's refs, HEAD and hidden-ref matching
+      ...(options.namespace ? { namespace: options.namespace } : {}),
     }))().finally(() => server.close?.());
   try {
     const connection = await openDuplexConnection(client, { closeDuplex: true });
@@ -479,8 +506,14 @@ export async function withLocalReceivePack<T>(
     protocolVersion?: 0 | 1 | 2;
     host?: ReceivePackHost;
     onWarning?: (line: string) => void;
+    /**
+     * `$GIT_NAMESPACE`, which the spawned receive-pack and its hooks inherit: it serves that
+     * namespace and every hook it runs sees the variable; a bad value is its death
+     */
+    namespace?: string;
   } = {},
 ): Promise<T> {
+  checkLocalNamespace(options.namespace);
   // receive-pack's enter_repo(path, 0): a repository another user owns is refused (git's
   // die_upon_dubious_ownership in the child), and the client sees the connection fail
   try {
@@ -493,8 +526,13 @@ export async function withLocalReceivePack<T>(
   }
   const receiveHooks = hooks?.enabled ? scriptReceiveHooks(hooks) : undefined;
   // the remote's reference-transaction hook on its ref store while receive-pack runs (its
-  // output goes to the pushing user's stderr directly, not through the side-band)
-  return withReceiveTransactionHook(remote, transactionHooks, () =>
+  // output goes to the pushing user's stderr directly, not through the side-band); it
+  // inherits GIT_NAMESPACE as every child of receive-pack does
+  const transactionSession =
+    options.namespace && transactionHooks
+      ? transactionHooks.withEnv({ GIT_NAMESPACE: options.namespace })
+      : transactionHooks;
+  return withReceiveTransactionHook(remote, transactionSession, () =>
     receiveOver(remote, run, hooks, receiveHooks, options.protocolVersion === 1, options),
   );
 }
@@ -824,7 +862,11 @@ async function receiveOver<T>(
   hooks: HookSession | undefined,
   receiveHooks: ReceivePackHooks | undefined,
   version1: boolean,
-  options: { host?: ReceivePackHost; onWarning?: (line: string) => void } = {},
+  options: {
+    host?: ReceivePackHost;
+    onWarning?: (line: string) => void;
+    namespace?: string;
+  } = {},
 ): Promise<T> {
   const [client, server] = createDuplexPair();
   const host = options.host ?? {};
@@ -845,6 +887,8 @@ async function receiveOver<T>(
     refStore: createTransportRefStore(remote.history.refs),
     service: "git-receive-pack",
     ...(version1 ? { announceVersion1: true } : {}),
+    // GIT_NAMESPACE (inherited): the namespace's refs; the hooks get the variable
+    ...(options.namespace ? { namespace: options.namespace } : {}),
   }).finally(() => server.close?.());
   // receive-pack died (its reference-transaction hook aborted the update): its message on
   // the shared stderr, then send-pack's, as git's local transport shows them
@@ -1029,8 +1073,23 @@ export function httpBackendEnv(
   return env;
 }
 
+/**
+ * The variables receive-pack's hooks inherit from it for a push its hook context describes:
+ * `GIT_NAMESPACE` when the push is served in a namespace, and {@link httpBackendEnv} for one
+ * over HTTP (it has a request).
+ */
+function hookClientEnv(
+  hooks: HookSession,
+  ctx: ReceivePackHookContext | undefined,
+): Record<string, string> {
+  return {
+    ...(ctx?.namespace ? { GIT_NAMESPACE: ctx.namespace } : {}),
+    ...httpEnvOf(hooks, ctx),
+  };
+}
+
 /** {@link httpBackendEnv} of a push its hook context describes (HTTP: it has a request). */
-function hookClientEnv(hooks: HookSession, ctx: ReceivePackHookContext | undefined) {
+function httpEnvOf(hooks: HookSession, ctx: ReceivePackHookContext | undefined) {
   return httpBackendEnv(
     hooks,
     ctx?.request

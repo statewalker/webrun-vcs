@@ -361,6 +361,11 @@ export interface RemoteSessionOptions {
    * `uploadpack.packObjectsHook`, from the system and global files only
    */
   localHooks?: (remote: OpenedRepository) => HookSession | undefined;
+  /**
+   * `$GIT_NAMESPACE` (the host environment's `namespace`): the ref namespace a local remote's
+   * upload-pack and receive-pack serve, as git's spawned ones inherit it
+   */
+  namespace?: string;
 }
 
 /**
@@ -460,6 +465,7 @@ export async function withRemoteUploadPack<T>(
     });
     return withLocalUploadPack(remote.repository, run, {
       protocolVersion: options.protocolVersion,
+      ...(options.namespace ? { namespace: options.namespace } : {}),
       ...(packObjectsHook ? { packObjectsHook } : {}),
     });
   }
@@ -501,6 +507,7 @@ export async function withRemoteReceivePack<T>(
   if (remote.kind === "local") {
     return withLocalReceivePack(remote.repository, run, hooks, transactionHooks, {
       protocolVersion: options.protocolVersion,
+      ...(options.namespace ? { namespace: options.namespace } : {}),
       ...local,
     });
   }

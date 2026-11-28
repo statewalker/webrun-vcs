@@ -763,6 +763,7 @@ export function createServedHttpHandler(
           http: true,
           ...(remoteUser !== undefined ? { remoteUser } : {}),
           ...(remoteAddr !== undefined ? { remoteAddr } : {}),
+          ...(settings.namespace ? { namespace: settings.namespace } : {}),
         },
       );
     } catch (error) {
