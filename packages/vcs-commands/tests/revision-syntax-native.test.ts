@@ -616,6 +616,54 @@ describeGit("approxidate against native git, one timezone for both", () => {
       }
     }
   }, 120_000);
+
+  it("dates across a standard-offset change (America/Caracas 2016), as git reads them", () => {
+    // Caracas moved from -04:30 to -04:00 on 2016-05-01 at 02:30 local time, a change of its
+    // standard offset: glibc's localtime_r gives tm_isdst 0 on both sides, so approxidate's
+    // mktime reads every date in the offset it falls in (statewalker/webrun-vcs#528)
+    process.env.TZ = "America/Caracas";
+    for (const edge of [
+      "2016-01-15T12:00:00-04:30",
+      "2016-04-30T23:59:59-04:30",
+      "2016-05-01T02:29:59-04:30",
+      "2016-05-01T03:00:00-04:00",
+      "2016-05-01T12:00:00-04:00",
+      "2016-06-15T12:00:00-04:00",
+      "2016-12-15T12:00:00-04:00",
+      "2017-03-15T12:00:00-04:00",
+    ]) {
+      const now = Date.parse(edge) / 1000;
+      for (const text of [
+        "january 5",
+        "april 20",
+        "april 30 11pm",
+        "may 1 3am",
+        // the half hour the change skipped: glibc's mktime fails (-1), git prints it unsigned
+        "may 1 2:45am",
+        "june 1",
+        "december 1",
+        "4/20/2016",
+        "2016-06-01",
+        "1 month ago",
+        "3.months.ago",
+        "1.year.ago",
+        "yesterday",
+        "midnight",
+      ]) {
+        const native = execFileSync("git", ["rev-parse", `--since=${text}`], {
+          env: {
+            ...nativeGitEnv(root || tmpdir()),
+            TZ: "America/Caracas",
+            GIT_TEST_DATE_NOW: String(now),
+          },
+          encoding: "utf8",
+        }).trim();
+        const timestamp = BigInt.asUintN(64, BigInt(approxidateCareful(text, now).timestamp));
+        const ours = `--max-age=${timestamp}`;
+        expect([edge, text, ours]).toEqual([edge, text, native]);
+      }
+    }
+  }, 120_000);
 });
 
 // ---------------------------------------------------------------- abbreviated ids (P4.25)

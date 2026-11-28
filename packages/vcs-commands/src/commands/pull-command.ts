@@ -724,7 +724,9 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
         .shareHooksOf(this)
         .setUpstream(mergeIds[0] as ObjectId)
         .setReflogAction(action)
-        .setAutoStash(autoStash === true);
+        .setAutoStash(autoStash === true)
+        // the child `git rebase` is the git pull runs (its warnings, its advice)
+        .setCompatibility(this.compatibility ?? this.hooks.compatibility);
       if (this.strategy) rebaseCommand.setStrategy(this.strategy);
       if (this.strategyOptions.length > 0) rebaseCommand.setStrategyOptions(this.strategyOptions);
       if (this.signoff !== undefined) rebaseCommand.setSignoff(this.signoff);
