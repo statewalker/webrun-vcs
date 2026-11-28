@@ -120,7 +120,37 @@ export class InitCommand {
   private template?: { path: string; files?: FilesApi };
   /** `--shared` as git_config_perm reads it; undefined: core.sharedRepository decides */
   private shared?: number;
+  /** The git version whose hint is given; undefined: the hook runner's, else 2.56 */
+  private compatibility?: "2.43" | "2.56";
+  /** `-q`: no default-branch hint */
+  private quiet = false;
   private callable = true;
+
+  /**
+   * Follow git `version` where versions differ (`setCompatibility("2.43")`): 2.43 hints
+   * about the default branch in its own words whatever `advice.defaultBranchName` says,
+   * 2.5x reads the setting. Default: the hook runner's compatibility, else 2.56.
+   *
+   * @param version The git version to follow
+   * @returns this for method chaining
+   */
+  setCompatibility(version: "2.43" | "2.56"): this {
+    this.checkCallable();
+    this.compatibility = version;
+    return this;
+  }
+
+  /**
+   * `git init -q`: no default-branch hint ({@link InitResult.hints} undefined) in any version.
+   *
+   * @param quiet Whether to be quiet
+   * @returns this for method chaining
+   */
+  setQuiet(quiet: boolean): this {
+    this.checkCallable();
+    this.quiet = quiet;
+    return this;
+  }
 
   /**
    * Put the repository at `path` (`git init --separate-git-dir <path>`, a path of the
@@ -398,7 +428,10 @@ export class InitCommand {
       const chosen =
         this.initialBranch !== undefined
           ? { name: this.initialBranch }
-          : await defaultInitialBranch(this.environment, config);
+          : await defaultInitialBranch(this.environment, config, {
+              quiet: this.quiet,
+              ...(this.compatibility ? { compatibility: this.compatibility } : {}),
+            });
       initialBranch = chosen.name;
       hints = chosen.hint;
     };
