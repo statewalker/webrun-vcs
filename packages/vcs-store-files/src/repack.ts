@@ -774,10 +774,20 @@ export async function repackListed(
   };
   // pack.writeReverseIndex: a `.rev` beside each pack written (git 2.41+ default)
   const installOptions = { writeReverseIndex: settings.writeReverseIndex };
+  const install = async (source: Parameters<typeof packs.install>[0]) => {
+    const written = await packs.install(source, installOptions);
+    // generated_pack_install: a pack written under the name of one already there loses the
+    // `.rev` it did not write (installPack keeps or adds one when it writes them)
+    if (settings.writeReverseIndex === false) {
+      const rev = joinPath(packDir, `pack-${written.packId}.rev`);
+      if ((await files.stats(rev))?.kind === "file") await files.remove(rev);
+    }
+    return written;
+  };
   // the promisor pack first, with its (empty) `.promisor` file, as repack-promisor.c writes it
   let promisorPack: string | undefined;
   if (promised.length > 0) {
-    const written = await packs.install(writePack(objects, promised, packOptions), installOptions);
+    const written = await install(writePack(objects, promised, packOptions));
     promisorPack = written.packId;
     if (packs.writePromisor) await packs.writePromisor(promisorPack, "");
     else await files.write(joinPath(packDir, `pack-${promisorPack}.promisor`), []);
@@ -791,7 +801,7 @@ export async function repackListed(
     ...packOptions,
     ...(options.progress ? { progress: options.progress } : {}),
   });
-  const installed = await packs.install(stream, installOptions);
+  const installed = await install(stream);
   // Install before remove: every reader finds each object in the new pack from now on
   await packs.refresh();
   let bitmapWritten: boolean;
@@ -841,8 +851,7 @@ export async function repackListed(
         }
       }
       if (left.length > 0) {
-        filteredPack = (await packs.install(writePack(objects, left, packOptions), installOptions))
-          .packId;
+        filteredPack = (await install(writePack(objects, left, packOptions))).packId;
         filteredCount = left.length;
         newPacks.add(filteredPack);
         await packs.refresh();

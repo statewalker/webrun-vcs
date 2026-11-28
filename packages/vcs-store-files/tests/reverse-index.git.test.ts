@@ -239,6 +239,79 @@ describe("pack reverse indexes (t5325)", () => {
     expect(ours2).toEqual(againLines);
   });
 
+  it("repack -a -d writing a pack of the name already there: .rev follows pack.writeReverseIndex as git's generated_pack_install", async () => {
+    const native = repo(3);
+    const ours = tmp();
+    execFileSync("cp", ["-a", `${native}/.`, ours]);
+    const steps = ["false", "true", "true", "false", "true"];
+    const nativeSeen: string[][] = [];
+    const oursSeen: string[][] = [];
+    const oursNames: string[] = [];
+    for (const setting of steps) {
+      git(native, ["-c", `pack.writeReverseIndex=${setting}`, "repack", "-adq"]);
+      nativeSeen.push(packFiles(native, "").map((f) => f.replace(/^pack-[0-9a-f]+/, "pack")));
+      git(ours, ["config", "pack.writeReverseIndex", setting]);
+      const r = await repack(await backend(ours));
+      oursNames.push(r?.packName as string);
+      oursSeen.push(packFiles(ours, "").map((f) => f.replace(/^pack-[0-9a-f]+/, "pack")));
+      git(ours, ["fsck", "--full", "--strict", "--no-progress"]);
+    }
+    // every repack after the first writes the pack already there (same objects, same order)
+    expect(new Set(oursNames.slice(1)).size).toBe(1);
+    expect(packFiles(native, ".pack").length).toBe(1);
+    expect(oursSeen).toEqual(nativeSeen);
+    const [name] = oursNames.slice(-1);
+    const rev = readFileSync(join(packDir(ours), `${name}.rev`));
+    expect(Buffer.compare(rev, nativeRevOf(join(packDir(ours), `${name}.pack`)))).toBe(0);
+  });
+
+  it("index-pack of a pack already installed: a missing .rev is added, an existing one kept (the fetch path)", async () => {
+    const source = repo(3);
+    git(source, ["repack", "-adq"]);
+    const [pack] = packFiles(source, ".pack");
+    const packPath = join(packDir(source), pack as string);
+    const native = tmp();
+    git(native, ["init", "-q", "--bare", "."]);
+    const ours = tmp();
+    git(ours, ["init", "-q", "--bare", "."]);
+    const revs = (dir: string) =>
+      readdirSync(join(dir, "objects/pack")).filter((f) => f.endsWith(".rev"));
+    const nativeSeen: string[][] = [];
+    const oursSeen: string[][] = [];
+    for (const setting of ["false", "true", "false", "true"]) {
+      // fetch-pack's `index-pack --stdin --keep` of the same pack bytes
+      execFileSync(
+        "git",
+        ["-c", `pack.writeReverseIndex=${setting}`, "index-pack", "--stdin", "--keep"],
+        { cwd: native, env: GIT_ENV, input: readFileSync(packPath) },
+      );
+      for (const k of readdirSync(join(native, "objects/pack")).filter((f) => f.endsWith(".keep")))
+        execFileSync("rm", ["-f", join(native, "objects/pack", k)]);
+      nativeSeen.push(revs(native));
+      git(ours, ["config", "pack.writeReverseIndex", setting]);
+      const b = await createGitFilesBackend({
+        files: createNodeFilesApi({ rootDir: ours }),
+        gitDir: ".",
+      });
+      await b.packs.install(
+        (async function* () {
+          yield new Uint8Array(readFileSync(packPath));
+        })(),
+      );
+      oursSeen.push(revs(ours));
+    }
+    expect(nativeSeen.map((r) => r.length)).toEqual([0, 1, 1, 1]);
+    expect(oursSeen).toEqual(nativeSeen);
+    const [rev] = revs(ours);
+    expect(
+      Buffer.compare(
+        readFileSync(join(ours, "objects/pack", rev as string)),
+        readFileSync(join(native, "objects/pack", rev as string)),
+      ),
+    ).toBe(0);
+    git(ours, ["fsck", "--full", "--strict", "--no-progress"]);
+  });
+
   it("pack.readReverseIndex=false ignores the file", async () => {
     const dir = repo(2);
     git(dir, ["-c", "pack.writeReverseIndex=true", "repack", "-adq"]);
