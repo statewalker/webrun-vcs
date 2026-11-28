@@ -7,6 +7,8 @@
  * twin's directory written as `<dir>`). Native `start`/`stop` run with
  * `GIT_TEST_MAINT_SCHEDULER=crontab:<cmd>` (git's scheduler step through `<cmd>`); ours get
  * a host scheduler offering crontab alone, which fails where `<cmd>` is `false`.
+ * Native git always gets a `GIT_TEST_MAINT_SCHEDULER` (`none:true` where a step offers no
+ * scheduler), so no step ever reaches the machine's real crontab or systemd timers.
  * Scenarios come from t7900-maintenance, each named by its title. Run with the system git
  * (2.43) and a 2.5x first on `PATH`.
  */
@@ -101,7 +103,9 @@ function argvOf(step: Step): string[] {
 function nativeStep(dir: string, scenario: Scenario, step: Step): MaintenanceScheduleResult {
   const env = envOf(dir, {
     ...scenario.env,
-    GIT_TEST_MAINT_SCHEDULER: step.crontab ? `crontab:${step.crontab}` : undefined,
+    // never the host's real scheduler: without a crontab mock, a list naming none of git's
+    // (every scheduler unavailable, as for ours without a host scheduler)
+    GIT_TEST_MAINT_SCHEDULER: step.crontab ? `crontab:${step.crontab}` : "none:true",
   });
   const r = spawnSync("git", argvOf(step), { cwd: join(dir, scenario.cwd), env, encoding: "utf8" });
   return { exitCode: r.status ?? -1, stderr: r.stderr };
