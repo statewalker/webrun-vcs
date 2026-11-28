@@ -76,7 +76,11 @@ import {
   LsFilesCommand,
   LsRemoteCommand,
   LsTreeCommand,
+  MaintenanceRegisterCommand,
   MaintenanceRunCommand,
+  MaintenanceStartCommand,
+  MaintenanceStopCommand,
+  MaintenanceUnregisterCommand,
   MergeBaseCommand,
   MergeCommand,
   MergeTreeCommand,
@@ -1163,6 +1167,64 @@ export class Git implements Disposable {
   maintenanceRun(): MaintenanceRunCommand {
     this.checkClosed();
     return this.withTransports(new MaintenanceRunCommand(this._workingCopy));
+  }
+
+  /**
+   * Create a MaintenanceRegisterCommand (`git maintenance register [--config-file <path>]`):
+   * the repository's path added to `maintenance.repo` of the global configuration, its
+   * foreground maintenance turned off.
+   *
+   * @example
+   * ```typescript
+   * const { exitCode, stderr } = await git.maintenanceRegister().call();
+   * ```
+   */
+  maintenanceRegister(): MaintenanceRegisterCommand {
+    this.checkClosed();
+    return new MaintenanceRegisterCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MaintenanceUnregisterCommand (`git maintenance unregister [--config-file <path>]
+   * [--force]`).
+   *
+   * @example
+   * ```typescript
+   * await git.maintenanceUnregister().setForce(true).call();
+   * ```
+   */
+  maintenanceUnregister(): MaintenanceUnregisterCommand {
+    this.checkClosed();
+    return new MaintenanceUnregisterCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MaintenanceStartCommand (`git maintenance start [--scheduler=<scheduler>]`):
+   * the host's scheduler (`GitHostEnvironment.maintenanceScheduler`) told to run the hourly,
+   * daily and weekly maintenance, then the repository registered.
+   *
+   * @example
+   * ```typescript
+   * await git.maintenanceStart().setScheduler("crontab").call();
+   * ```
+   */
+  maintenanceStart(): MaintenanceStartCommand {
+    this.checkClosed();
+    return new MaintenanceStartCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MaintenanceStopCommand (`git maintenance stop`): the host's scheduler told to
+   * remove the runs; the repository stays registered.
+   *
+   * @example
+   * ```typescript
+   * await git.maintenanceStop().call();
+   * ```
+   */
+  maintenanceStop(): MaintenanceStopCommand {
+    this.checkClosed();
+    return new MaintenanceStopCommand(this._workingCopy);
   }
 
   /**
