@@ -173,6 +173,17 @@ describeGit("legacy remotes (.git/remotes/, .git/branches/), as native git 2.x",
     expect(refs(o2)).toContain(`refs/heads/branch1 ${second}`);
   });
 
+  it("the default-branch hint ignores advice.defaultBranchName under 2.43, as native git (#513)", async () => {
+    const [n, o] = twins(empty);
+    for (const d of [n, o]) {
+      gitFile(d, "branches/branch1", "../up\n");
+      git(join(root, d), "config", "advice.defaultBranchName", "false");
+    }
+    const native = await expectSameFetch(n, o, "branch1");
+    // 2.43's repo_default_branch_name calls advise(), 2.5x advise_if_enabled()
+    expect(native.stderr.includes("hint: Using 'master'")).toBe(!nativeIs25x);
+  });
+
   it("t5510: fetch with branches containing #, and tags follow a refspec without destination", async () => {
     const [n, o] = twins(empty);
     for (const d of [n, o]) gitFile(d, "branches/branch2", "  ../up#second \n");
