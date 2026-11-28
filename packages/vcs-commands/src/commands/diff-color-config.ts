@@ -88,14 +88,18 @@ export interface DiffColorSettings {
 }
 
 /** Where a variable was read, as git names it when it dies */
-function where(key: string, file: string | undefined, line: number | undefined): string {
+export function badConfigVariableLine(
+  key: string,
+  file: string | undefined,
+  line: number | undefined,
+): string {
   return file !== undefined && line !== undefined
     ? `fatal: bad config variable '${key}' in file '${file}' at line ${line}`
     : `fatal: unable to parse '${key}' from command-line config`;
 }
 
 /** color.c's `git_config_colorbool` (`undefined` for git's unknown) */
-function colorBool(key: string, value: string | undefined): "never" | "always" | "auto" {
+export function readColorBool(key: string, value: string | undefined): "never" | "always" | "auto" {
   if (value !== undefined) {
     const lower = value.toLowerCase();
     if (lower === "never" || lower === "always" || lower === "auto") return lower;
@@ -153,16 +157,22 @@ export function readDiffColorSettings(
     : [];
   for (const { key, text, file, line } of entries) {
     const missing = () =>
-      new InvalidConfigError(key, `error: missing value for '${key}'\n${where(key, file, line)}`);
+      new InvalidConfigError(
+        key,
+        `error: missing value for '${key}'\n${badConfigVariableLine(key, file, line)}`,
+      );
     if (key === "color.ui") {
-      if (uiConfig) ui = colorBool(key, text);
+      if (uiConfig) ui = readColorBool(key, text);
     } else if (key === "diff.color" || key === "color.diff") {
-      if (uiConfig) diff = colorBool(key, text);
+      if (uiConfig) diff = readColorBool(key, text);
     } else if (key === "diff.colormoved") {
       if (!uiConfig) continue;
       const mode = parseColorMoved(text);
       if (mode === undefined) {
-        throw new InvalidConfigError(key, `${COLOR_MOVED_MODE_ERROR}\n${where(key, file, line)}`);
+        throw new InvalidConfigError(
+          key,
+          `${COLOR_MOVED_MODE_ERROR}\n${badConfigVariableLine(key, file, line)}`,
+        );
       }
       colorMoved = mode;
     } else if (key === "diff.colormovedws") {
@@ -170,7 +180,10 @@ export function readDiffColorSettings(
       if (text === undefined) throw missing();
       const parsed = parseColorMovedWs(text);
       if (parsed.errors.length > 0) {
-        throw new InvalidConfigError(key, `${parsed.errors.join("\n")}\n${where(key, file, line)}`);
+        throw new InvalidConfigError(
+          key,
+          `${parsed.errors.join("\n")}\n${badConfigVariableLine(key, file, line)}`,
+        );
       }
       colorMovedWs = parsed.flags;
     } else if (key === "diff.wserrorhighlight") {
@@ -179,7 +192,7 @@ export function readDiffColorSettings(
       if (val === undefined) {
         throw new InvalidConfigError(
           key,
-          `error: unknown value for config '${key}': ${text}\n${where(key, file, line)}`,
+          `error: unknown value for config '${key}': ${text}\n${badConfigVariableLine(key, file, line)}`,
         );
       }
       wsErrorHighlight = val;
@@ -191,7 +204,7 @@ export function readDiffColorSettings(
       if (color === undefined) {
         throw new InvalidConfigError(
           key,
-          `error: invalid color value: ${text}\n${where(key, file, line)}`,
+          `error: invalid color value: ${text}\n${badConfigVariableLine(key, file, line)}`,
         );
       }
       colors[slot] = color;
@@ -204,7 +217,7 @@ export function readDiffColorSettings(
       if (color === undefined) {
         throw new InvalidConfigError(
           key,
-          `error: invalid color value: ${text}\n${where(key, file, line)}`,
+          `error: invalid color value: ${text}\n${badConfigVariableLine(key, file, line)}`,
         );
       }
       decorationColors[slot] = color;
