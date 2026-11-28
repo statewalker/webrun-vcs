@@ -196,6 +196,9 @@ describeGit("git cat-file --textconv / --filters, native twins", () => {
     await check(["--batch", "--filters", "--path=a.rot"], `${ids["b.crlf"]} b.crlf\n`);
     await check(["--batch-command", "--textconv"], `contents ${one}\n`);
     await check(["--batch-command", "--textconv"], `info ${one}\ncontents HEAD\n`);
+    await check(["--batch", "--textconv", "HEAD"], `${one} one.bin\n`);
+    await check(["--batch-check", "--filters", "blob", "HEAD"], `${one} one.bin\n`);
+    await check(["--batch", "-p", "HEAD"], `${one}\n`);
   });
 
   it("usage refusals of --textconv, --filters and --path", async () => {

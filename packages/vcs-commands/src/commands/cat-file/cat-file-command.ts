@@ -251,7 +251,8 @@ export class CatFileCommand extends PlumbingCommand {
     if (this.batch) {
       if (this.mode && !transform)
         throw usage(`'-${modeLetter(this.mode)}' is incompatible with batch mode`);
-      if (this.object !== undefined || this.type !== undefined) {
+      // with --textconv/--filters git takes the transform branch first and ignores arguments
+      if (!transform && (this.object !== undefined || this.type !== undefined)) {
         throw usage("batch modes take no arguments");
       }
       return;
