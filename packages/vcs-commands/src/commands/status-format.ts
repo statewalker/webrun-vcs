@@ -16,6 +16,7 @@ import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
 import { quoteCStyleBody } from "../results/quote-path.js";
 import type { Status, StatusFileEntry } from "../results/status-result.js";
 import { formatStatusPorcelain, submoduleToken } from "../results/status-result.js";
+import { columnActive, printColumns } from "./column/index.js";
 import type { IgnoredMode, UntrackedFilesMode } from "./status-command.js";
 import type { TrackingStat } from "./tracking-info.js";
 
@@ -179,6 +180,13 @@ export interface StatusTextOptions {
   colors?: StatusColors;
   /** git 2.43 leaves `-s -z`'s `??` and `!!` uncolored (default 2.56) */
   compatibility?: "2.43" | "2.56";
+  /**
+   * The long format's untracked and ignored lists in columns (`--column`, `column.status`):
+   * the finalized `colopts`; undefined or inactive: one path per line
+   */
+  colopts?: number;
+  /** term_columns for {@link colopts} (default 80) */
+  termColumns?: number;
 }
 
 /** The text and whether the status has something to commit (`s->committable`). */
@@ -502,6 +510,16 @@ function longStatus(
 ): string {
   const c = slotsOf(options.colors);
   const p = new StatusPrinter(options.commentPrefix, c.header);
+  const columns =
+    options.colopts !== undefined
+      ? {
+          colopts: options.colopts,
+          termColumns: options.termColumns ?? 80,
+          header: c.header,
+          comment: options.commentPrefix !== undefined,
+          colored: options.colors !== undefined,
+        }
+      : undefined;
   const hints = options.hints ?? true;
   const fully = options.quotePath ?? true;
   const q = (path: string) => quotePath(path, false, fully);
@@ -707,9 +725,9 @@ function longStatus(
 
   const untrackedMode = options.untracked ?? "normal";
   if (untrackedMode !== "no") {
-    otherSection(p, untracked, "Untracked files", "add", hints, q, c.untracked);
+    otherSection(p, untracked, "Untracked files", "add", hints, q, c.untracked, columns);
     if ((options.ignored ?? "no") !== "no") {
-      otherSection(p, ignored, "Ignored files", "add -f", hints, q, c.untracked);
+      otherSection(p, ignored, "Ignored files", "add -f", hints, q, c.untracked, columns);
     }
   } else if (info.committable) {
     p.ln(
@@ -784,7 +802,11 @@ function changeLine(
   p.more("\n", "");
 }
 
-/** wt_longstatus_print_other (no columns). */
+/**
+ * wt_longstatus_print_other: the paths one per line, or laid out by `column.status`
+ * (`columns`: the finalized `colopts` and the terminal's width) after `<header>[#]\t<color>`,
+ * each line ending in a reset when colored.
+ */
 function otherSection(
   p: StatusPrinter,
   paths: string[],
@@ -793,13 +815,31 @@ function otherSection(
   hints: boolean,
   q: (path: string) => string,
   color: string,
+  columns?: {
+    colopts: number;
+    termColumns: number;
+    header: string;
+    comment: boolean;
+    colored: boolean;
+  },
 ) {
   if (paths.length === 0) return;
   p.ln(`${what}:`);
   if (hints) p.ln(`  (use "git ${how} <file>..." to include in what will be committed)`);
-  for (const path of paths) {
-    p.printf("\t");
-    p.more(`${q(path)}\n`, color);
+  if (columns && columnActive(columns.colopts)) {
+    p.raw(
+      printColumns(paths.map(q), columns.colopts, {
+        padding: 1,
+        indent: `${columns.header}${columns.comment ? "#" : ""}\t${color}`,
+        ...(columns.colored ? { nl: `${COLOR_RESET}\n` } : {}),
+        termColumns: columns.termColumns,
+      }),
+    );
+  } else {
+    for (const path of paths) {
+      p.printf("\t");
+      p.more(`${q(path)}\n`, color);
+    }
   }
   p.ln("", "");
 }
