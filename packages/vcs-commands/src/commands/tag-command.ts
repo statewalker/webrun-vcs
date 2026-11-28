@@ -19,6 +19,17 @@ import {
 } from "../errors/index.js";
 import { type CommandCommits, GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
+import {
+  applyColumnOption,
+  ColumnOptionError,
+  columnActive,
+  columnConfigOf,
+  explicitlyEnableColumn,
+  finalizeColopts,
+  printColumns,
+  terminalColumnsOf,
+} from "./column/index.js";
+import { readLines } from "./column-command.js";
 import type { CommitEditor } from "./commit-command.js";
 import { abbrevLengths } from "./core-config.js";
 import { OperationState } from "./merge-support.js";
@@ -938,7 +949,11 @@ export interface TagListResult {
  * [--format=<format>] [--omit-empty] [--[no-]color] [-i] [<pattern>...]`, on git's ref
  * filter: {@link call} gives the refs the filters keep, in name order; {@link callText}
  * gives git's output (`tag.sort` and `--sort` keys, `versionsort.suffix`, `-n<num>`'s
- * annotations as builtin/tag.c's `list_tags` formats them).
+ * annotations as builtin/tag.c's `list_tags` formats them). `setColumn` and
+ * `column.ui`/`column.tag` lay the output out in columns as the `git column` child of
+ * builtin/tag.c does (padding 2; `auto` never: no terminal), {@link setColumns} wide (else the
+ * host's `$COLUMNS`, else 80); `-n` turns a configured layout off and dies with an explicit
+ * `--column`.
  *
  * @example
  * ```typescript
@@ -970,6 +985,26 @@ export class ListTagCommand extends RefListingCommand<Ref[]> {
   private merged: string[] = [];
   private noMerged: string[] = [];
   private compatibility: "2.43" | "2.56" = "2.56";
+  private columnOptions: (string | boolean)[] = [];
+  private columns?: number;
+
+  /**
+   * `--column` (`true`: `always`), `--column=<options>` (`column`, `row`, `plain`, `dense`,
+   * `nodense`, `always`, `never`, `auto`) or `--no-column` (`false`), over `column.ui` and
+   * `column.tag`; each call applies after the previous ones, as git's options do.
+   */
+  setColumn(option: string | boolean = true): this {
+    this.checkCallable();
+    this.columnOptions.push(option);
+    return this;
+  }
+
+  /** The terminal's width columns fill (`$COLUMNS`; default the host's, else 80). */
+  setColumns(columns: number): this {
+    this.checkCallable();
+    this.columns = columns;
+    return this;
+  }
 
   /** `<pattern>...`: tags whose name (after `refs/tags/`) matches one of these globs. */
   setPatterns(...patterns: string[]): this {
@@ -1133,8 +1168,21 @@ export class ListTagCommand extends RefListingCommand<Ref[]> {
     this.checkCallable();
     this.setCallable(false);
     const config = RemoteConfigStore.from(this.workingCopy);
+    // git_tag_config: column.ui and column.tag die on a value git refuses
+    let colopts = columnConfigOf(this.workingCopy, "tag");
+    for (const option of this.columnOptions) colopts = applyColumnOption(colopts, option);
     // parse_options resolves --contains & co. in its callbacks, before anything else
     const filter = await this.filterOptions();
+    colopts = finalizeColopts(colopts);
+    if (this.lines !== undefined && this.lines !== -1) {
+      if (explicitlyEnableColumn(colopts)) {
+        throw new ColumnOptionError(
+          "fatal: options '--column' and '-n' cannot be used together",
+          128,
+        );
+      }
+      colopts = 0;
+    }
     // repo_config: tag.sort keys, else "refname"; --sort appends, --no-sort clears
     const configured = config.values("tag.sort");
     const sortKeys = this.configSort
@@ -1192,7 +1240,14 @@ export class ListTagCommand extends RefListingCommand<Ref[]> {
       isBaseTips,
     });
     return {
-      output: result.output,
+      // run_column_filter: the listing piped through `git column --raw-mode=<colopts>
+      // --padding=2`, which reads it line by line
+      output: columnActive(colopts)
+        ? printColumns(readLines(result.output), colopts, {
+            padding: 2,
+            termColumns: terminalColumnsOf(this.workingCopy, this.columns),
+          })
+        : result.output,
       lines: result.lines,
       tags: result.items.map((i) => ({ refname: i.refname, objectId: i.objectId })),
       warnings: [...baseWarnings, ...result.warnings],

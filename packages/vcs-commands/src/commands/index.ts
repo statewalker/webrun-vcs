@@ -23,6 +23,8 @@ export * from "./cherry-command.js";
 export * from "./cherry-pick-command.js";
 export * from "./clean-command.js";
 export * from "./clean-interactive.js";
+export * from "./column/index.js";
+export * from "./column-command.js";
 export * from "./clone-command.js";
 export * from "./comment-char-config.js";
 export * from "./commit-command.js";

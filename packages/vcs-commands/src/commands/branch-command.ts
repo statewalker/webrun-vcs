@@ -28,6 +28,16 @@ import {
   trackableStart,
   upstreamMissingError,
 } from "./branch-tracking.js";
+import {
+  applyColumnOption,
+  ColumnOptionError,
+  columnActive,
+  columnConfigOf,
+  explicitlyEnableColumn,
+  finalizeColopts,
+  printColumns,
+  terminalColumnsOf,
+} from "./column/index.js";
 import { configBool } from "./merge-config.js";
 import { OperationState } from "./merge-support.js";
 import { canonicalObjectId } from "./object-id-input.js";
@@ -508,8 +518,10 @@ const quoteLiteral = (s: string) => s.replaceAll("%", "%%");
  * `for-each-ref` language, and the reachability filters (`setContains`, `setNoContains`,
  * `setMerged`, `setNoMerged`, `setPointsAt`) take revision names (HEAD when none is given).
  * Colors follow `--color` or `color.branch`/`color.ui` set to `always` (no terminal is
- * assumed), with `color.branch.<slot>`. Not supported: `--column` layouts (lines are
- * printed as `--no-column` prints them).
+ * assumed), with `color.branch.<slot>`. `setColumn` and `column.ui`/`column.branch` lay the
+ * lines out in columns as column.c does (`auto` never: no terminal), {@link setColumns} wide
+ * (else the host's `$COLUMNS`, else 80); `-v` turns a configured layout off and dies with an
+ * explicit `--column`.
  *
  * Based on JGit's ListBranchCommand and git's builtin/branch.c.
  *
@@ -549,6 +561,8 @@ export class ListBranchCommand extends RefListingCommand<Ref[]> {
   private merged: string[] = [];
   private noMerged: string[] = [];
   private compatibility: "2.43" | "2.56" = "2.56";
+  private columnOptions: (string | boolean)[] = [];
+  private columns?: number;
 
   /**
    * Set the listing mode: local branches (default), `-r` (remote-tracking) or `-a` (both).
@@ -565,6 +579,24 @@ export class ListBranchCommand extends RefListingCommand<Ref[]> {
   setPatterns(...patterns: string[]): this {
     this.checkCallable();
     this.patterns = patterns;
+    return this;
+  }
+
+  /**
+   * `--column` (`true`: `always`), `--column=<options>` (`column`, `row`, `plain`, `dense`,
+   * `nodense`, `always`, `never`, `auto`) or `--no-column` (`false`), over `column.ui` and
+   * `column.branch`; each call applies after the previous ones, as git's options do.
+   */
+  setColumn(option: string | boolean = true): this {
+    this.checkCallable();
+    this.columnOptions.push(option);
+    return this;
+  }
+
+  /** The terminal's width columns fill (`$COLUMNS`; default the host's, else 80). */
+  setColumns(columns: number): this {
+    this.checkCallable();
+    this.columns = columns;
     return this;
   }
 
@@ -727,12 +759,26 @@ export class ListBranchCommand extends RefListingCommand<Ref[]> {
     this.checkCallable();
     this.setCallable(false);
     const config = RemoteConfigStore.from(this.workingCopy);
+    // git_branch_config: column.ui and column.branch die on a value git refuses
+    let colopts = columnConfigOf(this.workingCopy, "branch");
     // refs_resolve_refdup("HEAD")
     const head = await this.refsStore.get("HEAD").catch(() => undefined);
     if (!head) throw new RefFilterError("fatal: failed to resolve HEAD as a valid ref", 128);
     const detached = !isSymbolicRef(head);
     if (!detached && !head.target.startsWith("refs/heads/")) {
       throw new RefFilterError("fatal: HEAD not found below refs/heads!", 128);
+    }
+    // parse_options, then finalize_colopts and -v's check
+    for (const option of this.columnOptions) colopts = applyColumnOption(colopts, option);
+    colopts = finalizeColopts(colopts);
+    if (this.verbose) {
+      if (explicitlyEnableColumn(colopts)) {
+        throw new ColumnOptionError(
+          "fatal: options '--column' and '--verbose' cannot be used together",
+          128,
+        );
+      }
+      colopts = 0;
     }
     // branch.sort keys first, then --sort (parse_opt_ref_sorting appends)
     const sortKeys = [...config.values("branch.sort"), ...this.sortKeys];
@@ -806,12 +852,19 @@ export class ListBranchCommand extends RefListingCommand<Ref[]> {
     await sortRefs(items, sorting, format, source, warnings);
     const lines: string[] = [];
     let output = "";
+    const columns = columnActive(colopts);
     for (const item of items) {
       const line = await format.format(item);
-      if (line.length || !this.omitEmpty) {
+      // the column layout keeps every line (print_columns, no --omit-empty)
+      if (columns || line.length || !this.omitEmpty) {
         lines.push(line);
-        output += `${line}\n`;
+        if (!columns) output += `${line}\n`;
       }
+    }
+    if (columns) {
+      output = printColumns(lines, colopts, {
+        termColumns: terminalColumnsOf(this.workingCopy, this.columns),
+      });
     }
     return {
       output,
