@@ -12,6 +12,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   utimesSync,
 } from "node:fs";
@@ -165,6 +166,37 @@ describeGit("checkout refreshes the index before switching, native twins", () =>
     expect(g(od, "ls-files", "-s")).toBe(g(nd, "ls-files", "-s"));
     expect(g(od, "status", "--porcelain")).toBe(g(nd, "status", "--porcelain"));
   });
+
+  for (const [label, args] of [
+    ["switch --orphan", ["switch", "--orphan", "fresh"]],
+    ["checkout --orphan", ["checkout", "--orphan", "fresh"]],
+  ] as const) {
+    it(`${label} over an unmerged index refuses after the refresh, with git's lines`, async () => {
+      const dir = repo();
+      g(dir, "checkout", "-q", "-b", "side", "two");
+      put(dir, "one.txt", "side\n");
+      g(dir, "commit", "-q", "-am", "side");
+      g(dir, "checkout", "-q", "main");
+      put(dir, "one.txt", "main\n");
+      g(dir, "commit", "-q", "-am", "main");
+      expect(git(root, dir, "merge", "-q", "side").status).not.toBe(0);
+      // the stages stay, the merge state goes (else git dies "cannot switch branch while merging")
+      for (const f of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"])
+        rmSync(join(dir, ".git", f), { force: true });
+      const { nd, od } = twins(dir);
+      const oBefore = indexState(od);
+      const native = git(root, nd, ...args);
+      expect(native.status).toBe(1);
+      const command = (await open(od)).checkout().setOrphan(true).setName("fresh");
+      if (label === "switch --orphan") command.setOrphanFromEmptyTree(true);
+      const result = await command.call();
+      expect(result.status).toBe(CheckoutStatus.CONFLICTS);
+      expect(`${result.message}\n`).toBe(native.stderr);
+      expect((result.output ?? []).map((l) => `${l}\n`).join("")).toBe(native.stdout);
+      expect(indexState(od).bytes).toBe(oBefore.bytes);
+      expect(g(od, "symbolic-ref", "HEAD")).toBe(g(nd, "symbolic-ref", "HEAD"));
+    });
+  }
 
   it("an unmerged index still refuses after the refresh, with git's lines", async () => {
     const dir = repo();

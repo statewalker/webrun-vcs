@@ -1256,17 +1256,18 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     // switch --orphan switches to the empty tree)
     const keepAll =
       this.orphan && !this.orphanFromEmptyTree && !orphanCheckout && orphanStart === undefined;
-    // merge_working_tree's refresh_index(REFRESH_QUIET) before the two-way merge (switch
-    // --orphan alone skips it): an entry whose stat moved but whose content did not takes its
-    // file's current stat; an unmerged path prints `<path>: needs merge` on stdout
+    // merge_working_tree's refresh_index(REFRESH_QUIET) before the two-way merge (orphans
+    // included): an entry whose stat moved but whose content did not takes its file's
+    // current stat; an unmerged path prints `<path>: needs merge` on stdout
     const refresh =
-      !this.force && worktree && !(this.orphan && this.orphanFromEmptyTree)
+      !this.force && worktree
         ? await refreshIndexEntries(this.staging, worktree, {
             trust: worktreeModeTrust(this.workingCopy, worktree),
             ...(await this.fsmonitorOf()),
           })
         : undefined;
-    if (!this.force && !keepAll && unmerged.size > 0) {
+    // (checkout --orphan too: git refuses before it keeps index and worktree)
+    if (!this.force && unmerged.size > 0) {
       return {
         status: CheckoutStatus.CONFLICTS,
         updated: [],
