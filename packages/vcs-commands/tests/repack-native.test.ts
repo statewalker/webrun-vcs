@@ -1385,13 +1385,48 @@ describeGit("repack twins", () => {
         const native = deltaBases(twins.native, ids);
         const binsWhole = (bases: string[]) =>
           !!bases[0]?.endsWith(zero) && !!bases[2]?.endsWith(zero);
-        expect(binsWhole(ours)).toBe(packFirst || nativeIs25x);
         expect(binsWhole(native)).toBe(packFirst || nativeIs25x);
-        // which of two blobs of one size is the base is a tie git breaks by its list position:
-        // compare what the attribute decides, the blobs left whole
-        const whole = (bases: string[]) => bases.map((l) => l.endsWith(zero));
-        if (packFirst || nativeIs25x)
-          expect(whole(ours).filter(Boolean).length).toBe(whole(native).filter(Boolean).length);
+        // diff-delta.c's index and find_deltas' window give git's bases exactly
+        // (statewalker/webrun-vcs#487)
+        expect(ours).toEqual(native);
+      });
+
+    for (const [window, depth] of [
+      [10, 50],
+      [3, 2],
+    ] as const)
+      it(`repack -a -d -f --window=${window} --depth=${depth}: every object's delta base is native git's (statewalker/webrun-vcs#487)`, async () => {
+        const caseDir = newCase(root, `delta-bases-${window}-${depth}`);
+        const r = initRepo(root, caseDir);
+        for (let c = 1; c <= 8; c++) {
+          const files: Record<string, string> = {
+            "a.bin": big(c, "b"),
+            "a.txt": big(c, "t"),
+            [`docs/d${c % 3}.md`]: big(c * 7, `d${c % 2}`),
+            "rep.dat": `${"0123456789abcdef".repeat(300 + c * 25)}${c}\n`,
+          };
+          r.commit(`commit ${c}`, files, 1700000000 + c * 60);
+        }
+        // threaded find_deltas splits the list per thread (out of scope): one thread, as ours
+        r.git(["config", "pack.threads", "1"]);
+        const ids = r
+          .git(["rev-list", "--objects", "--all"])
+          .split("\n")
+          .map((l) => l.slice(0, 40));
+        const { twins } = await repackTwins(
+          caseDir,
+          ["-a", "-d", "-f", `--window=${window}`, `--depth=${depth}`],
+          (c) =>
+            c
+              .setAll(true)
+              .setDeleteRedundant(true)
+              .setReuseDeltas(false)
+              .setWindow(window)
+              .setDepth(depth),
+        );
+        const native = deltaBases(twins.native, ids);
+        expect(native.some((l) => !l.endsWith(zero))).toBe(true);
+        expect(deltaBases(twins.ours, ids)).toEqual(native);
       });
 
     it("t5300-pack-object: the delta attribute unset under --geometric in a shallow clone (the hint walk stops at the shallow commits)", async () => {

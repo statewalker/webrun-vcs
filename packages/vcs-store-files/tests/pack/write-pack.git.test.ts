@@ -173,3 +173,104 @@ describe("writePack: packs native git accepts", () => {
     expect(objectsOf(receiver, `${tip}\n`)).toEqual(objectsOf(source, `${tip}\n`));
   });
 });
+
+/**
+ * The delta search is git's (statewalker/webrun-vcs#487): diff-delta.c's index and encoder,
+ * find_deltas' window and try_delta's size limits. Over the same objects in the same order,
+ * native `git pack-objects --threads=1` (no reuse) and ours pick the same base, at the same
+ * depth, with a delta of the same size, for every object.
+ */
+describe("writePack's delta search is git pack-objects'", () => {
+  /** `<id> <type> <size> [<depth> <base>]` per object, from `verify-pack -v` of a pack. */
+  function entries(pack: Uint8Array): string[] {
+    const { verify } = indexInto(pack);
+    return verify
+      .join("")
+      .split("\n")
+      .map((l) => l.trim().split(/\s+/))
+      .filter((f) => /^[0-9a-f]{40}$/.test(f[0] as string))
+      .map((f) => [f[0], f[1], f[2], ...f.slice(5)].join(" "))
+      .sort();
+  }
+
+  /** A history of files whose deltas exercise the window: renames, sizes, unrelated blobs. */
+  function richRepo(): string {
+    const dir = tmp();
+    git(dir, ["init", "-q", "--initial-branch=main", "."]);
+    const lines = (s: string, n: number) =>
+      Array.from({ length: n }, (_, i) => `${s} line ${i} of a long file ${i % 7}`);
+    // t5300's blobs of #487: git's delta of b1 against t1 is over max_size, so b1 stays whole
+    const big = (n: number, s: string) => `${lines(s, 400).join("\n")}\n${n}\n`;
+    for (let c = 0; c < 12; c++) {
+      writeFileSync(join(dir, "a.bin"), big(c, "b"));
+      writeFileSync(join(dir, "a.txt"), big(c, "t"));
+      const edit = lines("e", 200 + c * 30);
+      for (let k = 0; k <= c; k++) edit[(k * 53) % edit.length] = `changed ${c} ${k}`;
+      writeFileSync(join(dir, `doc${c % 3}.md`), `${edit.join("\n")}\n`);
+      // repetitive content: identical consecutive blocks and crowded buckets
+      writeFileSync(join(dir, "rep.dat"), `${"abcdefghijklmnop".repeat(500 + c * 40)}${c}\n`);
+      // a small file, under 50 bytes: never searched
+      writeFileSync(join(dir, "tiny"), `${c}\n`);
+      git(dir, ["add", "-A"]);
+      const date = `${1700000000 + c * 60} +0000`;
+      git(dir, ["commit", "-q", "-m", `commit ${c}\n\n${lines("m", c).join("\n")}`], undefined, {
+        ...GIT_ENV,
+        GIT_AUTHOR_DATE: date,
+        GIT_COMMITTER_DATE: date,
+      });
+    }
+    return dir;
+  }
+
+  const sources = [
+    ["edited text files", () => repoWithHistory(30, false)],
+    ["renamed, repetitive and t5300's blobs", richRepo],
+  ] as const;
+  for (const [name, make] of sources) {
+    for (const [window, depth] of [
+      [10, 50],
+      [4, 3],
+      [250, 250],
+    ] as const) {
+      it(`${name}, --window=${window} --depth=${depth}: every object's base, depth and delta size`, async () => {
+        const source = make();
+        // rev-list's objects and names: both packers list them in this order
+        const list = git(source, ["rev-list", "--objects", "--all"]).toString();
+        const native = git(
+          source,
+          [
+            "pack-objects",
+            "--stdout",
+            "--threads=1",
+            "--no-reuse-delta",
+            "--no-reuse-object",
+            `--window=${window}`,
+            `--depth=${depth}`,
+            "-q",
+          ],
+          new TextEncoder().encode(list),
+        );
+        const backend = await createGitFilesBackend({
+          files: createNodeFilesApi({ rootDir: source }),
+        });
+        const refs = list
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => {
+            const sp = l.indexOf(" ");
+            return sp < 0 ? { id: l } : { id: l.slice(0, sp), path: l.slice(sp + 1) };
+          });
+        const ours = await collect(
+          writePack(backend.objects, refs, {
+            reuseObjects: false,
+            reuseDeltas: false,
+            deltaSearch: { window, depth, windowMemory: Number.POSITIVE_INFINITY },
+          }),
+        );
+        const expected = entries(new Uint8Array(native));
+        expect(expected.some((l) => l.split(" ").length === 5)).toBe(true);
+        expect(entries(ours)).toEqual(expected);
+      });
+    }
+  }
+});
