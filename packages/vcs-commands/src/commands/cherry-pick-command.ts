@@ -375,6 +375,15 @@ export class CherryPickCommand extends GitCommand<CherryPickResult> {
     return made.id;
   }
 
+  /** git sets `warn_on_auto_comment_char`: 2.5x warns of `core.commentChar=auto` here. */
+  protected override autoCommentCharWarningEntryPoints(): readonly string[] {
+    return ["call"];
+  }
+
+  protected override gitCompatibility(): "2.43" | "2.56" {
+    return this.compatibility ?? this.hooks.compatibility;
+  }
+
   async call(): Promise<CherryPickResult> {
     this.checkCallable();
     this.setCallable(false);

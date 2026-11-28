@@ -8,12 +8,13 @@
  * the client sees (ls-remote, clone, fetch) and what lands in the served repository.
  */
 import {
+  chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +28,7 @@ import {
 import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
+  createNodeHookRunner,
 } from "@statewalker/vcs-utils-node/files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -36,7 +38,8 @@ import { type LoopbackServer, serveOnLoopback } from "./http-loopback-support.js
 import { openOurs } from "./merge-native-helpers.js";
 import { gitAsync, startTcpServer } from "./native-connect-support.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
-import { gitOut, testEnv } from "./status-native-support.js";
+import { gitOut, gitRun, testEnv } from "./status-native-support.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
 
@@ -60,6 +63,12 @@ const EXT = ["-c", "protocol.ext.allow=always"];
 function nativeIs245(): boolean {
   const m = /git version (\d+)\.(\d+)/.exec(gitOut(tmpdir(), tmpdir(), ["--version"]));
   return m ? Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 45) : false;
+}
+
+/** Whether native git is 2.50 or later (else 2.43): the hook runner's compatibility. */
+function nativeIs25x(): boolean {
+  const m = /git version (\d+)\.(\d+)/.exec(gitOut(tmpdir(), tmpdir(), ["--version"]));
+  return m ? Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 50) : false;
 }
 
 type Side = "native" | "ours" | "http";
@@ -178,8 +187,8 @@ describeGit("ref namespaces against native git (t5509)", () => {
   afterAll(async () => {
     await closeServer?.();
     await http?.close();
-    if (root) rmSync(root, { recursive: true, force: true });
-  });
+    if (root) await removeTempDir(root);
+  }, CLEANUP_TIMEOUT);
 
   it('t5509-fetch-push-namespaces.sh: "pushing into a repository using a ref namespace"', async () => {
     const empty = join(root, `empty-${counter++}`);
@@ -443,5 +452,266 @@ describeGit("ref namespaces against native git (t5509)", () => {
     });
     expect(runs.ours).toEqual(runs.native);
     expect(runs.native.statuses).toEqual([1, 0]);
+  });
+
+  // --- the client's GIT_NAMESPACE on the local transport (statewalker/webrun-vcs#424) ---
+  //
+  // git's local transport spawns upload-pack and receive-pack, which inherit the client's
+  // GIT_NAMESPACE and serve that namespace; their hooks inherit it too. Ours serves in
+  // process and reads it from the host environment (`GitHostEnvironment.namespace`).
+
+  /**
+   * Our working copy over `dir` (a path below `root`) whose host environment carries
+   * `GIT_NAMESPACE=<ns>`. The hook runner's own variables leave it out (`hookEnv`), so a hook
+   * sees it only where ours hands it on, as git's receive-pack hands its environment on.
+   */
+  async function oursWithNamespace(
+    dir: string,
+    ns: string | undefined,
+    hookEnv: Record<string, string> = {},
+  ): Promise<Git> {
+    const env = testEnv(root, hookEnv);
+    return openOurs(
+      root,
+      createNodeGitHostEnvironment({
+        env: { ...env, ...(ns !== undefined ? { GIT_NAMESPACE: ns } : {}) },
+        hookRunner: createNodeHookRunner({ env, compatibility: nativeIs25x() ? "2.56" : "2.43" }),
+      }),
+      undefined,
+      dir.slice(root.length + 1),
+    );
+  }
+
+  it('t5509-fetch-push-namespaces.sh: "clone chooses correct HEAD (v0)", "clone chooses correct HEAD (v2)" (GIT_NAMESPACE, local path)', async () => {
+    const ambiguous = join(root, `ambiguous-${counter++}`);
+    git(root, "init", "-q", "-b", "main", ambiguous);
+    git(ambiguous, "commit", "-q", "--allow-empty", "-m", "foo");
+    git(ambiguous, "update-ref", "refs/namespaces/ns/refs/heads/one", "HEAD");
+    git(ambiguous, "update-ref", "refs/namespaces/ns/refs/heads/two", "HEAD");
+    git(ambiguous, "symbolic-ref", "refs/namespaces/ns/HEAD", "refs/namespaces/ns/refs/heads/two");
+    const runs: Record<"native" | "ours", string[]> = { native: [], ours: [] };
+    for (const version of ["0", "2"]) {
+      const theirs = join(root, `clone-native-${counter++}`);
+      const r = gitRun(
+        root,
+        root,
+        ["-c", `protocol.version=${version}`, "clone", "-q", ambiguous, theirs],
+        { GIT_NAMESPACE: "ns" },
+      );
+      runs.native.push(
+        `${r.status} ${git(theirs, "symbolic-ref", "HEAD").trim()}\n${refsOf(theirs)}`,
+      );
+      const mine = join(root, `clone-ours-${counter++}`);
+      git(root, "init", "-q", mine);
+      git(mine, "config", "protocol.version", version);
+      const g = await oursWithNamespace(mine, "ns");
+      let status = 0;
+      try {
+        await g.clone().setURI(ambiguous).call();
+      } catch {
+        status = 128;
+      }
+      runs.ours.push(`${status} ${git(mine, "symbolic-ref", "HEAD").trim()}\n${refsOf(mine)}`);
+    }
+    expect(runs.ours).toEqual(runs.native);
+    expect(runs.native[0]).toMatch(/^0 refs\/heads\/two\n/);
+    expect(runs.native[1]).toMatch(/^0 refs\/heads\/two\n/);
+    expect(runs.native[0]).not.toContain("refs/namespaces/");
+  });
+
+  it('t5509-fetch-push-namespaces.sh: "pushing into a repository using a ref namespace" (GIT_NAMESPACE, local path)', async () => {
+    const empty = join(root, `empty-${counter++}`);
+    git(root, "init", "-q", "--bare", "-b", "main", empty);
+    const pair = twin(empty);
+    const pusher = join(root, `pusher-${counter++}`);
+    cpSync(original, pusher, { recursive: true });
+    const native = [
+      gitRun(root, original, ["push", "-q", pair.native, "main"], { GIT_NAMESPACE: "namespace" })
+        .status,
+      gitRun(root, original, ["push", "-q", pair.native, "--tags"], { GIT_NAMESPACE: "namespace" })
+        .status,
+    ];
+    const g = await oursWithNamespace(pusher, "namespace");
+    await g.push().setRemote(pair.ours).setRefSpecs("main").call();
+    await g.push().setRemote(pair.ours).setPushTags(true).call();
+    expect(native).toEqual([0, 0]);
+    expect(refsOf(pair.ours)).toBe(refsOf(pair.native));
+    expect(refsOf(pair.native)).toBe(
+      [
+        `${commit1} commit\trefs/namespaces/namespace/refs/heads/main`,
+        `${commit0} commit\trefs/namespaces/namespace/refs/tags/0`,
+        `${commit1} commit\trefs/namespaces/namespace/refs/tags/1`,
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("a bad GIT_NAMESPACE is the local upload-pack's death", async () => {
+    const theirs = join(root, `bad-native-${counter++}`);
+    const r = gitRun(root, root, ["clone", "-q", original, theirs], { GIT_NAMESPACE: "//" });
+    const mine = join(root, `bad-ours-${counter++}`);
+    git(root, "init", "-q", mine);
+    const g = await oursWithNamespace(mine, "//");
+    const error = await g
+      .clone()
+      .setURI(original)
+      .call()
+      .then(
+        () => undefined,
+        (e: unknown) => e as Error,
+      );
+    expect(r.status).toBe(128);
+    expect(error?.message.split("\n")[0]).toBe(r.stderr.split("\n")[0]);
+    expect(r.stderr.split("\n")[0]).toBe('fatal: bad git namespace path "//"');
+    // git 2.43's client dies itself on the variable (setup_git_env); 2.5x's after upload-pack
+    if (nativeIs25x()) expect(`${error?.message}\n`).toBe(r.stderr);
+    expect(refsOf(mine)).toBe("");
+  });
+
+  /** The receive hooks that log their name and whether (and how) GIT_NAMESPACE is set. */
+  const NS_HOOKS = [
+    "pre-receive",
+    "update",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+  ];
+  const NS_HOOK_SCRIPT = `#!/bin/sh
+n=$(basename "$0")
+case "$n" in reference-transaction) n="$n $1" ;; esac
+printf '%s %s\\n' "$n" "\${GIT_NAMESPACE-<unset>}" >> "$HOOK_LOG"
+cat >/dev/null
+exit 0
+`;
+
+  /** A bare repository holding `original`'s history with the logging receive hooks. */
+  function hookedPushee(): string {
+    const dir = pushedPushee();
+    mkdirSync(join(dir, "hooks"), { recursive: true });
+    for (const name of NS_HOOKS) {
+      writeFileSync(join(dir, "hooks", name), NS_HOOK_SCRIPT);
+      chmodSync(join(dir, "hooks", name), 0o755);
+    }
+    return dir;
+  }
+
+  const readLog = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+
+  /** A new commit on top of `original`'s main in a copy of it (what each push sends). */
+  function pusherWithCommit(): string {
+    const pusher = join(root, `pusher-${counter++}`);
+    cpSync(original, pusher, { recursive: true });
+    writeFileSync(join(pusher, "count"), "2\n");
+    git(pusher, "commit", "-q", "-am", "2");
+    return pusher;
+  }
+
+  it("receive hooks of a local push see the client's GIT_NAMESPACE (t5509 push, hooks logging)", async () => {
+    const pair = twin(hookedPushee());
+    const pusher = pusherWithCommit();
+    const nativeLog = join(root, `hooks-native-${counter++}.log`);
+    const oursLog = join(root, `hooks-ours-${counter++}.log`);
+    const pushed = gitRun(root, pusher, ["push", "-q", pair.native, "main"], {
+      GIT_NAMESPACE: "namespace",
+      HOOK_LOG: nativeLog,
+    });
+    expect(pushed.status).toBe(0);
+    const g = await oursWithNamespace(pusher, "namespace", { HOOK_LOG: oursLog });
+    await g.push().setRemote(pair.ours).setRefSpecs("main").call();
+    expect(readLog(oursLog)).toBe(readLog(nativeLog));
+    expect(refsOf(pair.ours)).toBe(refsOf(pair.native));
+    expect(readLog(nativeLog)).toContain("pre-receive namespace\n");
+    expect(readLog(nativeLog)).toContain("reference-transaction committed namespace\n");
+    // no namespace: no variable
+    const plain = twin(hookedPushee());
+    const plainNative = join(root, `hooks-native-${counter++}.log`);
+    const plainOurs = join(root, `hooks-ours-${counter++}.log`);
+    gitRun(root, pusher, ["push", "-q", plain.native, "main"], { HOOK_LOG: plainNative });
+    const p = await oursWithNamespace(pusher, undefined, { HOOK_LOG: plainOurs });
+    await p.push().setRemote(plain.ours).setRefSpecs("main").call();
+    expect(readLog(plainOurs)).toBe(readLog(plainNative));
+    expect(readLog(plainNative)).toContain("pre-receive <unset>\n");
+  });
+
+  it("receive hooks of a push served in a namespace see GIT_NAMESPACE (git://, smart HTTP)", async () => {
+    const servedLog = join(root, `hooks-served-${counter++}.log`);
+    // a server whose hook runner leaves GIT_NAMESPACE out: hooks get it from the push
+    const env = testEnv(root, { HOOK_LOG: servedLog });
+    const hostDir = join(srv, `hooked-host-${counter++}`);
+    git(srv, "init", "-q", "-b", "main", hostDir);
+    const host = await openOurs(
+      srv,
+      createNodeGitHostEnvironment({
+        env,
+        hookRunner: createNodeHookRunner({ env, compatibility: nativeIs25x() ? "2.56" : "2.43" }),
+      }),
+      undefined,
+      basename(hostDir),
+    );
+    const base = createBasePathResolver({
+      files: createNodeFilesApi({ rootDir: srv }),
+      exportAll: true,
+      openRepository: async (gitDir) => {
+        const opened = await openLocalRemote(host.workingCopy, `..${gitDir}`).catch(
+          () => undefined,
+        );
+        if (!opened) return undefined;
+        return servedRepositoryOf(opened, { hooks: remoteHookSession(host.workingCopy, opened) });
+      },
+    });
+    const resolveRepository: GitServeOptions["resolveRepository"] = async (path, request) => {
+      const [, ns, repo] = path.split("/");
+      const served = await base(`/${repo}`, request);
+      if (!served || ns === "-" || ns === undefined) return served;
+      return { ...served, settings: { ...served.settings, namespace: ns } };
+    };
+    const server = await startTcpServer((duplex) =>
+      serveGitConnection({ duplex, resolveRepository, enableReceivePack: true }),
+    );
+    const web = await serveOnLoopback(
+      createServedFetchHandler({ resolveRepository, enableReceivePack: true }),
+    );
+    try {
+      const pusher = pusherWithCommit();
+      const logs: Record<string, string> = {};
+      // a native git built without curl has no smart-HTTP client (a local build of 2.5x)
+      const nativeHttp = !/not a git command/.test(gitRun(root, root, ["remote-http"]).stderr);
+      const sides = nativeHttp
+        ? (["native", "ours", "http"] as const)
+        : (["native", "ours"] as const);
+      for (const side of sides) {
+        const source = hookedPushee();
+        const dir = join(srv, `${basename(source)}-${side}`);
+        cpSync(source, dir, { recursive: true });
+        for (const ns of ["namespace", undefined]) {
+          const log = side === "native" ? join(root, `hooks-ext-${counter++}.log`) : servedLog;
+          writeFileSync(log, "");
+          const url =
+            side === "native"
+              ? ns === undefined
+                ? dir
+                : `ext::git --namespace=${ns} %s ${dir}`
+              : side === "http"
+                ? `${web.baseUrl}/${ns ?? "-"}/${basename(dir)}`
+                : `git://127.0.0.1:${server.port}/${ns ?? "-"}/${basename(dir)}`;
+          const branch = `refs/heads/b-${ns ?? "none"}`;
+          const r = await gitAsync(root, pusher, [...EXT, "push", "-q", url, `main:${branch}`], {
+            HOOK_LOG: log,
+          });
+          expect(r.status, r.stderr).toBe(0);
+          logs[`${side} ${ns}`] = readLog(log);
+        }
+      }
+      expect(logs["ours namespace"]).toBe(logs["native namespace"]);
+      if (nativeHttp) expect(logs["http namespace"]).toBe(logs["native namespace"]);
+      expect(logs["native namespace"]).toContain("update namespace\n");
+      expect(logs["native namespace"]).toContain("reference-transaction prepared namespace\n");
+      // a push served without a namespace runs its hooks without the variable
+      expect(logs["ours undefined"]).toBe(logs["native undefined"]);
+      expect(logs["native undefined"]).toContain("update <unset>\n");
+    } finally {
+      await server.close();
+      await web.close();
+    }
   });
 });

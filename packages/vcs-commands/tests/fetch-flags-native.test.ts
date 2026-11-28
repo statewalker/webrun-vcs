@@ -18,7 +18,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,6 +46,7 @@ import {
 import { openOurs } from "./merge-native-helpers.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
 import { gitOut, gitRun, putFile, testEnv } from "./status-native-support.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
 
@@ -185,7 +185,7 @@ describeGit("git fetch flags: as native git", () => {
     root = mkdtempSync(join(tmpdir(), "fetch-flags-"));
     setupUpstream();
   });
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
   // the unforced namespace of t5574's porcelain test, printed in full: a refused
   // non-fast-forward, the rest written; -f forces it
@@ -364,7 +364,7 @@ describeGit("git fetch --set-upstream: as native git (t5553-set-upstream.sh)", (
     git(work, "push", "-q", "upstream", "other");
     git(work, "checkout", "-q", "main");
   });
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
   /** Copies of `work` (native, ours), `prepare` run in each. */
   function pair(prepare: (dir: string) => void = () => {}): [string, string] {
@@ -471,20 +471,30 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), "fetch-atomic-hooks-"));
   });
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
   /**
    * A repository fetching from `up.git` inside it (so each twin has its own copy), with
    * `extra` branches and tags added upstream after a first fetch, and the logging hook.
    */
-  function repository(name: string, extra: { branches?: string[]; tags?: string[] }): string {
+  function repository(
+    name: string,
+    extra: { branches?: string[]; tags?: string[]; before?: string[]; upstream?: boolean },
+  ): string {
     const dir = join(root, name);
     mkdirSync(dir);
     git(dir, "init", "-q", "-b", "main");
     putFile(dir, "a.txt", "a\n");
     git(dir, "add", "a.txt");
     git(dir, "commit", "-qm", "base");
+    // `before`: branches the first fetch already brings
+    for (const b of extra.before ?? []) git(dir, "branch", b);
     git(dir, "clone", "-q", "--bare", ".", "up.git");
+    if (extra.upstream) {
+      // as a clone sets it: main's line in FETCH_HEAD is for merge
+      git(dir, "config", "branch.main.remote", "origin");
+      git(dir, "config", "branch.main.merge", "refs/heads/main");
+    }
     git(dir, "remote", "add", "origin", "up.git");
     git(dir, "fetch", "-q", "origin");
     for (const b of extra.branches ?? []) git(join(dir, "up.git"), "branch", b, "main");
@@ -503,6 +513,11 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     const fetch = (await oursIn(mine)).fetch().setRemote("origin");
     if (args.includes("--atomic")) fetch.setAtomic(true);
     if (args.includes("--tags")) fetch.setTagOpt(TagOption.FETCH_TAGS);
+    if (args.includes("--prune")) fetch.setRemoveDeletedRefs(true);
+    if (args.includes("--dry-run")) fetch.setDryRun(true);
+    // the refspecs after the remote's name
+    const refspecs = args.slice(args.indexOf("origin") + 1);
+    if (refspecs.length > 0) fetch.setRefSpecs(...refspecs);
     let result: FetchResult | undefined;
     let error: Error | undefined;
     try {
@@ -518,7 +533,10 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
         .filter((l) => followsRemoteHead || !/^refs\/remotes\/[^/]+\/HEAD /.test(l))
         .join("\n");
     expect(refsOf(mine.dir)).toBe(refsOf(theirs.dir));
-    const head = (d: string) => readFileSync(join(d, ".git/FETCH_HEAD"), "utf8");
+    const head = (d: string) => {
+      const path = join(d, ".git/FETCH_HEAD");
+      return existsSync(path) ? readFileSync(path, "utf8") : null;
+    };
     expect(head(mine.dir)).toBe(head(theirs.dir));
     if (error) {
       // the refusing hook: git dies
@@ -551,6 +569,79 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     const dir = repository("plain", { branches: ["plain-1", "plain-2"], tags: ["plain-tag"] });
     await expectHookTwins(dir, ["--tags", "origin"]);
   });
+
+  // statewalker/webrun-vcs#340: a fetch with nothing to update still commits its transaction,
+  // empty (2.5x: always, the dry run too; 2.43: only --atomic's)
+  for (const args of [
+    ["origin"],
+    ["--atomic", "origin"],
+    ["--prune", "origin"],
+    ["--atomic", "--prune", "origin"],
+    ["--dry-run", "origin"],
+  ]) {
+    it(`a fetch updating no ref: fetch ${args.join(" ")}`, async () => {
+      const dir = repository(`noop-${args.join("").replace(/-/g, "")}`, {});
+      await expectHookTwins(dir, args);
+    });
+  }
+
+  // statewalker/webrun-vcs#503: a hook refusing the transaction; without --atomic FETCH_HEAD
+  // keeps the lines git wrote before it died (2.5x: every line before its one transaction;
+  // 2.43: the lines up to the refused ref's own transaction), with --atomic none
+  for (const updates of [true, false]) {
+    for (const args of [["origin"], ["--atomic", "origin"]]) {
+      it(`a refusing hook, FETCH_HEAD: fetch ${args.join(" ")} (${updates ? "updates" : "no-op"})`, async () => {
+        const dir = repository(`refusing-${counter++}`, {
+          branches: updates ? ["a-new", "z-new"] : [],
+        });
+        await expectHookTwins(dir, args, true);
+      });
+    }
+  }
+
+  // review of statewalker/webrun-vcs#568: with an upstream, git 2.43 writes the merge line
+  // before the refused ref's (its first pass); a single changed ref under 2.5x is still its
+  // one transaction, after every line
+  it("a refusing hook, FETCH_HEAD: one new ref, an upstream, refs after it", async () => {
+    const dir = repository(`refusing-${counter++}`, {
+      branches: ["b-new"],
+      before: ["c", "z"],
+      upstream: true,
+    });
+    await expectHookTwins(dir, ["origin"], true);
+  });
+
+  /**
+   * statewalker/webrun-vcs#500: an update refused before the transaction (a non-fast-forward
+   * without `+`, a tag it would clobber) makes do_fetch abort its open transaction, so the
+   * hook hears `aborted` with no line (2.43 and 2.5x, a dry run too)
+   */
+  function rewritten(name: string): string {
+    const dir = repository(name, { branches: ["other", "stale"], tags: ["moved"] });
+    git(dir, "fetch", "-q", "--tags", "origin");
+    const up = join(dir, "up.git");
+    git(up, "branch", "-D", "stale");
+    git(up, "branch", "added", "main");
+    // a commit that does not descend from `other`, and the tag moved onto it
+    const id = git(up, "commit-tree", "-m", "rewritten", "main^{tree}").trim();
+    git(up, "update-ref", "refs/heads/other", id);
+    git(up, "tag", "-f", "moved", id);
+    return dir;
+  }
+
+  for (const args of [
+    ["--atomic", "origin", "other:refs/remotes/origin/other"],
+    ["--atomic", "--dry-run", "origin", "other:refs/remotes/origin/other"],
+    ["--atomic", "origin", "refs/tags/*:refs/tags/*"],
+    ["--atomic", "--dry-run", "origin", "refs/tags/*:refs/tags/*"],
+    // the stale refs queued first, then the accepted updates
+    ["--atomic", "--prune", "origin", "refs/heads/*:refs/remotes/origin/*"],
+  ]) {
+    it(`a refused update aborts the transaction: fetch ${args.join(" ")}`, async () => {
+      const dir = rewritten(`refused-${counter++}`);
+      await expectHookTwins(dir, args);
+    });
+  }
 });
 
 // git 2.5x only: 2.43's set_head writes no symbolic ref in a transaction (and fetch has none)
@@ -560,7 +651,7 @@ describe.skipIf(!nativeGitAvailable() || process.platform !== "linux" || !native
     beforeAll(() => {
       root = mkdtempSync(join(tmpdir(), "fetch-head-hook-"));
     });
-    afterAll(() => rmSync(root, { recursive: true, force: true }));
+    afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
     it("the hook hears preparing, then aborted, and the fetch dies (refs.c)", async () => {
       const dir = join(root, "r");

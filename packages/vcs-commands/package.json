@@ -1,6 +1,6 @@
 {
   "name": "@statewalker/vcs-commands",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Git-like VCS commands (commit, checkout, merge, diff, log)",
   "bugs": {
     "url": "https://github.com/statewalker/webrun-vcs/issues"
@@ -43,7 +43,15 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "!**/__tests__",
+    "!**/__mocks__",
+    "!**/__fixtures__",
+    "!**/fixtures",
+    "!**/tests",
+    "!**/test",
+    "!**/*.test.*",
+    "!**/*.spec.*"
   ],
   "scripts": {
     "build": "rm -rf dist && rolldown -c && tsc --emitDeclarationOnly --declaration",

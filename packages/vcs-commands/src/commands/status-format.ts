@@ -76,6 +76,61 @@ export interface StatusHeader {
 /** Where the commit comes from (`enum commit_whence`): the hints of the headers depend on it. */
 export type CommitWhence = "commit" | "merge" | "cherry-pick" | "rebase-pick";
 
+/**
+ * wt-status.c's color slots (`enum color_wt_status`, builtin/commit.c's `color_status_slots`):
+ * each an escape sequence ("" for none). `branch` undefined is git's NIL: the header's.
+ */
+export interface StatusColors {
+  header: string;
+  /** `updated` (alias `added`) */
+  updated: string;
+  changed: string;
+  untracked: string;
+  noBranch: string;
+  unmerged: string;
+  localBranch: string;
+  remoteBranch: string;
+  /** undefined: GIT_COLOR_NIL, the header's color */
+  branch?: string;
+}
+
+/** wt-status.c's `default_wt_status_colors`. */
+export const DEFAULT_STATUS_COLORS: Readonly<StatusColors> = Object.freeze({
+  header: "",
+  updated: "\x1b[32m",
+  changed: "\x1b[31m",
+  untracked: "\x1b[31m",
+  noBranch: "\x1b[31m",
+  unmerged: "\x1b[31m",
+  localBranch: "\x1b[32m",
+  remoteBranch: "\x1b[31m",
+});
+
+const COLOR_RESET = "\x1b[m";
+
+/** color.c's `color_print_strbuf`: the text between the color and a reset, if any color. */
+function paint(color: string, text: string): string {
+  return color ? `${color}${text}${COLOR_RESET}` : text;
+}
+
+/** The colors of the human formats, all "" without a palette (`want_color` false). */
+function slotsOf(colors: StatusColors | undefined): Required<StatusColors> {
+  if (!colors) {
+    return {
+      header: "",
+      updated: "",
+      changed: "",
+      untracked: "",
+      noBranch: "",
+      unmerged: "",
+      localBranch: "",
+      remoteBranch: "",
+      branch: "",
+    };
+  }
+  return { ...colors, branch: colors.branch ?? colors.header };
+}
+
 /** The format and options of {@link formatStatusText}. */
 export interface StatusTextOptions {
   format: "long" | "short" | "porcelain" | "porcelain-v2";
@@ -117,6 +172,13 @@ export interface StatusTextOptions {
    * under their headers (wt_longstatus_print_submodule_summary)
    */
   submoduleSummary?: { staged: string; unstaged: string };
+  /**
+   * The palette of the long and short formats (`color.status`); undefined: no color.
+   * Porcelain v1 and v2 never color.
+   */
+  colors?: StatusColors;
+  /** git 2.43 leaves `-s -z`'s `??` and `!!` uncolored (default 2.56) */
+  compatibility?: "2.43" | "2.56";
 }
 
 /** The text and whether the status has something to commit (`s->committable`). */
@@ -240,15 +302,17 @@ function shortStatus(status: Status, header: StatusHeader, options: StatusTextOp
   const z = options.z === true;
   const fully = options.quotePath ?? true;
   const short = options.format === "short";
+  // wt_porcelain_print: GIT_COLOR_NEVER
+  const c = slotsOf(short ? options.colors : undefined);
   const eol = z ? "\0" : "\n";
   let out = "";
-  if (options.branch) out += shortTracking(header, options) + eol;
+  if (options.branch) out += shortTracking(header, options, c) + eol;
   const { change, untracked, ignored } = lists(status);
   const q = (p: string) => (z ? p : quotePath(p, true, fully));
   for (const e of change) {
     const mask = stagemask(e);
     if (mask) {
-      out += `${UNMERGED_KEYS[mask]} ${q(e.path)}${eol}`;
+      out += `${paint(c.unmerged, UNMERGED_KEYS[mask] as string)} ${q(e.path)}${eol}`;
       continue;
     }
     let y: string = e.worktree;
@@ -258,7 +322,8 @@ function shortStatus(status: Status, header: StatusHeader, options: StatusTextOp
       else if (e.submoduleModified) y = "m";
       else if (e.submoduleUntracked) y = "?";
     }
-    const x = e.index;
+    const x = e.index === " " ? " " : paint(c.updated, e.index);
+    if (y !== " ") y = paint(c.changed, y);
     if (z) {
       out += `${x}${y} ${e.path}\0`;
       if (e.renamedFrom !== undefined) out += `${e.renamedFrom}\0`;
@@ -267,32 +332,45 @@ function shortStatus(status: Status, header: StatusHeader, options: StatusTextOp
       out += `${x}${y} ${from}${q(e.path)}\n`;
     }
   }
-  for (const p of untracked) out += `?? ${q(p)}${eol}`;
-  for (const p of ignored) out += `!! ${q(p)}${eol}`;
+  // 2.43's wt_shortstatus_other colors the sign only without -z
+  const sign = (s: string) => (z && options.compatibility === "2.43" ? s : paint(c.untracked, s));
+  for (const p of untracked) out += `${sign("??")} ${q(p)}${eol}`;
+  for (const p of ignored) out += `${sign("!!")} ${q(p)}${eol}`;
   return out;
 }
 
 const isSubmodule = (e: StatusFileEntry) => submoduleToken(e)[0] === "S";
 
 /** wt_shortstatus_print_tracking: `## branch...upstream [ahead N, behind M]` (no eol). */
-function shortTracking(header: StatusHeader, options: StatusTextOptions): string {
-  let out = "## ";
+function shortTracking(
+  header: StatusHeader,
+  options: StatusTextOptions,
+  c: Required<StatusColors>,
+): string {
+  const h = (text: string) => paint(c.header, text);
+  let out = h("## ");
   if (!header.branch) return out;
-  if (header.isInitial) out += "No commits yet on ";
-  if (header.branch === "HEAD") return `${out}HEAD (no branch)`;
-  out += header.branch.replace(/^refs\/heads\//, "");
+  if (header.isInitial) out += h("No commits yet on ");
+  if (header.branch === "HEAD") return out + paint(c.noBranch, "HEAD (no branch)");
+  out += paint(c.localBranch, header.branch.replace(/^refs\/heads\//, ""));
   const t = header.tracking;
   if (!t || (t.result < 0 && !t.base)) return out;
   const gone = t.result < 0;
-  out += `...${t.short ?? t.base}`;
+  out += h("...") + paint(c.remoteBranch, t.short ?? (t.base as string));
   if (!gone && t.result === 0) return out;
-  out += " [";
-  if (gone) out += "gone";
-  else if (options.aheadBehindQuick) out += "different";
-  else if (!t.ahead) out += `behind ${t.behind}`;
-  else if (!t.behind) out += `ahead ${t.ahead}`;
-  else out += `ahead ${t.ahead}, behind ${t.behind}`;
-  return `${out}]`;
+  out += h(" [");
+  if (gone) out += h("gone");
+  else if (options.aheadBehindQuick) out += h("different");
+  else if (!t.ahead) out += h("behind ") + paint(c.remoteBranch, `${t.behind}`);
+  else if (!t.behind) out += h("ahead ") + paint(c.localBranch, `${t.ahead}`);
+  else {
+    out +=
+      h("ahead ") +
+      paint(c.localBranch, `${t.ahead}`) +
+      h(", behind ") +
+      paint(c.remoteBranch, `${t.behind}`);
+  }
+  return out + h("]");
 }
 
 /** wt_porcelain_v2_print. */
@@ -353,14 +431,29 @@ function commentedLines(text: string, prefix: string): string {
  */
 export class StatusPrinter {
   out = "";
-  constructor(private readonly prefix: string | undefined) {}
+  /**
+   * @param prefix the comment-line string, undefined: lines are not commented
+   * @param color the color of lines printed without one of their own (git's callers pass
+   * the header's), "" for none
+   */
+  constructor(
+    private readonly prefix: string | undefined,
+    private readonly color = "",
+  ) {}
 
-  private vprintf(atBol: boolean, text: string, trail: string | undefined) {
+  private vprintf(
+    atBol: boolean,
+    text: string,
+    trail: string | undefined,
+    color: string = this.color,
+  ) {
     if (text === "") {
+      let sb = "";
       if (this.prefix !== undefined) {
-        this.out += this.prefix;
-        if (trail === undefined) this.out += " ";
+        sb += this.prefix;
+        if (trail === undefined) sb += " ";
       }
+      this.out += paint(color, sb);
       if (trail !== undefined) this.out += trail;
       return;
     }
@@ -374,7 +467,7 @@ export class StatusPrinter {
         if (text[line] !== "\n" && text[line] !== "\t") buf += " ";
       }
       buf += eol >= 0 ? text.slice(line, eol) : text.slice(line);
-      this.out += buf;
+      this.out += paint(color, buf);
       if (eol < 0) break;
       this.out += "\n";
       line = eol + 1;
@@ -383,14 +476,17 @@ export class StatusPrinter {
     if (trail !== undefined) this.out += trail;
   }
 
-  ln(text: string) {
-    this.vprintf(true, text, "\n");
+  /** status_printf_ln (in `color`, else the printer's) */
+  ln(text: string, color?: string) {
+    this.vprintf(true, text, "\n", color);
   }
-  printf(text: string) {
-    this.vprintf(true, text, undefined);
+  /** status_printf */
+  printf(text: string, color?: string) {
+    this.vprintf(true, text, undefined, color);
   }
-  more(text: string) {
-    this.vprintf(false, text, undefined);
+  /** status_printf_more */
+  more(text: string, color?: string) {
+    this.vprintf(false, text, undefined, color);
   }
   raw(text: string) {
     this.out += text;
@@ -404,7 +500,8 @@ function longStatus(
   options: StatusTextOptions,
   info: { committable: boolean; workdirDirty: boolean },
 ): string {
-  const p = new StatusPrinter(options.commentPrefix);
+  const c = slotsOf(options.colors);
+  const p = new StatusPrinter(options.commentPrefix, c.header);
   const hints = options.hints ?? true;
   const fully = options.quotePath ?? true;
   const q = (path: string) => quotePath(path, false, fully);
@@ -418,7 +515,9 @@ function longStatus(
   if (header.branch) {
     let onWhat = "On branch ";
     let branchName = header.branch;
+    let branchStatusColor = c.header;
     if (branchName === "HEAD") {
+      branchStatusColor = c.noBranch;
       if (state.rebaseInProgress || state.rebaseInteractiveInProgress) {
         onWhat = state.rebaseInteractiveInProgress
           ? "interactive rebase in progress; onto "
@@ -433,14 +532,17 @@ function longStatus(
       }
     } else branchName = branchName.replace(/^refs\/heads\//, "");
     p.printf("");
-    p.more(onWhat);
-    p.more(`${branchName}\n`);
+    p.more(onWhat, branchStatusColor);
+    p.more(`${branchName}\n`, c.branch);
     if (!header.isInitial && header.trackingText) {
-      // wt_longstatus_print_tracking
+      // wt_longstatus_print_tracking: color_fprintf_ln in the header's color
       for (const line of header.trackingText.split("\n").slice(0, -1)) {
-        p.raw(`${options.commentPrefix !== undefined ? `${options.commentPrefix} ` : ""}${line}\n`);
+        const text = `${options.commentPrefix !== undefined ? `${options.commentPrefix} ` : ""}${line}`;
+        p.raw(`${paint(c.header, text)}\n`);
       }
-      p.raw(options.commentPrefix !== undefined ? `${options.commentPrefix}\n` : "\n");
+      p.raw(
+        options.commentPrefix !== undefined ? `${paint(c.header, options.commentPrefix)}\n` : "\n",
+      );
     }
   }
 
@@ -534,7 +636,7 @@ function longStatus(
   if (updated.length > 0) {
     p.ln("Changes to be committed:");
     if (hints) unstageHint();
-    for (const e of updated) changeLine(p, e, "updated", q);
+    for (const e of updated) changeLine(p, e, "updated", q, c.updated);
     trailer();
   }
 
@@ -566,7 +668,7 @@ function longStatus(
     for (const e of unmerged) {
       const how = UNMERGED_LABELS[stagemask(e)] as string;
       p.printf("\t");
-      p.more(`${how}${" ".repeat(UNMERGED_LABEL_WIDTH - how.length)}${q(e.path)}\n`);
+      p.more(`${how}${" ".repeat(UNMERGED_LABEL_WIDTH - how.length)}${q(e.path)}\n`, c.unmerged);
     }
     trailer();
   }
@@ -588,7 +690,7 @@ function longStatus(
         p.ln("  (commit or discard the untracked or modified content in submodules)");
       }
     }
-    for (const e of changed) changeLine(p, e, "changed", q);
+    for (const e of changed) changeLine(p, e, "changed", q, c.changed);
     trailer();
   }
 
@@ -605,18 +707,21 @@ function longStatus(
 
   const untrackedMode = options.untracked ?? "normal";
   if (untrackedMode !== "no") {
-    otherSection(p, untracked, "Untracked files", "add", hints, q);
+    otherSection(p, untracked, "Untracked files", "add", hints, q, c.untracked);
     if ((options.ignored ?? "no") !== "no") {
-      otherSection(p, ignored, "Ignored files", "add -f", hints, q);
+      otherSection(p, ignored, "Ignored files", "add -f", hints, q, c.untracked);
     }
   } else if (info.committable) {
-    p.ln(`Untracked files not listed${hints ? " (use -u option to show untracked files)" : ""}`);
+    p.ln(
+      `Untracked files not listed${hints ? " (use -u option to show untracked files)" : ""}`,
+      "",
+    );
   }
 
   if (options.verbose !== undefined) p.raw(options.verbose);
 
   if (!info.committable) {
-    if (options.amend) p.ln("No changes");
+    if (options.amend) p.ln("No changes", "");
     else if (options.nowarn) {
       // nothing
     } else if (info.workdirDirty) {
@@ -643,7 +748,7 @@ function longStatus(
   }
   if (options.showStash && (header.stashCount ?? 0) > 0) {
     const n = header.stashCount as number;
-    p.ln(`Your stash currently has ${n} ${n === 1 ? "entry" : "entries"}`);
+    p.ln(`Your stash currently has ${n} ${n === 1 ? "entry" : "entries"}`, "");
   }
   return p.out;
 }
@@ -654,6 +759,7 @@ function changeLine(
   e: StatusFileEntry,
   kind: "updated" | "changed",
   q: (path: string) => string,
+  color: string,
 ) {
   const status = kind === "updated" ? e.index : e.worktree;
   let extra = "";
@@ -672,9 +778,10 @@ function changeLine(
     renamed
       ? `${what}${pad}${q(e.renamedFrom as string)} -> ${q(e.path)}`
       : `${what}${pad}${q(e.path)}`,
+    color,
   );
   if (extra) p.more(extra);
-  p.more("\n");
+  p.more("\n", "");
 }
 
 /** wt_longstatus_print_other (no columns). */
@@ -685,15 +792,16 @@ function otherSection(
   how: string,
   hints: boolean,
   q: (path: string) => string,
+  color: string,
 ) {
   if (paths.length === 0) return;
   p.ln(`${what}:`);
   if (hints) p.ln(`  (use "git ${how} <file>..." to include in what will be committed)`);
   for (const path of paths) {
     p.printf("\t");
-    p.more(`${q(path)}\n`);
+    p.more(`${q(path)}\n`, color);
   }
-  p.ln("");
+  p.ln("", "");
 }
 
 /** show_rebase_information: an interactive rebase's done and remaining commands. */

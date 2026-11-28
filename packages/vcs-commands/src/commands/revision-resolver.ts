@@ -127,6 +127,12 @@ export interface ResolveOptions {
    * length), the storage and mapped compatibility ids disambiguated together
    */
   hashAny?: boolean;
+  /**
+   * git's `GET_OID_REQUIRE_PATH` (`cat-file --textconv`/`--filters` without `--path`): a name
+   * that reads no path (`HEAD`, an id) dies `<object>:<path> required, only <object> '<name>'
+   * given`
+   */
+  requirePath?: boolean;
 }
 
 /** git's `get_short_oid` result. */
@@ -206,6 +212,12 @@ export class RevisionResolver {
    * name that read no entry (`S_IFINVALID`), `<rev>:` (the tree itself) included
    */
   lastMode: number | undefined;
+  /**
+   * The path the last {@link resolve} read an entry at (git's `GET_OID_RECORD_PATH`
+   * `object_context.path`: `<rev>:<path>`'s and `:<path>`'s path from the top, "" for
+   * `<rev>:`); undefined for a name that reads no path
+   */
+  lastPath: string | undefined;
   private config?: RemoteConfigStore;
   private disambiguateChecked = false;
   /**
@@ -241,8 +253,14 @@ export class RevisionResolver {
   async resolve(name: string, options: ResolveOptions = {}): Promise<ObjectId | undefined> {
     this.checkDisambiguateConfig(name);
     this.lastMode = undefined;
+    this.lastPath = undefined;
     const direct = await this.oid1(name, options);
-    if (direct !== undefined) return direct;
+    if (direct !== undefined) {
+      if (options.requirePath) {
+        this.die(name, `fatal: <object>:<path> required, only <object> '${name}' given`);
+      }
+      return direct;
+    }
     if (name.startsWith(":")) {
       if (!options.onlyToDie && name.length > 2 && name[1] === "/") {
         return this.oneline(name.slice(2), await this.allRefCommits());
@@ -254,6 +272,7 @@ export class RevisionResolver {
         path = name.slice(3);
       }
       const resolved = this.relativePath(path, name);
+      this.lastPath = resolved;
       const found = await this.indexEntry(resolved, stage);
       if (found === undefined && options.onlyToDie && name.length > 1 && name[1] !== "/") {
         await this.diagnoseIndexPath(name, stage, resolved);
@@ -277,6 +296,7 @@ export class RevisionResolver {
           return undefined;
         }
         const filename = this.relativePath(name.slice(i + 1), name);
+        this.lastPath = filename;
         const tree = await this.peelToType(treeish, "tree");
         const found = tree === undefined ? undefined : await this.treeEntry(tree, filename);
         if (found === undefined && options.onlyToDie) {

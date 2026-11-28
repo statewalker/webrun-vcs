@@ -173,6 +173,11 @@ export interface RebaseResult {
    * said nothing.
    */
   readonly rerereOutput?: string[];
+  /**
+   * What git printed on stderr as it started, line by line: git 2.5x's
+   * `core.commentChar=auto` deprecation warning and its advice. Absent when it said nothing.
+   */
+  readonly warnings?: string[];
 }
 
 /**

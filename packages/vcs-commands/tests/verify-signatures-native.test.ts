@@ -13,15 +13,7 @@
  * byte. Each test names the t/ script and test title its inputs come from.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import {
-  chmodSync,
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -40,6 +32,7 @@ import {
 import { nativeIs25x } from "./hooks-native-support.js";
 import { openOurs, put } from "./merge-native-helpers.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const has = (program: string, ...args: string[]) =>
   spawnSync(program, args, { stdio: "ignore" }).error === undefined;
@@ -247,10 +240,10 @@ describeGit("signature checks against native git", { timeout: 120_000 }, () => {
     for (const tag of TAGS) ids[tag] = gitOk(repo, ["rev-parse", tag]).trim();
   }, 120_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     spawnSync("gpgconf", ["--kill", "all"], { env: env() });
-    rmSync(root, { recursive: true, force: true });
-  });
+    await removeTempDir(root);
+  }, CLEANUP_TIMEOUT);
 
   /** git verify-commit / verify-tag with `args` against ours, compared whole. */
   async function compareVerify(
@@ -872,6 +865,248 @@ describeGit("signature checks against native git", { timeout: 120_000 }, () => {
         ).toEqual(fatal);
       }
       expect(state(dirs.ours), label).toEqual(state(dirs.native));
+    }
+  });
+
+  /** `git verify-tag [-v] [--raw] --format=<format> <names>` against ours, compared whole. */
+  async function compareVerifyTagFormat(
+    names: string[],
+    format: string,
+    options: { verbose?: boolean; raw?: boolean } = {},
+    config: Record<string, string> = {},
+  ) {
+    const args = [
+      "verify-tag",
+      ...(options.verbose ? ["-v"] : []),
+      ...(options.raw ? ["--raw"] : []),
+      `--format=${format}`,
+      ...names,
+    ];
+    const native = git(repo, args, config);
+    const command = (await ours(repo, config))
+      .verifyTag()
+      .setVerbose(!!options.verbose)
+      .setRaw(!!options.raw)
+      .setFormat(format);
+    for (const name of names) command.addTag(name);
+    const result = await command.call();
+    const label = args.join(" ");
+    expect(result.exitCode, `${label}: ${native.stderr}`).toBe(native.status);
+    expect(result.stderr, label).toBe(native.stderr);
+    expect(new TextDecoder().decode(result.stdout), label).toBe(native.stdout);
+  }
+
+  it('t7030-verify-tag.sh: "verifying tag with --format", "verifying a forged tag with --format should fail silently"; t7031-verify-tag-signed-ssh.sh: "verifying tag with --format - ssh", "verifying a forged tag with --format should fail silently - ssh"', async () => {
+    const format = "%(refname) %(objectname)";
+    for (const options of [{}, { verbose: true }, { raw: true }, { verbose: true, raw: true }]) {
+      for (const name of TAGS) {
+        await compareVerifyTagFormat([name], format, options);
+        // by object id: %(refname) is the name as given
+        await compareVerifyTagFormat([ids[name] as string], format, options);
+      }
+      await compareVerifyTagFormat(
+        ["t-good", "t-unsigned", "no-such-tag", "t-ssh"],
+        format,
+        options,
+      );
+    }
+    for (const f of ["tagname : %(tag)", "%(objecttype) %(*objectname) %(subject) %(taggername)"]) {
+      await compareVerifyTagFormat(["t-good", "t-forged", "t-ssh"], f);
+    }
+    // a minimum trust the tag's signer lacks: a failure, nothing printed but the error
+    await compareVerifyTagFormat(
+      ["t-good", "t-unknown"],
+      format,
+      {},
+      { "gpg.minTrustLevel": "fully" },
+    );
+  });
+
+  it(`t7030-verify-tag.sh: 'verifying tag with --format="%(rest)" must fail'`, async () => {
+    const native = git(repo, ["verify-tag", "--format=%(rest)", "t-good"]);
+    expect(native.status).not.toBe(0);
+    const g = await ours(repo);
+    await expect(g.verifyTag().setFormat("%(rest)").addTag("t-good").call()).rejects.toThrow(
+      native.stderr.trim().split("\n")[0] as string,
+    );
+  });
+
+  /** A copy of the fixture repository, so a test can add refs or rebase. */
+  function copyRepo(name: string): string {
+    const dir = join(root, name);
+    cpSync(repo, dir, { recursive: true });
+    return dir;
+  }
+
+  /** git's 2.45+ `# ` before a format that does not start with `#` (2.43: none) */
+  function prefixesFormat(): boolean {
+    const version = git(repo, ["--version"]).stdout.match(/(\d+)\.(\d+)/);
+    return !!version && (Number(version[1]) > 2 || Number(version[2]) >= 45);
+  }
+
+  let rebaseCopies = 0;
+  /**
+   * `git rebase -i <upstream>` from a detached HEAD at `tip`, natively and in ours: the todo
+   * list each editor is given, and git's stderr `error:` lines against ours' output.
+   */
+  async function compareTodo(
+    upstream: string,
+    tip: string,
+    format: string,
+    config: Record<string, string> = {},
+    verifier = true,
+  ) {
+    const n = rebaseCopies++;
+    const nativeDir = copyRepo(`rebase-native-${n}`);
+    const oursDir = copyRepo(`rebase-ours-${n}`);
+    for (const dir of [nativeDir, oursDir]) {
+      gitOk(dir, ["checkout", "-q", "--detach", tip]);
+      gitOk(dir, ["config", "rebase.instructionFormat", format]);
+    }
+    const todoCopy = join(root, `todo-${n}`);
+    const editor = gpgWrapper(`seq-editor-${n}`, `cp "$1" '${todoCopy}'`);
+    const native = git(nativeDir, ["rebase", "-i", upstream], {
+      ...config,
+      "sequence.editor": editor,
+    });
+    expect(native.status, native.stderr).toBe(0);
+    const e = env(config);
+    const g = await openOurs(
+      oursDir,
+      createNodeGitHostEnvironment({
+        env: e,
+        ...(verifier
+          ? {
+              verifier: createNodeVerifier({
+                env: e,
+                compatibility: nativeIs25x ? "2.56" : "2.43",
+              }),
+            }
+          : {}),
+      }),
+    );
+    let todo: string | undefined;
+    const result = await g
+      .rebase()
+      .setUpstream(upstream)
+      .runInteractively({
+        editTodo: (text) => {
+          todo = text;
+          return text;
+        },
+      })
+      .call();
+    const label = `${upstream}..${tip} ${JSON.stringify(format)} ${JSON.stringify(config)}`;
+    expect(todo, label).toBe(readFileSync(todoCopy, "utf8"));
+    const errors = (lines: string[]) => lines.filter((l) => l.startsWith("error:"));
+    expect(errors(result.output ?? []), label).toEqual(errors(native.stderr.split("\n")));
+    return todo as string;
+  }
+
+  it('rebase -i todo lists: rebase.instructionFormat "%G? %s" checks each commit as t7510-signed-commit.sh: "show good signature with custom format", "show bad signature with custom format", "show untrusted signature with custom format", "show unknown signature with custom format", "show lack of signature with custom format" do', async () => {
+    const forgedUntrusted = forge(repo, ids.untrusted as string, "\nuntrusted\n", "\nforged\n");
+    const formats = ["# %G? %s", "# %G? %GS %GK %GT %s"];
+    if (prefixesFormat()) formats.push("%G? %s", "%G?|%GS|%GK|%GF|%GP|%GT %s");
+    for (const format of formats) {
+      const todo = await compareTodo(ids.good as string, ids["ssh-revoked"] as string, format);
+      // the letters are checked ones, not the unchecked E/N
+      expect(todo).toMatch(/ U[ |]/);
+      expect(todo).toMatch(/ G[ |]/);
+      await compareTodo(ids.expired as string, ids["ssh-forged"] as string, format);
+      await compareTodo(ids.unsigned as string, forgedUntrusted, format);
+    }
+    // with a minimum trust level, and with programs git cannot run (ours: no verifier)
+    await compareTodo(ids.good as string, ids["ssh-revoked"] as string, "# %G? %s", {
+      "gpg.minTrustLevel": "fully",
+    });
+    await compareTodo(
+      ids.good as string,
+      ids["ssh-revoked"] as string,
+      "# %G? %s",
+      { "gpg.program": "no-such-gpg", "gpg.ssh.program": "no-such-ssh-keygen" },
+      false,
+    );
+  });
+
+  /** `git for-each-ref --format=<format> refs/sig refs/tags` in `dir` against ours. */
+  async function compareForEachRef(
+    dir: string,
+    format: string,
+    config: Record<string, string> = {},
+    verifier = true,
+    sort: string[] = [],
+  ) {
+    const native = git(
+      dir,
+      [
+        "for-each-ref",
+        ...sort.map((k) => `--sort=${k}`),
+        `--format=${format}`,
+        "refs/sig",
+        "refs/tags",
+      ],
+      config,
+    );
+    const e = env(config);
+    const g = await openOurs(
+      dir,
+      createNodeGitHostEnvironment({
+        env: e,
+        ...(verifier
+          ? {
+              verifier: createNodeVerifier({
+                env: e,
+                compatibility: nativeIs25x ? "2.56" : "2.43",
+              }),
+            }
+          : {}),
+      }),
+    );
+    const result = await g
+      .forEachRef()
+      .setCompatibility(nativeIs25x ? "2.56" : "2.43")
+      .setFormat(format)
+      .setSort(...sort)
+      .setPatterns("refs/sig", "refs/tags")
+      .call();
+    const label = `${format} ${JSON.stringify(config)}`;
+    expect(native.status, native.stderr).toBe(0);
+    expect(result.output, label).toBe(native.stdout);
+    expect(result.warnings.map((l) => `${l}\n`).join(""), label).toBe(native.stderr);
+  }
+
+  // for-each-ref-tests.sh (sourced by the for-each-ref script, its titles not counted by t-coverage):
+  // "show good signature with custom format", "show good signature with custom format with
+  // ssh", "signature atom with grade option and bad signature", "show untrusted signature with
+  // custom format", "show unknown signature with custom format", "show lack of signature with
+  // custom format", "bare signature atom"
+  it("for-each-ref's %(signature...) atoms check each commit as verify-commit does", async () => {
+    const dir = copyRepo("for-each-ref-signatures");
+    for (const name of [...ALL_COMMITS, "forged", "ssh-forged"]) {
+      gitOk(dir, ["update-ref", `refs/sig/${name}`, ids[name] as string]);
+    }
+    const options = [
+      "",
+      ":grade",
+      ":signer",
+      ":key",
+      ":fingerprint",
+      ":primarykeyfingerprint",
+      ":trustlevel",
+    ];
+    for (const option of options) {
+      await compareForEachRef(dir, `%(refname) [%(signature${option})] [%(*signature${option})]`);
+    }
+    const all =
+      "%(refname)|%(signature:grade)|%(signature:signer)|%(signature:key)|%(signature:fingerprint)|%(signature:primarykeyfingerprint)|%(signature:trustlevel)|%(if)%(signature)%(then)%(signature)%(end)";
+    await compareForEachRef(dir, all);
+    await compareForEachRef(dir, all, { "gpg.minTrustLevel": "fully" });
+    const missing = { "gpg.program": "no-such-gpg", "gpg.ssh.program": "no-such-ssh-keygen" };
+    await compareForEachRef(dir, all, missing, false);
+    // sorted: each ref's signature checked when git's merge sort first compares it
+    for (const sort of [["-refname"], ["objectname"], ["signature:grade", "-refname"]]) {
+      await compareForEachRef(dir, all, missing, false, sort);
+      await compareForEachRef(dir, all, {}, true, sort);
     }
   });
 });

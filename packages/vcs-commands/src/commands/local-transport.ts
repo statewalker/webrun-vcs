@@ -11,9 +11,12 @@ import {
   createRepositoryFacade,
   createTransportRefStore,
   type Duplex,
+  GitNamespaceError,
   type GitServeSettings,
+  gitNamespacePrefix,
   openDuplexConnection,
   openDuplexReceivePackConnection,
+  type PackObjectsHook,
   type PushCertSignatureCheck,
   pushCertificateEnv,
   type ReceiveCommand,
@@ -67,35 +70,73 @@ const COULD_NOT_READ =
 const NOT_A_REPOSITORY = (path: string) =>
   `fatal: '${path}' does not appear to be a git repository\n${COULD_NOT_READ}`;
 
+/** Options of {@link createDuplexPair}. */
+export interface DuplexPairOptions {
+  /**
+   * Bounds what a side holds unread: a `write` returns a promise once this many bytes wait,
+   * resolved when the reader took them below it. With a bound, `close` (unlike `end`) also
+   * stops a side's reading: waiting and later writes into it reject, as a pipe whose reader
+   * is gone. Default: unbounded, every write queued.
+   */
+  highWaterMark?: number;
+}
+
 /**
  * A connected pair of in-memory duplex streams: what one side writes, the other reads. `end`
  * half-closes a side (the other one reads to its end and can still answer); `close` ends it.
  */
-export function createDuplexPair(): [Duplex, Duplex] {
+export function createDuplexPair(options: DuplexPairOptions = {}): [Duplex, Duplex] {
+  const highWaterMark = options.highWaterMark;
   const make = () => {
     const queue: Uint8Array[] = [];
+    let queued = 0;
     let ended = false;
+    let abandoned = false;
     let wake: (() => void) | undefined;
-    const push = (chunk: Uint8Array | null) => {
+    let writers: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+    const release = (error?: Error) => {
+      const waiting = writers;
+      writers = [];
+      for (const w of waiting) {
+        if (error) w.reject(error);
+        else w.resolve();
+      }
+    };
+    const push = (chunk: Uint8Array | null): Promise<void> | undefined => {
       if (chunk === null) ended = true;
-      else queue.push(chunk);
+      else {
+        if (abandoned) return Promise.reject(new Error("the stream's reader stopped"));
+        queue.push(chunk);
+        queued += chunk.length;
+      }
       wake?.();
       wake = undefined;
+      if (chunk === null || highWaterMark === undefined || queued < highWaterMark) return;
+      return new Promise<void>((resolve, reject) => writers.push({ resolve, reject }));
+    };
+    const abandon = () => {
+      if (highWaterMark === undefined) return;
+      abandoned = true;
+      queue.length = 0;
+      queued = 0;
+      release(new Error("the stream's reader stopped"));
     };
     async function* read(): AsyncGenerator<Uint8Array> {
       while (true) {
         const next = queue.shift();
         if (next) {
+          queued -= next.length;
+          if (highWaterMark === undefined || queued < highWaterMark) release();
           yield next;
           continue;
         }
-        if (ended) return;
+        if (ended || abandoned) return;
         await new Promise<void>((resolve) => {
           wake = resolve;
         });
       }
     }
-    return { push, read };
+    return { push, read, abandon };
   };
   const a = make();
   const b = make();
@@ -114,18 +155,24 @@ export function createDuplexPair(): [Duplex, Duplex] {
   const left: Duplex = {
     [Symbol.asyncIterator]: () => a.read()[Symbol.asyncIterator](),
     write: (data) => {
-      if (!aClosed) b.push(data.slice());
+      if (!aClosed) return b.push(data.slice());
     },
     end: endLeft,
-    close: endLeft,
+    close: async () => {
+      a.abandon();
+      await endLeft();
+    },
   };
   const right: Duplex = {
     [Symbol.asyncIterator]: () => b.read()[Symbol.asyncIterator](),
     write: (data) => {
-      if (!bClosed) a.push(data.slice());
+      if (!bClosed) return a.push(data.slice());
     },
     end: endRight,
-    close: endRight,
+    close: async () => {
+      b.abandon();
+      await endRight();
+    },
   };
   return [left, right];
 }
@@ -149,6 +196,23 @@ export async function openLocalRemote(
 }
 
 /**
+ * The death of a local upload-pack or receive-pack started under a `GIT_NAMESPACE` git
+ * refuses (`get_git_namespace`'s `bad git namespace path "<ns>"`), as a git 2.5x client shows
+ * it: then its own death, which for a v2 fetch is its ls-refs reader's (`v2`).
+ */
+function checkLocalNamespace(namespace: string | undefined, v2 = false): void {
+  try {
+    gitNamespacePrefix(namespace);
+  } catch (error) {
+    if (error instanceof GitNamespaceError) {
+      const client = v2 ? "fatal: expected flush after ref listing" : COULD_NOT_READ;
+      throw new TransportError(`fatal: ${error.message}\n${client}`);
+    }
+    throw error;
+  }
+}
+
+/**
  * Runs `run` over a connection to upload-pack serving a local repository (opened by
  * {@link openLocalRemote}) with protocol v2, git's default `protocol.version` (v0 when the
  * option says 0, v1 when it says 1), as git's local transport runs `git-upload-pack '<path>'`,
@@ -157,8 +221,21 @@ export async function openLocalRemote(
 export async function withLocalUploadPack<T>(
   remote: OpenedRepository,
   run: (connection: UploadPackConnection) => Promise<T>,
-  options: { protocolVersion?: 0 | 1 | 2 } = {},
+  options: {
+    protocolVersion?: 0 | 1 | 2;
+    /**
+     * git's `uploadpack.packObjectsHook` as the spawned upload-pack reads it (system and
+     * global files only: `packObjectsHookOf(hooks, { commandLine: false })`)
+     */
+    packObjectsHook?: PackObjectsHook;
+    /**
+     * `$GIT_NAMESPACE`, which the spawned upload-pack inherits: it serves that namespace
+     * (gitnamespaces(7)); a bad value is its death
+     */
+    namespace?: string;
+  } = {},
 ): Promise<T> {
+  checkLocalNamespace(options.namespace, (options.protocolVersion ?? 2) === 2);
   const head = await remote.history.refs.get("HEAD").catch(() => undefined);
   const settings = serverSettingsOf(remote);
   const [client, server] = createDuplexPair();
@@ -200,7 +277,11 @@ export async function withLocalUploadPack<T>(
       ...(settings.promisorRemoteInfo !== undefined
         ? { promisorRemoteInfo: settings.promisorRemoteInfo }
         : {}),
+      // uploadpack.packObjectsHook (protected configuration, never the repository's)
+      ...(options.packObjectsHook ? { packObjectsHook: options.packObjectsHook } : {}),
       ...(head && "target" in head ? { currentBranch: head.target } : {}),
+      // GIT_NAMESPACE (inherited): the namespace's refs, HEAD and hidden-ref matching
+      ...(options.namespace ? { namespace: options.namespace } : {}),
     }))().finally(() => server.close?.());
   try {
     const connection = await openDuplexConnection(client, { closeDuplex: true });
@@ -425,8 +506,14 @@ export async function withLocalReceivePack<T>(
     protocolVersion?: 0 | 1 | 2;
     host?: ReceivePackHost;
     onWarning?: (line: string) => void;
+    /**
+     * `$GIT_NAMESPACE`, which the spawned receive-pack and its hooks inherit: it serves that
+     * namespace and every hook it runs sees the variable; a bad value is its death
+     */
+    namespace?: string;
   } = {},
 ): Promise<T> {
+  checkLocalNamespace(options.namespace);
   // receive-pack's enter_repo(path, 0): a repository another user owns is refused (git's
   // die_upon_dubious_ownership in the child), and the client sees the connection fail
   try {
@@ -439,8 +526,13 @@ export async function withLocalReceivePack<T>(
   }
   const receiveHooks = hooks?.enabled ? scriptReceiveHooks(hooks) : undefined;
   // the remote's reference-transaction hook on its ref store while receive-pack runs (its
-  // output goes to the pushing user's stderr directly, not through the side-band)
-  return withReceiveTransactionHook(remote, transactionHooks, () =>
+  // output goes to the pushing user's stderr directly, not through the side-band); it
+  // inherits GIT_NAMESPACE as every child of receive-pack does
+  const transactionSession =
+    options.namespace && transactionHooks
+      ? transactionHooks.withEnv({ GIT_NAMESPACE: options.namespace })
+      : transactionHooks;
+  return withReceiveTransactionHook(remote, transactionSession, () =>
     receiveOver(remote, run, hooks, receiveHooks, options.protocolVersion === 1, options),
   );
 }
@@ -511,6 +603,12 @@ export interface ReceivePackHost {
    * repository reads them as git does
    */
   confineFiles?: boolean;
+  /**
+   * The largest object a pushed pack may hold (`ReceivePackConfig.maxObjectSize`, JGit's
+   * `ReceivePack.setMaxObjectSizeLimit`): the caller's choice, never read from the
+   * repository's config (git has no such setting). Absent: the import's 1 GiB.
+   */
+  maxObjectSize?: number;
 }
 
 /**
@@ -610,6 +708,8 @@ export async function receivePackSettingsOf(
       ? { advertiseAtomic: settings.advertiseAtomic }
       : {}),
     ...(settings.maxInputSize !== undefined ? { maxInputSize: settings.maxInputSize } : {}),
+    // the caller's per-object limit (no git config key)
+    ...(host.maxObjectSize !== undefined ? { maxObjectSize: host.maxObjectSize } : {}),
     // receive.certNonceSeed, receive.certNonceSlop: signed pushes, their signature checked with
     // the repository's gpg.* through the host's verifier
     ...(settings.certNonceSeed !== undefined ? { certNonceSeed: settings.certNonceSeed } : {}),
@@ -762,7 +862,11 @@ async function receiveOver<T>(
   hooks: HookSession | undefined,
   receiveHooks: ReceivePackHooks | undefined,
   version1: boolean,
-  options: { host?: ReceivePackHost; onWarning?: (line: string) => void } = {},
+  options: {
+    host?: ReceivePackHost;
+    onWarning?: (line: string) => void;
+    namespace?: string;
+  } = {},
 ): Promise<T> {
   const [client, server] = createDuplexPair();
   const host = options.host ?? {};
@@ -783,6 +887,8 @@ async function receiveOver<T>(
     refStore: createTransportRefStore(remote.history.refs),
     service: "git-receive-pack",
     ...(version1 ? { announceVersion1: true } : {}),
+    // GIT_NAMESPACE (inherited): the namespace's refs; the hooks get the variable
+    ...(options.namespace ? { namespace: options.namespace } : {}),
   }).finally(() => server.close?.());
   // receive-pack died (its reference-transaction hook aborted the update): its message on
   // the shared stderr, then send-pack's, as git's local transport shows them
@@ -967,8 +1073,23 @@ export function httpBackendEnv(
   return env;
 }
 
+/**
+ * The variables receive-pack's hooks inherit from it for a push its hook context describes:
+ * `GIT_NAMESPACE` when the push is served in a namespace, and {@link httpBackendEnv} for one
+ * over HTTP (it has a request).
+ */
+function hookClientEnv(
+  hooks: HookSession,
+  ctx: ReceivePackHookContext | undefined,
+): Record<string, string> {
+  return {
+    ...(ctx?.namespace ? { GIT_NAMESPACE: ctx.namespace } : {}),
+    ...httpEnvOf(hooks, ctx),
+  };
+}
+
 /** {@link httpBackendEnv} of a push its hook context describes (HTTP: it has a request). */
-function hookClientEnv(hooks: HookSession, ctx: ReceivePackHookContext | undefined) {
+function httpEnvOf(hooks: HookSession, ctx: ReceivePackHookContext | undefined) {
   return httpBackendEnv(
     hooks,
     ctx?.request

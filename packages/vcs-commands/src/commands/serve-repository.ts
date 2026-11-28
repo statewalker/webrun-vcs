@@ -40,9 +40,10 @@ export interface ServedRepositoryOptions {
    */
   hooks?: HookSession;
   /**
-   * Where receive-pack runs (`ReceivePackHost`): whose fsck messages to give (default the
-   * hooks' runner's compatibility). A served repository's `receive.fsck.skipList` is always
-   * read confined to its own git directories (`confineFiles`), never from the host
+   * Where receive-pack runs (`ReceivePackHost`): whose fsck messages to give and whose v2
+   * upload-pack ACKs (2.43: every have held), by default the hooks' runner's compatibility. A
+   * served repository's `receive.fsck.skipList` is always read confined to its own git
+   * directories (`confineFiles`), never from the host
    */
   host?: ReceivePackHost;
   /**
@@ -126,6 +127,10 @@ export async function servedRepositoryOf(
     settings.receivePackConfigError = fsckError;
   }
   const hooks = options.hooks;
+  // v2 upload-pack's ACKs: git before 2.45 acknowledges every have it holds
+  if ((options.host?.compatibility ?? hooks?.compatibility) === "2.43") {
+    settings.acknowledgeEveryHave = true;
+  }
   if (options.packObjectsHook !== false && hooks) {
     const hook = await packObjectsHookOf(hooks);
     if (hook) settings.packObjectsHook = hook;
@@ -160,7 +165,11 @@ export async function servedRepositoryOf(
       if (!hooks?.enabled) return serve();
       // the client's variables (http-backend's REMOTE_USER, ...) reach the
       // reference-transaction hook too, as every child of receive-pack inherits them
-      const env = httpBackendEnv(hooks, client);
+      // (GIT_NAMESPACE too, when the push is served in a namespace)
+      const env: Record<string, string> = {
+        ...(client?.namespace ? { GIT_NAMESPACE: client.namespace } : {}),
+        ...httpBackendEnv(hooks, client),
+      };
       const session = Object.keys(env).length > 0 ? hooks.withEnv(env) : hooks;
       return withReceiveTransactionHook(remote, session, serve);
     },
@@ -175,6 +184,10 @@ export async function servedRepositoryOf(
  * pack-objects ...` through the shell, in the git directory). Undefined when none is set or
  * no runner can start it.
  *
+ * With `commandLine: false` the command line's entries (scope `command`) do not count: git's
+ * local transport starts `git-upload-pack '<path>'` with connect.c's `local_repo_env` cleared
+ * (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`), so only the system and global files reach it.
+ *
  * @example
  * ```ts
  * // ~/.gitconfig: [uploadpack] packObjectsHook = /srv/bin/pack-cache
@@ -183,11 +196,13 @@ export async function servedRepositoryOf(
  */
 export async function packObjectsHookOf(
   hooks: HookSession | undefined,
+  options: { commandLine?: boolean } = {},
 ): Promise<PackObjectsHook | undefined> {
   const environment = hooks?.hostEnvironment;
   if (!hooks?.enabled || !environment) return undefined;
   let command: string | undefined;
   for (const entry of await readProtectedConfig(environment)) {
+    if (options.commandLine === false && entry.scope === "command") continue;
     if (entry.key.toLowerCase() === "uploadpack.packobjectshook") command = entry.value;
   }
   if (!command) return undefined;

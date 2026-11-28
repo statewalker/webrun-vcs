@@ -4,6 +4,7 @@ import {
   historyWithoutLazyFetch,
   isSymbolicRef,
   isValidRefName,
+  ObjectFilterError,
   type ObjectId,
   parseObjectFilter,
 } from "@statewalker/vcs-core";
@@ -58,7 +59,9 @@ import {
 } from "./bundle/index.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
 import {
+  type DefaultBranch,
   defaultInitialBranch,
+  type NewRepositoryConfig,
   UnsupportedObjectStorageError,
   unknownObjectStorageFormat,
 } from "./default-branch.js";
@@ -68,7 +71,11 @@ import { runPostCheckoutHook } from "./git-hooks.js";
 import { hostEnvironmentOf } from "./git-ident.js";
 import { copyLocalObjects } from "./local-clone.js";
 import { promisorOf } from "./promisor-remote.js";
-import { promisorRemoteReplyOf } from "./promisor-remote-reply.js";
+import {
+  promisorAutoFilter,
+  promisorRemoteReplyOf,
+  resetPromisorAcceptance,
+} from "./promisor-remote-reply.js";
 import { reflogMessages } from "./reflog-messages.js";
 import { isValidRemoteName } from "./remote-command.js";
 import { withRemoteUploadPack } from "./remote-transport.js";
@@ -98,6 +105,7 @@ const CLONE_SETTINGS = [
   "rejectShallow",
   "serverOptions",
   "compatibility",
+  "bundleUri",
   "cloneAllBranches",
   "mirror",
   "singleBranch",
@@ -222,6 +230,11 @@ export class CloneCommand extends TransportCommand<CloneResult> {
   /** The git version reproduced; default the hooks' */
   private compatibility?: "2.43" | "2.56";
   private bundleUri?: string;
+  /**
+   * The hash `--bundle-uri`'s bundles are read in: git 2.43 fetches them before it learns the
+   * remote's hash, in the destination's first one (set on a clone reopened under 2.43)
+   */
+  private bundleObjectFormat?: ObjectFormat;
   private cloneAllBranches = true;
   private mirror = false;
   private singleBranch?: boolean;
@@ -338,11 +351,21 @@ export class CloneCommand extends TransportCommand<CloneResult> {
    * Objects left out are fetched lazily from the remote when read (the checkout fetches the
    * blobs it writes in one batch, as git's).
    *
+   * `auto` (git 2.54) takes the filter the promisor remotes accepted from the server's
+   * `promisor-remote` capability advertise (none: no filter) and is recorded as `auto`, so
+   * later fetches resolve it again.
+   *
    * @param spec The filter spec; `blob:limit=1k` is recorded and sent as `blob:limit=1024`
    * @throws ObjectFilterError with git's message for a spec git refuses
    */
   setFilter(spec: string): this {
     this.checkCallable();
+    // `auto` (git 2.54): the filter the promisor remotes the server advertises and this
+    // clone accepts propose (promisor_remote_construct_filter), recorded as `auto`
+    if (spec === "auto") {
+      this.filterSpec = spec;
+      return this;
+    }
     const filter = parseObjectFilter(spec);
     // expand_list_objects_filter_spec: a blob limit in bytes
     this.filterSpec = filter.choice === "blob:limit" ? `blob:limit=${filter.limit}` : spec;
@@ -852,6 +875,12 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     const self = this as unknown as Record<string, unknown>;
     const other = next as unknown as Record<string, unknown>;
     for (const key of CLONE_SETTINGS) if (key in self) other[key] = self[key];
+    // 2.43's clone ran fetch_bundle_uri in the repository GIT_DEFAULT_HASH had initialized,
+    // before transport_get_remote_refs: its bundles were read in that hash (a SHA-1 bundle in a
+    // SHA-256 destination is no bundle there); 2.5x reads them in the remote's
+    if ((this.compatibility ?? this.hooks.compatibility) === "2.43") {
+      other.bundleObjectFormat = this.bundleObjectFormat ?? this.objectFormat;
+    }
     next.shareHooksOf(this);
     const result = await next.call();
     this.reopenedListener?.(workingCopy);
@@ -906,6 +935,10 @@ export class CloneCommand extends TransportCommand<CloneResult> {
       );
     }
     const compatibility = this.compatibility ?? this.hooks.compatibility;
+    // git 2.43 has no `auto` filter
+    if (this.filterSpec === "auto" && compatibility === "2.43") {
+      throw new ObjectFilterError("invalid filter-spec 'auto'");
+    }
     // parse_options: --revision is unknown to 2.43
     if (this.revision !== undefined && compatibility === "2.43") {
       throw new GitApiError(`error: unknown option \`revision=${this.revision}'`, {
@@ -1013,6 +1046,14 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     }
 
     this.repoUrl = repo;
+    // clone.c writes remote.<name>.url (and tagOpt) before it asks for the refs: what the
+    // server's promisor-remote capability makes the fetch write (an auto-created remote)
+    // comes after that section
+    store.setValue(`remote.${this.remoteName}.url`, repo);
+    if (this.tagOption === TagOption.NO_TAGS || this.mirror) {
+      store.setValue(`remote.${this.remoteName}.tagOpt`, "--no-tags");
+    }
+    await store.save();
     const sourceUrl = store.aliasUrl(repo) ?? repo;
     const remote = await this.prepareRemote(bundleFile ?? sourceUrl);
     if (remote.kind === "bundle" && remote.remote.bundle.header.filter !== undefined) {
@@ -1221,6 +1262,8 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     });
 
     const sessionId = clientSessionIdOf(this.workingCopy);
+    // a new git process: no promisor remote accepted yet (--filter=auto, lazy-fetch order)
+    resetPromisorAcceptance(this.workingCopy);
     const fetchOptions: TransportFetchOptions = {
       ...(sessionId !== undefined ? { sessionId } : {}),
       // fetch.uriProtocols: the packs a v2 server offloads to packfile URIs
@@ -1233,6 +1276,9 @@ export class CloneCommand extends TransportCommand<CloneResult> {
       repository: createRepositoryFacade({ history: historyWithoutLazyFetch(history) }),
       refStore: createTransportRefStore(history.refs),
       refspecs,
+      // clone maps what wanted_peer_refs finds: its own refspecs never die on a source the
+      // remote lacks (an unborn HEAD's branch); the configured ones are checked above
+      missingRefsOk: true,
       tags,
       depth,
       deepenSince: shallowSince,
@@ -1254,6 +1300,8 @@ export class CloneCommand extends TransportCommand<CloneResult> {
       onWarning: (line: string) => messages.push(`${line}\n`),
       // the server's promisor-remote capability (promisor.acceptFromServer, storeFields)
       promisorRemote: promisorRemoteReplyOf(this.workingCopy, (line) => messages.push(`${line}\n`)),
+      // --filter=auto: the accepted promisor remotes' advertised filter
+      autoFilter: () => promisorAutoFilter(this.workingCopy, (line) => messages.push(`${line}\n`)),
       ...(fsck ? { fsckObjects: fsck } : {}),
       ...(serverOptions.length > 0 ? { serverOptions } : {}),
       ...(rejectShallow ? { rejectShallow: true } : {}),
@@ -1341,7 +1389,7 @@ export class CloneCommand extends TransportCommand<CloneResult> {
         (r) =>
           r.name.startsWith("refs/heads/") && cloned.has(r.name) && r.oid === remoteHeadRef.oid,
       );
-      const preferred = (await defaultInitialBranch(hostEnvironmentOf(this._workingCopy))).name;
+      const preferred = (await this.defaultInitialBranch()).name;
       advertisedDefaultBranch = (
         branches.find((r) => r.name === `refs/heads/${preferred}`) ??
         branches.find((r) => r.name === "refs/heads/master") ??
@@ -1349,15 +1397,18 @@ export class CloneCommand extends TransportCommand<CloneResult> {
       )?.name;
     }
     let defaultBranch = branchToClone ?? toBranchName(advertisedDefaultBranch);
+    // the remote HEAD names a branch it does not have (ls-refs' `unborn`)
+    const unbornHead =
+      remoteHeadRef !== undefined &&
+      remoteHeadRef.oid === undefined &&
+      remoteHeadRef.symref !== undefined;
     let headCommit: ObjectId | undefined;
     let checkedOutBranch: string | undefined;
     // the commit to check out once refs and configuration are in place (git: last)
     let checkoutId: ObjectId | undefined;
     // an empty remote without unborn HEAD: git's default branch (the one init named)
     if (!detachedTag && !this.bare && defaultBranch === undefined && result.isEmpty) {
-      defaultBranch =
-        (await this.localHeadBranch()) ??
-        (await defaultInitialBranch(hostEnvironmentOf(this._workingCopy))).name;
+      defaultBranch = (await this.localHeadBranch()) ?? (await this.defaultInitialBranch()).name;
     }
 
     // git's update_remote_refs (before update_head): refs/remotes/<name>/HEAD names the tracking ref of the
@@ -1428,8 +1479,9 @@ export class CloneCommand extends TransportCommand<CloneResult> {
         headCommit = tip.objectId;
         if (!this.noCheckout) checkoutId = tip.objectId;
       }
-      // git's install_branch_config: the branch tracks its remote counterpart
-      if (tip?.objectId || result.isEmpty) checkedOutBranch = defaultBranch;
+      // git's install_branch_config: the branch tracks its remote counterpart, also when the
+      // remote's HEAD is unborn (v2's unborn_head_target), refs or not
+      if (tip?.objectId || result.isEmpty || unbornHead) checkedOutBranch = defaultBranch;
     } else if (this.bare || this.mirror) {
       // For bare/mirror repos, HEAD points to default branch
       if (defaultBranch) {
@@ -1445,7 +1497,9 @@ export class CloneCommand extends TransportCommand<CloneResult> {
       detachedTag,
       remoteHead,
       checkedOutBranch,
-      isEmpty: result.isEmpty,
+      // a single-branch clone of an unborn HEAD maps no ref (wanted_peer_refs): git's empty
+      // clone, without a fetch refspec
+      isEmpty: result.isEmpty || (singleBranch && unbornHead && branchToClone === undefined),
       revision: this.revision !== undefined,
     });
 
@@ -1469,9 +1523,7 @@ export class CloneCommand extends TransportCommand<CloneResult> {
       fetchResult,
       // as the empty-remote case above: the local HEAD's branch, else git's default
       defaultBranch:
-        defaultBranch ??
-        (await this.localHeadBranch()) ??
-        (await defaultInitialBranch(hostEnvironmentOf(this._workingCopy))).name,
+        defaultBranch ?? (await this.localHeadBranch()) ?? (await this.defaultInitialBranch()).name,
       remoteName: this.remoteName,
       bare: this.bare,
       headCommit,
@@ -1496,11 +1548,20 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     if (this.dissociate) await history.objects?.alternates?.dissociate?.();
 
     if (checkoutId) {
+      // what the checkout's lazy fetches print (git's child `git fetch` shares its stderr)
+      const promisorWarnings = promisorOf(this._workingCopy)?.warnings;
+      const warned = promisorWarnings?.length ?? 0;
       try {
         const collided = await this.checkoutHead(checkoutId);
         if (collided.length > 0) cloneResult.collidedPaths = collided;
       } catch (error) {
         throw new CloneCheckoutError(cloneResult, error);
+      } finally {
+        const lines = promisorWarnings?.slice(warned) ?? [];
+        if (lines.length > 0) {
+          messages.push(...lines.map((line) => `${line}\n`));
+          if (cloneResult.messages === undefined) cloneResult.messages = messages;
+        }
       }
       // checkout()'s post-checkout hook: from no commit to the one checked out, a branch
       // switch; its exit code becomes the clone's exit status
@@ -1547,6 +1608,9 @@ export class CloneCommand extends TransportCommand<CloneResult> {
       remoteUrl,
       compatibility,
       message,
+      ...(this.bundleUri !== undefined && this.bundleObjectFormat
+        ? { objectFormat: this.bundleObjectFormat }
+        : {}),
       setConfigValue: (key, value) => this.writeConfigValue(key, value, "add"),
       // odb_mkstemp's `<objects>/bundles/tmp_uri_XXXXXX`, as git's errors name the list
       tempFileName: () =>
@@ -1958,6 +2022,20 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     await store.save();
     // the promisor remote just recorded (partial_clone_register's reinit)
     if (this.filterSpec !== undefined) promisorOf(this._workingCopy)?.fetcher?.invalidate?.();
+  }
+
+  /**
+   * git's `repo_default_branch_name` in the new repository: its whole configuration
+   * (`includeIf "gitdir:"` matching its git directory), as the working copy's config reads it
+   * when that is the user's chain (it has the environment); else the protected configuration.
+   */
+  private defaultInitialBranch(): Promise<DefaultBranch> {
+    const config = this._workingCopy.config as Partial<NewRepositoryConfig> | undefined;
+    const environment = hostEnvironmentOf(this._workingCopy);
+    return defaultInitialBranch(
+      environment,
+      environment && config?.listWithOrigin ? (config as NewRepositoryConfig) : undefined,
+    );
   }
 
   /** The branch the local HEAD names (`init.defaultBranch` of the new repository), if any. */

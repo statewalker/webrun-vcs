@@ -21,6 +21,7 @@ import {
   type FetchRefUpdate,
   fetchFromConnection,
   fetchRefcolWidth,
+  fetchResultOf,
   fetchUpdateDisplay,
   formatFetchDisplay,
   formatFetchHead,
@@ -33,6 +34,7 @@ import {
   ObjectFormatMismatchError,
   parseRefSpec,
   type RefSpec,
+  refusedRefOf,
   type TagMode,
   type FetchOptions as TransportFetchOptions,
   transportSummaryWidth,
@@ -65,7 +67,11 @@ import {
   promisorRemotes,
   registerPartialClone,
 } from "./promisor-remote.js";
-import { promisorRemoteReplyOf } from "./promisor-remote-reply.js";
+import {
+  promisorAutoFilter,
+  promisorRemoteReplyOf,
+  resetPromisorAcceptance,
+} from "./promisor-remote-reply.js";
 import { withRemoteUploadPack } from "./remote-transport.js";
 import { clientSessionIdOf } from "./session-id.js";
 import {
@@ -172,6 +178,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
   private refetch = false;
   /** `--negotiation-tip=<revision>` (a revision, or a ref glob), in order */
   private negotiationTips: string[] = [];
+  private negotiationIncludes: string[] = [];
   private negotiateOnlyMode = false;
   private setUpstream = false;
   /** `--[no-]recurse-submodules[=<mode>]`; unset: the configuration's */
@@ -441,7 +448,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
    * (git's fetch_one_setup_partial); a filter given registers the remote as a promisor remote
    * first when it is not one with a filter (partial_clone_register:
    * `core.repositoryformatversion = 1`, `remote.<name>.promisor`, `.partialclonefilter`). A
-   * pack fetched under a filter is kept as a promisor pack.
+   * pack fetched under a filter is kept as a promisor pack. `auto` (git 2.54) is the filter
+   * the promisor remotes accepted from the server's `promisor-remote` capability advertise.
    */
   setFilter(spec: string | false): this {
     this.checkCallable();
@@ -482,6 +490,20 @@ export class FetchCommand extends TransportCommand<FetchResult> {
   setNegotiationTips(...tips: string[]): this {
     this.checkCallable();
     this.negotiationTips = [...tips];
+    return this;
+  }
+
+  /**
+   * git 2.56's `git fetch --negotiation-include=<revision>`: these commits (a revision, or a
+   * glob of refs) are sent as `have` lines whatever the negotiator chooses, before its own;
+   * without any, the remote's `remote.<name>.negotiationInclude` values (an empty value
+   * clears the earlier ones). A revision naming nothing is skipped; a glob matching no ref is
+   * ignored with git's warning. git 2.43 has no such option: under its compatibility the call
+   * dies as git's option parser does (`unknown option`, exit 129).
+   */
+  setNegotiationIncludes(...revisions: string[]): this {
+    this.checkCallable();
+    this.negotiationIncludes = [...revisions];
     return this;
   }
 
@@ -848,6 +870,12 @@ export class FetchCommand extends TransportCommand<FetchResult> {
   async call(): Promise<FetchResult> {
     this.checkCallable();
     this.setCallable(false);
+    if (this.negotiationIncludes.length > 0 && this.negotiationCompatibility() === "2.43") {
+      throw new GitApiError(
+        `error: unknown option \`negotiation-include=${this.negotiationIncludes[0]}'`,
+        { exitCode: 129 },
+      );
+    }
     if (this.negotiateOnlyMode) {
       // cmd_fetch: --negotiate-only never recurses, and needs a tip
       if (this.recurseSubmodules === "yes" || this.recurseSubmodules === "on-demand") {
@@ -1022,7 +1050,15 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     const tipsGiven = this.negotiationTipsGiven();
     const negotiationTips =
       tipsGiven.length > 0 ? await this.resolveNegotiationTips(messages, tipsGiven) : undefined;
+    // --negotiation-include (git 2.56): resolved after the restricting tips (prepare_transport)
+    const includesGiven = this.negotiationIncludesGiven();
+    const negotiationIncludes =
+      includesGiven.length > 0
+        ? await this.resolveNegotiationTips(messages, includesGiven, "--negotiation-include")
+        : undefined;
     const unpackLimit = unpackLimitOf({ getAll: (key) => store.values(key) }, "fetch");
+    // a new git process: no promisor remote accepted yet (--filter=auto, lazy-fetch order)
+    resetPromisorAcceptance(this.workingCopy);
     const fetchOptions: TransportFetchOptions = {
       ...(sessionId !== undefined ? { sessionId } : {}),
       // fetch.uriProtocols: the packs a v2 server offloads to packfile URIs
@@ -1070,6 +1106,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       atomic: this.atomic || undefined,
       // git 2.5x writes a fetch's refs in one transaction that refuses each on its own
       ...(compatibility !== "2.43" ? { batchNonAtomic: true } : {}),
+      // do_fetch commits its transaction even with no update: 2.5x always, 2.43 with --atomic
+      ...(compatibility !== "2.43" || this.atomic ? { emptyTransaction: true } : {}),
       dryRun: this.dryRun,
       onProgress: this.progressMessageCallback,
       // index-pack's "Receiving objects" and "Resolving deltas"
@@ -1106,10 +1144,13 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       ...(this.refetch ? { refetch: true } : {}),
       ...(negotiationAlgorithm !== "consecutive" ? { negotiationAlgorithm } : {}),
       ...(negotiationTips ? { negotiationTips } : {}),
+      ...(negotiationIncludes?.length ? { negotiationIncludes } : {}),
       // the transport's warnings (a filter the server ignores, the dumb walker's alternates)
       onWarning: (line: string) => messages.push(line),
       // the server's promisor-remote capability (promisor.acceptFromServer, storeFields)
       promisorRemote: promisorRemoteReplyOf(this.workingCopy, (line) => messages.push(line)),
+      // --filter=auto (or a recorded `auto`): the accepted promisor remotes' advertised filter
+      autoFilter: () => promisorAutoFilter(this.workingCopy, (line) => messages.push(line)),
     };
     // --upload-pack, else remote.<name>.uploadpack (transport_get)
     const uploadPack = this.uploadPack ?? this.remoteProgram(this.remote, "uploadpack");
@@ -1119,9 +1160,45 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     };
     // git's fetch runs with fetch_if_missing = 0: its walks read through the history's view
     // without lazy fetch (the facade above), never a store-wide switch
+    // the FETCH_HEAD lines of a fetch, as git's get_ref_map marks them
+    const markedOf = (result: FetchClientResult) =>
+      this.fetchHeadEntries(result, {
+        given: given.length,
+        merge: mergeRefs,
+        // explicit refspecs (and the HEAD of an unconfigured remote) are all to merge;
+        // configured ones only when the first names one ref and no upstream is set
+        explicit: !useConfig,
+        firstIsExact: given.length > 0 && !parseRefSpec(given[0]).wildcard,
+        hasMerge: upstream !== undefined,
+      });
     const result = await withRemoteUploadPack(remote, sessionOptions, (connection) =>
       fetchFromConnection(connection, fetchOptions),
-    ).catch((error: unknown) => {
+    ).catch(async (error: unknown) => {
+      // a refusing reference-transaction hook (git dies): without --atomic append_fetch_head
+      // had written each line as the refs were stored, all of them before git 2.5x's one
+      // transaction, those up to the refused ref's own in 2.43's one per ref; with --atomic
+      // they wait for commit_fetch_head and FETCH_HEAD stays truncated (statewalker/webrun-vcs#503)
+      const partial =
+        error instanceof RefTransactionAbortedError ? fetchResultOf(error) : undefined;
+      if (partial && writesFetchHead && !this.atomic && checkout?.writeFetchHead) {
+        // in git's write order (store_updated_refs' two passes: the lines for merge first)
+        const kept = (await markedOf(partial)).filter((e) => !e.shallowRejected);
+        const marked = [
+          ...kept.filter((e) => !e.notForMerge),
+          ...kept.filter((e) => e.notForMerge),
+        ];
+        const refusedRef = refusedRefOf(error);
+        const at =
+          refusedRef === undefined ? -1 : marked.findIndex((e) => e.localRef === refusedRef);
+        const written = at < 0 ? marked : marked.slice(0, at + 1);
+        await checkout.writeFetchHead(
+          formatFetchHead(
+            written.map(({ oid, remoteRef, notForMerge }) => ({ oid, remoteRef, notForMerge })),
+            remoteUrl,
+          ),
+          { append: true },
+        );
+      }
       // git dies on a source that names no remote ref (a hidden one included)
       const message = error instanceof Error ? error.message : "";
       if (message.startsWith("couldn't find remote ref ")) {
@@ -1155,15 +1232,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     // a failed --atomic transaction: git's error after the ref lines
     if (result.refTransactionError !== undefined) errors.push(result.refTransactionError);
 
-    const marked = await this.fetchHeadEntries(result, {
-      given: given.length,
-      merge: mergeRefs,
-      // explicit refspecs (and the HEAD of an unconfigured remote) are all to merge;
-      // configured ones only when the first names one ref and no upstream is set
-      explicit: !useConfig,
-      firstIsExact: given.length > 0 && !parseRefSpec(given[0]).wildcard,
-      hasMerge: upstream !== undefined,
-    });
+    const marked = await markedOf(result);
     // store_updated_refs: a ref rejected for the shallow commits it needs is skipped, with
     // git's warning when it is for merge
     for (const e of marked) {
@@ -1288,9 +1357,33 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     if (this.negotiationTips.length > 0 || this.negotiationCompatibility() === "2.43") {
       return this.negotiationTips;
     }
-    const store = RemoteConfigStore.from(this.workingCopy);
-    if (!store.isConfigured(this.remote)) return [];
-    return store.values(`remote.${this.remote}.negotiationRestrict`).filter((v) => v !== "");
+    return this.remoteTransportOption("negotiationRestrict");
+  }
+
+  /**
+   * The `--negotiation-include` revisions given, else the remote's
+   * `remote.<name>.negotiationInclude` values; none under git 2.43, which has neither.
+   */
+  private negotiationIncludesGiven(): string[] {
+    if (this.negotiationCompatibility() === "2.43") return [];
+    if (this.negotiationIncludes.length > 0) return this.negotiationIncludes;
+    return this.remoteTransportOption("negotiationInclude");
+  }
+
+  /**
+   * A multi-valued `remote.<name>.<key>` as transport.c's parse_transport_option keeps it:
+   * each value appended, an empty one clearing the list. git reads it for the remote named
+   * as given, a URL or path too (remote_get makes a remote of that name).
+   */
+  private remoteTransportOption(key: string): string[] {
+    const list: string[] = [];
+    for (const value of RemoteConfigStore.from(this.workingCopy).values(
+      `remote.${this.remote}.${key}`,
+    )) {
+      if (value === "") list.length = 0;
+      else list.push(value);
+    }
+    return list;
   }
 
   /**
@@ -1301,9 +1394,10 @@ export class FetchCommand extends TransportCommand<FetchResult> {
   private async resolveNegotiationTips(
     messages: string[],
     given: readonly string[] = this.negotiationTips,
+    optionName?: string,
   ): Promise<ObjectId[]> {
     const legacy = this.negotiationCompatibility() === "2.43";
-    const option = legacy ? "--negotiation-tip" : "--negotiation-restrict";
+    const option = optionName ?? (legacy ? "--negotiation-tip" : "--negotiation-restrict");
     const tips: ObjectId[] = [];
     const glob = (text: string) => /[*?[\\]/.test(text);
     const refs = given.some(glob)
@@ -1349,6 +1443,11 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     const messages: string[] = [...legacyMessages];
     const given = this.negotiationTipsGiven();
     const tips = await this.resolveNegotiationTips(messages, given);
+    const includesGiven = this.negotiationIncludesGiven();
+    const includes =
+      includesGiven.length > 0
+        ? await this.resolveNegotiationTips(messages, includesGiven, "--negotiation-include")
+        : [];
     const remote = await this.prepareRemote(remoteUrl);
     if (given.length === 0) {
       throw new GitApiError("fatal: --negotiate-only needs one or more --negotiation-restrict=*", {
@@ -1377,6 +1476,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
         negotiateOnly(connection, {
           repository: createRepositoryFacade({ history: historyWithoutLazyFetch(history) }),
           tips,
+          ...(includes.length > 0 ? { includes } : {}),
           negotiationAlgorithm: algorithm,
           shallow,
           ...(sessionId !== undefined ? { sessionId } : {}),
