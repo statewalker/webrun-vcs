@@ -578,6 +578,11 @@ export class MergeCommand extends GitCommand<MergeResult> {
     return this;
   }
 
+  /** git sets `warn_on_auto_comment_char`: 2.5x warns of `core.commentChar=auto` here. */
+  protected override autoCommentCharWarningEntryPoints(): readonly string[] {
+    return ["call"];
+  }
+
   /**
    * Execute the merge.
    *

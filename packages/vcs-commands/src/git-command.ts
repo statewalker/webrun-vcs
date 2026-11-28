@@ -53,7 +53,10 @@ import {
   type Worktree,
 } from "@statewalker/vcs-working-tree";
 import { attributesSourceResolver } from "./commands/attributes-source.js";
-import { checkAutoCommentChar } from "./commands/comment-char-config.js";
+import {
+  checkAutoCommentChar,
+  enterAutoCommentCharWarning,
+} from "./commands/comment-char-config.js";
 import {
   configLoadError,
   createIdAbbreviator,
@@ -92,6 +95,7 @@ import { type ResolveOptions, RevisionResolver } from "./commands/revision-resol
 import { type SignRequest, signCommit } from "./commands/signing.js";
 import { readSparseCheckoutPatterns } from "./commands/sparse-checkout-support.js";
 import {
+  GitApiError,
   InvalidConfigError,
   NoHeadError,
   NotACommitError,
@@ -372,6 +376,56 @@ export abstract class GitCommand<T> {
     const promisor = promisorOf(workingCopy);
     if (promisor && !promisor.fetcher) promisor.setFetcher(createPromisorFetcher(workingCopy));
     this.releaseHooksAfterCalls();
+    this.warnOfAutoCommentChar();
+  }
+
+  /**
+   * The entry points that give git 2.5x's `core.commentChar=auto` deprecation warning (the
+   * commands setting `warn_on_auto_comment_char`: commit, merge, rebase, revert,
+   * cherry-pick); none by default.
+   */
+  protected autoCommentCharWarningEntryPoints(): readonly string[] {
+    return [];
+  }
+
+  /** The git version whose rules this command follows (default the hook runner's). */
+  protected gitCompatibility(): "2.43" | "2.56" {
+    return this.hooks.compatibility;
+  }
+
+  /**
+   * Wraps {@link autoCommentCharWarningEntryPoints}: the warning's lines go in front of the
+   * result's `warnings` (git prints them as the configuration is first read), or of a
+   * {@link GitApiError}'s `warnings` when the call fails; an inner call (a command this one
+   * runs) adds none, as git's children see `GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN`.
+   */
+  private warnOfAutoCommentChar(): void {
+    const names = this.autoCommentCharWarningEntryPoints();
+    if (names.length === 0) return;
+    const self = this as unknown as Record<string, unknown>;
+    for (const name of names) {
+      const method = self[name];
+      if (typeof method !== "function") continue;
+      self[name] = async (...args: unknown[]) => {
+        const { lines, leave } = enterAutoCommentCharWarning(
+          this._workingCopy,
+          this.gitCompatibility(),
+        );
+        try {
+          const result = await (method as (...a: unknown[]) => Promise<unknown>).apply(this, args);
+          if (!lines || !result || typeof result !== "object") return result;
+          const earlier = (result as { warnings?: string[] }).warnings ?? [];
+          return { ...(result as object), warnings: [...lines, ...earlier] };
+        } catch (error) {
+          if (lines && error instanceof GitApiError) {
+            error.warnings = [...lines, ...(error.warnings ?? [])];
+          }
+          throw error;
+        } finally {
+          leave();
+        }
+      };
+    }
   }
 
   /**
