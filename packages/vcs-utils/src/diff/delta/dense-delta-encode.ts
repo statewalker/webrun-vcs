@@ -117,7 +117,8 @@ export function createDenseDeltaIndex(
 }
 
 /** Index memory, for window accounting. */
-export const denseDeltaIndexBytes = (i: DenseDeltaIndex) => i.start.byteLength + i.pos.byteLength * 2;
+export const denseDeltaIndexBytes = (i: DenseDeltaIndex) =>
+  i.start.byteLength + i.pos.byteLength * 2;
 
 /** A growable byte buffer (a number[] costs 8+ bytes per byte and a copy at the end). */
 class Sink {

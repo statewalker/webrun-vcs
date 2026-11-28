@@ -133,7 +133,8 @@ export function createGitDeltaIndex(source: Uint8Array): GitDeltaIndex {
   for (let data = entries * RABIN_WINDOW - RABIN_WINDOW; data >= 0; data -= RABIN_WINDOW) {
     let val = 0;
     for (let k = 1; k <= RABIN_WINDOW; k++)
-      val = (((val << 8) | (source[data + k] as number)) ^ (T[val >>> RABIN_SHIFT] as number)) >>> 0;
+      val =
+        (((val << 8) | (source[data + k] as number)) ^ (T[val >>> RABIN_SHIFT] as number)) >>> 0;
     if (val === prevVal) {
       // keep the lowest of consecutive identical blocks
       ePtr[n - 1] = data + RABIN_WINDOW;

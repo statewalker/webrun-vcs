@@ -129,7 +129,13 @@ describe("encodeGitDelta is git's create_delta", () => {
       for (const [a, b] of cases) {
         writeFileSync(join(dir, "a"), a);
         writeFileSync(join(dir, "b"), b);
-        execFileSync(testTool as string, ["delta", "-d", join(dir, "a"), join(dir, "b"), join(dir, "d")]);
+        execFileSync(testTool as string, [
+          "delta",
+          "-d",
+          join(dir, "a"),
+          join(dir, "b"),
+          join(dir, "d"),
+        ]);
         const native = new Uint8Array(readFileSync(join(dir, "d")));
         const ours = encodeGitDelta(createGitDeltaIndex(a), b) as Uint8Array;
         expect(ours.length).toBe(native.length);

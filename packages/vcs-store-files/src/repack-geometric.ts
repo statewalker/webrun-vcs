@@ -441,7 +441,15 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
       ids.push(id);
       if (walks) hinted.add(id);
     };
-    const byMtime = [...include, ...(open ?? [])].sort((a, b) => b.mtime - a.mtime);
+    // read_packs_list_from_stdin: the packs by base name (string_list_sort), then by mtime in
+    // seconds, newest first (pack_mtime_cmp; glibc's qsort is stable): packs of one second
+    // keep their names' order
+    const seconds = (g: PackInfo) => Math.floor(g.mtime / 1000);
+    const byMtime = [...include, ...(open ?? [])]
+      .map((g) => ({ g, name: `${packNameOf(g.pack)}.pack` }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .sort((a, b) => seconds(b.g) - seconds(a.g))
+      .map(({ g }) => g);
     for (const g of byMtime) for (const id of g.pack.ids()) await add(id, false);
     if (unpacked) for (const key of await looseIds()) await add(key, true);
     if (open) {

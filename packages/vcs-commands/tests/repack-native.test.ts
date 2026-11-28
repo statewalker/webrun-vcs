@@ -1360,22 +1360,32 @@ describeGit("repack twins", () => {
       `${Array.from({ length: 400 }, (_, i) => `${s} line ${i} of a long file ${i % 7}`).join("\n")}\n${n}\n`;
     const zero = " 0000000000000000000000000000000000000000";
 
-    for (const packFirst of [false, true])
-      it(`t5300-pack-object: the delta attribute unset under --geometric (pack-objects' --stdin-packs hint walk, ${packFirst ? "packed" : "loose: 2.43 names no loose object"})`, async () => {
-        const caseDir = newCase(root, `delta-attribute-geometric-${packFirst}`);
+    // shift 5 names the two packs in the other order (they tie on mtime: see below)
+    for (const [packFirst, shift] of [
+      [false, 0],
+      [true, 0],
+      [true, 5],
+    ] as const)
+      it(`t5300-pack-object: the delta attribute unset under --geometric (pack-objects' --stdin-packs hint walk, ${packFirst ? `packed, dates +${shift}` : "loose: 2.43 names no loose object"})`, async () => {
+        const caseDir = newCase(root, `delta-attribute-geometric-${packFirst}-${shift}`);
         const r = initRepo(root, caseDir);
-        r.commit("one", {
-          ".gitattributes": "*.bin -delta\n",
-          "a.bin": big(1, "b"),
-          "a.txt": big(1, "t"),
-        });
+        // threaded find_deltas hands work between threads as they finish: one thread, as ours
+        r.git(["config", "pack.threads", "1"]);
+        // pinned dates: the second commit freshens the first pack, so both packs tie on mtime
+        // and git orders them by name, which the commits' ids decide
+        const at = 1700000000 + shift;
+        r.commit(
+          "one",
+          { ".gitattributes": "*.bin -delta\n", "a.bin": big(1, "b"), "a.txt": big(1, "t") },
+          at,
+        );
         if (packFirst) {
           r.git(["repack", "-q", "-d"]);
           // date the first pack back: packs of one second tie on mtime, which orders them
           const dir = join(r.gitDir, "objects/pack");
           for (const n of readdirSync(dir)) utimesSync(join(dir, n), 1700000000, 1700000000);
         }
-        r.commit("two", { "a.bin": big(2, "b"), "a.txt": big(2, "t") });
+        r.commit("two", { "a.bin": big(2, "b"), "a.txt": big(2, "t") }, at + 60);
         if (packFirst) r.git(["repack", "-q", "-d"]);
         const ids = [1, 2].flatMap((n) => [r.blob(big(n, "b")), r.blob(big(n, "t"))]);
         const { twins } = await repackTwins(caseDir, ["--geometric=2", "-d", "-f"], (c) =>
