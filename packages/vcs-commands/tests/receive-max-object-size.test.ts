@@ -100,30 +100,33 @@ describeGit("receive-pack's per-object limit (maxObjectSize)", () => {
     { child: "index-pack", unpackLimit: "1" },
     { child: "unpack-objects", unpackLimit: "10000" },
   ]) {
-    it(`a blob over the limit refuses the pack as git's ${child} death (no ref, nothing kept)`, async () => {
-      const src = source(1, BLOB_SIZE);
-      const t = twins(src, [["receive.unpackLimit", unpackLimit]]);
-      const { served, mine } = await pushLimited(t, 16 * 1024);
-      const theirs = nativeOutcome(served);
-      // the refusal native git's receive-pack gives when its child dies: its own words only
-      expect(theirs).toEqual({
-        ok: false,
-        porcelain: ["!\tHEAD:refs/heads/main\t[remote rejected] (unpacker error)"],
-        remote: [],
-        unpack: [`error: remote unpack failed: ${child} abnormal exit`],
+    // 16 MiB: more than the socket buffers hold, so the rest of the refused pack must be read
+    // (git's client still writing it would see a reset and never read the report)
+    for (const size of [BLOB_SIZE, 16 * 1024 * 1024])
+      it(`a blob over the limit refuses the pack as git's ${child} death (no ref, nothing kept, ${size} bytes)`, async () => {
+        const src = source(1, size);
+        const t = twins(src, [["receive.unpackLimit", unpackLimit]]);
+        const { served, mine } = await pushLimited(t, 16 * 1024);
+        const theirs = nativeOutcome(served);
+        // the refusal native git's receive-pack gives when its child dies: its own words only
+        expect(theirs).toEqual({
+          ok: false,
+          porcelain: ["!\tHEAD:refs/heads/main\t[remote rejected] (unpacker error)"],
+          remote: [],
+          unpack: [`error: remote unpack failed: ${child} abnormal exit`],
+        });
+        expect(mine.error).toBeUndefined();
+        expect(mine.result && ourOutcome(mine.result)).toEqual(theirs);
+        for (const name of ["d", "o"] as const) {
+          const dst = join(t[name], "dst");
+          const state = stateOf(dst);
+          expect(state.refs).toBe("");
+          expect(state.objects).toEqual([]);
+          expect(state.packs).toBe(0);
+          expect(state.loose).toBe(false);
+          expect(quarantines(dst)).toEqual([]);
+        }
       });
-      expect(mine.error).toBeUndefined();
-      expect(mine.result && ourOutcome(mine.result)).toEqual(theirs);
-      for (const name of ["d", "o"] as const) {
-        const dst = join(t[name], "dst");
-        const state = stateOf(dst);
-        expect(state.refs).toBe("");
-        expect(state.objects).toEqual([]);
-        expect(state.packs).toBe(0);
-        expect(state.loose).toBe(false);
-        expect(quarantines(dst)).toEqual([]);
-      }
-    });
 
     it(`the same push under the limit, or without one, is accepted (${child})`, async () => {
       for (const limit of [BLOB_SIZE + 1, undefined]) {

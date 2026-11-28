@@ -591,7 +591,13 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
           const fsck = await receivePackConfig(ctx).fsckObjects?.();
           const received = fsck ? new ReceivedObjects(formatOf(repository).rawLength) : undefined;
           // receive.maxInputSize: the child dies once it has read more than the limit
-          const limited = limitPackInput(state.packStream, receivePackConfig(ctx).maxInputSize);
+          // a pack the import stops reading early is held open while the client may still be
+          // writing it (drainRefusedPack): drained after a refusal, released otherwise
+          const limited = limitPackInput(
+            state.packStream,
+            receivePackConfig(ctx).maxInputSize,
+            receivePackConfig(ctx).drainRefusedPack === true,
+          );
           state.limitedPack = limited;
           // kept aside until the push is accepted (when the repository can quarantine)
           // receive.unpackLimit: unpack-objects below it, index-pack from it on
@@ -604,6 +610,8 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
             ...(maxObjectSize !== undefined ? { maxObjectSize } : {}),
             ...(received ? { onObject: (id, type, entry) => received.add(id, type, entry) } : {}),
           });
+          // an import that stopped before the stream's end leaves nothing to drain
+          await limited.release();
           state.quarantine = quarantine;
           output.packResult = result;
           if (!quarantine) warnNoQuarantine(ctx, repository);
@@ -662,6 +670,7 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
           }
           return "UNPACK_FAILED";
         }
+        await state.limitedPack?.release();
         // git: "unpack <error>", and every command "unpacker error"
         state.unpackStatus = await unpackErrorStatus(
           ctx,
@@ -2413,6 +2422,8 @@ interface LimitedPackInput {
   readonly error?: PackInputTooLargeError;
   /** The object count of the pack's header, once its 12 bytes were read */
   readonly objectCount?: number;
+  /** Closes a source held open after the import stopped early, without reading it */
+  release(): Promise<void>;
 }
 
 /** Whether `e` (or what it wraps) is a pack refused for an object over `maxObjectSize`. */
@@ -2426,13 +2437,21 @@ function objectTooLarge(e: unknown): boolean {
 /**
  * `source` failing with {@link PackInputTooLargeError} once more than `limit` bytes came
  * (git's `consumed_bytes > max_input_size`); no limit for an absent, 0 or negative one. Past
- * the limit the source is left open, so the rest can be drained. The header's object count is
- * kept either way (which child git would have run).
+ * the limit the source is left open, so the rest can be drained; with `holdOnAbandon` also when
+ * the import stops reading early (a refused object), until `drain()` or `release()`. The
+ * header's object count is kept either way (which child git would have run).
  */
-function limitPackInput(source: AsyncIterable<Uint8Array>, limit?: number): LimitedPackInput {
+function limitPackInput(
+  source: AsyncIterable<Uint8Array>,
+  limit?: number,
+  holdOnAbandon = false,
+): LimitedPackInput {
   const bounded = limit !== undefined && limit > 0;
   const it = source[Symbol.asyncIterator]();
   let exceeded = false;
+  let ended = false;
+  /** Left open after the import stopped early, not yet drained or released */
+  let held = false;
   const out: { error?: PackInputTooLargeError; objectCount?: number } = {};
   const stream = (async function* () {
     let total = 0;
@@ -2454,8 +2473,10 @@ function limitPackInput(source: AsyncIterable<Uint8Array>, limit?: number): Limi
         }
         yield chunk;
       }
+      ended = true;
     } finally {
-      if (!exceeded) await it.return?.()?.catch?.(() => {});
+      if (!exceeded && !ended && holdOnAbandon) held = true;
+      else if (!exceeded) await it.return?.()?.catch?.(() => {});
     }
   })();
   return {
@@ -2466,8 +2487,14 @@ function limitPackInput(source: AsyncIterable<Uint8Array>, limit?: number): Limi
     get objectCount() {
       return out.objectCount;
     },
+    release: async () => {
+      if (!held) return;
+      held = false;
+      await it.return?.()?.catch?.(() => {});
+    },
     drain: async () => {
-      if (!exceeded) return;
+      if (!exceeded && !held) return;
+      held = false;
       try {
         for (let r = await it.next(); !r.done; r = await it.next()) {
           // dropped
