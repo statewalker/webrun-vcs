@@ -1155,6 +1155,45 @@ describeGit("fsmonitor against native git (t7519-status-fsmonitor.sh)", () => {
     });
   });
 
+  it("a branch switch's refresh_index skips valid entries and refreshes the reported ones", async () => {
+    // (statewalker/webrun-vcs#526) a branch with one more file to switch to
+    git(["-c", "core.fsmonitor=", "checkout", "-qb", "other"]);
+    put("added", "added\n");
+    git(["-c", "core.fsmonitor=", "add", "added"]);
+    git(["-c", "core.fsmonitor=", "commit", "-qm", "other"]);
+    git(["-c", "core.fsmonitor=", "checkout", "-q", "main"]);
+    hook(LISTED);
+    report([]);
+    dateBack();
+    await statusTwins();
+    await statusTwins({ keep: "ours" });
+    // every file's stat moves, its content does not; the monitor reports two of them
+    dateBack();
+    report(["tracked", "dir1/modified"]);
+    /** Whether an entry's index mtime is its file's (refreshed), per path. */
+    const fresh = () =>
+      ["tracked", "dir1/modified", "dir1/tracked"].map((path) => {
+        const debug = git(["ls-files", "--debug", "--", path]);
+        const mtime = Number(/mtime: (\d+):/.exec(debug)?.[1]);
+        return `${path} ${mtime === Math.floor(statSync(join(dir, path)).mtimeMs / 1000)}`;
+      });
+    const expected = ["tracked true", "dir1/modified true", "dir1/tracked false"];
+    await commandTwins(
+      ["checkout", "-q", "other"],
+      (g) => g.checkout().setName("other").call(),
+      undefined,
+      false,
+      {
+        afterNative: () => expect(fresh()).toEqual(expected),
+      },
+    );
+    expect(fresh()).toEqual(expected);
+    // the reported entries were refreshed (replaced: no bit), the others kept valid unseen
+    const bits = git(["ls-files", "-f"]);
+    expect(bits).toContain("h dir1/tracked\n");
+    expect(bits).toContain("H tracked\n");
+  });
+
   for (const how of ["reset --hard", "checkout -f"] as const) {
     const nativeArgs =
       how === "reset --hard" ? ["reset", "-q", "--hard", "HEAD"] : ["checkout", "-qf", "main"];

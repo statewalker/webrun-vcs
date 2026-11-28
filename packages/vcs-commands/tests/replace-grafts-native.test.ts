@@ -289,8 +289,8 @@ describeGit("replace refs and grafts in porcelain commands, native twins", () =>
     // git's status reads as modified when the entry is racily clean: keep every entry
     // stat-clean (the twins below decide both cases), mtimes only as utimes sets no ctime
     g(dir, "config", "core.trustctime", "false");
+    // (no refresh first: each checkout refreshes the copy's stale stat data itself, #526)
     const { nd, od } = twins(dir);
-    for (const d of [nd, od]) g(d, "update-index", "-q", "--refresh");
     const checkout = async (name: string) => {
       for (const d of [nd, od]) dateIndex(d, 3600);
       g(nd, "checkout", "-q", "--detach", name);
@@ -312,8 +312,8 @@ describeGit("replace refs and grafts in porcelain commands, native twins", () =>
     const blob = g(dir, "rev-parse", `${ids.three}:three.txt`);
     g(dir, "replace", blob, gitIn(dir, ["hash-object", "-w", "--stdin"], "replaced content\n"));
     const { nd, od } = twins(dir);
-    // a copy has new inodes: refresh each index first, as git's checkout trusts the stat data
-    for (const d of [nd, od]) g(d, "update-index", "-q", "--refresh");
+    // a copy has new inodes: each checkout refreshes the stale stat data first, as git's
+    // merge_working_tree does (#526), so no `update-index --refresh` is needed here
     // from one, which has no three.txt, so the checkout of three writes it
     g(nd, "checkout", "-q", "--detach", "one");
     await (await open(od)).checkout().setName("one").call();
