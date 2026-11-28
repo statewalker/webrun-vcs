@@ -15,12 +15,14 @@ import { createGitFilesBackend, openGitLinkedWorktrees } from "@statewalker/vcs-
 import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
+  createNodeHookRunner,
 } from "@statewalker/vcs-utils-node/files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { InitCommand } from "../src/commands/init-command.js";
 import { Git } from "../src/git.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
+import { nativeAtLeast } from "./plumbing-native-support.js";
 import { testEnv } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
@@ -165,5 +167,94 @@ describeGit("init.defaultBranch as the new repository sees it (#224)", () => {
     expect(head("work/oc/.git")).toBe(head("work/nc/.git"));
     expect(head("work/oc/.git")).toBe("ref: refs/heads/trunk\n");
     expect(cloned.defaultBranch).toBe("trunk");
+  });
+});
+
+/**
+ * The hint itself as each git version prints it (statewalker/webrun-vcs#513): 2.43's
+ * `repo_default_branch_name` calls `advise()` with its own text, whatever
+ * `advice.defaultBranchName` says; 2.5x calls `advise_if_enabled()` with the "Disable this
+ * message" line; `-q` silences both. Ours follows the native git through the hook runner's
+ * compatibility, or `setCompatibility`.
+ */
+describeGit("the default-branch hint per git version (#513)", () => {
+  const compatibility = nativeAtLeast(2, 44) ? "2.56" : "2.43";
+  let dir: string;
+  let k = 0;
+  beforeAll(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), "init-default-branch-hint-")));
+  });
+  afterAll(() => removeTempDir(dir), CLEANUP_TIMEOUT);
+
+  const env = (config: Array<[string, string]> = []) => {
+    const out: Record<string, string> = { ...testEnv(dir), GIT_CONFIG_GLOBAL: join(dir, "none") };
+    const base = Number(out.GIT_CONFIG_COUNT ?? "0");
+    out.GIT_CONFIG_COUNT = String(base + config.length);
+    config.forEach(([key, value], i) => {
+      out[`GIT_CONFIG_KEY_${base + i}`] = key;
+      out[`GIT_CONFIG_VALUE_${base + i}`] = value;
+    });
+    return out;
+  };
+
+  /** Native `git init [-q] <name>`'s hint lines. */
+  const nativeHint = (e: Record<string, string>, quiet = false) => {
+    const name = `n${k++}`;
+    const r = spawnSync("git", ["init", ...(quiet ? ["-q"] : []), "--template=", name], {
+      cwd: dir,
+      env: e,
+      encoding: "utf8",
+    });
+    expect(r.status, r.stderr).toBe(0);
+    return r.stderr.split("\n").filter((l) => l.startsWith("hint:"));
+  };
+
+  /** Our init's hint lines, under the native git's compatibility given by the hook runner. */
+  const ourHint = async (
+    e: Record<string, string>,
+    configure: (init: InitCommand) => InitCommand = (c) => c,
+  ) => {
+    const environment = createNodeGitHostEnvironment({
+      env: e,
+      hookRunner: createNodeHookRunner({ env: e, compatibility }),
+    });
+    const init = new InitCommand()
+      .setFilesApi(createNodeFilesApi({ rootDir: dir }))
+      .setEnvironment(environment)
+      .setDirectory(`o${k++}`)
+      .setTemplate("");
+    return (await configure(init).call()).hints ?? [];
+  };
+
+  it('t0001-init.sh: "advice on unconfigured init.defaultBranch"', async () => {
+    const native = nativeHint(env());
+    expect(native.length).toBeGreaterThan(0);
+    expect(await ourHint(env())).toEqual(native);
+  });
+
+  it('t0001-init.sh: "advice on unconfigured init.defaultBranch disabled" (2.5x; 2.43 still hints)', async () => {
+    const e = env([["advice.defaultBranchName", "false"]]);
+    const native = nativeHint(e);
+    expect(native.length > 0).toBe(compatibility === "2.43");
+    expect(await ourHint(e)).toEqual(native);
+  });
+
+  it("-q prints no hint in either version", async () => {
+    expect(nativeHint(env(), true)).toEqual([]);
+    expect(await ourHint(env(), (c) => c.setQuiet(true))).toEqual([]);
+  });
+
+  it("setCompatibility overrides the hook runner's", async () => {
+    const e = env([["advice.defaultBranchName", "false"]]);
+    const old = await ourHint(e, (c) => c.setCompatibility("2.43"));
+    expect(old[1]).toBe(
+      "hint: is subject to change. To configure the initial branch name to use in all",
+    );
+    expect(old).not.toContain("hint:");
+    expect(await ourHint(e, (c) => c.setCompatibility("2.56"))).toEqual([]);
+    const current = await ourHint(env(), (c) => c.setCompatibility("2.56"));
+    expect(current.at(-1)).toBe(
+      'hint: Disable this message with "git config set advice.defaultBranchName false"',
+    );
   });
 });

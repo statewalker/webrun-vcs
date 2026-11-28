@@ -23,7 +23,7 @@ import type { FilesApi } from "@statewalker/vcs-utils/files";
 import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 
 import { type LegacyRemote, RemoteConfigStore, setLegacyRemote } from "../remote-config/index.js";
-import { defaultBranchHint } from "./default-branch.js";
+import { defaultBranchHint, defaultBranchHint243 } from "./default-branch.js";
 import { commonGitFileOf } from "./git-hooks.js";
 import { hostEnvironmentOf } from "./git-ident.js";
 
@@ -173,27 +173,11 @@ function defaultBranchName(
   const configured = store.value("init.defaultBranch");
   if (configured !== undefined && configured !== "") return { name: configured };
   const name = "master";
+  // 2.43 calls advise(), whatever advice.defaultBranchName says; 2.5x advise_if_enabled()
+  if (compatibility === "2.43") return { name, hint: defaultBranchHint243(name).join("\n") };
   const advice = store.value("advice.defaultBranchName");
   if (advice !== undefined && parseGitBool(advice) === false) return { name };
-  const hint =
-    compatibility === "2.43" ? defaultBranchHint243(name) : defaultBranchHint(name, false);
-  return { name, hint: hint.join("\n") };
-}
-
-/** git 2.43's `default_branch_name_advice` (an empty line is `hint: `, with its space). */
-function defaultBranchHint243(name: string): string[] {
-  return [
-    `Using '${name}' as the name for the initial branch. This default branch name`,
-    "is subject to change. To configure the initial branch name to use in all",
-    "of your new repositories, which will suppress this warning, call:",
-    "",
-    "\tgit config --global init.defaultBranch <name>",
-    "",
-    "Names commonly chosen instead of 'master' are 'main', 'trunk' and",
-    "'development'. The just-created branch can be renamed via this command:",
-    "",
-    "\tgit branch -m <name>",
-  ].map((line) => `hint: ${line}`);
+  return { name, hint: defaultBranchHint(name, false).join("\n") };
 }
 
 /**
