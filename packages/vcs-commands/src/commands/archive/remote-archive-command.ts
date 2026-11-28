@@ -19,12 +19,19 @@ import { withRemoteSession } from "../remote-transport.js";
 import { ArchiveCommand } from "./archive-command.js";
 import { uploadArchiveWriterOf } from "./upload-archive-writer.js";
 
-/** What the in-process upload-archive may write ahead of the client. */
-const LOCAL_HIGH_WATER_MARK = 1 << 20;
+/**
+ * What either end of the in-process upload-archive may write ahead of the other: a Linux
+ * pipe's capacity, as git's pipes to its upload-archive child (so a request the writer stops
+ * reading fails the client as git's does, statewalker/webrun-vcs#516).
+ */
+const LOCAL_HIGH_WATER_MARK = 1 << 16;
 
 /** What `git archive --remote` gave. */
 export interface RemoteArchiveResult {
-  /** 0; 1 when the remote reported an error; 128 when the client died */
+  /**
+   * 0; 1 when the remote reported an error; 128 when the client died; 141 when the request
+   * could not be written (git's client killed by SIGPIPE)
+   */
   exitCode: number;
   /**
    * The archive (git's stdout, or `-o`'s file), the `--list` lines for `--list`; empty when
