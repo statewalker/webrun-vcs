@@ -208,9 +208,8 @@ export function createPromisorFetcher(
       });
       // loaded when first needed: GitCommand installs this fetcher, and the transport's
       // modules (local remotes run commands) import GitCommand
-      const { prepareRemote, protocolVersionOf, withRemoteUploadPack } = await import(
-        "./remote-transport.js"
-      );
+      const { localLazyFetchOf, prepareRemote, protocolVersionOf, withRemoteUploadPack } =
+        await import("./remote-transport.js");
       const { remoteHookSession } = await import("./local-transport.js");
       const prepared = await prepareRemote(
         workingCopy,
@@ -238,6 +237,13 @@ export function createPromisorFetcher(
           localHooks: (remote) => remoteHookSession(workingCopy, remote, { localPush: true }),
           // the child fetch's local upload-pack inherits GIT_NAMESPACE
           ...(environment?.namespace ? { namespace: environment.namespace } : {}),
+          // and its GIT_NO_LAZY_FETCH=0: a local promisor's upload-pack fetches what it lacks
+          ...localLazyFetchOf(environment, {
+            transports: options.transports ?? createDefaultTransports(),
+            ...(options.credentialHelper ? { credentialHelper: options.credentialHelper } : {}),
+            ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+            ...(options.warningCallback ? { warningCallback: options.warningCallback } : {}),
+          }),
         },
         async (connection) => {
           try {
