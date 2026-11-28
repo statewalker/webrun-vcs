@@ -1086,6 +1086,58 @@ export class HookSession {
   }
 
   /**
+   * Runs a program git starts from an argv without a shell (run-command.c with `use_shell =
+   * 0`, as `pipe_command` runs `gpg.ssh.defaultKeyCommand`): `argv[0]` as `execvp` runs it
+   * (a word with a `/` is a path from the directory git runs in, any other is looked up in
+   * `PATH`; no `~` or variable expansion), the arguments verbatim, stdin closed, git's own
+   * variables with nothing removed. Its exit code and output; `startError` is the line git
+   * prints when it cannot start the program (`error: cannot run <word>: <reason>` for a word
+   * it looks up in `PATH`, `fatal: cannot exec '<path>': <reason>` for a path), the program
+   * then counting as failed (exit code 127). Undefined without a runner or a layout.
+   */
+  async runArgv(
+    name: string,
+    argv: readonly string[],
+  ): Promise<
+    { exitCode: number; stdout: string; stderr: string; startError?: string } | undefined
+  > {
+    const runner = this.runner;
+    if (!runner) return undefined;
+    const layout = await this.host.layout();
+    if (!layout) return undefined;
+    const [program = "", ...args] = argv;
+    const { invocation } = this.invocationOf(
+      layout,
+      name,
+      { kind: "configured", name, command: program },
+      { args, keepStdout: true },
+    );
+    delete invocation.command;
+    invocation.argv = true;
+    let outcome: HookOutcome | undefined;
+    let failure: string | undefined;
+    try {
+      outcome = await runner.run(invocation);
+    } catch (error) {
+      failure = String((error as Error)?.message ?? error);
+    }
+    failure = outcome ? outcome.startFailure : (failure ?? "No such file or directory");
+    if (failure !== undefined) {
+      // run-command.c: a PATH lookup that fails is the parent's error(), an exec that fails
+      // is the child's die (child_err_spew)
+      const startError = program.includes("/")
+        ? `fatal: cannot exec '${program}': ${failure}`
+        : `error: cannot run ${program}: ${failure}`;
+      return { exitCode: 127, stdout: "", stderr: "", startError };
+    }
+    return {
+      exitCode: outcome?.exitCode ?? 127,
+      stdout: decoder.decode(outcome?.stdout ?? new Uint8Array(0)),
+      stderr: decoder.decode(outcome?.stderr ?? new Uint8Array(0)),
+    };
+  }
+
+  /**
    * A program git runs through the shell with variables of its own (diff.c's
    * `run_external_diff`: `use_shell`, the worktree's top as its directory, its stdout git's):
    * its exit code and output as bytes; undefined without a runner or a layout, an exit code

@@ -436,6 +436,15 @@ export interface HookInvocation {
    * a script file; {@link path} then holds the command too
    */
   command?: string;
+  /**
+   * A program git runs from an argv without a shell (run-command.c with `use_shell = 0`:
+   * `get_default_ssh_signing_key` runs `gpg.ssh.defaultKeyCommand` so): {@link path} is
+   * `argv[0]`, run as `execvp` runs it (a word holding a `/` is a path, relative to
+   * {@link cwd}; any other word is looked up in `PATH`), with {@link args} passed verbatim, no
+   * `~`, variable or quote expansion. A runner that cannot start it answers an outcome with
+   * {@link HookOutcome.startFailure} rather than `undefined`
+   */
+  argv?: boolean;
 }
 
 /** What a hook did: its exit code and what it wrote. */
@@ -446,6 +455,12 @@ export interface HookOutcome {
   stdout: Uint8Array;
   /** What it wrote on stderr (its stdout too, with `stdoutToStderr`), in order */
   stderr: Uint8Array;
+  /**
+   * An {@link HookInvocation.argv} program that could not be started: the reason as
+   * `strerror` gives it (`No such file or directory`, `Permission denied`); git then prints
+   * its own line for it (`cannot run` or `cannot exec`)
+   */
+  startFailure?: string;
 }
 
 /**

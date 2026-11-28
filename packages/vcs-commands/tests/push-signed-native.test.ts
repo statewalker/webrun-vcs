@@ -252,7 +252,7 @@ function stderrOf(text: string): string[] {
     .map((l) => l.trimEnd())
     .filter(
       (l) =>
-        /^( [-!+*= ] |fatal: |warning: |error: gpg|\[GNUPG|gpg: )/.test(l) &&
+        /^( [-!+*= ] |fatal: |warning: |error: gpg|error: cannot run |\[GNUPG|gpg: )/.test(l) &&
         l !== "fatal: the remote end hung up unexpectedly",
     );
 }
@@ -510,6 +510,64 @@ describeGit("signed pushes (t5534-push-signed.sh)", () => {
     } finally {
       extraEnv = {};
       if (pid) process.kill(Number(pid));
+    }
+  });
+
+  // not ported from t5534: get_default_ssh_signing_key runs gpg.ssh.defaultKeyCommand's
+  // split_cmdline words with pipe_command and use_shell = 0, so a quoted program path holding
+  // a space is exec'd as it is (statewalker/webrun-vcs#519)
+  itSshAgent("an ssh-signed push whose gpg.ssh.defaultKeyCommand path holds a space", async () => {
+    const { key } = sshKey("agent-key");
+    const sock = join(root, "agent.sock");
+    const agent = spawnSync("ssh-agent", ["-a", sock, "-s"], { encoding: "latin1" });
+    const pid = /SSH_AGENT_PID=(\d+)/.exec(agent.stdout)?.[1];
+    try {
+      spawnSync("ssh-add", ["-q", key], { env: { ...process.env, SSH_AUTH_SOCK: sock } });
+      extraEnv = { SSH_AUTH_SOCK: sock };
+      const program = join(root, "ssh tools", "agent-key");
+      mkdirSync(join(root, "ssh tools"), { recursive: true });
+      writeFileSync(program, "#!/bin/sh\nexec ssh-add -L\n");
+      chmodSync(program, 0o755);
+      const f = fixture(sshReceiver(), {
+        "gpg.format": "ssh",
+        "gpg.ssh.defaultKeyCommand": `"${program}"`,
+      });
+      const out = await pushFourWays(f, ["--signed", "ff"]);
+      expect(out.n.status).toBe(0);
+      expect(out.n.log).toContain("GIT_PUSH_CERT_STATUS=G");
+      const fingerprint = spawnSync("ssh-keygen", ["-lf", `${key}.pub`], {
+        encoding: "latin1",
+      }).stdout.split(" ")[1];
+      expect(out.n.log).toContain(`pusher ${fingerprint}${nativeIs25x ? "" : " "} <date>`);
+    } finally {
+      extraEnv = {};
+      if (pid) process.kill(Number(pid));
+    }
+  });
+
+  // not ported from t5534: execvp expands no `~` (git prints child_err_spew's `cannot exec`
+  // line, warns and crashes in get_ssh_key_fingerprint), and a bare word git cannot find in
+  // PATH is start_command's `cannot run` error (statewalker/webrun-vcs#519)
+  itSsh("an ssh-signed push whose gpg.ssh.defaultKeyCommand is not run through sh", async () => {
+    mkdirSync(join(root, "bin"), { recursive: true });
+    const { pub } = sshKey("ssh-key");
+    writeFileSync(join(root, "bin", "keycmd"), `#!/bin/sh\necho 'key::${pub}'\n`);
+    chmodSync(join(root, "bin", "keycmd"), 0o755);
+    for (const command of ["~/bin/keycmd", "nosuchkeycmd", "$HOME/bin/keycmd"]) {
+      const f = fixture(sshReceiver(), {
+        "gpg.format": "ssh",
+        "gpg.ssh.defaultKeyCommand": command,
+      });
+      const native = spawnSync("git", ["push", "--signed", "../dst", "ff"], {
+        cwd: join(f.dirs.n, "src"),
+        env: env(),
+        encoding: "latin1",
+      });
+      expect(native.signal, native.stderr).toBe("SIGSEGV");
+      const ours = await oursPush(f, "o", "../dst", ["--signed", "ff"]);
+      expect(ours.status).toBe(139);
+      expect(ours.stderr).toEqual(stderrOf(native.stderr));
+      expect(ours.stderr).toContain("warning: gpg.ssh.defaultKeyCommand failed:");
     }
   });
 
