@@ -1,11 +1,12 @@
 import type { FilesApi, History } from "@statewalker/vcs-core";
 import {
   FileRawStorage,
+  IncrementalMidxError,
   parseExpiryDate,
   type RepackResult,
   repack as storeRepack,
 } from "@statewalker/vcs-store-files";
-import { parseGitBool } from "@statewalker/vcs-utils/encoding";
+import { parseGitBool, parseGitInt } from "@statewalker/vcs-utils/encoding";
 import { AttributesMemo, attributesSourceSetting } from "@statewalker/vcs-working-tree";
 import { GitApiError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
@@ -57,7 +58,8 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
   private _reuseDeltas = true;
   private _reuseObjects = true;
   private _writeBitmaps?: boolean;
-  private _writeMidx = false;
+  private _writeMidx: boolean | string = false;
+  private _compatibility?: "2.43" | "2.56" | "2.57";
   private _geometric?: number;
   private _filter?: string;
   private _keepPacks: string[] = [];
@@ -158,11 +160,41 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
     return this;
   }
 
-  /** `-m` (`--write-midx`): a multi-pack-index over the packs that stay. */
-  setWriteMidx(write: boolean): this {
+  /**
+   * `-m` (`--write-midx[=<mode>]`): a multi-pack-index over the packs that stay (`true` or
+   * `""`), or (`"incremental"`, git 2.55+) the incremental chain rebuilt with a new layer on top,
+   * its layers compacted by `repack.midxSplitFactor` under `--geometric`. Any other value is
+   * git's `error: unknown value for write-midx` (exit 129); under 2.43 compatibility every value
+   * is (`option `write-midx' takes no value`).
+   */
+  setWriteMidx(mode: boolean | string): this {
     this.checkCallable();
-    this._writeMidx = write;
+    this._writeMidx = mode;
     return this;
+  }
+
+  /**
+   * The git version followed where versions differ: "2.43", "2.56" (2.55 and 2.56 alike), or
+   * "2.57" (git master after 2.56, whose incremental midx layer also takes the packs its bitmap
+   * needs: kept packs, packs that stay, cruft packs). Default: the hooks' compatibility (2.43 or
+   * 2.56).
+   */
+  setCompatibility(compatibility: "2.43" | "2.56" | "2.57"): this {
+    this.checkCallable();
+    this._compatibility = compatibility;
+    return this;
+  }
+
+  /** git_config_int of the configuration: `fallback` when unset, git's death on a bad unit. */
+  private configInt(key: string, fallback: number): number {
+    const value = RemoteConfigStore.from(this.workingCopy).value(key);
+    if (value === undefined) return fallback;
+    const n = parseGitInt(value);
+    if (n === undefined)
+      throw new GitApiError(
+        `fatal: bad numeric config value '${value}' for '${key.toLowerCase()}': invalid unit`,
+      );
+    return n;
   }
 
   /** `--geometric=<factor>` (`-g`): roll small packs up into a geometric progression. */
@@ -301,6 +333,21 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
   async call(): Promise<RepackCommandResult> {
     this.checkCallable();
     this.setCallable(false);
+    const compatibility = this._compatibility ?? this.hooks.compatibility;
+    const legacy = compatibility === "2.43";
+    // repack_config (before the options): git_config_int dies on a value that is no number
+    const midxSplitFactor = legacy ? 2 : this.configInt("repack.midxSplitFactor", 2);
+    const midxNewLayerThreshold = legacy ? 8 : this.configInt("repack.midxNewLayerThreshold", 8);
+    // option_parse_write_midx (2.43: a boolean option, which takes no value)
+    let writeMidx: boolean | "incremental" = false;
+    if (typeof this._writeMidx === "string" && legacy)
+      throw new GitApiError("error: option `write-midx' takes no value", { exitCode: 129 });
+    if (this._writeMidx === true || this._writeMidx === "") writeMidx = true;
+    else if (this._writeMidx === "incremental") writeMidx = "incremental";
+    else if (typeof this._writeMidx === "string")
+      throw new GitApiError(`error: unknown value for write-midx: ${this._writeMidx}`, {
+        exitCode: 129,
+      });
     // die_for_incompatible_opt3: --unpack-unreachable counts as -A there
     const loosenAsked = this._loosen || this._unpackUnreachable !== undefined;
     const incompatible = [
@@ -309,7 +356,7 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
       ...(this._cruft ? ["--cruft"] : []),
     ];
     // 2.43 checks the pairs one by one, in its own words
-    if (this.hooks.compatibility === "2.43") {
+    if (legacy) {
       const pair = (x: string, y: string) =>
         new GitApiError(`fatal: options '${x}' and '${y}' cannot be used together`);
       if (this._keepUnreachable && loosenAsked) throw pair("--keep-unreachable", "-A");
@@ -325,6 +372,13 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
         `fatal: options '${incompatible[0]}' and '${incompatible[1]}' cannot be used together`,
       );
     const all = this._all || this._loosen || this._cruft;
+    // whatever the mode, git (2.55+) dies on a split factor below 2 or a threshold below 1
+    if (midxSplitFactor < 2)
+      throw new GitApiError(`fatal: invalid value for --midx-split-factor: ${midxSplitFactor}`);
+    if (midxNewLayerThreshold < 1)
+      throw new GitApiError(
+        `fatal: invalid value for --midx-new-layer-threshold: ${midxNewLayerThreshold}`,
+      );
     // git's split_factor 0 is no geometric repack
     const geometric = this._geometric ? this._geometric : undefined;
     if (geometric !== undefined && all)
@@ -366,7 +420,8 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
         files,
         gitDir,
         ...(environment ? { environment } : {}),
-        compatibility: this.hooks.compatibility,
+        compatibility: legacy ? "2.43" : "2.56",
+        ...(compatibility === "2.57" ? { incrementalMidxClosure: true } : {}),
         // -q: no progress (git's show_progress = !quiet && isatty(2))
         ...(this.progress && !this._quiet ? { progress: this.progress } : {}),
         all,
@@ -388,7 +443,7 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
             }
           : {}),
         ...(this._writeBitmaps !== undefined ? { writeBitmaps: this._writeBitmaps } : {}),
-        ...(this._writeMidx ? { writeMidx: true } : {}),
+        ...(writeMidx ? { writeMidx, midxSplitFactor, midxNewLayerThreshold } : {}),
         ...(geometric !== undefined ? { geometric } : {}),
         ...(this._filter !== undefined ? { filter: this._filter } : {}),
         ...(this._keepPacks.length ? { keepPacks: this._keepPacks } : {}),
@@ -399,7 +454,18 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
         ...(noDelta ? { noDelta } : {}),
         onWarning: (line) => geometricWarnings.push(line),
       });
-    const result = noDelta && worktree?.batch ? await worktree.batch(run) : await run();
+    let result: RepackResult | null;
+    try {
+      result = noDelta && worktree?.batch ? await worktree.batch(run) : await run();
+    } catch (e) {
+      // write_midx_incremental's failures: git's error lines, repack returning -1 (exit 255);
+      // its lock taken by another process is a death (128)
+      if (e instanceof IncrementalMidxError)
+        throw new GitApiError(e.lines.join("\n"), {
+          exitCode: e.lines[0]?.startsWith("fatal:") ? 128 : 255,
+        });
+      throw e;
+    }
     const output: string[] = [];
     if ((!result || result.nothingNew) && !this._quiet) output.push("Nothing new to pack.");
     return {
