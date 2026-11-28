@@ -165,7 +165,11 @@ export async function servedRepositoryOf(
       if (!hooks?.enabled) return serve();
       // the client's variables (http-backend's REMOTE_USER, ...) reach the
       // reference-transaction hook too, as every child of receive-pack inherits them
-      const env = httpBackendEnv(hooks, client);
+      // (GIT_NAMESPACE too, when the push is served in a namespace)
+      const env: Record<string, string> = {
+        ...(client?.namespace ? { GIT_NAMESPACE: client.namespace } : {}),
+        ...httpBackendEnv(hooks, client),
+      };
       const session = Object.keys(env).length > 0 ? hooks.withEnv(env) : hooks;
       return withReceiveTransactionHook(remote, session, serve);
     },

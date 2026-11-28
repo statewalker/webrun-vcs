@@ -1389,6 +1389,7 @@ function hookContext(ctx: ProcessContext): ReceivePackHookContext {
       repoPath: rp.repoPath,
       ...(rp.remoteUser !== undefined ? { remoteUser: rp.remoteUser } : {}),
       ...(rp.remoteAddr !== undefined ? { remoteAddr: rp.remoteAddr } : {}),
+      ...(rp.namespaceName ? { namespace: rp.namespaceName } : {}),
       message: (text: string) => sendMessage(ctx, text),
       pushCertificate: () => receivedPushCertificate(ctx),
     };
