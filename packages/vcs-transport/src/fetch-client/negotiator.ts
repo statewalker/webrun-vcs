@@ -46,6 +46,12 @@ export interface FetchNegotiator {
   ack(oid: string): Promise<boolean>;
   /** Whether `oid` is known to be common with the server (an acknowledged commit or an ancestor) */
   isCommon(oid: string): boolean;
+  /**
+   * git 2.56's `have_sent`: `oid` was sent as a `have` outside the negotiator
+   * (`--negotiation-include`), so it and its ancestry count as common and are not offered
+   * again; nothing happens when `oid` is not a commit here
+   */
+  haveSent?(oid: string): Promise<void>;
 }
 
 /**
@@ -93,6 +99,7 @@ export class NoopNegotiator implements FetchNegotiator {
   isCommon(): boolean {
     return false;
   }
+  async haveSent(): Promise<void> {}
 }
 
 const COMMON = 1;
@@ -201,6 +208,13 @@ export class Negotiator implements FetchNegotiator {
   /** Whether `oid` is known to be common with the server. */
   isCommon(oid: string): boolean {
     return ((this.nodes.get(oid)?.flags ?? 0) & COMMON) !== 0;
+  }
+
+  /** default.c's have_sent: a parsed commit and its ancestry become common (mark_common). */
+  async haveSent(oid: string): Promise<void> {
+    const node = this.node(oid);
+    if (!(await this.parse(node))) return;
+    await this.markCommon(node, false, false);
   }
 
   private node(oid: string): Node {
@@ -431,6 +445,18 @@ export class SkippingNegotiator implements FetchNegotiator {
 
   isCommon(oid: string): boolean {
     return ((this.nodes.get(oid)?.flags ?? 0) & SKIP_COMMON) !== 0;
+  }
+
+  /**
+   * skipping.c's have_sent: the commit is parsed, then it and its seen ancestry become common
+   * (mark_common, which counts it off `non_common_revs` even when it was never queued, as
+   * git's does)
+   */
+  async haveSent(oid: string): Promise<void> {
+    const node = this.node(oid);
+    if (!(await this.read(node))) return;
+    this.markParsed(node);
+    await this.markCommon(node);
   }
 
   private node(oid: string): SkipNode {
