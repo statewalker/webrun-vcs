@@ -423,7 +423,6 @@ export async function sortRefs(
   warnings: string[] = [],
 ): Promise<void> {
   if (sorting.length === 0) return;
-  for (const item of items) for (const key of sorting) await format.value(item, key.atom);
   let suffixes: string[] | undefined;
   const compareKey = (key: RefSortKey, a: RefFilterItem, b: RefFilterItem): number => {
     const va = (a.values as NonNullable<RefFilterItem["values"]>)[key.atom];
@@ -445,15 +444,67 @@ export async function sortRefs(
     return key.reverse && !detached ? -cmp : cmp;
   };
   const first = sorting[0] as RefSortKey;
-  items.sort((a, b) => {
+  // compare_refs: each key's values, `a`'s then `b`'s, computed when first asked (every atom
+  // of a ref at once, populate_value: the order git's checks print their errors in)
+  const compare = async (a: RefFilterItem, b: RefFilterItem): Promise<number> => {
     for (const key of sorting) {
+      await format.value(a, key.atom);
+      await format.value(b, key.atom);
       const cmp = compareKey(key, a, b);
       if (cmp) return cmp;
     }
     return first.icase
       ? compareBytesIcase(a.refname, b.refname)
       : compareBytes(a.refname, b.refname);
-  });
+  };
+  const sorted = await mergeSort(items, compare);
+  for (let i = 0; i < sorted.length; i++) items[i] = sorted[i] as RefFilterItem;
+}
+
+/**
+ * compat/qsort_s.c's msort_with_tmp (git's QSORT_S on platforms without an ISO qsort_s):
+ * a stable merge sort comparing in the order git does, the left half sorted first.
+ */
+async function mergeSort<T>(
+  items: readonly T[],
+  compare: (a: T, b: T) => Promise<number>,
+): Promise<T[]> {
+  if (items.length <= 1) return [...items];
+  const n1 = Math.floor(items.length / 2);
+  const left = await mergeSort(items.slice(0, n1), compare);
+  const right = await mergeSort(items.slice(n1), compare);
+  const out: T[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    if ((await compare(left[i] as T, right[j] as T)) <= 0) out.push(left[i++] as T);
+    else out.push(right[j++] as T);
+  }
+  while (i < left.length) out.push(left[i++] as T);
+  while (j < right.length) out.push(right[j++] as T);
+  return out;
+}
+
+/**
+ * can_do_iterative_format (git 2.47+): refs sorted by `refname` alone (any of its forms, no
+ * flag), no `%(ahead-behind)` or `%(is-base)` and no `--[no-]merged` are formatted in the
+ * order the ref backends list them (full names, byte order), never sorted by the key, each
+ * ref's values computed in that order.
+ */
+function formatsIteratively(
+  sorting: readonly RefSortKey[],
+  format: RefFormat,
+  filter: RefFilterOptions,
+): boolean {
+  if (format.compatibility === "2.43") return false;
+  if (sorting.length > 1) return false;
+  const key = sorting[0];
+  if (key) {
+    if (key.reverse || key.version || key.icase || key.detachedHeadFirst) return false;
+    if (format.atoms[key.atom]?.type !== "refname") return false;
+  }
+  if (format.atoms.some((a) => a.type === "ahead-behind" || a.type === "is-base")) return false;
+  return !filter.merged?.length && !filter.noMerged?.length;
 }
 
 /**
@@ -641,7 +692,11 @@ export async function filterAndFormatRefs(
   const { items, warnings } = await filterRefs(source, filter);
   await fillAheadBehind(items, options.aheadBehindBases ?? [], source, warnings);
   await fillIsBase(items, options.isBaseTips ?? [], source);
-  await sortRefs(items, sorting, format, source, warnings);
+  if (formatsIteratively(sorting, format, filter)) {
+    // the ref backends' iteration order: full names, byte by byte (whatever form of
+    // `refname` the key asked for)
+    items.sort((a, b) => compareBytes(a.refname, b.refname));
+  } else await sortRefs(items, sorting, format, source, warnings);
   const total = options.count && options.count < items.length ? options.count : items.length;
   const shown = items.slice(0, total);
   const lines: string[] = [];

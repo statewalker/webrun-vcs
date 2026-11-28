@@ -62,8 +62,9 @@ export const DEFAULT_FOR_EACH_REF_FORMAT = "%(objectname) %(objecttype)\t%(refna
  * names as paths (`refs/heads` matches `refs/heads/x`) or as globs. Sort keys are given in
  * command-line order (the last one is the primary key), `refname` after them unless
  * {@link setNoSort}; `-key` reverses and `version:key` compares as versions
- * (`versionsort.suffix`). Not supported: `%(objectsize:disk)`, `%(deltabase)` and signature
- * verification (`%(signature)` of a signed commit) refuse with a {@link RefFilterError}.
+ * (`versionsort.suffix`). `%(signature...)` checks a commit's signature through the host's
+ * verifier, as `verify-commit` does (its error lines in `warnings`). Not supported:
+ * `%(objectsize:disk)` and `%(deltabase)` refuse with a {@link RefFilterError}.
  */
 export class ForEachRefCommand extends RefListingCommand<ForEachRefResult> {
   private format = DEFAULT_FOR_EACH_REF_FORMAT;
@@ -292,7 +293,7 @@ export class ForEachRefCommand extends RefListingCommand<ForEachRefResult> {
       output: result.output,
       lines: result.lines,
       refs: result.items.map((i: RefFilterItem) => ({ refname: i.refname, objectId: i.objectId })),
-      warnings: [...baseWarnings, ...result.warnings],
+      warnings: [...baseWarnings, ...result.warnings, ...format.messages],
     };
   }
 }
