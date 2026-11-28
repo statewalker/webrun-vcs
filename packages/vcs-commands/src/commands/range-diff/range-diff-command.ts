@@ -20,9 +20,10 @@ import type { ObjectId } from "@statewalker/vcs-core";
 
 import { GitApiError } from "../../errors/index.js";
 import { GitCommand } from "../../git-command.js";
+import { RemoteConfigStore } from "../../remote-config/index.js";
 import { bytesToLatin1, latin1ToBytes } from "../apply/latin1.js";
 import { readDiffColorSettings } from "../diff-color-config.js";
-import type { LogOutputOptions } from "../log-output.js";
+import { type LogDiffMerges, type LogOutputOptions, mergesMode } from "../log-output.js";
 import { formatCommitPretty } from "../pretty-format.js";
 import { RevListCommand } from "../rev-list-command.js";
 import {
@@ -80,11 +81,43 @@ export function rangeDiffNotesOptions(
   return { notesRefs: refs };
 }
 
+/**
+ * What the `git log` reading a range is told of merges by range-diff's `--diff-merges` and
+ * `--remerge-diff` (git 2.48, passed through in order): diff-merges.c's `func_by_opt` over each
+ * value, the last one winning (`m`/`on` is `-m`, which follows `log.diffMerges`, given as
+ * `configured`). `fullHistory` is whether any value turned `simplify_history` off
+ * (`set_separate` and `set_remerge_diff`, which no later value turns back on). Undefined for
+ * none given (merges left out); a value git refuses throws the log's death.
+ */
+export function rangeDiffMergesOptions(
+  given: readonly string[],
+  configured?: string,
+): { log: Pick<LogOutputOptions, "diffMerges" | "m">; fullHistory: boolean } | undefined {
+  let log: Pick<LogOutputOptions, "diffMerges" | "m"> | undefined;
+  let fullHistory = false;
+  for (const value of given) {
+    const byDefault = value === "m" || value === "on";
+    const mode = byDefault ? (configured ? mergesMode(configured) : "separate") : mergesMode(value);
+    if (mode === undefined && !byDefault)
+      throw new GitApiError(`fatal: invalid value for '--diff-merges': '${value}'`, {
+        exitCode: 128,
+      });
+    if (mode === "separate" || mode === "first-parent" || mode === "remerge") fullHistory = true;
+    log = byDefault ? { m: true } : { diffMerges: mode };
+  }
+  return log ? { log, fullHistory } : undefined;
+}
+
 /** What reads the patches of a range and prints the pairs (shared with format-patch). */
 export interface RangeDiffRun {
   creationFactor: number;
   /** `--notes`... passed to the log reading each range */
   notes: readonly RangeDiffNotesOption[];
+  /**
+   * `--diff-merges=<format>` values (`--remerge-diff` as `remerge`), in order: merges are then
+   * read too, diffed by that format (git 2.48; format-patch passes none)
+   */
+  diffMerges?: readonly string[];
   /** More arguments of that log (paths after `--`) */
   logArgs?: readonly string[];
   dualColor: boolean;
@@ -149,8 +182,9 @@ export abstract class RangeDiffBase<T> extends GitCommand<T> {
   }
 
   private async readPatches(range: string, run: RangeDiffRun): Promise<RangeDiffPatch[]> {
+    const includeMerges = (run.diffMerges?.length ?? 0) > 0;
     const log = new RevListCommand(this._workingCopy)
-      .setNoMerges(true)
+      .setNoMerges(!includeMerges)
       .setOrder("date")
       .setReverse(true)
       .setDiffOptions({ color: false, noPrefix: true, submoduleFormat: "short" });
@@ -158,7 +192,15 @@ export abstract class RangeDiffBase<T> extends GitCommand<T> {
     for (const arg of run.logArgs ?? []) log.addArgument(arg);
     let bytes: Uint8Array;
     try {
+      const merges = includeMerges
+        ? rangeDiffMergesOptions(
+            run.diffMerges ?? [],
+            RemoteConfigStore.from(this._workingCopy).value("log.diffMerges"),
+          )
+        : undefined;
+      if (merges?.fullHistory) log.setFullHistory(true);
       bytes = await log.callLogBytes({
+        ...merges?.log,
         patch: true,
         pretty: "medium",
         decorate: "no",
@@ -172,7 +214,7 @@ export abstract class RangeDiffBase<T> extends GitCommand<T> {
       });
     }
     try {
-      return readRangeDiffPatches(bytesToLatin1(bytes));
+      return readRangeDiffPatches(bytesToLatin1(bytes), includeMerges);
     } catch (error) {
       if (error instanceof RangeDiffError)
         throw new GitApiError(
@@ -239,6 +281,9 @@ export class RangeDiffCommand extends RangeDiffBase<Uint8Array> {
   private patch = false;
   private abbrev?: number;
   private maxMemory?: string | bigint;
+  /** `--diff-merges=<v>` (`--remerge-diff` as `remerge`) and the option as written */
+  private readonly diffMerges: { value: string; option: string }[] = [];
+  private compatibility?: "2.43" | "2.56";
 
   /**
    * A positional argument as git takes it: a range, a commit, `--`, or what follows the
@@ -339,10 +384,47 @@ export class RangeDiffCommand extends RangeDiffBase<Uint8Array> {
     return this;
   }
 
+  /**
+   * `--diff-merges=<format>` (git 2.48): merge commits of both ranges are read too, each
+   * diffed as `git log --diff-merges=<format>` diffs it (`first-parent`/`1`, `separate`,
+   * `combined`/`c`, `dense-combined`/`cc`, `remerge`/`r`, `off`/`none`, `m`/`on`), and paired
+   * like the other commits. Several calls are passed on in order, the last winning; a value
+   * git refuses fails the call as git's log dies (exit 255). Refused under 2.43, which lacks
+   * the option.
+   */
+  setDiffMerges(format: LogDiffMerges | string): this {
+    this.checkCallable();
+    this.diffMerges.push({ value: format, option: `diff-merges=${format}` });
+    return this;
+  }
+
+  /** `--remerge-diff` (git 2.48): `--diff-merges=remerge`. */
+  setRemergeDiff(value: boolean): this {
+    this.checkCallable();
+    if (value) this.diffMerges.push({ value: "remerge", option: "remerge-diff" });
+    return this;
+  }
+
+  /**
+   * The git version whose options this follows (default the hook runner's): 2.43 has no
+   * `--diff-merges` or `--remerge-diff`.
+   */
+  setCompatibility(version: "2.43" | "2.56"): this {
+    this.checkCallable();
+    this.compatibility = version;
+    return this;
+  }
+
   /** The output as bytes. */
   async call(): Promise<Uint8Array> {
     this.checkCallable();
     this.setCallable(false);
+    if (this.diffMerges.length > 0 && (this.compatibility ?? this.gitCompatibility()) === "2.43") {
+      // parse_options of 2.43, which has neither option
+      throw new GitApiError(`error: unknown option \`${this.diffMerges[0]?.option}'`, {
+        exitCode: 129,
+      });
+    }
     let maxMemory: bigint | undefined;
     if (typeof this.maxMemory === "string") {
       maxMemory = parseRangeDiffMaxMemory(this.maxMemory);
@@ -356,6 +438,7 @@ export class RangeDiffCommand extends RangeDiffBase<Uint8Array> {
     return this.showRangeDiff(range1, range2, {
       creationFactor: this.creationFactor,
       notes: this.notes,
+      diffMerges: this.diffMerges.map((d) => d.value),
       logArgs,
       dualColor: this.simpleColor < 1,
       ...(color !== undefined ? { color } : {}),
