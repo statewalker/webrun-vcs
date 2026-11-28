@@ -18,6 +18,10 @@ import {
   type WorktreeEntry,
 } from "@statewalker/vcs-working-tree";
 import {
+  EMPTY_AMEND_ADVICE,
+  EMPTY_CHERRY_PICK_ADVICE,
+  EMPTY_CHERRY_PICK_ADVICE_SINGLE,
+  EMPTY_REBASE_PICK_ADVICE,
   EmptyCommitError,
   GitApiError,
   HookFailedError,
@@ -66,6 +70,7 @@ import { reencodedCommitParts } from "./log-output.js";
 import {
   flatTree,
   OperationState,
+  peelMergeHeads,
   rewriteIndex,
   updateIndexCacheTree,
   writeIndexAsTree,
@@ -128,6 +133,11 @@ export interface CommitResult extends Commit {
    * when it said nothing
    */
   rerereOutput?: string[];
+  /**
+   * What git printed on stderr as it started, line by line: git 2.5x's
+   * `core.commentChar=auto` deprecation warning and its advice. Absent when it said nothing.
+   */
+  warnings?: string[];
 }
 
 /**
@@ -951,15 +961,7 @@ export class CommitCommand extends GitCommand<CommitResult> {
       this.message !== undefined || this.reused || this.fixup
         ? undefined
         : await this.readTemplate(config);
-    const rebasing = (await state.read("rebase-merge/head-name")) !== undefined;
-    const whence: CommitWhence =
-      ctx.mergeHeads.length > 0
-        ? "merge"
-        : ctx.pickHead
-          ? rebasing && (await state.ref("REBASE_HEAD")) === ctx.pickHead
-            ? "rebase-pick"
-            : "cherry-pick"
-          : "commit";
+    const whence = await this.commitWhence(state, ctx.mergeHeads, ctx.pickHead);
     // the message so far
     let sb = "";
     let cutLineAdded = false;
@@ -1076,7 +1078,7 @@ export class CommitCommand extends GitCommand<CommitResult> {
     template = await this.withTrailers(template, state, comment);
     const isMerge = (ctx.previousCommit?.parents.length ?? 0) > 1;
     if (!committable && whence !== "merge" && !this.allowEmpty && !(this.amend && isMerge)) {
-      throw new EmptyCommitError();
+      throw await this.emptyCommitError(ctx.partialTree, whence);
     }
     // prepare-commit-msg, the editor over what it left, then commit-msg
     let text = "";
@@ -1312,6 +1314,11 @@ export class CommitCommand extends GitCommand<CommitResult> {
     this.checkCallable();
     this.worktreeIterator = iterator;
     return this;
+  }
+
+  /** git sets `warn_on_auto_comment_char`: 2.5x warns of `core.commentChar=auto` here. */
+  protected override autoCommentCharWarningEntryPoints(): readonly string[] {
+    return ["call", "callDryRun"];
   }
 
   /**
@@ -2147,7 +2154,10 @@ export class CommitCommand extends GitCommand<CommitResult> {
       await state.write("COMMIT_EDITMSG", sb);
       // amend_file_with_trailers over COMMIT_EDITMSG
       sb = await this.withTrailers(sb, state, undefined);
-      await this.refuseNothingToCommit(treeId, parents, mergeHeads, previousCommit);
+      await this.refuseNothingToCommit(treeId, parents, mergeHeads, previousCommit, partialTree, {
+        state,
+        pickHead,
+      });
       // prepare-commit-msg and commit-msg, which may rewrite COMMIT_EDITMSG: the commit
       // takes the file's text (cmd_commit reads it back)
       // (git's hook arguments: read only when hooks can run)
@@ -2218,18 +2228,75 @@ export class CommitCommand extends GitCommand<CommitResult> {
     parents: ObjectId[],
     mergeHeads: ObjectId[],
     previousCommit: Commit | undefined,
+    partialTree: ObjectId | undefined,
+    pick: { state: OperationState; pickHead: ObjectId | undefined },
   ): Promise<void> {
     if (this.allowEmpty || mergeHeads.length > 0) return;
+    const refusal = async () =>
+      this.emptyCommitError(
+        partialTree,
+        await this.commitWhence(pick.state, mergeHeads, pick.pickHead),
+      );
     if (parents.length === 0) {
       // no first parent (an initial commit, or --amend of a root commit): git counts the
       // index, `cache_nr - ita_nr > 0`; only intent-to-add entries (or none) leave the tree
       // empty
-      if (treeId === this.objectFormat.emptyTreeId) throw new EmptyCommitError();
+      if (treeId === this.objectFormat.emptyTreeId) throw await refusal();
       return;
     }
     if (this.amend && (previousCommit?.parents.length ?? 0) > 1) return;
     const parentCommit = await this.commits.load(parents[0] as ObjectId);
-    if (parentCommit && parentCommit.tree === treeId) throw new EmptyCommitError();
+    if (parentCommit && parentCommit.tree === treeId) throw await refusal();
+  }
+
+  /**
+   * prepare_to_commit's refusal of an empty commit: run_status on stdout (the status of the
+   * index the commit would record, against HEAD^1 when amending: `git commit --dry-run`'s
+   * text), then on stderr `empty_amend_advice` when amending, else `empty_cherry_pick_advice`
+   * and its sequel for a cherry-pick or rebase-pick whence; exit status 1, nothing written.
+   */
+  private async emptyCommitError(
+    partialTree: ObjectId | undefined,
+    whence?: CommitWhence,
+  ): Promise<EmptyCommitError> {
+    const run = () =>
+      this.commitStatus({
+        format: "long",
+        ...(this.showBranch !== undefined ? { branch: this.showBranch } : {}),
+        ...(this.aheadBehind !== undefined ? { aheadBehind: this.aheadBehind } : {}),
+        verbose: this.verboseLevel(),
+        commitTemplate: true,
+        amend: this.amend,
+        ...(whence ? { whence } : {}),
+      });
+    const status = partialTree ? await this.withIndexOfTree(partialTree, run) : await run();
+    const stderr = this.amend
+      ? EMPTY_AMEND_ADVICE
+      : whence === "cherry-pick"
+        ? EMPTY_CHERRY_PICK_ADVICE + EMPTY_CHERRY_PICK_ADVICE_SINGLE
+        : whence === "rebase-pick"
+          ? EMPTY_CHERRY_PICK_ADVICE + EMPTY_REBASE_PICK_ADVICE
+          : "";
+    return new EmptyCommitError(undefined, { stdout: status.text, stderr });
+  }
+
+  /**
+   * git's whence (builtin/commit.c `determine_whence`, sequencer_determine_whence): a merge
+   * (MERGE_HEAD), a rebase stopped at a pick (CHERRY_PICK_HEAD the commit REBASE_HEAD names),
+   * a cherry-pick (CHERRY_PICK_HEAD; git's `FROM_CHERRY_PICK_MULTI` is overwritten by its
+   * `else`, so a sequence of picks is a single one), else a plain commit.
+   */
+  private async commitWhence(
+    state: OperationState,
+    mergeHeads: ObjectId[],
+    pickHead: ObjectId | undefined,
+  ): Promise<CommitWhence> {
+    if (mergeHeads.length > 0) return "merge";
+    if (!pickHead) return "commit";
+    const rebasing = (await state.read("rebase-merge/head-name")) !== undefined;
+    return rebasing && (await state.ref("REBASE_HEAD")) === pickHead
+      ? "rebase-pick"
+      : "cherry-pick";
   }
 
   /** The commit of `treeId` made, HEAD moved to it, and what was in progress ended. */
@@ -2426,17 +2493,21 @@ export class CommitCommand extends GitCommand<CommitResult> {
     return ran;
   }
 
-  /** The commits MERGE_HEAD names (one per line), none without a merge in progress. */
+  /**
+   * The commits MERGE_HEAD names (one per line, a merged tag peeled as git's
+   * `lookup_commit_reference`), none without a merge in progress.
+   */
   private async mergeHeads(state: OperationState): Promise<ObjectId[]> {
     const text = await state.read("MERGE_HEAD");
     if (text !== undefined) {
-      return text
+      const ids = text
         .split("\n")
         .map((l) => l.trim())
         .filter((l) => /^[0-9a-f]{40,64}$/.test(l));
+      return peelMergeHeads(this.revisionResolver(), ids);
     }
     const id = await state.ref("MERGE_HEAD");
-    return id ? [id] : [];
+    return id ? peelMergeHeads(this.revisionResolver(), [id]) : [];
   }
 
   /** The heads none of the others reaches (git's reduce_heads), in their order. */

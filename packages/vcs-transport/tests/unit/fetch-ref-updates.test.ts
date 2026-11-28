@@ -17,6 +17,7 @@ import {
   planRefUpdates,
   type RemoteRef,
   refPrefixes,
+  refusedRefOf,
 } from "../../src/fetch-client/index.js";
 
 const A = "a".repeat(40);
@@ -258,6 +259,131 @@ describe("applyRefUpdates", () => {
     expect(batches).toEqual([["refs/heads/a", "refs/heads/locked"]]);
     expect(updates.map((u) => u.status)).toEqual(["rejected", "rejected"]);
     expect(store.get("refs/heads/a")).toBe(C);
+  });
+
+  // statewalker/webrun-vcs#340: git 2.5x's do_fetch commits its transaction with no update
+  it("emptyTransaction: nothing to write still commits an empty batch; a refused atomic one does not", async () => {
+    const refused = () => ({
+      ...update("refs/heads/c", undefined, B),
+      status: "rejected" as const,
+      summary: "[rejected]",
+    });
+    const upToDate = { ...update("refs/heads/a", C, C), status: "up-to-date" as const };
+    for (const [updates, atomic, expected] of [
+      [[upToDate], false, [[]]],
+      [[upToDate], true, [[]]],
+      // every update refused before the transaction (non-atomic): the empty commit
+      [[refused()], false, [[]]],
+      // --atomic with a refusal: git aborts its transaction, nothing is committed (the
+      // aborted batch, statewalker/webrun-vcs#500)
+      [[refused()], true, [[]]],
+    ] as const) {
+      const { refStore, batches } = local({ "refs/heads/a": C });
+      await applyRefUpdates([...updates], refStore, { atomic, emptyTransaction: true });
+      expect(batches, `atomic ${atomic}`).toEqual(expected);
+    }
+    // without the option (git 2.43 without --atomic) nothing runs
+    const { refStore, batches } = local({ "refs/heads/a": C });
+    await applyRefUpdates([upToDate], refStore);
+    expect(batches).toEqual([]);
+  });
+});
+
+describe("applyRefUpdates: a refusing reference-transaction hook (statewalker/webrun-vcs#503)", () => {
+  const update = (localRef: string, newOid: string): FetchRefUpdate => ({
+    remoteRef: localRef,
+    localRef,
+    newOid,
+    status: "new",
+    summary: "[new branch]",
+  });
+  const refusing = (): RefStore => ({
+    get: async () => undefined,
+    update: async () => {},
+    listAll: async () => new Map<string, string>().entries(),
+    batch: async () => {
+      throw new Error("in 'preparing' phase, update aborted by the reference-transaction hook");
+    },
+  });
+
+  it("names the ref whose own transaction was refused (one per ref)", async () => {
+    const error = await applyRefUpdates(
+      [update("refs/heads/a", A), update("refs/heads/b", B)],
+      refusing(),
+    ).catch((e: unknown) => e);
+    expect(refusedRefOf(error)).toBe("refs/heads/a");
+  });
+
+  it("names none for a transaction of several refs", async () => {
+    const error = await applyRefUpdates(
+      [update("refs/heads/a", A), update("refs/heads/b", B)],
+      refusing(),
+      { batchNonAtomic: true },
+    ).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(refusedRefOf(error)).toBeUndefined();
+  });
+
+  it("names none under batched updates even for a single write (git 2.5x's one transaction)", async () => {
+    const error = await applyRefUpdates([update("refs/heads/a", A)], refusing(), {
+      batchNonAtomic: true,
+    }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(refusedRefOf(error)).toBeUndefined();
+  });
+});
+
+describe("applyRefUpdates: an atomic fetch with a refused update (statewalker/webrun-vcs#500)", () => {
+  const update = (
+    localRef: string,
+    oldOid: string | undefined,
+    newOid: string,
+  ): FetchRefUpdate => ({
+    remoteRef: localRef,
+    localRef,
+    oldOid,
+    newOid,
+    status: "fast-forward" as const,
+    summary: "..",
+  });
+
+  it("aborts the transaction with the stale refs, then the accepted updates, writing nothing", async () => {
+    const calls: { commands: unknown[]; options: unknown }[] = [];
+    const refStore: RefStore = {
+      get: async () => undefined,
+      update: async () => {
+        throw new Error("no write expected");
+      },
+      listAll: async () => new Map<string, string>().entries(),
+      batch: async (commands, options) => {
+        calls.push({ commands, options });
+        return { ok: false, rejected: [] };
+      },
+    };
+    const accepted = { ...update("refs/heads/a", C, A), status: "fast-forward" as const };
+    const created = { ...update("refs/heads/n", undefined, B), status: "new" as const };
+    const refused = {
+      ...update("refs/heads/c", D, B),
+      status: "rejected" as const,
+      summary: "[rejected]",
+    };
+    const upToDate = { ...update("refs/heads/u", C, C), status: "up-to-date" as const };
+    const result = await applyRefUpdates([accepted, refused, upToDate, created], refStore, {
+      atomic: true,
+      deletes: ["refs/heads/gone"],
+      emptyTransaction: true,
+    });
+    expect(result).toBeUndefined();
+    expect(calls).toEqual([
+      {
+        commands: [
+          { name: "refs/heads/gone", new: null },
+          { name: "refs/heads/a", old: C, new: A },
+          { name: "refs/heads/n", old: null, new: B },
+        ],
+        options: { abortTransaction: true },
+      },
+    ]);
   });
 });
 

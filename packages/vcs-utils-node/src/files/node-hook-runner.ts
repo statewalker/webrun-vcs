@@ -21,6 +21,8 @@ export interface NodeHookInvocation {
   stdoutToStderr: boolean;
   /** A configured hook's shell command (`hook.<name>.command`), in place of a script */
   command?: string;
+  /** `path` and `args` are an argv run without a shell, as `execvp` runs it */
+  argv?: boolean;
 }
 
 /** What a hook did (`HookOutcome`). */
@@ -28,6 +30,8 @@ export interface NodeHookOutcome {
   exitCode: number;
   stdout: Uint8Array;
   stderr: Uint8Array;
+  /** An argv program that could not be started: `strerror`'s text */
+  startFailure?: string;
 }
 
 /** A hook running, its stdin and stdout piped (`HookProcess`). */
@@ -199,6 +203,9 @@ function runHook(
   for (const key of invocation.unsetEnv ?? []) delete env[key];
   Object.assign(env, invocation.env);
   const cwd = invocation.hostCwd ?? options.defaultCwd ?? process.cwd();
+  // an argv (git's use_shell = 0): spawned directly, which looks a bare word up in the
+  // child's PATH and takes a word with a slash as a path from the cwd, as execvp does
+  if (invocation.argv) return spawnHook(invocation.path, invocation.args, cwd, env, invocation);
   // a configured hook: git's prepare_shell_cmd (with shell metacharacters `sh -c '<command>
   // "$@"' '<command>' args`, "$@" only when there are args; else the command run itself),
   // its stdout joined to stderr first where git sends it there
@@ -266,6 +273,15 @@ function spawnHook(
       // a spawn that failed (ENOENT, EACCES) closes with a negative errno as its code, or
       // none: git's notify_start_failure either way
       if (failed) {
+        if (invocation.argv) {
+          resolve({
+            exitCode: 127,
+            stdout: new Uint8Array(),
+            stderr: new Uint8Array(),
+            startFailure: strerror(failed),
+          });
+          return;
+        }
         resolve({
           exitCode: 1,
           stdout: new Uint8Array(),
@@ -284,6 +300,26 @@ function spawnHook(
     });
   });
 }
+
+/** glibc's `strerror` text of a failed spawn's errno (its code otherwise). */
+function strerror(error: Error): string {
+  const code = (error as NodeJS.ErrnoException).code ?? "";
+  return errnoMessages[code] ?? (code || error.message);
+}
+
+const errnoMessages: Record<string, string> = {
+  ENOENT: "No such file or directory",
+  EACCES: "Permission denied",
+  ENOTDIR: "Not a directory",
+  ENOEXEC: "Exec format error",
+  ELOOP: "Too many levels of symbolic links",
+  ENAMETOOLONG: "File name too long",
+  E2BIG: "Argument list too long",
+  ENOMEM: "Cannot allocate memory",
+  ETXTBSY: "Text file busy",
+  EISDIR: "Is a directory",
+  EPERM: "Operation not permitted",
+};
 
 const signalNumbers: Record<string, number> = {
   SIGHUP: 1,

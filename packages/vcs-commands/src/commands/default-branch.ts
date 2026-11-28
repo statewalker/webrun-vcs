@@ -1,7 +1,8 @@
 /**
  * The initial branch of a new repository, as git's `repo_default_branch_name` (refs.c) picks
- * it: `init.defaultBranch` from the configuration a new repository sees (system, global, the
- * command line), else `master`, or `main` in a git built with `WITH_BREAKING_CHANGES`
+ * it: `init.defaultBranch` from the configuration the new repository sees (system, global, its
+ * own config with what a template brought in, the command line; `includeIf "gitdir:..."`
+ * matched against the new repository's git directory), else `master`, or `main` in a git built with `WITH_BREAKING_CHANGES`
  * (`GitHostEnvironment.breakingChanges`, git 3.0). With no name configured, git explains the
  * default in an `advice.defaultBranchName` hint, which {@link DefaultBranch.hint} holds.
  *
@@ -68,16 +69,34 @@ export function isValidBranchName(name: string): boolean {
 }
 
 /**
- * The initial branch of a repository created now. Reads the protected configuration (the
- * repository's own does not exist yet); without an environment, nothing is configured.
+ * The configuration of the new repository, as git's `repo_config_get_string` reads it once
+ * `create_repository` made it: a loaded `GitWorkingCopyConfig` of its git directory (its
+ * values with their origins, in git's order).
+ */
+export interface NewRepositoryConfig {
+  listWithOrigin(): { key: string; text: string | undefined; file?: string; line?: number }[];
+}
+
+/**
+ * The initial branch of a repository created now, from `config` (the new repository's, see
+ * {@link NewRepositoryConfig}); without one, from the protected configuration (system,
+ * global, command line, `gitdir:` conditions false). Without either, nothing is configured.
+ *
+ * The hint follows `options.compatibility` (default: the hook runner's, else 2.56): git 2.43
+ * calls `advise()` with its own text, whatever `advice.defaultBranchName` says, 2.5x
+ * `advise_if_enabled()`; `options.quiet` (`git init -q`) gives none in every version.
  *
  * @throws InvalidDefaultBranchError when `init.defaultBranch` names no valid branch (empty too)
  * @throws MissingDefaultBranchValueError when `init.defaultBranch` has no value
  */
 export async function defaultInitialBranch(
   environment: GitHostEnvironment | undefined,
+  repositoryConfig?: NewRepositoryConfig,
+  options: DefaultInitialBranchOptions = {},
 ): Promise<DefaultBranch> {
-  const config = await readProtectedConfig(environment);
+  const config = repositoryConfig
+    ? repositoryConfig.listWithOrigin().map((e) => ({ ...e, value: e.text }))
+    : await readProtectedConfig(environment);
   const last = (key: string) => config.filter((e) => e.key === key).at(-1);
   const configured = last("init.defaultbranch");
   if (configured && configured.value === undefined) {
@@ -91,9 +110,42 @@ export async function defaultInitialBranch(
     return { name: configured.value };
   }
   const name = environment?.breakingChanges ? "main" : "master";
+  if (options.quiet) return { name };
+  const compatibility = options.compatibility ?? environment?.hookRunner?.compatibility ?? "2.56";
+  // git 3.0 (the breaking-changes build) is git master's advise_if_enabled
+  if (compatibility === "2.43" && !environment?.breakingChanges) {
+    return { name, hint: defaultBranchHint243(name) };
+  }
   const advice = last("advice.defaultbranchname");
   const enabled = advice === undefined || parseGitBool(advice.value ?? "true") !== false;
   return enabled ? { name, hint: defaultBranchHint(name, environment?.breakingChanges) } : { name };
+}
+
+/** How {@link defaultInitialBranch} words its hint. */
+export interface DefaultInitialBranchOptions {
+  /** The git version whose hint is given; default the hook runner's, else `2.56` */
+  compatibility?: "2.43" | "2.56";
+  /** `git init -q`: no hint (`repo_default_branch_name(r, quiet)`) */
+  quiet?: boolean;
+}
+
+/**
+ * git 2.43's `default_branch_name_advice`, as its `advise()` prints it (an empty line is
+ * `hint: `, with its space; no "Disable this message" line).
+ */
+export function defaultBranchHint243(name: string): string[] {
+  return [
+    `Using '${name}' as the name for the initial branch. This default branch name`,
+    "is subject to change. To configure the initial branch name to use in all",
+    "of your new repositories, which will suppress this warning, call:",
+    "",
+    "\tgit config --global init.defaultBranch <name>",
+    "",
+    "Names commonly chosen instead of 'master' are 'main', 'trunk' and",
+    "'development'. The just-created branch can be renamed via this command:",
+    "",
+    "\tgit branch -m <name>",
+  ].map((line) => `hint: ${line}`);
 }
 
 /** git's `default_branch_name_advice` (2.5x, or 3.0), as `advise_if_enabled` prints it. */

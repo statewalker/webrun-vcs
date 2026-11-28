@@ -10,14 +10,22 @@
  * ```
  */
 
-import { expandUserPath, type IgnoreMatch, xdgConfigPath } from "@statewalker/vcs-working-tree";
+import {
+  expandUserPath,
+  type IgnoreMatch,
+  PrepExcludeError,
+  rawPathSteps,
+  xdgConfigPath,
+} from "@statewalker/vcs-working-tree";
 
 import { GitCommand } from "../git-command.js";
 import { quotePath } from "../results/quote-path.js";
 import type { PlumbingTextOutput } from "./check-ref-format-command.js";
 import { hostEnvironmentOf } from "./git-ident.js";
+import { parseElementMagic, unsupportedPathspecMagic } from "./ls-tree-command.js";
 import { configBool, configValue } from "./merge-config.js";
 import { DO_MATCH_DIRECTORY, matchPathspec, parsePathspecItem } from "./pathspec.js";
+import { PlumbingError } from "./plumbing-command.js";
 import { directoryPrefix, inputRecords, prefixPath } from "./plumbing-input.js";
 import { worktreeHostPath } from "./submodule-model.js";
 
@@ -133,31 +141,93 @@ export class CheckIgnoreCommand extends GitCommand<PlumbingTextOutput> {
     let ignored = 0;
 
     const top = await worktreeHostPath(this._workingCopy);
-    const checkOne = async (original: string): Promise<string | undefined> => {
-      const full = prefixPath(this.prefix, original, top);
+    const EMPTY =
+      "empty string is not a valid pathspec. please use . instead if you meant to match all paths";
+    /**
+     * parse_pathspec of one element with check-ignore's mask (every magic but `:/`
+     * refused), PATHSPEC_SYMLINK_LEADING_PATH, then die_path_inside_submodule: the path
+     * from the top, or git's death.
+     */
+    const parse = async (
+      original: string,
+    ): Promise<{ path: string; asWritten: boolean } | { death: string }> => {
+      if (original === "") return { death: EMPTY };
+      let parsed: { magic: Set<string>; rest: string };
+      try {
+        parsed = parseElementMagic(original);
+      } catch (error) {
+        if (error instanceof PlumbingError) return { death: error.message.replace(/^fatal: /, "") };
+        throw error;
+      }
+      const { magic, rest } = parsed;
+      if (magic.has("literal") && magic.has("glob")) {
+        return { death: `${original}: 'literal' and 'glob' are incompatible` };
+      }
+      // init_pathspec_item: a `:/` element is taken as written (`match = xstrdup(copyfrom)`:
+      // no prefix_path_gently, so no normalisation and no "outside repository" death)
+      const asWritten = magic.has("top");
+      const full = asWritten ? rest : prefixPath(this.prefix, rest, top);
       if (full === undefined) {
-        return `${original}: '${original}' is outside repository at '${top ?? ""}'`;
+        return { death: `${original}: '${rest}' is outside repository at '${top ?? ""}'` };
+      }
+      const unsupported = unsupportedPathspecMagic(original, magic, ["top"]);
+      if (unsupported) return { death: unsupported };
+      const beyondLink = { death: `pathspec '${original}' is beyond a symbolic link` };
+      // PATHSPEC_SYMLINK_LEADING_PATH: has_symlink_leading_path's lstat of each leading
+      // component, stopping at one that is missing or no directory
+      if (asWritten) {
+        const slash = full.lastIndexOf("/");
+        for (const step of rawPathSteps(slash < 0 ? "" : full.slice(0, slash), top)) {
+          if (step.name === "." || step.name === ".." || step.name === "") continue;
+          if (step.above || step.inside === "") continue;
+          if (step.inside === undefined) break;
+          const entry = await worktree.getEntry(step.inside).catch(() => undefined);
+          if (entry && (entry.mode & S_IFMT) === S_IFLNK) return beyondLink;
+          if (!entry?.isDirectory) break;
+        }
+        return { path: full, asWritten };
       }
       const path = full.replace(/\/+$/, "");
-      // PATHSPEC_SYMLINK_LEADING_PATH
       const parts = path.split("/");
       for (let k = 1; k < parts.length; k++) {
         const entry = await worktree.getEntry(parts.slice(0, k).join("/")).catch(() => undefined);
-        if (entry && (entry.mode & S_IFMT) === S_IFLNK) {
-          return `pathspec '${original}' is beyond a symbolic link`;
+        if (entry && (entry.mode & S_IFMT) === S_IFLNK) return beyondLink;
+      }
+      return { path: full, asWritten };
+    };
+    const insideSubmodule = (original: string, full: string): string | undefined => {
+      if (!staging) return undefined;
+      // die_path_inside_submodule
+      const path = full.replace(/\/+$/, "");
+      for (const e of index) {
+        if ((e.mode & S_IFMT) === S_IFGITLINK && path.startsWith(`${e.path}/`)) {
+          return `Pathspec '${original}' is in submodule '${e.path}'`;
         }
       }
-      if (staging) {
-        // die_path_inside_submodule
-        for (const e of index) {
-          if ((e.mode & S_IFMT) === S_IFGITLINK && path.startsWith(`${e.path}/`)) {
-            return `Pathspec '${original}' is in submodule '${e.path}'`;
-          }
-        }
-      }
+      return undefined;
+    };
+    /** One path of check_ignore's loop; git's death in prep_exclude as its message. */
+    const checkOne = async (
+      original: string,
+      full: string,
+      asWritten: boolean,
+    ): Promise<string | undefined> => {
       let match: IgnoreMatch | undefined;
-      if (!staging || !this.seenInIndex(full, index)) {
-        match = await worktree.ignoreMatch?.(path);
+      // no index entry has a `.` or `..` component (verify_path), so match_pathspec of such
+      // an element as written finds none
+      const seen =
+        !!staging &&
+        !(asWritten && full.split("/").some((p) => p === "." || p === "..")) &&
+        this.seenInIndex(full, index);
+      if (!seen) {
+        try {
+          match = asWritten
+            ? await worktree.ignoreMatch?.(full, false, { asWritten, hostTop: top })
+            : await worktree.ignoreMatch?.(full.replace(/\/+$/, ""));
+        } catch (error) {
+          if (error instanceof PrepExcludeError) return error.message;
+          throw error;
+        }
         if (!this.verbose && match?.negated) match = undefined;
       }
       if (!this.quiet && (match || this.nonMatching))
@@ -165,17 +235,36 @@ export class CheckIgnoreCommand extends GitCommand<PlumbingTextOutput> {
       if (match) ignored++;
       return undefined;
     };
+    /** check_ignore of the paths of one call: every element parsed before any output. */
+    const checkAll = async (originals: string[]): Promise<string | undefined> => {
+      if (originals.includes("")) return EMPTY;
+      const paths: { path: string; asWritten: boolean }[] = [];
+      for (const original of originals) {
+        const parsed = await parse(original);
+        if ("death" in parsed) return parsed.death;
+        paths.push(parsed);
+      }
+      for (let i = 0; i < originals.length; i++) {
+        const death = insideSubmodule(originals[i] as string, paths[i]?.path as string);
+        if (death) return death;
+      }
+      for (let i = 0; i < originals.length; i++) {
+        const { path, asWritten } = paths[i] as { path: string; asWritten: boolean };
+        const death = await checkOne(originals[i] as string, path, asWritten);
+        if (death) return death;
+      }
+      return undefined;
+    };
 
     const run = async () => {
       if (this.stdin === undefined) {
-        for (const path of this.paths) {
-          const death = await checkOne(path);
-          if (death) return die(death);
-        }
+        const death = await checkAll(this.paths);
+        if (death) return die(death);
       } else {
+        // one check_ignore per record: what came before a death stays on stdout
         const { records, badlyQuoted } = inputRecords(this.stdin, this.nul);
         for (const path of records) {
-          const death = await checkOne(path);
+          const death = await checkAll([path]);
           if (death) return die(death);
         }
         if (badlyQuoted) return die("line is badly quoted");
