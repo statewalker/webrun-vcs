@@ -333,6 +333,23 @@ describeGit(
       expect(theirs).toEqual([]);
     });
 
+    it("pull: through its merge, as git's `git merge` child warns", async () => {
+      const t = twins({ local: AUTO });
+      const theirs = nativeBlocks(t.native, { local: AUTO }, [
+        ["pull", "--no-rebase", ".", "topic"],
+      ]);
+      const g = await ours(t.ours, { local: AUTO });
+      const result = await g
+        .pull()
+        .setRemote(".")
+        .setRefSpecs("topic")
+        .setRebase(false)
+        .setCompatibility(compatibility)
+        .call();
+      expect(warningBlocks(result.mergeResult?.warnings ?? [])).toEqual(theirs);
+      expect(theirs.length).toBe(compatibility === "2.43" ? 0 : 1);
+    });
+
     it("no other command warns (status, checkout)", async () => {
       const t = twins({ local: AUTO });
       const theirs = nativeBlocks(t.native, { local: AUTO }, [
