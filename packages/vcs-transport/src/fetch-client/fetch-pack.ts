@@ -21,6 +21,7 @@ import {
   type NegotiationAlgorithm,
   type NegotiatorSource,
 } from "./negotiator.js";
+import { oidsetOrder } from "./oidset-order.js";
 import { type PktStream, readSidebandPack } from "./pkt-stream.js";
 
 /** git's first batch of haves */
@@ -60,6 +61,14 @@ export interface FetchPackRequest {
   localTips: Iterable<string>;
   /** Remote ref tips already here: offered once, their ancestors never */
   knownCommon?: Iterable<string>;
+  /**
+   * git 2.56's `--negotiation-include` commits: sent as `have` lines before the negotiator's
+   * own (in git's oidset order, {@link oidsetOrder}), each reported to the negotiator
+   * ({@link FetchNegotiator.haveSent}) so it is not offered again. Protocol v0 sends them once,
+   * in the first request (a stateless one does not repeat them), and sends an id that is not
+   * a commit too; v2 repeats them in every request, commits only
+   */
+  negotiationIncludes?: Iterable<string>;
   /** `fetch.negotiationAlgorithm` (default `consecutive`) */
   negotiationAlgorithm?: NegotiationAlgorithm;
   /** The commits git has parsed before negotiating (the skipping negotiator's dates) */
@@ -212,9 +221,45 @@ export async function fetchPack(
     request.deepenSince !== undefined ||
     (request.deepenNot?.length ?? 0) > 0;
   checkShallowSupport(connection, request, shallow.length > 0, deepen);
+  const includes = await includedHaves(source, request.negotiationIncludes);
   return connection.version === 2
-    ? fetchPackV2(connection, negotiator, request, shallow)
-    : fetchPackV0(connection, negotiator, request, shallow, deepen);
+    ? fetchPackV2(connection, negotiator, request, shallow, includes)
+    : fetchPackV0(connection, negotiator, request, shallow, deepen, includes);
+}
+
+/** A `--negotiation-include` id, and whether it is a commit here (git's lookup_commit). */
+interface IncludedHave {
+  oid: string;
+  commit: boolean;
+}
+
+/** The `--negotiation-include` ids in git's oidset order (add_oids_to_set), deduplicated. */
+async function includedHaves(
+  source: NegotiatorSource,
+  ids: Iterable<string> | undefined,
+): Promise<IncludedHave[]> {
+  const out: IncludedHave[] = [];
+  for (const oid of oidsetOrder(ids ?? [])) {
+    out.push({ oid, commit: (await source.getCommitInfo(oid)) !== undefined });
+  }
+  return out;
+}
+
+/**
+ * add_haves' unconditional haves (git 2.56, v2 and negotiate_using_fetch): the commits among
+ * `includes`, each reported to the negotiator as sent; not counted as the round's haves.
+ */
+async function includeLines(
+  negotiator: FetchNegotiator,
+  includes: readonly IncludedHave[],
+): Promise<Uint8Array[]> {
+  const lines: Uint8Array[] = [];
+  for (const { oid, commit } of includes) {
+    if (!commit) continue;
+    lines.push(encodePacketLine(`have ${oid}`));
+    await negotiator.haveSent?.(oid);
+  }
+  return lines;
 }
 
 /**
@@ -305,6 +350,7 @@ async function fetchPackV0(
   request: FetchPackRequest,
   shallow: string[],
   deepen: boolean,
+  includes: readonly IncludedHave[],
 ): Promise<FetchPackResult> {
   const caps = connection.capabilities;
   const stateless = connection.stateless;
@@ -379,6 +425,14 @@ async function fetchPackV0(
   /** Batches whose answers are not read yet (git's flushes) */
   let flushes = 0;
   let pkts: PktStream | undefined;
+  // find_common's unconditional haves (--negotiation-include): before the negotiator's, in the
+  // first batch only, counted towards its flush but not in vain; non-commits sent too
+  for (const { oid, commit } of includes) {
+    pending.push(encodePacketLine(`have ${oid}`));
+    stats.haves++;
+    count++;
+    if (commit) await negotiator.haveSent?.(oid);
+  }
   while (!plainAck) {
     const have = await negotiator.next();
     if (!have) break;
@@ -477,6 +531,7 @@ async function fetchPackV2(
   negotiator: FetchNegotiator,
   request: FetchPackRequest,
   shallow: string[],
+  includes: readonly IncludedHave[],
 ): Promise<FetchPackResult> {
   const head = fetchCommandHead(connection, request);
   head.push(encodePacketLine("thin-pack"));
@@ -516,11 +571,14 @@ async function fetchPackV2(
   let packfileUris: PackfileUri[] | undefined;
 
   const stats: NegotiationStats = { rounds: 0, haves: 0 };
-  const commons: string[] = [];
+  /** git's `common` oidset: every acknowledged id, replayed in its iteration order */
+  const commons = new Set<string>();
   let havesToSend = INITIAL_FLUSH;
   let inVain = 0;
   let seenAck = false;
   while (true) {
+    // add_haves: the unconditional haves first, in every round
+    const included = await includeLines(negotiator, includes);
     const batch: string[] = [];
     while (batch.length < havesToSend) {
       const have = await negotiator.next();
@@ -534,7 +592,8 @@ async function fetchPackV2(
     const body = [
       ...head,
       // every round repeats the commits found common so far: the server keeps no state
-      ...commons.map((oid) => encodePacketLine(`have ${oid}`)),
+      ...oidsetOrder(commons).map((oid) => encodePacketLine(`have ${oid}`)),
+      ...included,
       ...batch.map((oid) => encodePacketLine(`have ${oid}`)),
       ...(done ? [encodePacketLine("done")] : []),
       encodeFlush(),
@@ -567,7 +626,8 @@ async function fetchPackV2(
         if (!line.startsWith("ACK ")) throw new TransportError(`Unexpected ${line}`);
         const rest = line.slice(4);
         const oid = rest.includes(" ") ? rest.slice(0, rest.indexOf(" ")) : rest;
-        if (!(await negotiator.ack(oid))) commons.push(oid);
+        await negotiator.ack(oid);
+        commons.add(oid);
         // git's do_fetch_pack_v2: any ACK (a re-sent common one too) resets the count
         seenAck = true;
         inVain = 0;
@@ -671,6 +731,8 @@ function fetchCommandHead(
 export interface NegotiateOnlyRequest {
   /** The `--negotiation-tip` commits: the only tips the negotiator walks from */
   tips: readonly string[];
+  /** git 2.56's `--negotiation-include` commits ({@link FetchPackRequest.negotiationIncludes}) */
+  includes?: readonly string[];
   /** `fetch.negotiationAlgorithm` (default `consecutive`) */
   negotiationAlgorithm?: NegotiationAlgorithm;
   /** The local shallow commits */
@@ -718,6 +780,7 @@ export async function negotiateUsingFetch(
     ...(request.parsedCommits ? { parsed: request.parsedCommits } : {}),
   });
   for (const tip of request.tips) await negotiator.addTip(tip);
+  const includes = await includedHaves(source, request.includes);
   const head = fetchCommandHead(connection, request);
   const acked = new Set<string>();
   let havesToSend = INITIAL_FLUSH;
@@ -725,6 +788,7 @@ export async function negotiateUsingFetch(
   let seenAck = false;
   let last = false;
   while (!last) {
+    const included = await includeLines(negotiator, includes);
     const batch: string[] = [];
     while (true) {
       const have = await negotiator.next();
@@ -738,6 +802,7 @@ export async function negotiateUsingFetch(
     const pkts = await connection.request([
       ...head,
       encodePacketLine("wait-for-done"),
+      ...included,
       ...batch.map((oid) => encodePacketLine(`have ${oid}`)),
       encodeFlush(),
     ]);

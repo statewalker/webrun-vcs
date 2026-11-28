@@ -192,6 +192,11 @@ export interface FetchClientOptions {
    * mark_tips), in place of every local ref; what is complete here still follows every ref
    */
   negotiationTips?: readonly string[];
+  /**
+   * git 2.56's `--negotiation-include`: commits sent as `have` lines before the negotiator's,
+   * whatever it would choose (fetch-pack's unconditional haves)
+   */
+  negotiationIncludes?: readonly string[];
   /** Warnings fetch-pack prints (`warning: ...`) */
   onWarning?: (line: string) => void;
   /** Allow every update to be a non-fast-forward (`--force`) */
@@ -665,6 +670,9 @@ export async function fetchFromConnection(
       wants,
       ...(repository.objectFormat ? { objectFormat: repository.objectFormat } : {}),
       localTips: options.refetch ? [] : (options.negotiationTips ?? localTips),
+      ...(options.negotiationIncludes?.length
+        ? { negotiationIncludes: options.negotiationIncludes }
+        : {}),
       knownCommon,
       ...(options.negotiationAlgorithm
         ? { negotiationAlgorithm: options.negotiationAlgorithm }
@@ -1497,6 +1505,8 @@ export interface NegotiateOnlyOptions {
   repository: RepositoryFacade;
   /** The `--negotiation-tip` commits */
   tips: readonly string[];
+  /** git 2.56's `--negotiation-include` commits, sent as haves in every round */
+  includes?: readonly string[];
   negotiationAlgorithm?: NegotiationAlgorithm;
   /** The local shallow commits */
   shallow?: Iterable<string>;
@@ -1521,6 +1531,7 @@ export async function negotiateOnly(
   const { repository } = options;
   return negotiateUsingFetch(connection, negotiatorSource(repository), {
     tips: options.tips,
+    ...(options.includes?.length ? { includes: options.includes } : {}),
     ...(options.negotiationAlgorithm ? { negotiationAlgorithm: options.negotiationAlgorithm } : {}),
     ...(options.shallow ? { shallow: options.shallow } : {}),
     ...(repository.objectFormat ? { objectFormat: repository.objectFormat } : {}),
