@@ -325,15 +325,36 @@ export async function applyRefUpdates(
      * ref. Default: one batch per ref (git 2.43).
      */
     batchNonAtomic?: boolean;
+    /**
+     * With nothing to write, still commit an empty transaction its reference-transaction
+     * hook hears (git 2.5x's do_fetch always, 2.43's with `--atomic`); not when an atomic
+     * fetch refused an update (git aborts its transaction then)
+     */
+    emptyTransaction?: boolean;
   } = {},
 ): Promise<string | undefined> {
-  // git's fetch --atomic: a ref refused before the transaction (non-fast-forward, a tag it
-  // would clobber) aborts it, nothing is written, no stale ref deleted (the other lines
-  // still read as accepted)
-  if (options.atomic && updates.some((u) => u.status === "rejected")) return undefined;
   const writes = updates.filter((u) => u.status !== "rejected" && u.status !== "up-to-date");
   const deletes = options.atomic ? (options.deletes ?? []) : [];
-  if (writes.length === 0 && deletes.length === 0 && !options.initialEvenEmpty) return undefined;
+  // git's fetch --atomic: a ref refused before the transaction (non-fast-forward, a tag it
+  // would clobber) aborts it, nothing is written, no stale ref deleted (the other lines
+  // still read as accepted); its hook hears `aborted` with what was queued, the stale refs
+  // first, then the accepted updates (statewalker/webrun-vcs#500)
+  if (options.atomic && updates.some((u) => u.status === "rejected")) {
+    await abortFetchTransaction(refStore, [
+      ...deletes.map((name) => ({ name, old: undefined, new: null })),
+      ...writes.map((u) => ({ name: u.localRef, old: u.oldOid ?? null, new: u.newOid })),
+    ]);
+    return undefined;
+  }
+  if (writes.length === 0 && deletes.length === 0 && !options.initialEvenEmpty) {
+    if (options.emptyTransaction) {
+      await refStore.batch?.([], {
+        emptyTransaction: true,
+        ...(options.ident !== undefined ? { ident: options.ident } : {}),
+      });
+    }
+    return undefined;
+  }
   // git's update_local_ref: "<action>: <what>" per ref, else the one message given
   const logOf = (u: FetchRefUpdate) => ({
     message:
@@ -364,10 +385,13 @@ export async function applyRefUpdates(
   }
   if (options.atomic) {
     // one batch, each ref logged with its own message, as git's transaction logs it; the
-    // stale refs first, as prune_refs queues them before the updates
+    // stale refs first, as prune_refs queues them before the updates. Committed as git's
+    // files backend commits it (statewalker/webrun-vcs#284): the updates loose, packed-refs
+    // rewritten only to drop the pruned refs
     const batchOptions = {
       ...(options.ident !== undefined ? { ident: options.ident } : {}),
       ...(options.skipReflog ? { skipReflog: true } : {}),
+      loose: true,
     };
     const result = await refStore.batch(
       [
@@ -420,17 +444,45 @@ export async function applyRefUpdates(
       {
         ...(options.ident !== undefined ? { ident: options.ident } : {}),
         ...(options.skipReflog ? { skipReflog: true } : {}),
-        // written loose, as git's fetch writes them (not packed like an atomic batch)
+        // written loose, as git's fetch writes them
         loose: true,
       },
     );
     if (result.ok) return undefined;
   }
   for (const u of rest) {
-    const result = await refStore.batch([command(u)], logOf(u));
+    let result: Awaited<ReturnType<NonNullable<RefStore["batch"]>>>;
+    try {
+      result = await refStore.batch([command(u)], logOf(u));
+    } catch (error) {
+      // a refusing reference-transaction hook: git 2.43 dies at this ref (one transaction per
+      // ref, each line written before it); 2.5x's one batched transaction (here a single
+      // write) comes after every line
+      if (!options.batchNonAtomic) noteRefusedRef(error, u.localRef);
+      throw error;
+    }
     if (!result.ok) reject(u, result.rejected[0]?.reason ?? "rejected");
   }
   return undefined;
+}
+
+const REFUSED_REF = Symbol.for("@statewalker/vcs-transport:fetch-refused-ref");
+
+/** Records on a thrown error the ref whose own transaction the hook refused. */
+function noteRefusedRef(error: unknown, ref: string): void {
+  if (typeof error === "object" && error !== null) {
+    (error as { [REFUSED_REF]?: string })[REFUSED_REF] = ref;
+  }
+}
+
+/**
+ * The local ref whose own transaction (one per ref: git 2.43's fetch without `--atomic`) a
+ * reference-transaction hook refused, when `error` is that refusal; undefined for a refusal
+ * of a transaction of several refs.
+ */
+export function refusedRefOf(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  return (error as { [REFUSED_REF]?: string })[REFUSED_REF];
 }
 
 /** A refspec source that is a full object id (of either format: the remote's ids). */
@@ -542,4 +594,22 @@ export async function isFastForward(
     }
   }
   return false;
+}
+
+/**
+ * git's ref_transaction_abort of the fetch's open transaction: the reference-transaction hook
+ * hears `aborted` with the updates queued (`commands`; none in a dry run), nothing written.
+ */
+export async function abortFetchTransaction(
+  refStore: RefStore,
+  commands: readonly { name: string; old?: string | null; new: string | null }[] = [],
+): Promise<void> {
+  await refStore.batch?.(
+    commands.map((c) => ({
+      name: c.name,
+      ...(c.old !== undefined ? { old: c.old } : {}),
+      new: c.new,
+    })),
+    { abortTransaction: true },
+  );
 }

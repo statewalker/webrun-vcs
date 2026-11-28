@@ -3,7 +3,7 @@
  * negotiate and import the pack, keep the shallow file, follow tags, update the refs.
  */
 
-import { outgoingLinks } from "@statewalker/vcs-core";
+import { compareRefNames, outgoingLinks } from "@statewalker/vcs-core";
 import type { ProgressMonitor } from "@statewalker/vcs-utils";
 import { type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import type { PackImportResult, RepositoryFacade } from "../api/repository-facade.js";
@@ -39,6 +39,7 @@ import {
   type ServerShallowUpdate,
   serverOptionLines,
   serverSupportsFilter,
+  type WantEntry,
 } from "./fetch-pack.js";
 import type { NegotiationAlgorithm, NegotiatorSource } from "./negotiator.js";
 import { importPackfileUri } from "./packfile-uris.js";
@@ -56,6 +57,7 @@ function keepsBySize(count: number, limit = DEFAULT_UNPACK_LIMIT): boolean {
 }
 
 import {
+  abortFetchTransaction,
   applyRefUpdates,
   type FetchRefUpdate,
   mapRefs,
@@ -202,6 +204,14 @@ export interface FetchClientOptions {
    */
   batchNonAtomic?: boolean;
   /**
+   * Commit the ref transaction even when it holds no update, so the reference-transaction
+   * hook hears an empty one (`preparing`, `prepared`, `committed`): git 2.5x's do_fetch
+   * always commits its transaction, a dry run's and one whose every update was refused
+   * included; git 2.43's only with `--atomic`. An `--atomic` fetch that refused an update
+   * commits nothing.
+   */
+  emptyTransaction?: boolean;
+  /**
    * Negotiate and download, but write no ref, no shallow change (`--dry-run`): the objects are
    * stored as git's dry run stores them, so each ref's update is told (fast-forward, forced,
    * rejected) as a real fetch tells it
@@ -289,6 +299,14 @@ export interface FetchClientOptions {
    * `promisor.acceptFromServer=None`.
    */
   promisorRemote?: PromisorRemoteReply;
+  /**
+   * What `filter: "auto"` (git 2.54's `--filter=auto`) becomes on a v2 connection, asked
+   * after the `promisor-remote` answer before the `fetch` command (fetch-pack's
+   * `promisor_remote_construct_filter`): the filter the accepted promisor remotes advertised,
+   * or undefined for none (the fetch is then not filtered). Over v0 `auto` is sent as it is,
+   * as git sends it.
+   */
+  autoFilter?: () => string | undefined | Promise<string | undefined>;
 }
 
 /** A shallow remote refused under `rejectShallow` (git's "source repository is shallow"). */
@@ -477,8 +495,8 @@ export async function fetchFromConnection(
   const refspecs = withTagSpec(resolver ? resolver.resolve(remoteRefs) : (given as string[]));
   const autoTags = writesRefs(refspecs);
   // git: a refspec naming a ref the remote does not have is an error (not for configured
-  // refspecs, `missingRefsOk`, nor against an empty remote, where nothing can match)
-  if (!options.missingRefsOk && !isEmpty) {
+  // refspecs, `missingRefsOk`)
+  if (!options.missingRefsOk) {
     const missing = missingSources(remoteRefs, refspecs);
     if (missing.length > 0) throw new TransportError(`couldn't find remote ref ${missing[0]}`);
   }
@@ -548,7 +566,16 @@ export async function fetchFromConnection(
   // (`--check-self-contained-and-connected`); never for a partial clone's packs
   // the filter the server takes (fetch-pack drops one it does not, with a warning): its
   // objects are promised, so the checks below cannot walk them
-  const filter = options.filter && serverSupportsFilter(connection) ? options.filter : undefined;
+  let filterSpec = options.filter;
+  // do_fetch_pack_v2: promisor_remote_reply, then an `auto` filter resolved from the remotes
+  // it accepted; the first round's reply is this one
+  let promisorAsked = false;
+  if (filterSpec === "auto" && connection.version === 2 && !connection.dumb) {
+    await askPromisorRemote(connection, options.promisorRemote);
+    promisorAsked = true;
+    filterSpec = (await options.autoFilter?.()) ?? undefined;
+  }
+  const filter = filterSpec && serverSupportsFilter(connection) ? filterSpec : undefined;
   // a filtered bundle's pack: a promisor pack of its own kind (`--promisor=from-bundle`)
   const bundleFilter = options.bundle?.filter;
   const strictLinks =
@@ -632,7 +659,8 @@ export async function fetchFromConnection(
         deepen: deepening,
       });
     }
-    await askPromisorRemote(connection, options.promisorRemote);
+    if (promisorAsked) promisorAsked = false;
+    else await askPromisorRemote(connection, options.promisorRemote);
     const fetched = await fetchPack(connection, source, {
       wants,
       ...(repository.objectFormat ? { objectFormat: repository.objectFormat } : {}),
@@ -643,7 +671,7 @@ export async function fetchFromConnection(
         : {}),
       ...(parsedCommits ? { parsedCommits } : {}),
       shallow,
-      filter: options.filter,
+      filter: filterSpec,
       ...(options.onWarning ? { onWarning: options.onWarning } : {}),
       ...(options.serverOptions?.length ? { serverOptions: options.serverOptions } : {}),
       ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
@@ -711,9 +739,15 @@ export async function fetchFromConnection(
     if (fetched.wantedRefs?.size) {
       // what the server sent: each name's answered id, and every id asked by `want <id>`;
       // an id two refs shared stays while one of them still names it
-      const named = new Set((request.wantRefs ?? []).map((r) => r.oid));
+      const entries = request.wantRefs ?? [];
+      const byId = new Set(entries.filter((r) => r.name === undefined).map((r) => r.oid));
+      const named = new Set(
+        entries.filter((r) => r.name !== undefined && !byId.has(r.oid)).map((r) => r.oid),
+      );
       const sent = new Set(wants.filter((oid) => !named.has(oid)));
-      for (const r of request.wantRefs ?? []) sent.add(fetched.wantedRefs.get(r.name) ?? r.oid);
+      for (const r of entries) {
+        if (r.name !== undefined) sent.add(fetched.wantedRefs.get(r.name) ?? r.oid);
+      }
       const kept = wants.filter((oid) => sent.has(oid));
       for (const oid of sent) if (!kept.includes(oid)) kept.push(oid);
       wants.splice(0, wants.length, ...kept);
@@ -859,19 +893,24 @@ export async function fetchFromConnection(
   // wants: the selected tips not here yet (all of them when deepening: their history changes)
   const wants: string[] = [];
   const wanted = new Set<string>();
-  // the refs fetch-pack asks for by name (`want-ref`) where the server takes them: each
-  // wanted ref listed by the remote (not an id a refspec names: git's exact_oid)
+  // fetch-pack's sought refs that add_wants writes (where the server takes `want-ref`): each
+  // wanted ref listed by the remote by name, an id a refspec names (git's exact_oid) by id
   const listedNames = new Set(remoteRefs.map((r) => r.name));
-  const wantRefs: Array<{ name: string; oid: string }> = [];
+  const soughtByName: WantEntry[] = [];
+  const soughtById: WantEntry[] = [];
+  const seek = (p: PlannedRef) => {
+    if (listedNames.has(p.remoteRef)) soughtByName.push({ name: p.remoteRef, oid: p.oid });
+    else soughtById.push({ oid: p.oid });
+  };
   for (const p of planned) {
     if (wanted.has(p.oid)) {
-      if (listedNames.has(p.remoteRef)) wantRefs.push({ name: p.remoteRef, oid: p.oid });
+      seek(p);
       continue;
     }
     if (deepen || options.refetch || !(await complete.isComplete(p.oid))) {
       wants.push(p.oid);
       wanted.add(p.oid);
-      if (listedNames.has(p.remoteRef)) wantRefs.push({ name: p.remoteRef, oid: p.oid });
+      seek(p);
     }
   }
   // find_non_local_tags puts the tags of objects fetched or already here into the ref map
@@ -888,8 +927,32 @@ export async function fetchFromConnection(
       if (!(await complete.isComplete(oid))) {
         wants.push(oid);
         wanted.add(oid);
+        // in the ref map, so sought by name too
+        soughtByName.push({ name: ref.name, oid });
       }
     }
+  }
+  // do_fetch_pack sorts the remote's refs by name (HEAD first; a clone seeks the remote HEAD
+  // too) and filter_refs keeps the sought ones in that order: the wants go out so, ids a
+  // refspec names without a listed ref after them. upload-pack walks its wants in that order
+  // (get_shallow_commits: a shallow server's shallow-info follows it)
+  {
+    const soughtNames = new Set([...planned.map((p) => p.remoteRef), ...tagsOfTips]);
+    if (options.cloning) soughtNames.add("HEAD");
+    const firstName = new Map<string, string>();
+    for (const ref of remoteRefs) {
+      if (!ref.oid || !soughtNames.has(ref.name)) continue;
+      const known = firstName.get(ref.oid);
+      if (known === undefined || compareRefNames(ref.name, known) < 0) {
+        firstName.set(ref.oid, ref.name);
+      }
+    }
+    wants.sort((a, b) => {
+      const x = firstName.get(a);
+      const y = firstName.get(b);
+      if (x === undefined || y === undefined) return x === y ? 0 : x === undefined ? 1 : -1;
+      return compareRefNames(x, y);
+    });
   }
   // the refs fetch-pack was asked for (transport_fetch_refs: those not up to date here)
   const sought: PlannedRef[] = [];
@@ -902,11 +965,28 @@ export async function fetchFromConnection(
     const soughtNames = new Set([...sought, ...opportunistic].map((p) => p.remoteRef));
     if (options.cloning) soughtNames.add("HEAD");
     promisorSought = remoteRefs.filter((r) => r.oid && soughtNames.has(r.name));
-    // an id an exact-id refspec asks for too stays a `want <id>` (its ref may move)
-    const exact = new Set(planned.filter((p) => !listedNames.has(p.remoteRef)).map((p) => p.oid));
-    const byName = wantRefs.filter((r) => !exact.has(r.oid));
+    // add_wants' order: one pass over the sought refs sorted by name (do_fetch_pack, a clone's
+    // remote HEAD first: wanted_peer_refs), then the ids no listed ref matched, sorted as
+    // fetch-pack sorts its sought array (an exact id's name is its hex)
+    const ordered: WantEntry[] = [];
+    if (soughtByName.length > 0) {
+      const head = options.cloning ? remoteRefs.find((r) => r.name === "HEAD") : undefined;
+      if (head?.oid && wanted.has(head.oid)) {
+        soughtByName.push({ name: "HEAD", oid: head.oid });
+      }
+      const byName = (x: WantEntry, y: WantEntry) =>
+        x.name === y.name
+          ? 0
+          : x.name === "HEAD"
+            ? -1
+            : y.name === "HEAD"
+              ? 1
+              : compareRefNames(x.name as string, y.name as string);
+      ordered.push(...soughtByName.sort(byName));
+    }
+    ordered.push(...soughtById.sort((x, y) => (x.oid < y.oid ? -1 : x.oid > y.oid ? 1 : 0)));
     await runFetchPack(wants, {
-      ...(byName.length > 0 ? { wantRefs: byName } : {}),
+      ...(ordered.length > 0 ? { wantRefs: ordered } : {}),
       depth,
       deepenRelative: options.deepenRelative,
       deepenSince,
@@ -925,8 +1005,13 @@ export async function fetchFromConnection(
         sought,
       });
       if (recorded.shallow !== shallow) {
-        await refStore.setShallow?.(recorded.shallow, shallow);
-        shallow = recorded.shallow;
+        await refStore.setShallow?.(
+          recorded.shallow,
+          shallow,
+          recorded.verbatim ? { verbatim: true } : undefined,
+        );
+        // a clone's file may name a commit twice; later rounds send each one once (grafts)
+        shallow = recorded.verbatim ? [...new Set(recorded.shallow)].sort() : recorded.shallow;
       }
       for (const p of recorded.rejected) shallowRejected.add(p);
     }
@@ -1111,6 +1196,7 @@ export async function fetchFromConnection(
     const failure = await applyRefUpdates(result.refUpdates, refStore, {
       atomic: options.atomic,
       ...(options.batchNonAtomic ? { batchNonAtomic: true } : {}),
+      ...(options.emptyTransaction ? { emptyTransaction: true } : {}),
       deletes,
       message: options.reflogMessage,
       reflogAction: options.reflogAction,
@@ -1124,10 +1210,40 @@ export async function fetchFromConnection(
             initialEvenEmpty: !isEmpty,
           }
         : {}),
+    }).catch((error: unknown) => {
+      // a refusing reference-transaction hook: the caller still writes the FETCH_HEAD lines
+      // git had written (statewalker/webrun-vcs#503)
+      noteFetchResult(error, result);
+      throw error;
     });
     if (failure !== undefined) result.refTransactionError = failure;
+  } else if (options.atomic && result.refUpdates.some((u) => u.status === "rejected")) {
+    // a dry run queues no update, but do_fetch still aborts its open transaction
+    await abortFetchTransaction(refStore);
+  } else if (options.emptyTransaction) {
+    // a dry run queues no update (s_update_ref), but do_fetch still commits its transaction
+    await refStore.batch?.([], { emptyTransaction: true });
   }
   return result;
+}
+
+const FETCH_RESULT = Symbol.for("@statewalker/vcs-transport:fetch-result");
+
+function noteFetchResult(error: unknown, result: FetchClientResult): void {
+  if (typeof error === "object" && error !== null) {
+    (error as { [FETCH_RESULT]?: FetchClientResult })[FETCH_RESULT] = result;
+  }
+}
+
+/**
+ * What a fetch had fetched and planned when writing its refs threw `error` (a refusing
+ * reference-transaction hook: `RefTransactionAbortedError`), so the caller can write the
+ * `FETCH_HEAD` lines git writes before it dies; undefined for any other error. With
+ * {@link refusedRefOf} the ref whose own transaction was refused (git 2.43's one per ref).
+ */
+export function fetchResultOf(error: unknown): FetchClientResult | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  return (error as { [FETCH_RESULT]?: FetchClientResult })[FETCH_RESULT];
 }
 
 /** `ls-refs` (protocol v2): the refs under `prefixes`, with symrefs, peeled tags, an unborn HEAD. */
@@ -1536,7 +1652,7 @@ async function updateServerShallow(
     updateShallow: boolean;
     sought: readonly PlannedRef[];
   },
-): Promise<{ shallow: string[]; rejected: PlannedRef[] }> {
+): Promise<{ shallow: string[]; rejected: PlannedRef[]; verbatim?: boolean }> {
   const { repository, refStore } = context;
   const unchanged = { shallow: context.shallow, rejected: [] as PlannedRef[] };
   const record = (extra: readonly string[]) => {
@@ -1548,10 +1664,16 @@ async function updateServerShallow(
   };
   if (info.list.length === 0) return unchanged;
   if (context.cloning) {
-    // a clone: any shallow commit the pack brought (nothing was here before)
+    // a clone: any shallow commit the pack brought (nothing was here before), written as
+    // setup_alternate_shallow writes the `extra` array: in the order sent, a commit sent twice
+    // (get_shallow_commits names one per want reaching it) on two lines
     const extra: string[] = [];
     for (const oid of info.list) if (await repository.has(oid)) extra.push(oid);
-    return extra.length > 0 ? record(extra) : unchanged;
+    if (extra.length === 0) return unchanged;
+    if (!refStore.setShallow) {
+      throw new Error("The server sent shallow commits this ref store cannot record");
+    }
+    return { shallow: extra, rejected: [], verbatim: true };
   }
   if (info.ours.length === 0 && info.theirs.length === 0) return unchanged;
   const theirs: string[] = [];

@@ -14,7 +14,7 @@
  * --delete", "set-url bar zot baz", "show empty remote", "remote -v").
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -28,6 +28,7 @@ import { nativeIs25x } from "./hooks-native-support.js";
 import { openOurs } from "./merge-native-helpers.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
 import { gitOut, gitRun, putFile, testEnv } from "./status-native-support.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
 
@@ -178,7 +179,7 @@ describeGit("git remote add / set-url / -v, as native git", () => {
     gitOut(root, up, ["add", "b.txt"]);
     gitOut(root, up, ["commit", "-qm", "two"], DATES);
   });
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
   /** Runs `git remote add <args>` in both twins and compares what they leave. */
   async function expectSameAdd(n: string, o: string, args: string[]) {
@@ -367,12 +368,12 @@ describeGit("git remote add / set-url / -v, as native git", () => {
     ];
     for (const step of steps) await expectSameSetUrl(n, o, step);
 
-    // url as the section's last variable: an added value goes after it (git adds at the
-    // section's end, our writer after the key's other values: the same place here)
+    // url before fetch, as `remote add` writes them: an added URL goes after fetch (git adds
+    // at the section's end), a replaced one stays on its line, a deleted one leaves its line
     const [n2, o2] = twins();
     for (const d of [n2, o2]) {
-      git(join(root, d), "config", "remote.someremote.fetch", "+refs/heads/*:refs/remotes/s/*");
       git(join(root, d), "config", "remote.someremote.url", "foo");
+      git(join(root, d), "config", "remote.someremote.fetch", "+refs/heads/*:refs/remotes/s/*");
     }
     for (const step of [
       ["--add", "someremote", "bar"],

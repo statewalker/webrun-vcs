@@ -1451,6 +1451,12 @@ export async function installPack(
     }
     const packId = hex(packChecksum);
     const order = idxOrder(t);
+    // entries are in pack order here: the idx position of each (git's write_rev_file)
+    const reverseIndex = () => {
+      const rev = new Uint32Array(t.n);
+      for (let k = 0; k < t.n; k++) rev[order[k] as number] = k;
+      return encodeReverseIndex(rev, packChecksum, format);
+    };
     const idx = writeIdxFrom(t, packChecksum, order);
     const types: Record<ObjectTypeString, number> = { commit: 0, tree: 0, blob: 0, tag: 0 };
     for (let i = 0; i < t.n; i++) types[TYPE_NAMES[t.type[i] as number] as ObjectTypeString]++;
@@ -1467,6 +1473,12 @@ export async function installPack(
     if ((await files.exists(`${name}.pack`)) && (await files.exists(`${name}.idx`))) {
       // the same pack is already installed (a repeated fetch): keep it, as git does
       await files.remove(packFile);
+      if (options.writeReverseIndex && !(await files.exists(`${name}.rev`))) {
+        // index-pack's rename_tmp_packfile: an existing .rev is kept, a missing one installed.
+        // It describes this very pack (the name is its checksum), beside its .pack and .idx.
+        await files.write(tmpRev, [reverseIndex()]);
+        if (!(await files.move(tmpRev, `${name}.rev`))) throw new Error(`could not move ${tmpRev}`);
+      }
       if (mtimesBytes) {
         // the same cruft pack written again: its times are the new ones
         await files.write(tmpMtimes, [mtimesBytes]);
@@ -1476,12 +1488,7 @@ export async function installPack(
       return result;
     }
     await files.write(tmpIdx, [idx]);
-    if (options.writeReverseIndex) {
-      // entries are in pack order here: the idx position of each (git's write_rev_file)
-      const rev = new Uint32Array(t.n);
-      for (let k = 0; k < t.n; k++) rev[order[k] as number] = k;
-      await files.write(tmpRev, [encodeReverseIndex(rev, packChecksum, format)]);
-    }
+    if (options.writeReverseIndex) await files.write(tmpRev, [reverseIndex()]);
     if (mtimesBytes) await files.write(tmpMtimes, [mtimesBytes]);
     // The pack goes first, then its reverse index, then its idx (git's pack_copy_priority):
     // readers ignore a pack without an idx. A leftover pack-<id>.pack from a crash is

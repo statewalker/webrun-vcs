@@ -1,6 +1,6 @@
 {
   "name": "@statewalker/vcs-transport",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Git transport protocol implementation (fetch, push, clone over HTTP/WebSocket/WebRTC)",
   "bugs": {
     "url": "https://github.com/statewalker/webrun-vcs/issues"
@@ -38,7 +38,15 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "!**/__tests__",
+    "!**/__mocks__",
+    "!**/__fixtures__",
+    "!**/fixtures",
+    "!**/tests",
+    "!**/test",
+    "!**/*.test.*",
+    "!**/*.spec.*"
   ],
   "scripts": {
     "build": "rm -rf dist && rolldown -c && tsc --emitDeclarationOnly --declaration",
