@@ -45,7 +45,7 @@ async function twin(
   run: (g: Git) => Promise<string>,
   columns?: string,
 ): Promise<Outcome> {
-  const env = columns !== undefined ? { COLUMNS: columns } : {};
+  const env: Record<string, string> = columns !== undefined ? { COLUMNS: columns } : {};
   const native = gitRun(root, dir, args, env);
   const g = await openRepo(root, dir, env);
   const ours = await oursOutcome(() => run(g));
