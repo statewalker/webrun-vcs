@@ -116,6 +116,8 @@ export interface NodeGitHostEnvironment {
     >
   >;
   httpVariables?: Partial<Record<(typeof HTTP_VARIABLES)[number], string>>;
+  /** `$COLUMNS` (term_columns) */
+  columns?: string;
   diffVariables?: Partial<Record<(typeof DIFF_VARIABLES)[number], string>>;
   tempDirectory?: string;
   readFile(path: string): Promise<Uint8Array | undefined>;
@@ -504,6 +506,7 @@ export function createNodeGitHostEnvironment(
     programVariables,
     httpVariables,
     diffVariables,
+    ...(env.COLUMNS !== undefined ? { columns: env.COLUMNS } : {}),
     // git's `$TMPDIR`, else `/tmp` (tempfile.c's `mks_tempfile_t`)
     tempDirectory: env.TMPDIR || "/tmp",
     ...(options.defaultEditor !== undefined ? { defaultEditor: options.defaultEditor } : {}),
