@@ -105,6 +105,48 @@ export function checkAutoCommentChar(workingCopy: WorkingCopy): void {
   if (lines) throw new AutoCommentCharRemovedError(lines);
 }
 
+/**
+ * The working copies inside a call of one of the five commands that warn (commit, merge,
+ * rebase, revert, cherry-pick), with how deep: git's `GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN`,
+ * set once the warning was given so that the commands a command runs (`merge --continue`'s
+ * `git commit`, a rebase step's) do not repeat it.
+ */
+const warningScopes = new WeakMap<WorkingCopy, number>();
+
+/**
+ * Enters a call of a command that warns of a deprecated `auto` comment character (git
+ * 2.5x's `warn_on_auto_comment_char`): the warning's lines when this call is the outermost
+ * one on `workingCopy`, git 2.43 compatibility is off and no git 3.0 is asked for (it dies
+ * instead, {@link checkAutoCommentChar}); `leave` ends the call.
+ *
+ * ```typescript
+ * const { lines, leave } = enterAutoCommentCharWarning(workingCopy, "2.56");
+ * // lines: ["warning: Support for 'core.commentChar=auto' is deprecated ...", "hint:", ...]
+ * ```
+ */
+export function enterAutoCommentCharWarning(
+  workingCopy: WorkingCopy,
+  compatibility: "2.43" | "2.56",
+): { lines: string[] | undefined; leave: () => void } {
+  const depth = warningScopes.get(workingCopy) ?? 0;
+  warningScopes.set(workingCopy, depth + 1);
+  const leave = () => {
+    const now = (warningScopes.get(workingCopy) ?? 1) - 1;
+    if (now <= 0) warningScopes.delete(workingCopy);
+    else warningScopes.set(workingCopy, now);
+  };
+  if (depth > 0 || compatibility === "2.43") return { lines: undefined, leave };
+  if (hostEnvironmentOf(workingCopy)?.breakingChanges) return { lines: undefined, leave };
+  let lines: string[] | undefined;
+  try {
+    lines = autoCommentCharLines(workingCopy, "deprecated");
+  } catch {
+    // a configuration that cannot be read fails the command itself, with git's lines
+    lines = undefined;
+  }
+  return { lines, leave };
+}
+
 function headline(kind: "removed" | "deprecated", key: string): string {
   return kind === "removed"
     ? `fatal: Support for '${key}=auto' has been removed in Git 3.0`

@@ -133,6 +133,11 @@ export interface CommitResult extends Commit {
    * when it said nothing
    */
   rerereOutput?: string[];
+  /**
+   * What git printed on stderr as it started, line by line: git 2.5x's
+   * `core.commentChar=auto` deprecation warning and its advice. Absent when it said nothing.
+   */
+  warnings?: string[];
 }
 
 /**
@@ -1313,6 +1318,11 @@ export class CommitCommand extends GitCommand<CommitResult> {
     this.checkCallable();
     this.worktreeIterator = iterator;
     return this;
+  }
+
+  /** git sets `warn_on_auto_comment_char`: 2.5x warns of `core.commentChar=auto` here. */
+  protected override autoCommentCharWarningEntryPoints(): readonly string[] {
+    return ["call", "callDryRun"];
   }
 
   /**
