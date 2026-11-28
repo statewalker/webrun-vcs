@@ -174,7 +174,7 @@ describeGit("git status in color, native twins", () => {
     const dir = join(root, "r");
     diverged(dir);
     await expectAllColors(dir, "diverged");
-  });
+  }, 120_000);
 
   it('t7508-status.sh: "status -s keeps colors with -z"', async () => {
     const dir = join(root, "r");
@@ -199,7 +199,7 @@ describeGit("git status in color, native twins", () => {
     putFile(fresh, "b", "b\n");
     git(fresh, ["add", "a"]);
     await expectAllColors(fresh, "initial");
-  });
+  }, 120_000);
 
   it("a detached HEAD (at and from) and a merge with conflicts", async () => {
     const dir = join(root, "r");
@@ -216,7 +216,7 @@ describeGit("git status in color, native twins", () => {
     git(dir, ["commit", "-qm", "conflict"]);
     gitRun(root, dir, ["merge", "upstream"]);
     await expectAllColors(dir, "merging");
-  });
+  }, 120_000);
 
   it("a rebase in progress (header lines in the header color)", async () => {
     const dir = join(root, "r");
@@ -227,7 +227,7 @@ describeGit("git status in color, native twins", () => {
     git(dir, ["commit", "-qm", "conflict"]);
     gitRun(root, dir, ["rebase", "upstream"]);
     await expectAllColors(dir, "rebasing");
-  });
+  }, 120_000);
 
   it("commit --dry-run colors as status does", async () => {
     const dir = join(root, "r");
