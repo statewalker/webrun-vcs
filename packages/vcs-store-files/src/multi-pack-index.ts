@@ -126,6 +126,11 @@ export interface MultiPackIndexWriteOptions extends MultiPackIndexOptions {
   bitmapSettings?: Partial<BitmapSettings>;
   /** @internal packs to drop (`expire`), `.idx` names */
   packsToDrop?: readonly string[];
+  /**
+   * git master (after 2.56): a midx that would select no object is not written (exit 0, nothing
+   * printed); 2.56 writes it, without `RIDX` (`refusing to write multi-pack .bitmap ...`)
+   */
+  emptyWritesNothing?: boolean;
 }
 
 interface Ctx {
@@ -502,6 +507,7 @@ async function writeInternal(
   let encoded: ReturnType<typeof encodeMultiPackIndex>;
   const totalObjects = sources.reduce((s, p) => s + p.count, 0);
   let wantRevIndex = wantRev;
+  if (options.emptyWritesNothing && totalObjects === 0 && !reuse) return done(0);
   if (wantRev && totalObjects === 0 && !reuse) {
     c.stderr.push("warning: refusing to write multi-pack .bitmap without any objects");
     wantRevIndex = false;

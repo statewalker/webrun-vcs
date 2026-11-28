@@ -75,8 +75,7 @@ function writePacks(dir: string, ...names: string[]) {
     git(dir, ["prune-packed"]);
     // packs dated apart (git orders packs by mtime)
     for (const f of readdirSync(join(dir, ".git/objects/pack")))
-      if (f.startsWith(`pack-${c}-`))
-        utimesSync(join(dir, ".git/objects/pack", f), tick, tick);
+      if (f.startsWith(`pack-${c}-`)) utimesSync(join(dir, ".git/objects/pack", f), tick, tick);
     git(dir, ["multi-pack-index", "write", "--incremental", "--bitmap"]);
   }
 }
@@ -228,16 +227,22 @@ describe255("multi-pack-index compact (t5335)", () => {
   it('t5335-compact-multi-pack-index.sh: "MIDX compaction with missing endpoints"', async () => {
     const root = fixture((dir) => writePacks(dir, "A", "B", "C"));
     await compactTwins(root, () => ({ from: "<missing>", to: "<missing>", incremental: true }));
-    await compactTwins(fixture((dir) => writePacks(dir, "A", "B")), (dir) => ({
-      from: "<missing>",
-      to: chainOf(dir)[1] as string,
-      incremental: true,
-    }));
-    await compactTwins(fixture((dir) => writePacks(dir, "A", "B")), (dir) => ({
-      from: chainOf(dir)[1] as string,
-      to: "<missing>",
-      incremental: true,
-    }));
+    await compactTwins(
+      fixture((dir) => writePacks(dir, "A", "B")),
+      (dir) => ({
+        from: "<missing>",
+        to: chainOf(dir)[1] as string,
+        incremental: true,
+      }),
+    );
+    await compactTwins(
+      fixture((dir) => writePacks(dir, "A", "B")),
+      (dir) => ({
+        from: chainOf(dir)[1] as string,
+        to: "<missing>",
+        incremental: true,
+      }),
+    );
   });
 
   it('t5335-compact-multi-pack-index.sh: "MIDX compaction with reversed endpoints"', async () => {
@@ -272,7 +277,10 @@ describe255("multi-pack-index compact (t5335)", () => {
       for (const c of ["A", "B"]) {
         tick++;
         const date = `${tick} +0000`;
-        execFileSync("sh", ["-c", `echo ${c} >${c}.t && git add ${c}.t`], { cwd: dir, env: GIT_ENV });
+        execFileSync("sh", ["-c", `echo ${c} >${c}.t && git add ${c}.t`], {
+          cwd: dir,
+          env: GIT_ENV,
+        });
         git(dir, ["commit", "-q", "-m", c], { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date });
         git(dir, ["tag", c]);
       }
@@ -347,7 +355,12 @@ describe255("multi-pack-index compact (t5335)", () => {
     const root = fixture((dir) => writePacks(dir, "A", "B", "C", "D"));
     const { ours } = await compactTwins(root, (dir) => {
       const chain = chainOf(dir);
-      return { from: chain[2] as string, to: chain[3] as string, incremental: true, base: chain[0] as string };
+      return {
+        from: chain[2] as string,
+        to: chain[3] as string,
+        incremental: true,
+        base: chain[0] as string,
+      };
     });
     expect(chainOf(ours)).toHaveLength(2);
   });
@@ -364,7 +377,12 @@ describe255("multi-pack-index compact (t5335)", () => {
     const root = fixture((dir) => writePacks(dir, "A", "B", "C"));
     await compactTwins(root, (dir) => {
       const chain = chainOf(dir);
-      return { from: chain[1] as string, to: chain[2] as string, incremental: true, base: "deadbeef" };
+      return {
+        from: chain[1] as string,
+        to: chain[2] as string,
+        incremental: true,
+        base: "deadbeef",
+      };
     });
   });
 
@@ -380,7 +398,10 @@ describe255("multi-pack-index compact (t5335)", () => {
 
 describe255("multi-pack-index write --incremental --no-write-chain-file --base", () => {
   /** Native write in one twin, ours in the other, the same `.idx` names on stdin. */
-  async function writeTwins(root: string, args: (dir: string) => { base?: string; noChain?: boolean; packs: string[]; bitmap?: boolean }) {
+  async function writeTwins(
+    root: string,
+    args: (dir: string) => { base?: string; noChain?: boolean; packs: string[]; bitmap?: boolean },
+  ) {
     const native = twin(root, "native");
     const ours = twin(root, "ours");
     const a = args(native);
@@ -419,7 +440,10 @@ describe255("multi-pack-index write --incremental --no-write-chain-file --base",
       for (const c of ["X", "Y"]) {
         tick++;
         const date = `${tick} +0000`;
-        execFileSync("sh", ["-c", `echo ${c} >${c}.t && git add ${c}.t`], { cwd: dir, env: GIT_ENV });
+        execFileSync("sh", ["-c", `echo ${c} >${c}.t && git add ${c}.t`], {
+          cwd: dir,
+          env: GIT_ENV,
+        });
         git(dir, ["commit", "-q", "-m", c], { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date });
         git(dir, ["pack-objects", "-q", "--all", "--unpacked", `.git/objects/pack/pack-${c}`]);
         git(dir, ["prune-packed"]);
