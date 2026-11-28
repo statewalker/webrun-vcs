@@ -155,6 +155,7 @@ export * from "./revision-resolver.js";
 export * from "./rm-command.js";
 export { SequencerOperation } from "./sequencer-pick.js";
 export * from "./serve-repository.js";
+export * from "./served-lazy-fetch.js";
 export * from "./shortlog.js";
 export * from "./shortlog-command.js";
 export * from "./show-branch-command.js";

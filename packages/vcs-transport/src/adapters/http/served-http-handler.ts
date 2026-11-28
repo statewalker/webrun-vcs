@@ -723,7 +723,11 @@ export function createServedHttpHandler(
     }
     const settings = resolveServeSettings(options.settings, served);
     const serverOptions = httpOptionsOf(settings, options);
-    const { repository, refStore } = served;
+    const { refStore } = served;
+    const repository =
+      service === "git-upload-pack"
+        ? (served.uploadPackRepository ?? served.repository)
+        : served.repository;
     // git has no v2 push: receive-pack is v0 whatever the client asks
     const v2 = service === "git-upload-pack" && isProtocolV2Request(request, serverOptions);
     const uploadPackOptions: HttpServerOptions = {
