@@ -118,6 +118,11 @@ export interface ServeOverDuplexOptions {
   /** receive-pack: git's `receive.maxInputSize` (see `ReceivePackConfig.maxInputSize`) */
   maxInputSize?: number;
   /**
+   * receive-pack: the largest object a pushed pack may hold (see
+   * `ReceivePackConfig.maxObjectSize`); never read from a repository's config
+   */
+  maxObjectSize?: number;
+  /**
    * receive-pack: git's `receive.certNonceSeed` (advertise `push-cert=<nonce>`; see
    * `PushCertSettings.nonceSeed`)
    */
@@ -401,6 +406,7 @@ export async function serveOverDuplex(options: ServeOverDuplexOptions): Promise<
       maxCommands: options.maxCommands,
       keepAliveMs: options.receiveKeepAliveMs ?? options.keepAliveMs,
       ...(options.maxInputSize ? { maxInputSize: options.maxInputSize } : {}),
+      ...(options.maxObjectSize !== undefined ? { maxObjectSize: options.maxObjectSize } : {}),
       ...pushCertificatesOf(options),
       ...(options.unpackLimit !== undefined ? { unpackLimit: options.unpackLimit } : {}),
       ...(options.afterPush ? { afterPush: options.afterPush } : {}),
