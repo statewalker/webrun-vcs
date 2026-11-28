@@ -571,6 +571,13 @@ export interface EncodeMultiPackIndexOptions {
   /** objects of the base layers of an incremental write: `RIDX` and `BTMP` count from there */
   baseObjects?: number;
   /**
+   * A compaction (`git multi-pack-index compact`, `MIDX_WRITE_COMPACT`): the packs keep the
+   * order given (layer by layer, bases first; never sorted by name, so the file must be version
+   * 2) and no entry is preferred in the pseudo-pack order, which then follows that pack order
+   * and the offsets, as the layers compacted had it.
+   */
+  compact?: boolean;
+  /**
    * the repository's object format (default SHA-1): the header's hash version, the width of
    * ids and of the trailer; ids of another width are refused
    */
@@ -653,10 +660,11 @@ export function encodeMultiPackIndex(options: EncodeMultiPackIndexOptions): Enco
     entries.push(e);
   }
 
-  // the packs in name order, the dropped ones left out (pack_perm)
-  const byName = packs
-    .map((_, k) => k)
-    .sort((a, b) => {
+  // the packs in name order (a compaction keeps the order given), the dropped ones left out
+  // (pack_perm)
+  const byName = packs.map((_, k) => k);
+  if (!options.compact)
+    byName.sort((a, b) => {
       const x = (packs[a] as MidxPackSource).name;
       const y = (packs[b] as MidxPackSource).name;
       return x < y ? -1 : x > y ? 1 : 0;
@@ -689,7 +697,7 @@ export function encodeMultiPackIndex(options: EncodeMultiPackIndexOptions): Enco
     const order = Array.from({ length: n }, (_, i) => i);
     const key = (i: number) => {
       const e = entries[i] as Entry;
-      return ((perm[e.pack] as number) | (e.preferred ? 0 : 0x80000000)) >>> 0;
+      return ((perm[e.pack] as number) | (e.preferred && !options.compact ? 0 : 0x80000000)) >>> 0;
     };
     const keys = new Float64Array(n);
     for (let i = 0; i < n; i++) keys[i] = key(i);
