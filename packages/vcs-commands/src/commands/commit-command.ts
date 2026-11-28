@@ -608,7 +608,11 @@ export class CommitCommand extends GitCommand<CommitResult> {
     return this;
   }
 
-  /** The git version whose patch-mode prompts {@link setPatch} reproduces (default 2.56). */
+  /**
+   * The git version followed (default 2.56): {@link setPatch}'s patch-mode prompts, and
+   * {@link callDryRun}'s status colors (2.43 knows no `#rgb` and leaves `-s -z`'s `??`
+   * uncolored).
+   */
   setCompatibility(version: PatchCompatibility): this {
     this.checkCallable();
     this.patchCompatibility = version;
@@ -1263,7 +1267,7 @@ export class CommitCommand extends GitCommand<CommitResult> {
       const head = await this.commits.load(headId);
       status.setReferenceCommit(head?.parents[0] ?? null);
     }
-    return status.callText(options);
+    return status.callText({ colorCompatibility: this.patchCompatibility, ...options });
   }
 
   /** {@link withFalseIndex} with the files of `tree` (a partial commit's stored tree). */
