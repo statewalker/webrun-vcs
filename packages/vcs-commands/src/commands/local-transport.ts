@@ -52,7 +52,7 @@ import {
   refTransactionHookOf,
 } from "./git-hooks.js";
 import { ReadTreeCommand } from "./read-tree-command.js";
-import { type ServedLazyFetchOptions, withServedLazyFetch } from "./served-lazy-fetch.js";
+import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
 import { checkSignatureWith } from "./signature-check.js";
 import { signingConfigFromEntries } from "./signing.js";
 import { StatusCommand } from "./status-command.js";
@@ -248,55 +248,53 @@ export async function withLocalUploadPack<T>(
   const [client, server] = createDuplexPair();
   // upload-pack's GIT_NO_LAZY_FETCH (set unless inherited): absent promisor objects are
   // refused with git's warning and death, or fetched under the client's GIT_NO_LAZY_FETCH=0
-  const serving = withServedLazyFetch(
+  const history = await uploadPackHistory(
     remote,
     options.lazyFetch,
     options.lazyFetch?.environment,
-    () =>
-      serveOverDuplex({
-        duplex: server,
-        repository: createRepositoryFacade({
-          history: remote.history,
-          useBitmaps: servedUseBitmaps(remote),
-          sparseFilterPatterns: sparseFilterMatcher,
-          maxTreeDepth: servedMaxTreeDepth(remote),
-        }),
-        refStore: createTransportRefStore(remote.history.refs),
-        service: "git-upload-pack",
-        ...((options.protocolVersion ?? 2) === 2 ? { protocolVersion: "2" as const } : {}),
-        // GIT_PROTOCOL=version=1: upload-pack's `version 1` line before its advertisement
-        ...(options.protocolVersion === 1 ? { announceVersion1: true } : {}),
-        // uploadpack.hideRefs and transfer.hideRefs, in the order git reads them
-        uploadPackHideRefs: settings.uploadPackHideRefs,
-        // uploadpack.allowFilter and uploadpackfilter.*
-        ...(settings.uploadPackFilter ? { uploadPackFilter: settings.uploadPackFilter } : {}),
-        // uploadpack.allow*SHA1InWant (v0), uploadpack.allowRefInWant, transfer.advertiseSID
-        ...(settings.uploadPackRequestPolicy
-          ? { uploadPackRequestPolicy: settings.uploadPackRequestPolicy }
-          : {}),
-        ...(settings.allowRefInWant ? { allowRefInWant: true } : {}),
-        // uploadpack.allowSidebandAll
-        ...(settings.allowSidebandAll ? { allowSidebandAll: true } : {}),
-        // uploadpack.blobPackfileUri
-        ...(settings.blobPackfileUris?.length
-          ? { blobPackfileUris: settings.blobPackfileUris }
-          : {}),
-        // uploadpack.advertiseBundleURIs and bundle.*
-        ...(settings.bundleUris !== undefined ? { bundleUris: settings.bundleUris } : {}),
-        ...(settings.advertiseSID ? { advertiseSID: true } : {}),
-        // transfer.advertiseObjectInfo: v2 object-info
-        ...(settings.advertiseObjectInfo ? { advertiseObjectInfo: true } : {}),
-        // promisor.advertise (with promisor.sendFields)
-        ...(settings.promisorRemoteInfo !== undefined
-          ? { promisorRemoteInfo: settings.promisorRemoteInfo }
-          : {}),
-        // uploadpack.packObjectsHook (protected configuration, never the repository's)
-        ...(options.packObjectsHook ? { packObjectsHook: options.packObjectsHook } : {}),
-        ...(head && "target" in head ? { currentBranch: head.target } : {}),
-        // GIT_NAMESPACE (inherited): the namespace's refs, HEAD and hidden-ref matching
-        ...(options.namespace ? { namespace: options.namespace } : {}),
+  );
+  const serving = (async () =>
+    serveOverDuplex({
+      duplex: server,
+      repository: createRepositoryFacade({
+        history,
+        useBitmaps: servedUseBitmaps(remote),
+        sparseFilterPatterns: sparseFilterMatcher,
+        maxTreeDepth: servedMaxTreeDepth(remote),
       }),
-  ).finally(() => server.close?.());
+      refStore: createTransportRefStore(remote.history.refs),
+      service: "git-upload-pack",
+      ...((options.protocolVersion ?? 2) === 2 ? { protocolVersion: "2" as const } : {}),
+      // GIT_PROTOCOL=version=1: upload-pack's `version 1` line before its advertisement
+      ...(options.protocolVersion === 1 ? { announceVersion1: true } : {}),
+      // uploadpack.hideRefs and transfer.hideRefs, in the order git reads them
+      uploadPackHideRefs: settings.uploadPackHideRefs,
+      // uploadpack.allowFilter and uploadpackfilter.*
+      ...(settings.uploadPackFilter ? { uploadPackFilter: settings.uploadPackFilter } : {}),
+      // uploadpack.allow*SHA1InWant (v0), uploadpack.allowRefInWant, transfer.advertiseSID
+      ...(settings.uploadPackRequestPolicy
+        ? { uploadPackRequestPolicy: settings.uploadPackRequestPolicy }
+        : {}),
+      ...(settings.allowRefInWant ? { allowRefInWant: true } : {}),
+      // uploadpack.allowSidebandAll
+      ...(settings.allowSidebandAll ? { allowSidebandAll: true } : {}),
+      // uploadpack.blobPackfileUri
+      ...(settings.blobPackfileUris?.length ? { blobPackfileUris: settings.blobPackfileUris } : {}),
+      // uploadpack.advertiseBundleURIs and bundle.*
+      ...(settings.bundleUris !== undefined ? { bundleUris: settings.bundleUris } : {}),
+      ...(settings.advertiseSID ? { advertiseSID: true } : {}),
+      // transfer.advertiseObjectInfo: v2 object-info
+      ...(settings.advertiseObjectInfo ? { advertiseObjectInfo: true } : {}),
+      // promisor.advertise (with promisor.sendFields)
+      ...(settings.promisorRemoteInfo !== undefined
+        ? { promisorRemoteInfo: settings.promisorRemoteInfo }
+        : {}),
+      // uploadpack.packObjectsHook (protected configuration, never the repository's)
+      ...(options.packObjectsHook ? { packObjectsHook: options.packObjectsHook } : {}),
+      ...(head && "target" in head ? { currentBranch: head.target } : {}),
+      // GIT_NAMESPACE (inherited): the namespace's refs, HEAD and hidden-ref matching
+      ...(options.namespace ? { namespace: options.namespace } : {}),
+    }))().finally(() => server.close?.());
   try {
     const connection = await openDuplexConnection(client, { closeDuplex: true });
     try {

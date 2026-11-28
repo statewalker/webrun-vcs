@@ -23,7 +23,13 @@
  * ```
  */
 
-import type { ObjectId, ObjectPromisor, PromisorFetcher } from "@statewalker/vcs-core";
+import {
+  type History,
+  historyWithoutLazyFetch,
+  historyWithPromisorFetcher,
+  type ObjectId,
+  type PromisorFetcher,
+} from "@statewalker/vcs-core";
 import type { GitTransportRegistry, HttpCredentialHelper } from "@statewalker/vcs-transport";
 import type {
   GitHostEnvironment,
@@ -57,93 +63,70 @@ export interface ServedLazyFetchOptions {
   environment?: GitHostEnvironment;
 }
 
-/** The fetchers installed while upload-packs of a store run, counted per store. */
-const installed = new WeakMap<
-  ObjectPromisor,
-  { count: number; previous: PromisorFetcher | undefined }
->();
-
 /**
- * Runs `serve` (an upload-pack) with the served repository's object store fetching its absent
- * promisor objects as git's upload-pack does: refused with git's warning and death unless
- * `lazyFetch` opts in (then fetched through its transports). A store without worktrees or
- * promisor remotes, or without promisor packs unless `lazyFetch` is given, is served as it is.
+ * The history upload-pack reads for `remote`, as git's upload-pack reads it: a view of its
+ * own whose absent promisor objects are refused with git's warning and death
+ * (`GIT_NO_LAZY_FETCH=1`), or, when `lazyFetch` opts in, fetched from the repository's
+ * promisor remotes through its transports. The store's promisor and fetcher are left as
+ * they are, so receive-pack and every other reader of the store are untouched. A repository
+ * without worktrees or promisor remotes, or without promisor packs unless `lazyFetch` is
+ * given, is read through its view without lazy fetch.
+ *
+ * @example
+ * ```ts
+ * const history = await uploadPackHistory(opened, { transports }, hooks.hostEnvironment);
+ * ```
  */
-export async function withServedLazyFetch<T>(
+export async function uploadPackHistory(
   remote: OpenedRepository,
   lazyFetch: ServedLazyFetchOptions | undefined,
   environment: GitHostEnvironment | undefined,
-  serve: () => Promise<T>,
-): Promise<T> {
-  const promisor = promisorOfStore(remote);
-  if (!promisor || !remote.worktrees) return serve();
-  // not a partial clone: nothing to refuse (git's refusal dies only for promisor objects)
-  if (!lazyFetch && (await promisor.promisorPacks().catch(() => [])).length === 0) return serve();
-  const fetcher = await servedFetcher(remote, lazyFetch, lazyFetch?.environment ?? environment);
-  if (!fetcher) return serve();
-  // concurrent upload-packs of one store share the first one's fetcher
-  const slot = installed.get(promisor);
-  if (slot) slot.count++;
-  else {
-    installed.set(promisor, { count: 1, previous: promisor.fetcher });
-    promisor.setFetcher(fetcher);
-  }
-  try {
-    return await serve();
-  } finally {
-    const current = installed.get(promisor);
-    if (current && --current.count === 0) {
-      installed.delete(promisor);
-      promisor.setFetcher(current.previous);
+): Promise<History> {
+  const plain = historyWithoutLazyFetch(remote.history);
+  const promisor = (() => {
+    try {
+      return remote.history.objects?.promisor;
+    } catch {
+      return undefined;
     }
-  }
-}
-
-function promisorOfStore(remote: OpenedRepository): ObjectPromisor | undefined {
-  try {
-    return remote.history.objects?.promisor;
-  } catch {
-    return undefined;
-  }
-}
-
-/** The served repository's fetcher: undefined when it has no promisor remote. */
-async function servedFetcher(
-  remote: OpenedRepository,
-  lazyFetch: ServedLazyFetchOptions | undefined,
-  environment: GitHostEnvironment | undefined,
-): Promise<PromisorFetcher | undefined> {
-  const workingCopy = await servedWorkingCopy(remote, environment).catch(() => undefined);
-  if (!workingCopy || !hasPromisorRemote(RemoteConfigStore.from(workingCopy))) return undefined;
-  if (lazyFetch) {
-    // never the operator's or a client's static credentials: the promisor URL is the served
-    // repository's configuration
-    return createPromisorFetcher(workingCopy, {
-      ...(lazyFetch.transports ? { transports: lazyFetch.transports } : {}),
-      ...(lazyFetch.credentialHelper ? { credentialHelper: lazyFetch.credentialHelper } : {}),
-      ...(lazyFetch.timeout !== undefined ? { timeout: lazyFetch.timeout } : {}),
-      ...(lazyFetch.warningCallback ? { warningCallback: lazyFetch.warningCallback } : {}),
-    });
-  }
-  return refusingFetcher(remote);
+  })();
+  if (!promisor || !remote.worktrees) return plain;
+  // not a partial clone: nothing to refuse (git's refusal dies only for promisor objects)
+  if (!lazyFetch && (await promisor.promisorPacks().catch(() => [])).length === 0) return plain;
+  let view: History | undefined;
+  const workingCopy = await servedWorkingCopy(
+    remote,
+    () => view ?? plain,
+    lazyFetch?.environment ?? environment,
+  ).catch(() => undefined);
+  if (!workingCopy || !hasPromisorRemote(RemoteConfigStore.from(workingCopy))) return plain;
+  // never the operator's or a client's static credentials: the promisor URL is the served
+  // repository's configuration
+  const fetcher = lazyFetch
+    ? createPromisorFetcher(workingCopy, {
+        ...(lazyFetch.transports ? { transports: lazyFetch.transports } : {}),
+        ...(lazyFetch.credentialHelper ? { credentialHelper: lazyFetch.credentialHelper } : {}),
+        ...(lazyFetch.timeout !== undefined ? { timeout: lazyFetch.timeout } : {}),
+        ...(lazyFetch.warningCallback ? { warningCallback: lazyFetch.warningCallback } : {}),
+      })
+    : refusingFetcher(() => view?.objects?.promisor?.warnings);
+  view = historyWithPromisorFetcher(remote.history, fetcher);
+  return view ?? plain;
 }
 
 /**
  * upload-pack's `GIT_NO_LAZY_FETCH=1`: every read of an absent object still asks (git's
- * pack-objects reads with `fetch_if_missing`), fetch_objects refuses with its warning once per
- * process, and promisor_remote_get_direct dies for a promisor object.
+ * pack-objects reads with `fetch_if_missing`), fetch_objects refuses with its warning (once
+ * per upload-pack process: a refusal of a promisor object is its death), and
+ * promisor_remote_get_direct dies for a promisor object.
  */
-function refusingFetcher(remote: OpenedRepository): PromisorFetcher {
-  let warned = false;
+function refusingFetcher(warnings: () => string[] | undefined): PromisorFetcher {
   return {
     hasPromisorRemote: () => true,
     invalidate: () => {},
     fetchIfMissing: () => true,
     async fetch(ids: readonly ObjectId[]) {
-      if (!warned) {
-        warned = true;
-        promisorOfStore(remote)?.warnings.push(LAZY_FETCH_DISABLED_WARNING);
-      }
+      warnings()?.push(LAZY_FETCH_DISABLED_WARNING);
       return ids;
     },
   };
@@ -151,11 +134,12 @@ function refusingFetcher(remote: OpenedRepository): PromisorFetcher {
 
 /**
  * The served repository as a working copy the promisor fetcher reads (its configuration,
- * remotes, local paths), over the opened repository's own history (whose store the pack is
- * read from) and in `environment`.
+ * remotes, local paths), over the history `history` gives (upload-pack's view: the fetch's
+ * warnings go to its promisor, its objects to the store) and in `environment`.
  */
 async function servedWorkingCopy(
   remote: OpenedRepository,
+  history: () => History,
   environment: GitHostEnvironment | undefined,
 ): Promise<WorkingCopy | undefined> {
   const worktrees = remote.worktrees;
@@ -172,7 +156,7 @@ async function servedWorkingCopy(
     : base.config;
   return new Proxy(base, {
     get: (target, key) => {
-      if (key === "history") return remote.history;
+      if (key === "history") return history();
       if (key === "config") return config;
       return own(target, key);
     },

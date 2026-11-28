@@ -14,6 +14,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { PromisorFetcher } from "@statewalker/vcs-core";
 import {
   createBasePathResolver,
   createDefaultTransports,
@@ -222,6 +223,47 @@ describeGit("upload-pack's lazy fetch of absent promisor objects", () => {
         });
       }
     });
+  });
+
+  it("the store's own fetcher stays as it is, and the facade receive-pack reads never fetches", async () => {
+    seen = [];
+    const { g: host } = await client();
+    const { g: operator } = await client();
+    const opened = await openLocalRemote(host.workingCopy, `../${freshServer()}`);
+    const promisor = opened.history.objects?.promisor;
+    expect(promisor).toBeDefined();
+    // a fetcher some other reader of the store installed (a command's, with its credentials)
+    let asked = 0;
+    const own: PromisorFetcher = {
+      hasPromisorRemote: () => true,
+      invalidate: () => {},
+      async fetch(ids) {
+        asked++;
+        return ids;
+      },
+    };
+    promisor?.setFetcher(own);
+    const served = await servedRepositoryOf(opened, {
+      lazyFetch: { transports: withPromisorHost(createDefaultTransports(), operator) },
+    });
+    // receive-pack's facade: the absent blob is absent, nothing asked of any fetcher
+    expect(await served.repository.has(largeOid)).toBe(false);
+    const read = await served.repository.loadObject?.(largeOid).catch((e: unknown) => e);
+    expect(read).toBeUndefined();
+    expect(await opened.history.blobs.has(largeOid)).toBe(false);
+    const [c, s] = createDuplexPair();
+    void serveGitConnection({ duplex: s, resolveRepository: async () => served });
+    const { g, dir } = await client();
+    await g
+      .clone()
+      .setURI("git://localhost/server")
+      .setTransports(createDefaultTransports({ openSocket: async () => c }))
+      .call();
+    // upload-pack fetched through its own view; the store's promisor still has its fetcher
+    expect(hasLarge(dir)).toBe(true);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(promisor?.fetcher).toBe(own);
+    expect(asked).toBe(0);
   });
 
   describe("local remote (in-process upload-pack)", () => {

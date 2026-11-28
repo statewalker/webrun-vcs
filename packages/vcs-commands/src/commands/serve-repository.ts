@@ -4,6 +4,7 @@
  * receive-pack read from it.
  */
 
+import { historyWithoutLazyFetch } from "@statewalker/vcs-core";
 import { readProtectedConfig } from "@statewalker/vcs-store-files";
 import {
   createRepositoryFacade,
@@ -28,7 +29,7 @@ import {
   servedUseBitmaps,
   withReceiveTransactionHook,
 } from "./local-transport.js";
-import { type ServedLazyFetchOptions, withServedLazyFetch } from "./served-lazy-fetch.js";
+import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
 
 /** Options of {@link servedRepositoryOf}. */
 export interface ServedRepositoryOptions {
@@ -144,20 +145,25 @@ export async function servedRepositoryOf(
     const hook = await packObjectsHookOf(hooks);
     if (hook) settings.packObjectsHook = hook;
   }
-  return {
-    repository: createRepositoryFacade({
-      // upload-pack reads absent promisor objects through the store's promisor, whose
-      // fetcher refuses them (GIT_NO_LAZY_FETCH) or fetches them (`lazyFetch`) only while an
-      // upload-pack runs (`around`); receive-pack never fetches (no fetcher installed, and
-      // its connectivity walk excludes promisor objects without reading them)
-      history: remote.history,
+  const facadeOf = (history: typeof remote.history) =>
+    createRepositoryFacade({
+      history,
       // git's pack.useBitmaps (pack-objects reads it from the served repository)
       useBitmaps: servedUseBitmaps(remote),
       // a sparse:oid filter's patterns
       sparseFilterPatterns: sparseFilterMatcher,
       // core.maxTreeDepth (pack-objects' walk)
       maxTreeDepth: servedMaxTreeDepth(remote),
-    }),
+    });
+  // receive-pack never fetches lazily (rev-list --exclude-promisor-objects): the history's
+  // view without lazy fetch
+  const plain = historyWithoutLazyFetch(remote.history);
+  // upload-pack: a view of its own refusing absent promisor objects as git's under its
+  // GIT_NO_LAZY_FETCH, or fetching them when the operator opted in (`lazyFetch`)
+  const forUploadPack = await uploadPackHistory(remote, options.lazyFetch, hooks?.hostEnvironment);
+  return {
+    repository: facadeOf(plain),
+    ...(forUploadPack !== plain ? { uploadPackRepository: facadeOf(forUploadPack) } : {}),
     refStore: createTransportRefStore(remote.history.refs),
     config: remote.config ?? EMPTY_CONFIG,
     settings: settings as GitServeSettings,
@@ -171,10 +177,7 @@ export async function servedRepositoryOf(
       return uploadArchive ? { uploadArchive } : {};
     })(),
     around: <T>(service: string, serve: () => Promise<T>, client?: ServedRequestContext) => {
-      // upload-pack's GIT_NO_LAZY_FETCH, unless the operator opted in
-      if (service !== "git-receive-pack") {
-        return withServedLazyFetch(remote, options.lazyFetch, hooks?.hostEnvironment, serve);
-      }
+      if (service !== "git-receive-pack") return serve();
       if (!hooks?.enabled) return serve();
       // the client's variables (http-backend's REMOTE_USER, ...) reach the
       // reference-transaction hook too, as every child of receive-pack inherits them

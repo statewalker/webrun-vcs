@@ -35,6 +35,11 @@ import { HistoryImpl, HistoryWithOperationsImpl } from "./history.impl.js";
 import type { History, HistoryWithOperations } from "./history.js";
 import { createGitObjects } from "./objects/git-objects.impl.js";
 import type { GitObjects } from "./objects/git-objects.js";
+import {
+  type PromisorFetcher,
+  promisorWithFetcher,
+  withLazyFetch,
+} from "./objects/object-promisor.js";
 import { createMemoryRefs } from "./refs/refs.impl.js";
 import type { Refs } from "./refs/refs.js";
 import { createTags } from "./tags/tags.impl.js";
@@ -365,6 +370,34 @@ export function createGitFilesHistory(config: GitFilesStorageBackendConfig): His
  */
 export interface GitFilesHistoryConfig extends GitFilesBackendConfig {
   // Inherits path, create, readOnly from GitFilesBackendConfig
+}
+
+/**
+ * `history` read through a lazy fetch of its own: its store's objects fetch absent ids with
+ * `fetcher` (git's `fetch_if_missing` with another process's environment: a served
+ * upload-pack under `GIT_NO_LAZY_FETCH`, or one allowed to fetch), while the store, its
+ * promisor and every other reader keep theirs. Undefined when the store has no promisor.
+ *
+ * @example
+ * ```typescript
+ * const view = historyWithPromisorFetcher(history, refusingFetcher);
+ * const repository = createRepositoryFacade({ history: view ?? historyWithoutLazyFetch(history) });
+ * ```
+ */
+export function historyWithPromisorFetcher(
+  history: History,
+  fetcher: PromisorFetcher,
+): History | undefined {
+  const stored = history.objects;
+  const promisor = stored?.promisor;
+  if (!stored || !promisor) return undefined;
+  const direct = stored.withoutLazyFetch ?? stored;
+  return createHistoryFromComponents({
+    objects: withLazyFetch(direct, promisorWithFetcher(promisor, fetcher, direct)),
+    refs: history.refs,
+    ...(history.packs ? { packs: history.packs } : {}),
+    ...(history.commitGraph ? { commitGraph: history.commitGraph } : {}),
+  });
 }
 
 const withoutLazyFetchViews = new WeakMap<History, History>();

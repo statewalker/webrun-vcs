@@ -1159,7 +1159,9 @@ describeGit("promisor-remote capability (t5710) against native git", () => {
         }
         return {
           status,
-          fatal,
+          // native upload-pack writes its own lines to the shared stderr while pack-objects'
+          // reach it through the client's progress band: their interleaving races
+          fatal: [...fatal].sort(),
           head: git(c, "rev-parse", "HEAD").trim(),
           missing: missingOnServer(),
         };
