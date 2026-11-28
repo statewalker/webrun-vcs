@@ -39,6 +39,9 @@ describe("localTimeIsDst: localtime_r's tm_isdst", () => {
     // southern hemisphere: summer across the new year
     ["Australia/Sydney", "2016-01-15T12:00:00Z", 1],
     ["Australia/Sydney", "2016-07-15T12:00:00Z", 0],
+    // a summer offset held through a whole winter (Chile, 2015) is still summer time
+    ["America/Santiago", "2016-03-01T12:00:00Z", 1],
+    ["America/Santiago", "2016-07-15T12:00:00Z", 0],
     // no summer time at all
     ["UTC", "2016-07-15T12:00:00Z", 0],
     ["Asia/Kolkata", "2016-07-15T12:00:00Z", 0],

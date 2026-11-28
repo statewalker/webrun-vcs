@@ -552,13 +552,16 @@ const MKTIME_STRIDES = Math.trunc((536454000 / 2 + MKTIME_STRIDE) / MKTIME_STRID
  * `tm_isdst` guessed for each of the middle `radius` steps either side.
  *
  * No web API tells tzdata's `isdst` flag, so it is read from the offsets: an offset is
- * summer time when a lower one comes both before it and after it within a year (the zone
- * alternates), or when it was such a summer offset a year before (the last summer of a zone
+ * summer time when a lower one comes within two years before it and within a year after it
+ * (the zone alternates; a summer offset held through a winter, as Chile's in 2015, still
+ * counts), or when it was such a summer offset a year before (the last summer of a zone
  * that then keeps its summer offset for good, as Turkey in 2016, is still flagged summer
  * time). A one-way change, as America/Caracas's from -04:30 to -04:00 in 2016, is a change
  * of the standard offset. Known differences with glibc are in the zones whose flag
  * disagrees with that reading (Africa/Casablanca's negative summer time, Europe/Moscow's
- * permanent summer offset of 2011 and 2014, the day Pacific/Apia skipped in 2011).
+ * permanent summer offset of 2011 and 2014, the day Pacific/Apia skipped in 2011, and
+ * historical windows such as America/Iqaluit 2000, Africa/Tripoli 1997-2013,
+ * Antarctica/Casey 2009-2017 and America/Indiana/Vincennes 2007).
  */
 function offsetsAround(
   seconds: number,
@@ -568,7 +571,7 @@ function offsetsAround(
   // a year and a little more, and the step a year back
   const yearSteps = Math.ceil((366 * 24 * 60 * 60) / stride);
   const yearBack = Math.round((365 * 24 * 60 * 60) / stride);
-  const reach = radius + yearBack + yearSteps;
+  const reach = radius + yearBack + 2 * yearSteps;
   const offsets: number[] = [];
   for (let step = -reach; step <= reach; step++) {
     offsets.push(localOffsetAt(seconds + step * stride));
@@ -577,7 +580,7 @@ function offsetsAround(
   const alternates = (step: number): boolean => {
     const here = offset(step);
     let before = false;
-    for (let k = 1; k <= yearSteps && !before; k++) before = offset(step - k) < here;
+    for (let k = 1; k <= 2 * yearSteps && !before; k++) before = offset(step - k) < here;
     if (!before) return false;
     for (let k = 1; k <= yearSteps; k++) if (offset(step + k) < here) return true;
     return false;
@@ -642,6 +645,8 @@ function mktime(tm: ApproxTm): number {
   // a time in a spring-forward gap names no instant: it is read in the offset of the
   // nearest time with the tm_isdst asked, whatever the instant found says
   const inGap = t + localOffsetAt(t) !== wall;
+  // the usual case, a time with the tm_isdst asked, needs no wide grid of offsets
+  if (!inGap && localTimeIsDst(t) === want) return t;
   const around = offsetsAround(t, MKTIME_STRIDE, MKTIME_STRIDES);
   if (!inGap && around.isdst(0) === want) return t;
   // a gap left by a change of the standard offset (America/Caracas, 2016-05-01 02:30) with
