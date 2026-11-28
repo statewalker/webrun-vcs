@@ -1125,9 +1125,11 @@ export class HookSession {
     if (failure !== undefined) {
       // run-command.c: a PATH lookup that fails is the parent's error(), an exec that fails
       // is the child's die (child_err_spew)
+      // locate_in_PATH skips files that are not executable, so a word it cannot run is
+      // always ENOENT there, where execvp may answer EACCES
       const startError = program.includes("/")
         ? `fatal: cannot exec '${program}': ${failure}`
-        : `error: cannot run ${program}: ${failure}`;
+        : `error: cannot run ${program}: No such file or directory`;
       return { exitCode: 127, stdout: "", stderr: "", startError };
     }
     return {

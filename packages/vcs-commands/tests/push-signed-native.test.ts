@@ -553,7 +553,12 @@ describeGit("signed pushes (t5534-push-signed.sh)", () => {
     const { pub } = sshKey("ssh-key");
     writeFileSync(join(root, "bin", "keycmd"), `#!/bin/sh\necho 'key::${pub}'\n`);
     chmodSync(join(root, "bin", "keycmd"), 0o755);
-    for (const command of ["~/bin/keycmd", "nosuchkeycmd", "$HOME/bin/keycmd"]) {
+    // a bare word whose only match in PATH is not executable: locate_in_PATH skips it
+    mkdirSync(join(root, "noexec"), { recursive: true });
+    writeFileSync(join(root, "noexec", "plainkeycmd"), "#!/bin/sh\necho nokey\n");
+    chmodSync(join(root, "noexec", "plainkeycmd"), 0o644);
+    extraEnv = { PATH: `${join(root, "noexec")}:${process.env.PATH ?? ""}` };
+    for (const command of ["~/bin/keycmd", "nosuchkeycmd", "$HOME/bin/keycmd", "plainkeycmd"]) {
       const f = fixture(sshReceiver(), {
         "gpg.format": "ssh",
         "gpg.ssh.defaultKeyCommand": command,
@@ -569,6 +574,7 @@ describeGit("signed pushes (t5534-push-signed.sh)", () => {
       expect(ours.stderr).toEqual(stderrOf(native.stderr));
       expect(ours.stderr).toContain("warning: gpg.ssh.defaultKeyCommand failed:");
     }
+    extraEnv = {};
   });
 
   // not ported from t5534: a relative user.signingKey is the path ssh-keygen -lf reads in the
