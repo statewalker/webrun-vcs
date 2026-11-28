@@ -52,7 +52,7 @@ describe("serveUploadArchive", () => {
     );
   });
 
-  it("dies on a 65th argument (upload-archive.c's MAX_ARGS)", async () => {
+  it("dies on a 65th argument (upload-archive.c's MAX_ARGS, its message one less)", async () => {
     const lines = Array.from({ length: 65 }, (_, i) => encodePacket(`argument a${i}\n`));
     const duplex = scripted([...lines, encodeFlush()]);
     let ran = false;
@@ -66,19 +66,20 @@ describe("serveUploadArchive", () => {
       "fatal: sent error to the client: git upload-archive: archiver died with error",
     );
     const answer = text(duplex.written);
-    expect(answer).toContain("\x02fatal: Too many options (>64)\n");
+    // git counts argv[0] in sent_argv: `die("Too many options (>%d)", MAX_ARGS - 1)`
+    expect(answer).toContain("\x02fatal: Too many options (>63)\n");
     expect(answer.endsWith("\x03git upload-archive: archiver died with error")).toBe(true);
   });
 
   it("passes non-UTF-8 argument bytes through as git path escapes", async () => {
     const client = scripted([encodePacket("ACK\n"), encodeFlush(), encodeFlush()]);
     await requestRemoteArchive(client, ["caf\udce9"]);
+    // the argument's packet, then the flush
     const sent = client.written[0] as Uint8Array;
-    expect([...sent.subarray(sent.length - 9, sent.length - 4)]).toEqual([
-      0x63, 0x61, 0x66, 0xe9, 0x0a,
-    ]);
+    expect(client.written.length).toBe(2);
+    expect([...sent.subarray(sent.length - 5)]).toEqual([0x63, 0x61, 0x66, 0xe9, 0x0a]);
     let seen: string[] = [];
-    await serveUploadArchive(scripted([sent]), async (args) => {
+    await serveUploadArchive(scripted(client.written), async (args) => {
       seen = args;
       return 0;
     });
@@ -89,6 +90,88 @@ describe("serveUploadArchive", () => {
     const duplex = scripted([encodePacket("want x\n"), encodeFlush()]);
     await serveUploadArchive(duplex, async () => 0);
     expect(text(duplex.written)).toContain("\x02fatal: 'argument' token or flush expected\n");
+  });
+});
+
+describe("upload-archive follow-ups (statewalker/webrun-vcs#516)", () => {
+  /** A stream whose writes reject after the ACK: the client hung up. */
+  function hungUp(input: Uint8Array[]): Duplex {
+    let writes = 0;
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield* input;
+      },
+      write() {
+        writes++;
+        if (writes > 1) return Promise.reject(new Error("EPIPE"));
+      },
+    };
+  }
+
+  // git's upload-archive writes to the client with write_or_die: once the client is gone it
+  // dies by SIGPIPE before error_clnt prints "sent error to the client" (native wins over
+  // the issue's brief here)
+  it("reports nothing when the writer fails after the client is gone, as git", async () => {
+    const duplex = hungUp([encodePacket("argument HEAD\n"), encodeFlush()]);
+    const result = await serveUploadArchive(duplex, async (_args, sink) => {
+      await sink.stdout(enc.encode("A")).catch(() => {});
+      throw new Error("not a tree object");
+    });
+    expect(result).toEqual({ success: false, args: ["HEAD"] });
+  });
+
+  it("reports nothing when the writer exits non-zero after the client is gone", async () => {
+    const duplex = hungUp([encodePacket("argument HEAD\n"), encodeFlush()]);
+    const result = await serveUploadArchive(duplex, async (_args, sink) => {
+      await sink.stdout(enc.encode("A")).catch(() => {});
+      return 128;
+    });
+    expect(result).toEqual({ success: false, args: ["HEAD"] });
+  });
+
+  it("reports nothing when the client hangs up before the band-3 error", async () => {
+    // writes: ACK, the stderr line; the band-3 error is the third and fails
+    let writes = 0;
+    const duplex: Duplex = {
+      async *[Symbol.asyncIterator]() {
+        yield* [encodePacket("argument HEAD\n"), encodeFlush()];
+      },
+      write() {
+        writes++;
+        if (writes > 2) return Promise.reject(new Error("EPIPE"));
+      },
+    };
+    const result = await serveUploadArchive(duplex, async (_args, sink) => {
+      await sink.stderr("fatal: not a tree object\n");
+      return 128;
+    });
+    expect(result).toEqual({ success: false, args: ["HEAD"] });
+  });
+
+  it("gives no error when the writer succeeded but the client went away", async () => {
+    const duplex = hungUp([encodePacket("argument HEAD\n"), encodeFlush()]);
+    const result = await serveUploadArchive(duplex, async (_args, sink) => {
+      await sink.stdout(enc.encode("A")).catch(() => {});
+      return 0;
+    });
+    expect(result).toEqual({ success: false, args: ["HEAD"] });
+  });
+
+  it("dies as git's SIGPIPE when the request cannot be written, never throws", async () => {
+    const lines: string[] = [];
+    const duplex: Duplex = {
+      async *[Symbol.asyncIterator]() {},
+      write(data: Uint8Array) {
+        lines.push(dec.decode(data));
+        if (lines.length > 65) return Promise.reject(new Error("the stream's reader stopped"));
+      },
+    };
+    const args = Array.from({ length: 70 }, () => `--prefix=${"x".repeat(17000)}/`);
+    const result = await requestRemoteArchive(duplex, args);
+    expect(result).toEqual({ exitCode: 141, archive: new Uint8Array(0), stderr: "" });
+    // one `argument` packet per write, as git's packet_write_fmt
+    expect(lines[0].slice(0, 22)).toBe("4280argument --prefix=");
+    expect(lines.length).toBe(66);
   });
 });
 
