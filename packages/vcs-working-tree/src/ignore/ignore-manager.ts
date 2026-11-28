@@ -143,6 +143,33 @@ export interface IgnoreMatch {
   negated: boolean;
 }
 
+/** How `Worktree.ignoreMatch` reads its path. */
+export interface IgnoreMatchOptions {
+  /**
+   * The path as written, `.` and `..` kept (git's `:/` pathspec element): its leading
+   * directories are walked component by component (`IgnoreManager.matchingPatternAsWritten`)
+   * and each reads the `.gitignore` the operating system would open for it (`sub/..` reads
+   * the top's, named `sub/../.gitignore`), never one outside the worktree.
+   */
+  asWritten?: boolean;
+  /**
+   * The top's physical host path (`realPath`), so a path climbing above the top and naming it
+   * again (`a/../../top/x`) comes back inside, as the operating system resolves it
+   */
+  hostTop?: string;
+}
+
+/**
+ * git's `die("oops in prep_exclude")`: a path taken as written with an empty component
+ * (`a//z`) among the leading directories its ignore walk reaches.
+ */
+export class PrepExcludeError extends Error {
+  constructor() {
+    super("oops in prep_exclude");
+    this.name = "PrepExcludeError";
+  }
+}
+
 /**
  * Options for creating an IgnoreManager.
  */
@@ -195,6 +222,21 @@ export interface IgnoreManager {
    * when nothing matches.
    */
   matchingPattern?(path: string, isDirectory: boolean): IgnoreMatch | undefined;
+
+  /**
+   * {@link matchingPattern} of a path taken as written (git's `last_matching_pattern` of a
+   * `:/` pathspec element): its leading directories are its raw components (`sub/..`), each
+   * judged as a directory by the rules read so far and then reading its own rules, as
+   * `prep_exclude` does; a match's source names the directory as written. `rulesOf` tells
+   * which loaded directory's `.gitignore` a raw leading directory opens (`""` for the top),
+   * undefined for none (outside the worktree, missing on the way). Throws
+   * {@link PrepExcludeError} on an empty component among the leading directories.
+   */
+  matchingPatternAsWritten?(
+    path: string,
+    isDirectory: boolean,
+    rulesOf: (rawDirectory: string) => string | undefined,
+  ): IgnoreMatch | undefined;
 
   /**
    * Add ignore patterns from a gitignore file at a specific path.
