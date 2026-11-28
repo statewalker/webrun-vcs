@@ -1,12 +1,13 @@
 /**
- * `git history reword` and `git history split` (builtin/history.c, git 2.54+), native twins
- * of t3450-history.sh, t3451-history-reword.sh and t3452-history-split.sh: each fixture is
+ * `git history reword`, `split` (builtin/history.c, git 2.54+) and `drop` (2.56+), native
+ * twins of t3450-history.sh, t3451-history-reword.sh, t3452-history-split.sh and
+ * t3454-history-drop.sh (skipped where the native git has no `drop`): each fixture is
  * built with native git and copied (`cp -a`); one copy runs native `git history`, the other
- * our `HistoryRewordCommand`/`HistorySplitCommand`, with the same editor answers (the messages
- * a fake editor writes, in order) and the same hunk answers (git's stdin). Compared: exit
+ * our `HistoryRewordCommand`/`HistorySplitCommand`/`HistoryDropCommand`, with the same
+ * editor answers (the messages a fake editor writes, in order) and the same hunk answers (git's stdin). Compared: exit
  * status, stdout (dry-run ref updates, split's hunk transcript), stderr, what each editor was
  * shown, `COMMIT_EDITMSG`, then every ref, HEAD, the reflogs, the commits reachable (their
- * ids: the dates are fixed) and the worktree's status.
+ * ids: the dates are fixed), the index and the worktree's status.
  *
  * The suite runs against a native git given by the caller: the git on `PATH` when it has
  * `git history` (`history-native.test.ts`), and git master as `$GIT3`
@@ -57,6 +58,15 @@ export function hasHistory(native: NativeGit): boolean {
   return /usage: git history split/.test(r.stdout + r.stderr);
 }
 
+/** Whether `binary` has `git history drop` (2.56+). */
+export function hasHistoryDrop(native: NativeGit): boolean {
+  const r = spawnSync(native.binary, ["history", "drop", "-h"], {
+    env: native.env(tmpdir()),
+    encoding: "utf8",
+  });
+  return /usage: git history drop/.test(r.stdout + r.stderr);
+}
+
 /**
  * Whether `binary`'s `git history` signs its rewrites (`-S`, `--[no-]gpg-sign`,
  * `commit.gpgSign`): git master, after 2.56.1, whose `git history` signs nothing and refuses
@@ -75,6 +85,8 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
   const describeGit = native && process.platform !== "win32" ? describe : describe.skip;
   // the signing twins need a git whose `git history` signs (git master)
   const itSigning = native && historySigns(native) ? it : it.skip;
+  // drop is 2.56+
+  const itDrop = native && hasHistoryDrop(native) ? it : it.skip;
 
   describeGit(title, () => {
     const nat = native as NativeGit;
@@ -148,6 +160,9 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
         const r = spawnSync("cp", ["-a", fixture, to]);
         if (r.status !== 0) throw new Error(`cp failed: ${r.stderr}`);
         if (bareDirs.has(fixture)) bareDirs.add(to);
+        // `cp -a` changes ctime and inode: unpack-trees trusts the stat data (drop's
+        // worktree update), so both copies are refreshed first
+        else git(to, ["update-index", "-q", "--refresh"]);
       }
       return { native, ours };
     };
@@ -262,8 +277,9 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
           ? readFileSync(join(gitDir, "COMMIT_EDITMSG"), "utf8")
           : undefined;
         const status = bare ? "" : ok(dir, "status", "--porcelain");
+        const index = bare ? "" : ok(dir, "ls-files", "-s");
         const tmpIndex = existsSync(join(gitDir, "history-split.index"));
-        return { refs, head, reflogs, log, editMsg, status, tmpIndex };
+        return { refs, head, reflogs, log, editMsg, status, index, tmpIndex };
       };
       expect(state(t.ours)).toEqual(state(t.native));
     }
@@ -746,6 +762,324 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
       });
     });
 
+    // t3454-history-drop.sh (git 2.56+)
+
+    /** `git history drop <argv>` in both twins (the native outcome). */
+    const drop = (t: { native: string; ours: string }, argv: string[], options?: StepOptions) =>
+      step(t, ["drop", ...argv], options);
+
+    /** Runs native `git <args>` in both twins. */
+    const both = (t: { native: string; ours: string }, ...args: string[]) => {
+      ok(t.native, ...args);
+      ok(t.ours, ...args);
+    };
+
+    itDrop('t3454-history-drop.sh: "errors on missing commit argument"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      const t = twins(dir);
+      await drop(t, []);
+    });
+
+    itDrop('t3454-history-drop.sh: "errors on too many arguments"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      const t = twins(dir);
+      await drop(t, ["HEAD", "HEAD"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "errors on unknown revision"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      const t = twins(dir);
+      await drop(t, ["does-not-exist"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "errors with invalid --empty= value"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      commit(dir, "second");
+      const t = twins(dir);
+      await drop(t, ["--empty=bogus", "HEAD"]);
+    });
+
+    itDrop(
+      't3454-history-drop.sh: "drops a commit in the middle and replays descendants"',
+      async () => {
+        const t = twins(linear());
+        await drop(t, ["HEAD~"]);
+        expect(existsSync(join(t.ours, "second.t"))).toBe(false);
+      },
+    );
+
+    itDrop('t3454-history-drop.sh: "drops the HEAD commit"', async () => {
+      const dir = repository();
+      commit(dir, "first");
+      commit(dir, "second");
+      const t = twins(dir);
+      await drop(t, ["HEAD"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "drops a commit on detached HEAD"', async () => {
+      const dir = linear();
+      ok(dir, "checkout", "-q", "--detach", "HEAD");
+      const t = twins(dir);
+      await drop(t, ["HEAD~"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "refuses to drop the root commit"', async () => {
+      const dir = repository();
+      commit(dir, "first");
+      commit(dir, "second");
+      const t = twins(dir);
+      await drop(t, ["HEAD~"]);
+    });
+
+    itDrop(
+      't3454-history-drop.sh: "refuses to drop the root commit when branch becomes empty"',
+      async () => {
+        const dir = repository();
+        commit(dir, "first");
+        const t = twins(dir);
+        await drop(t, ["HEAD"]);
+      },
+    );
+
+    itDrop('t3454-history-drop.sh: "refuses to drop a merge commit"', async () => {
+      const t = twins(merged());
+      await drop(t, ["HEAD"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "refuses when descendants contain a merge commit"', async () => {
+      const dir = repository();
+      commit(dir, "base");
+      commit(dir, "middle");
+      ok(dir, "branch", "branch");
+      commit(dir, "ours");
+      ok(dir, "switch", "-q", "branch");
+      commit(dir, "theirs");
+      ok(dir, "switch", "-q", "-");
+      tick();
+      ok(dir, "merge", "-q", "--no-edit", "theirs");
+      const t = twins(dir);
+      await drop(t, ["middle"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "works in a bare repository"', async () => {
+      const bare = join(root, `bare-${counter++}.git`);
+      ok(root, "clone", "-q", "--bare", linear(), bare);
+      bareDirs.add(bare);
+      const t = twins(bare);
+      await drop(t, ["HEAD~"], { bare: true });
+    });
+
+    itDrop('t3454-history-drop.sh: "updates branches on other lines of descent"', async () => {
+      const dir = repository();
+      commit(dir, "base");
+      commit(dir, "target");
+      ok(dir, "branch", "theirs");
+      commit(dir, "ours");
+      ok(dir, "switch", "-q", "theirs");
+      commit(dir, "theirs");
+      const t = twins(dir);
+      await drop(t, ["target"]);
+    });
+
+    itDrop(
+      't3454-history-drop.sh: "moves branch pointing at dropped commit to its parent"',
+      async () => {
+        const dir = repository();
+        commit(dir, "first");
+        commit(dir, "second");
+        ok(dir, "branch", "points-at-second");
+        commit(dir, "third");
+        const t = twins(dir);
+        await drop(t, ["second"]);
+      },
+    );
+
+    itDrop(
+      't3454-history-drop.sh: "--dry-run prints ref updates without modifying repo"',
+      async () => {
+        const dir = repository();
+        commit(dir, "base");
+        ok(dir, "branch", "branch");
+        commit(dir, "middle");
+        commit(dir, "ours");
+        ok(dir, "switch", "-q", "branch");
+        commit(dir, "theirs");
+        const t = twins(dir);
+        const native = await drop(t, ["--dry-run", "main~"]);
+        expect(native.stdout).toContain("update refs/heads/main");
+        for (const dir of [t.native, t.ours]) {
+          const r = git(dir, ["update-ref", "--stdin"], { input: native.stdout });
+          expect(r.status).toBe(0);
+        }
+        await drop(t, ["-n", "--update-refs=head", "base"]);
+      },
+    );
+
+    itDrop(
+      't3454-history-drop.sh: "--dry-run detects conflicts with modified working tree"',
+      async () => {
+        const dir = repository();
+        commit(dir, "first");
+        commit(dir, "second", "modify-me");
+        writeFileSync(join(dir, "modify-me"), "modified\n");
+        const t = twins(dir);
+        await drop(t, ["--dry-run", "HEAD"]);
+      },
+    );
+
+    itDrop('t3454-history-drop.sh: "--update-refs=head updates only HEAD"', async () => {
+      const dir = repository();
+      commit(dir, "base");
+      commit(dir, "target");
+      ok(dir, "branch", "theirs");
+      commit(dir, "ours");
+      ok(dir, "switch", "-q", "theirs");
+      commit(dir, "theirs");
+      const t = twins(dir);
+      await drop(t, ["--update-refs=head", "main"]);
+      both(t, "switch", "-q", "main");
+      await drop(t, ["--update-refs=head", "target"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "--update-refs=head can rewrite detached HEAD"', async () => {
+      const dir = linear();
+      ok(dir, "switch", "-q", "--detach", "HEAD");
+      const t = twins(dir);
+      await drop(t, ["--update-refs=head", "second"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "conflict with replayed commit aborts cleanly"', async () => {
+      const dir = repository();
+      commit(dir, "base");
+      commit(dir, "conflict-a", "file");
+      commit(dir, "conflict-b", "file");
+      const t = twins(dir);
+      await drop(t, ["HEAD~"]);
+    });
+
+    /** setup_empty_descendant_repo: a descendant of drop-me reverts it */
+    const emptyDescendant = () => {
+      const dir = repository();
+      const write = (contents: string, message: string) => {
+        writeFileSync(join(dir, "file"), `${contents}\n`);
+        ok(dir, "add", "file");
+        commitAll(dir, message);
+        ok(dir, "tag", message);
+      };
+      write("C1", "base");
+      write("C2", "drop-me");
+      commit(dir, "middle");
+      write("C1", "revert-drop-me");
+      return dir;
+    };
+
+    itDrop(
+      't3454-history-drop.sh: "--empty=drop drops descendants that become empty"',
+      async () => {
+        const t = twins(emptyDescendant());
+        await drop(t, ["--empty=drop", "drop-me"]);
+      },
+    );
+
+    itDrop(
+      't3454-history-drop.sh: "--empty=keep keeps descendants that become empty"',
+      async () => {
+        const t = twins(emptyDescendant());
+        await drop(t, ["--empty=keep", "drop-me"]);
+      },
+    );
+
+    itDrop(
+      't3454-history-drop.sh: "--empty=abort errors out when a descendant becomes empty"',
+      async () => {
+        const t = twins(emptyDescendant());
+        await drop(t, ["--empty=abort", "drop-me"]);
+      },
+    );
+
+    itDrop('t3454-history-drop.sh: "updates index and worktree when HEAD moves"', async () => {
+      const t = twins(linear());
+      await drop(t, ["second"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "updates worktree when dropping HEAD itself"', async () => {
+      const dir = repository();
+      commit(dir, "first");
+      commit(dir, "second");
+      const t = twins(dir);
+      await drop(t, ["HEAD"]);
+    });
+
+    /** first, `unrelated.txt` added, second, third */
+    const withUnrelated = () => {
+      const dir = repository();
+      commit(dir, "first");
+      writeFileSync(join(dir, "unrelated.txt"), "first-content\n");
+      ok(dir, "add", "unrelated.txt");
+      commitAll(dir, "add unrelated");
+      commit(dir, "second");
+      commit(dir, "third");
+      return dir;
+    };
+
+    itDrop('t3454-history-drop.sh: "preserves unrelated unstaged modifications"', async () => {
+      const dir = withUnrelated();
+      writeFileSync(join(dir, "unrelated.txt"), "locally-modified\n");
+      const t = twins(dir);
+      await drop(t, ["second"]);
+    });
+
+    itDrop('t3454-history-drop.sh: "preserves unrelated staged changes"', async () => {
+      const dir = withUnrelated();
+      writeFileSync(join(dir, "unrelated.txt"), "staged-change\n");
+      ok(dir, "add", "unrelated.txt");
+      const t = twins(dir);
+      await drop(t, ["second"]);
+    });
+
+    itDrop(
+      't3454-history-drop.sh: "aborts when local modifications would be overwritten"',
+      async () => {
+        const dir = repository();
+        commit(dir, "base");
+        commit(dir, "conflict");
+        writeFileSync(join(dir, "conflict.t"), "local-edit\n");
+        const t = twins(dir);
+        await drop(t, ["HEAD"]);
+      },
+    );
+
+    itDrop("drop: a merging replay, a staged path the switch refuses, a reflog", async () => {
+      // the dropped commit and a descendant touch one file in separate hunks
+      const dir = repository();
+      const lines = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
+      const write = (message: string) => {
+        writeFileSync(join(dir, "f"), `${lines.join("\n")}\n`);
+        ok(dir, "add", "f");
+        commitAll(dir, message);
+      };
+      write("base");
+      lines[1] = "dropped change";
+      write("drop me");
+      lines[10] = "kept change";
+      write("keep me");
+      commit(dir, "tip");
+      const t = twins(dir);
+      // a staged change of f refuses the switch
+      for (const d of [t.native, t.ours]) {
+        writeFileSync(join(d, "f"), "staged\n");
+        ok(d, "add", "f");
+      }
+      await drop(t, ["HEAD~2"]);
+      both(t, "reset", "-q", "--hard");
+      await drop(t, ["HEAD~2"]);
+      expect(readFileSync(join(t.ours, "f"), "utf8")).toContain("kept change");
+    });
+
     it("split: hunks within one file, help and quit", async () => {
       const dir = repository();
       const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
@@ -768,7 +1102,8 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
 /** `git history <argv>` mapped onto our commands. */
 function historyArgs(git: Git, argv: string[]) {
   const [sub, ...rest] = argv;
-  const command = sub === "split" ? git.historySplit() : git.historyReword();
+  const command =
+    sub === "split" ? git.historySplit() : sub === "drop" ? git.historyDrop() : git.historyReword();
   let options = true;
   for (const arg of rest) {
     if (options && arg === "--") {
@@ -781,7 +1116,9 @@ function historyArgs(git: Git, argv: string[]) {
       else if (arg === "--no-gpg-sign") command.setSign(false);
       else if (arg.startsWith("--gpg-sign=")) command.setSigningKey(arg.slice(11));
       else if (arg.startsWith("-S")) command.setSigningKey(arg.slice(2));
-      else if (arg.startsWith("--update-refs=")) {
+      else if (arg.startsWith("--empty=") && "setEmpty" in command) {
+        command.setEmpty(arg.slice("--empty=".length));
+      } else if (arg.startsWith("--update-refs=")) {
         command.setUpdateRefs(arg.slice("--update-refs=".length) as "branches" | "head");
       } else throw new Error(`unmapped option ${arg}`);
       continue;

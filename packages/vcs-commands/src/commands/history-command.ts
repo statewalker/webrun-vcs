@@ -18,15 +18,15 @@
  *
  * Commands report as git's process does: {@link HistoryResult} holds the exit status (255
  * after git's `error:` lines), stdout (the ref updates of `--dry-run`, split's hunk
- * selection) and stderr. git's other subcommands (`fixup`, `drop`, `squash`) are not here
- * yet.
+ * selection) and stderr. `git history drop` (2.56) is {@link HistoryDropCommand}; `fixup`
+ * and `squash` are not here yet.
  */
 
 import type { Commit, ObjectId } from "@statewalker/vcs-core";
 import { EMPTY_TREE_ID, FileMode } from "@statewalker/vcs-core";
 import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { tryReadFile } from "@statewalker/vcs-utils/files";
-import type { WorktreeAdmin } from "@statewalker/vcs-working-tree";
+import type { Worktree, WorktreeAdmin } from "@statewalker/vcs-working-tree";
 
 import { GitCommand } from "../git-command.js";
 import { ChangeType } from "../results/diff-entry.js";
@@ -39,10 +39,22 @@ import {
   type TemporaryIndex,
 } from "./add-patch/index.js";
 import type { CommitEditor } from "./commit-command.js";
+import { coreBool } from "./core-config.js";
 import { DiffCommand } from "./diff-command.js";
 import type { LogResult } from "./log-command.js";
-import { flatTree, OperationState, storeFlatTree } from "./merge-support.js";
+import { conflictStyleOf } from "./merge-config.js";
+import { ortConfigOptions } from "./merge-drivers.js";
+import {
+  flatTree,
+  OperationState,
+  storeFlatTree,
+  storeFlatTreeOver,
+  switchTrees,
+  treeDelta,
+} from "./merge-support.js";
 import { commentPrefixOf, stripspace } from "./message-cleanup.js";
+import { ortResultEntries } from "./ort-merge.js";
+import { mergeStoredTrees, storedBase } from "./ort-recursive.js";
 import { RevListCommand } from "./rev-list-command.js";
 import { SigningFailedError, signRequestOf } from "./signing.js";
 import { formatStatusText } from "./status-format.js";
@@ -64,6 +76,12 @@ export interface HistoryResult {
   /** The ref updates made (or printed by `--dry-run`), in git's order */
   updates: HistoryRefUpdate[];
 }
+
+/**
+ * What happens to a replayed commit whose change is already there (replay.c's
+ * `replay_empty_commit_action`): dropped, kept as an empty commit, or the command refused.
+ */
+export type HistoryEmptyAction = "drop" | "keep" | "abort";
 
 /** Which refs move: every descendant branch (git's default), or HEAD alone. */
 export type HistoryUpdateRefs = "branches" | "head";
@@ -398,6 +416,26 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     descendants: LogResult[],
     reflogMessage: string,
   ): Promise<HistoryRefUpdate[]> {
+    const updates = await this.pendingUpdates(original, rewritten, descendants, "abort");
+    if (!updates) fail("error: failed replaying descendants");
+    return this.applyPendingUpdates(
+      updates as HistoryRefUpdate[],
+      reflogMessage,
+      "error: failed replaying descendants",
+    );
+  }
+
+  /**
+   * compute_pending_ref_updates: the descendants replayed onto `rewritten` (replay.c's
+   * `replay_revisions`), then the refs at `original` itself moved to `rewritten`, in git's
+   * order; undefined when a replay conflicted or failed (its `error:` lines are in stderr).
+   */
+  protected async pendingUpdates(
+    original: ObjectId,
+    rewritten: ObjectId,
+    descendants: LogResult[],
+    empty: HistoryEmptyAction,
+  ): Promise<HistoryRefUpdate[] | undefined> {
     const headRef = await this.refsStore.get("HEAD");
     const detached = !headRef || !("target" in headRef);
     const decorations = await this.decorations();
@@ -412,7 +450,8 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     for (const commit of descendants) {
       const parent = commit.parents[0];
       const base = (parent && mapped.get(parent)) ?? rewritten;
-      const replayed = await this.replay(commit, base);
+      const replayed = await this.pickCommit(commit, base, empty);
+      if (replayed === undefined) return undefined;
       mapped.set(commit.id, replayed);
       for (const d of decorations.get(commit.id) ?? []) {
         if (d.head && !detached) continue;
@@ -420,25 +459,46 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
         updates.push({ ref: d.name, oldId: commit.id, newId: replayed });
       }
     }
-    // compute_pending_ref_updates: the refs at the rewritten commit itself
+    // the refs at the rewritten commit itself
     for (const d of decorations.get(original) ?? []) {
       if (this.updateRefs === "head" && !d.head) continue;
       if (this.updateRefs === "branches" && d.head && !detached) continue;
       updates.push({ ref: d.name, oldId: original, newId: rewritten });
     }
+    return updates;
+  }
+
+  /**
+   * apply_pending_ref_updates: the updates printed (`--dry-run`) or made in one transaction;
+   * `failure` is the subcommand's line after a failed transaction.
+   */
+  protected async applyPendingUpdates(
+    updates: HistoryRefUpdate[],
+    reflogMessage: string,
+    failure: string,
+  ): Promise<HistoryRefUpdate[]> {
     if (this.dryRun) {
       for (const u of updates) this.stdout += `update ${u.ref} ${u.newId} ${u.oldId}\n`;
       return updates;
     }
-    await this.applyUpdates(updates, reflogMessage);
+    await this.applyUpdates(updates, reflogMessage, failure);
     return updates;
+  }
+
+  /** Whether `--dry-run` was given. */
+  protected get isDryRun(): boolean {
+    return this.dryRun;
   }
 
   /**
    * One transaction (ours: the refs under `refs/`, then a detached HEAD, which our stores
    * do not batch with other refs).
    */
-  private async applyUpdates(updates: HistoryRefUpdate[], message: string): Promise<void> {
+  private async applyUpdates(
+    updates: HistoryRefUpdate[],
+    message: string,
+    failure: string,
+  ): Promise<void> {
     const log = this.reflogLine(message);
     const refs = updates.filter((u) => u.ref !== "HEAD");
     const head = updates.filter((u) => u.ref === "HEAD");
@@ -452,7 +512,7 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
         const rejected = result.rejected[0];
         fail(
           `error: failed to commit ref transaction: cannot lock ref '${rejected?.name ?? ""}'`,
-          "error: failed replaying descendants",
+          failure,
         );
       }
     }
@@ -482,13 +542,64 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
   }
 
   /**
-   * pick_regular_commit onto `base`, whose tree is the picked commit's parent's (the
-   * rewrite keeps the trees), so the merge's result is the picked commit's tree: a commit
-   * with its author and message, a new committer, its extra headers but its signature.
+   * pick_regular_commit onto `base` (replay.c): the commit's change merged onto `base` with
+   * merge-ort, as git replays it (`base` and the commit's parent as the sides' labels). When
+   * `base` has the parent's tree (reword and split keep the trees) the merge's result is
+   * the commit's own tree, taken as it is. Returns the new commit, `base` itself for a
+   * commit that became empty under `--empty=drop`, or undefined on a conflict or a refusal
+   * (git's `error:` line in stderr).
    */
-  private async replay(commit: Commit, base: ObjectId): Promise<ObjectId> {
+  private async pickCommit(
+    commit: Commit & { id: ObjectId },
+    base: ObjectId,
+    empty: HistoryEmptyAction,
+  ): Promise<ObjectId | undefined> {
+    const parent = commit.parents[0];
+    const emptyTree = this.objectFormat.emptyTreeId ?? EMPTY_TREE_ID;
+    const parentTree = parent !== undefined ? await this.commits.getTree(parent) : emptyTree;
+    const baseTree = await this.commits.getTree(base);
+    if (baseTree === parentTree) return this.replay(commit, base, commit.tree);
+    const pickName = await this.abbreviateObjectId(commit.id);
+    const baseName = await this.abbreviateObjectId(base);
+    const trees = this.trees;
+    const blobs = this.blobs;
+    const worktree = this.worktreeOrNone();
+    const ancestorLabel = parent !== undefined ? `parent of ${pickName}` : "empty tree";
+    const merge = await mergeStoredTrees(
+      { trees, blobs },
+      storedBase(parentTree, ancestorLabel, () => flatTree(trees, parentTree)),
+      baseTree,
+      commit.tree,
+      {
+        style: conflictStyleOf(this.workingCopy),
+        ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
+        ...ortConfigOptions(this.workingCopy, worktree),
+        oursLabel: baseName,
+        theirsLabel: pickName,
+        baseLabel: ancestorLabel,
+      },
+    );
+    // merge-ort writes its result tree (and conflicted blobs) whether clean or not
+    const target = await ortResultEntries(blobs, merge);
+    const resultTree = await storeFlatTreeOver(trees, baseTree, merge.ours, target);
+    if (!merge.clean) return undefined;
+    if (resultTree === baseTree && commit.tree !== parentTree) {
+      if (empty === "drop") return base;
+      if (empty === "abort") {
+        this.stderr += `error: commit ${commit.id} became empty after replay\n`;
+        return undefined;
+      }
+    }
+    return this.replay(commit, base, resultTree);
+  }
+
+  /**
+   * create_commit: `tree` over `base` with the commit's author and message, a new
+   * committer, its extra headers but its signature.
+   */
+  private async replay(commit: Commit, base: ObjectId, tree: ObjectId): Promise<ObjectId> {
     const id = await this.writeCommit({
-      tree: commit.tree,
+      tree,
       parents: [base],
       author: commit.author,
       committer: this.resolveCommitter(),
@@ -497,6 +608,15 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     });
     if (!id) fail("error: failed to write commit object", "error: failed replaying descendants");
     return id as ObjectId;
+  }
+
+  /** The worktree, none in a bare repository. */
+  protected worktreeOrNone(): Worktree | undefined {
+    try {
+      return this.worktreeAccess;
+    } catch {
+      return undefined;
+    }
   }
 }
 
@@ -613,5 +733,140 @@ export class HistorySplitCommand extends HistoryCommandBase {
     );
     if (!second) fail("error: failed writing second commit");
     return this.updateReferences(id, second as ObjectId, descendants, `split: updating ${name}`);
+  }
+}
+
+/**
+ * `git history drop <commit>` (git 2.56+): the commit removed, its descendants replayed onto
+ * its parent through replay.c's merging pick, the refs on them (and on the commit) moved.
+ * When HEAD's branch (or a detached HEAD) moves to another tree, the index and worktree
+ * follow as `git checkout` would switch them (builtin/history.c's `update_worktree`, a
+ * two-way unpack-trees): local changes in the way refuse the whole drop before any ref
+ * moves, `--dry-run` included. A replay that conflicts changes nothing.
+ *
+ * @example
+ * ```typescript
+ * const result = await git.historyDrop().addArgument("HEAD~").call();
+ * // result.exitCode 0; result.updates: the refs moved
+ * ```
+ */
+export class HistoryDropCommand extends HistoryCommandBase {
+  private empty = "drop";
+
+  /**
+   * `--empty=(drop|keep|abort)` (default `drop`): what happens to a descendant whose change
+   * the drop leaves empty. Another value is git's death (exit 128).
+   */
+  setEmpty(empty: HistoryEmptyAction | string): this {
+    this.checkCallable();
+    this.empty = empty;
+    return this;
+  }
+
+  override async call(): Promise<HistoryResult> {
+    if (this.empty !== "drop" && this.empty !== "keep" && this.empty !== "abort") {
+      // parse_opt_empty dies while the options are parsed
+      this.checkCallable();
+      this.setCallable(false);
+      return {
+        exitCode: 128,
+        stdout: "",
+        stderr:
+          `fatal: unrecognized '--empty=' action '${this.empty}'; ` +
+          `valid values are "drop", "keep", and "abort".\n`,
+        updates: [],
+      };
+    }
+    return super.call();
+  }
+
+  protected async run(): Promise<HistoryRefUpdate[]> {
+    if (this.args.length !== 1) fail("error: command expects a single revision");
+    const name = this.args[0] as string;
+    const originalId = await this.commitNamed(name);
+    if (!originalId) fail(`error: commit cannot be found: ${name}`);
+    const id = originalId as ObjectId;
+    const original = await this.loadCommit(id);
+    if (original.parents.length === 0) {
+      fail(`error: cannot drop root commit ${name}: it has no parent to replay onto`);
+    } else if (original.parents.length > 1) {
+      fail(`error: cannot drop merge commit: ${name}`);
+    }
+    const descendants = await this.descendants(id);
+    const rewritten = original.parents[0] as ObjectId;
+    const updates = await this.pendingUpdates(
+      id,
+      rewritten,
+      descendants,
+      this.empty as HistoryEmptyAction,
+    );
+    if (!updates) fail("error: failed replaying descendants");
+    const pending = updates as HistoryRefUpdate[];
+    // the index and worktree are checked (a dry run of the switch) before any ref moves
+    const worktree = this.worktreeOrNone();
+    const move = worktree ? await this.headTreeChange(pending) : undefined;
+    if (worktree && move) {
+      const refused = await this.updateWorktree(worktree, move, true);
+      if (refused) {
+        fail(...refused, "error: dropping this commit would overwrite local changes; aborting");
+      }
+    }
+    await this.applyPendingUpdates(
+      pending,
+      `drop: dropping ${name}`,
+      "error: failed to update references",
+    );
+    if (worktree && move && !this.isDryRun) {
+      const refused = await this.updateWorktree(worktree, move, false);
+      if (refused) {
+        fail(...refused, `error: could not update working tree to new commit ${move.to}`);
+      }
+    }
+    return pending;
+  }
+
+  /**
+   * find_head_tree_change: HEAD's update (its branch's, or a detached HEAD's) when it moves
+   * HEAD to another tree.
+   */
+  private async headTreeChange(
+    updates: HistoryRefUpdate[],
+  ): Promise<{ from: ObjectId; to: ObjectId; fromTree?: ObjectId; toTree?: ObjectId } | undefined> {
+    const head = await this.refsStore.get("HEAD");
+    if (!head) fail("error: cannot look up HEAD");
+    const target = head && "target" in head ? head.target : "HEAD";
+    const update = updates.find((u) => u.ref === target);
+    if (!update) return undefined;
+    const fromTree = await this.commits.getTree(update.oldId);
+    const toTree = await this.commits.getTree(update.newId);
+    if (!fromTree || !toTree) fail("error: cannot resolve tree for HEAD");
+    if (fromTree === toTree) return undefined;
+    return { from: update.oldId, to: update.newId, fromTree, toTree };
+  }
+
+  /**
+   * update_worktree (reset_working_tree's two-way unpack-trees, "checkout"'s messages): the
+   * index and worktree switched from the old HEAD's tree to the new one, or only checked;
+   * git's refusal lines, else undefined.
+   */
+  private async updateWorktree(
+    worktree: Worktree,
+    move: { fromTree?: ObjectId; toTree?: ObjectId },
+    checkOnly: boolean,
+  ): Promise<string[] | undefined> {
+    const delta = await treeDelta(this.trees, move.fromTree, move.toTree);
+    const refused = await switchTrees(
+      {
+        workingCopy: this.workingCopy,
+        worktree,
+        staging: this.staging,
+        blobs: this.blobs,
+        trees: this.trees,
+      },
+      delta.from,
+      delta.to,
+      { action: "checkout", operation: "drop", targetTree: move.toTree, checkOnly },
+    );
+    return refused ? refused.message.split("\n") : undefined;
   }
 }

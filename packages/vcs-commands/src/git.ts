@@ -60,6 +60,7 @@ import {
   FsckCommand,
   GarbageCollectCommand,
   GrepCommand,
+  HistoryDropCommand,
   HistoryRewordCommand,
   HistorySplitCommand,
   HookListCommand,
@@ -520,6 +521,20 @@ export class Git implements Disposable {
   historyReword(): HistoryRewordCommand {
     this.checkClosed();
     return new HistoryRewordCommand(this._workingCopy);
+  }
+
+  /**
+   * `git history drop <commit>` (git 2.56): the commit removed, its descendants replayed
+   * onto its parent, the branches on them moved; HEAD's index and worktree follow.
+   *
+   * @example
+   * ```typescript
+   * await git.historyDrop().addArgument("HEAD~1").call();
+   * ```
+   */
+  historyDrop(): HistoryDropCommand {
+    this.checkClosed();
+    return new HistoryDropCommand(this._workingCopy);
   }
 
   /**
