@@ -35,6 +35,7 @@ import {
   CherryPickCommand,
   CleanCommand,
   CloneCommand,
+  ColumnCommand,
   CommitCommand,
   ConfigCommand,
   CopyBranchCommand,
@@ -1530,6 +1531,21 @@ export class Git implements Disposable {
   stripspace(): StripspaceCommand {
     this.checkClosed();
     return new StripspaceCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a ColumnCommand (`git column`): lines laid out in columns as git's column.c lays
+   * them out (`column.ui`, `--mode`, `--width`, `--padding`, `--indent`, `--nl`).
+   *
+   * @example
+   * ```typescript
+   * await git.column().setMode("column").setWidth(20).setInput("one\ntwo\nthree\n").call();
+   * // { exitCode: 0, stdout: "one   two   three\n", stderr: "" }
+   * ```
+   */
+  column(): ColumnCommand {
+    this.checkClosed();
+    return new ColumnCommand(this._workingCopy);
   }
 
   /**

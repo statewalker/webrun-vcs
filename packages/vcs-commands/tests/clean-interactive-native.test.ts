@@ -199,6 +199,9 @@ describeGit("clean -i as native git", () => {
     await compare(["-id"], ["q"], { build: many(), columns: 60 });
     await compare(["-id"], ["q"], { build: many("row"), columns: 100 });
     await compare(["-id"], ["q"], { build: many("column,dense"), columns: 70 });
+    // a terminal one column wide: copts.width 0 is term_columns() - 1 = 0, and 0 less the
+    // indent wraps around as a size_t (column.c's layout): git lists no item nor menu entry
+    await compare(["-id"], ["q"], { build: many(), columns: 1 });
     await compare(["-id"], ["q"], { build: many("plain") });
     await compare(["-i"], ["q"], {
       build: (dir) => {
