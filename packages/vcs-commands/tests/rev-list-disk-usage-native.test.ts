@@ -8,7 +8,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { createGitFilesBackend, openGitLinkedWorktrees } from "@statewalker/vcs-store-files";
 import {
   createNodeFilesApi,
@@ -75,11 +75,13 @@ function commit(git: NativeGit, dir: string, name: string): void {
   ok(git, dir, "commit", "-q", "-m", name);
 }
 
+/** Ours over `dir`, the FilesApi rooted at `root` so an alternate beside it is in reach. */
 async function openOurs(git: NativeGit, dir: string): Promise<Git> {
-  const files = createNodeFilesApi({ rootDir: dir });
+  const files = createNodeFilesApi({ rootDir: root });
+  const gitDir = `${relative(root, dir)}/.git`;
   const environment = createNodeGitHostEnvironment({ env: git.env(root) });
-  const { history } = await createGitFilesBackend({ files, gitDir: ".git", environment });
-  const worktrees = await openGitLinkedWorktrees({ files, gitDir: ".git", history, environment });
+  const { history } = await createGitFilesBackend({ files, gitDir, environment });
+  const worktrees = await openGitLinkedWorktrees({ files, gitDir, history, environment });
   return Git.fromWorkingCopy(await worktrees.openCurrent());
 }
 
@@ -189,6 +191,21 @@ describeGit("rev-list --disk-usage against native git", () => {
         it(`git rev-list ${args.join(" ")}`, async () => {
           const native = run(git, dir, ["rev-list", ...args]);
           expect(await ours(git, dir, args)).toEqual(native);
+        });
+      }
+
+      // objects only an alternate holds count with their size there, as git's odb lookup
+      for (const args of [
+        ["--disk-usage", "HEAD"],
+        ["--disk-usage", "--objects", "--all"],
+        ["--disk-usage", "--use-bitmap-index", "--objects", "HEAD"],
+      ]) {
+        it(`git rev-list ${args.join(" ")} in a clone -s`, async () => {
+          const shared = `${dir}-shared`;
+          if (!existsSync(shared)) ok(git, root, "clone", "-q", "-s", dir, shared);
+          const native = run(git, shared, ["rev-list", ...args]);
+          expect(native.stdout).toMatch(/^[1-9]\d*\n$/);
+          expect(await ours(git, shared, args)).toEqual(native);
         });
       }
 
