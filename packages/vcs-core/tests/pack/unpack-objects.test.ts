@@ -13,6 +13,7 @@ import type { GitObjects } from "../../src/history/objects/git-objects.js";
 import {
   importPack,
   ObjectCollisionError,
+  ObjectTooLargeError,
   openPackSet,
   PackError,
   type UnpackTarget,
@@ -670,5 +671,76 @@ describe("importPack: a failing source cleanup", () => {
       }),
     };
     await expect(importPack(memObjects(), source)).rejects.toBeInstanceOf(PackError);
+  });
+});
+
+describe("importPack: maxObjectSize (receive-pack's per-object limit, webrun-vcs#382)", () => {
+  const twoObjects = () =>
+    pack([
+      { kind: 3, data: A },
+      { kind: 6, baseIdx: 0, data: dAB },
+    ]);
+
+  for (const unpackLimit of [1, 1000]) {
+    const how = unpackLimit === 1 ? "kept pack" : "unpacked";
+    it(`an entry declaring more is ObjectTooLargeError, nothing kept (${how})`, async () => {
+      const files = createInMemoryFilesApi();
+      const objects = memObjects();
+      const packs = await openPackSet(files, "/objects/pack", {
+        externalBase: (id) => objects.get(id),
+      });
+      const err = await importPack(objects, chunks(twoObjects(), 7), {
+        packs,
+        unpackLimit,
+        maxObjectSize: A.length - 1,
+      }).catch((e) => e);
+      expect(err).toBeInstanceOf(ObjectTooLargeError);
+      expect(err).toMatchObject({ size: A.length, limit: A.length - 1 });
+      expect((await packs.packs()).length).toBe(0);
+      expect(await objects.has(Aid)).toBe(false);
+    });
+
+    it(`a delta whose result is larger is ObjectTooLargeError (${how})`, async () => {
+      const files = createInMemoryFilesApi();
+      const objects = memObjects();
+      const packs = await openPackSet(files, "/objects/pack", {
+        externalBase: (id) => objects.get(id),
+      });
+      // A and the delta's bytes fit; B, the delta's result, does not
+      const err = await importPack(objects, chunks(twoObjects(), 7), {
+        packs,
+        unpackLimit,
+        maxObjectSize: B.length - 1,
+      }).catch((e) => e);
+      expect(err).toBeInstanceOf(ObjectTooLargeError);
+      expect(err).toMatchObject({ size: B.length, limit: B.length - 1 });
+    });
+
+    it(`at the limit the pack imports (${how})`, async () => {
+      const files = createInMemoryFilesApi();
+      const objects = memObjects();
+      const packs = await openPackSet(files, "/objects/pack", {
+        externalBase: (id) => objects.get(id),
+      });
+      const r = await importPack(objects, chunks(twoObjects(), 7), {
+        packs,
+        unpackLimit,
+        maxObjectSize: B.length,
+      });
+      expect(r.count).toBe(2);
+    });
+  }
+
+  it("DefaultSerializationApi.importPack passes maxObjectSize on", async () => {
+    const { createMemoryHistoryWithOperations } = await import("../../src/history/index.js");
+    const history = createMemoryHistoryWithOperations();
+    await history.initialize();
+    const err = await history.serialization
+      .importPack(chunks(twoObjects()), { maxObjectSize: A.length - 1 })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ObjectTooLargeError);
+    expect(await history.objects?.has(Aid)).toBe(false);
+    const ok = await history.serialization.importPack(chunks(twoObjects()));
+    expect(ok.objectsImported).toBe(2);
   });
 });
