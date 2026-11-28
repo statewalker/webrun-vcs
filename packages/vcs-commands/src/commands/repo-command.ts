@@ -14,11 +14,8 @@
 import {
   decodeTreeBytes,
   type FilesApi,
-  joinPath,
   type ObjectId,
   type ObjectTypeString,
-  type Pack,
-  packNameOf,
 } from "@statewalker/vcs-core";
 import { readRepositoryFormat, setupGitDirectory } from "@statewalker/vcs-store-files";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
@@ -27,6 +24,7 @@ import { type GitHostEnvironment, readIndexFileEntries } from "@statewalker/vcs-
 import { quotePath } from "../results/quote-path.js";
 import { hookHostOf } from "./git-hooks.js";
 import { hostEnvironmentOf } from "./git-ident.js";
+import { objectDiskInfoOf } from "./object-disk-info.js";
 import { PlumbingCommand, PlumbingError } from "./plumbing-command.js";
 import { RevListCommand } from "./rev-list-command.js";
 
@@ -597,13 +595,6 @@ async function readWhole(
   return { type: object.type, bytes };
 }
 
-/** The pack-relevant part of a `PackFile`. */
-interface OffsetPack extends Pack {
-  indexOf?(id: ObjectId): number;
-  offsetAt?(i: number): number;
-  packOrder?(): Uint32Array;
-}
-
 /**
  * `git repo structure [--format=(table|lines|nul) | -z] [--[no-]progress]`: the references
  * by kind and the objects reachable from them (path-walk.c's walk over every ref, as git
@@ -790,7 +781,9 @@ export class RepoStructureCommand extends PlumbingCommand {
       }
     }
 
-    const disk = await this.diskSizer();
+    const info = await objectDiskInfoOf(this.workingCopy);
+    // an object only an alternate holds counts 0 bytes on disk
+    const disk = async (id: ObjectId) => (await info.diskSize(id)) ?? 0;
     const check = (largest: Largest, id: ObjectId, value: number) => {
       if (value > largest.value || largest.id === undefined) {
         largest.id = id;
@@ -870,63 +863,6 @@ export class RepoStructureCommand extends PlumbingCommand {
       }
       lists.delete(path);
     }
-  }
-
-  /**
-   * The bytes an object takes on disk, as odb_read_object_info_extended's `disk_sizep`: its
-   * pack entry (to the next entry by offset, or the trailer), else its loose file.
-   */
-  private async diskSizer(): Promise<(id: ObjectId) => Promise<number>> {
-    const objectsFile = await this.hooks.commonGitFile("objects");
-    const packSet = this.workingCopy.history.packs;
-    const packs = ((await packSet?.packs().catch(() => [])) ?? []) as OffsetPack[];
-    const hashLength = this.objectFormat.rawLength;
-    const sorted = new Map<OffsetPack, Float64Array>();
-    const packSizes = new Map<OffsetPack, number>();
-    const offsetsOf = (pack: OffsetPack): Float64Array => {
-      let offsets = sorted.get(pack);
-      if (!offsets) {
-        offsets = new Float64Array(pack.count);
-        for (let i = 0; i < pack.count; i++) offsets[i] = pack.offsetAt?.(i) ?? 0;
-        offsets.sort();
-        sorted.set(pack, offsets);
-      }
-      return offsets;
-    };
-    const packSizeOf = async (pack: OffsetPack): Promise<number> => {
-      let size = packSizes.get(pack);
-      if (size === undefined) {
-        size = 0;
-        if (objectsFile) {
-          const path = joinPath(objectsFile.path, "pack", `${packNameOf(pack)}.pack`);
-          size = (await objectsFile.files.stats(path))?.size ?? 0;
-        }
-        packSizes.set(pack, size);
-      }
-      return size;
-    };
-    return async (id) => {
-      for (const pack of packs) {
-        if (!pack.has(id) || !pack.indexOf || !pack.offsetAt) continue;
-        const index = pack.indexOf(id);
-        if (index < 0) continue;
-        const offset = pack.offsetAt(index);
-        const offsets = offsetsOf(pack);
-        let lo = 0;
-        let hi = offsets.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if ((offsets[mid] as number) <= offset) lo = mid + 1;
-          else hi = mid;
-        }
-        const next =
-          lo < offsets.length ? (offsets[lo] as number) : (await packSizeOf(pack)) - hashLength;
-        return next - offset;
-      }
-      if (!objectsFile) return 0;
-      const path = joinPath(objectsFile.path, id.slice(0, 2), id.slice(2));
-      return (await objectsFile.files.stats(path).catch(() => undefined))?.size ?? 0;
-    };
   }
 
   /** stats_table_setup_structure + stats_table_print_structure. */
