@@ -50,6 +50,12 @@ import {
   type StatusSide,
   submoduleToken,
 } from "../results/status-result.js";
+import {
+  applyColumnOption,
+  columnConfigOf,
+  finalizeColopts,
+  terminalColumnsOf,
+} from "./column/index.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
 import { DiffCommand } from "./diff-command.js";
 import { hostEnvironmentOf } from "./git-ident.js";
@@ -601,6 +607,14 @@ export class StatusCommand extends GitCommand<Status> {
       ...(options.colorCompatibility ? { compatibility: options.colorCompatibility } : {}),
     });
     const colors = options.toFile ? undefined : palette;
+    // git_status_config's column.ui/column.status (a bad value dies), then --column; the
+    // commit template's s.colopts is 0
+    let colopts: number | undefined;
+    if (options.commitTemplate !== true) {
+      colopts = columnConfigOf(this.workingCopy, "status");
+      if (options.column !== undefined) colopts = applyColumnOption(colopts, options.column);
+      colopts = finalizeColopts(colopts);
+    }
     const status = await this.call();
     const hints = options.hints ?? cfgBool(config, "advice.statusHints", true);
     const commentPrefix =
@@ -657,6 +671,9 @@ export class StatusCommand extends GitCommand<Status> {
       ...(submoduleSummary ? { submoduleSummary } : {}),
       ...(colors ? { colors } : {}),
       ...(options.colorCompatibility ? { compatibility: options.colorCompatibility } : {}),
+      ...(colopts
+        ? { colopts, termColumns: terminalColumnsOf(this.workingCopy, options.columns) }
+        : {}),
     });
     return {
       ...out,
@@ -1615,6 +1632,14 @@ export interface StatusCallTextOptions {
   color?: boolean | "always" | "never" | "auto";
   /** 2.43 knows no `#rgb` colors and leaves `-s -z`'s `??`/`!!` uncolored (default 2.56) */
   colorCompatibility?: "2.43" | "2.56";
+  /**
+   * `--column` (`true`: `always`), `--column=<options>` or `--no-column` (`false`) over
+   * `column.ui`/`column.status`: the long format's untracked and ignored lists in columns
+   * (`auto` never: no terminal). The commit template never lays out.
+   */
+  column?: string | boolean;
+  /** The terminal's width columns fill (`$COLUMNS`; default the host's, else 80) */
+  columns?: number;
 }
 
 /** What `StatusCommand.callText` gives: the text, the status, and git's warnings. */

@@ -74,6 +74,11 @@ export interface GitHostEnvironment {
     >
   >;
   /**
+   * `$COLUMNS` as given: the width git lays columns out in (pager.c's `term_columns`, read as
+   * `atoi` when positive, else 80; a terminal's own width is never asked)
+   */
+  columns?: string;
+  /**
    * The variables of git's HTTP client that override `http.*` (http.c's `set_from_env`):
    * `GIT_HTTP_USER_AGENT`, `GIT_HTTP_MAX_RETRIES`, `GIT_HTTP_RETRY_AFTER`,
    * `GIT_HTTP_MAX_RETRY_TIME`; absent ones unset
