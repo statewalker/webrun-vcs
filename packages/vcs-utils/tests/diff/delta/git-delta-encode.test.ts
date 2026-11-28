@@ -70,7 +70,7 @@ describe("encodeGitDelta is git's create_delta", () => {
       `${Array.from({ length: 400 }, (_, i) => `${s} line ${i} of a long file ${i % 7}`).join("\n")}\n${n}\n`,
     );
   const sha1 = async (d: Uint8Array) =>
-    Array.from(new Uint8Array(await crypto.subtle.digest("SHA-1", d)), (b) =>
+    Array.from(new Uint8Array(await crypto.subtle.digest("SHA-1", new Uint8Array(d))), (b) =>
       b.toString(16).padStart(2, "0"),
     ).join("");
 
