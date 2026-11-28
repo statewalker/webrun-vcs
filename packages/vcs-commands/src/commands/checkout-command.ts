@@ -46,6 +46,7 @@ import {
   attributesIndexOf,
   cacheTreeOfTree,
   entryStatOf,
+  type FsmonitorState,
   isIndexUnborn,
   type StagingEntry,
   type Worktree,
@@ -85,6 +86,7 @@ import { type CheckoutPathsOutcome, runPathCheckout } from "./checkout-paths.js"
 import { coreBool, worktreeModeTrust } from "./core-config.js";
 import { runPostCheckoutHook } from "./git-hooks.js";
 import { hostEnvironmentOf } from "./git-ident.js";
+import { applyIndexStatUpdates, refreshIndexEntries } from "./index-refresh.js";
 import { OperationState, updateIndexCacheTree } from "./merge-support.js";
 import { globalPathspecMagic } from "./pathspec.js";
 import { PathspecFile } from "./pathspec-file.js";
@@ -478,6 +480,12 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     this.checkCallable();
     this.onlyMergeOnSwitchingBranches = only;
     return this;
+  }
+
+  /** The index's file system monitor state for a refresh, when the monitor is on. */
+  private async fsmonitorOf(): Promise<{ fsmonitor?: FsmonitorState }> {
+    const run = await this.fsmonitorRefresh(this.staging);
+    return run ? { fsmonitor: run.state } : {};
   }
 
   /** Whether this switch skips merge_working_tree (see {@link setOnlyMergeOnSwitchingBranches}). */
@@ -1248,7 +1256,18 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     // switch --orphan switches to the empty tree)
     const keepAll =
       this.orphan && !this.orphanFromEmptyTree && !orphanCheckout && orphanStart === undefined;
-    if (!this.force && !keepAll && unmerged.size > 0) {
+    // merge_working_tree's refresh_index(REFRESH_QUIET) before the two-way merge (orphans
+    // included): an entry whose stat moved but whose content did not takes its file's
+    // current stat; an unmerged path prints `<path>: needs merge` on stdout
+    const refresh =
+      !this.force && worktree
+        ? await refreshIndexEntries(this.staging, worktree, {
+            trust: worktreeModeTrust(this.workingCopy, worktree),
+            ...(await this.fsmonitorOf()),
+          })
+        : undefined;
+    // (checkout --orphan too: git refuses before it keeps index and worktree)
+    if (!this.force && unmerged.size > 0) {
       return {
         status: CheckoutStatus.CONFLICTS,
         updated: [],
@@ -1256,6 +1275,9 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
         conflicts: [...unmerged].sort(),
         ref: null,
         message: "error: you need to resolve your current index first",
+        ...(refresh && refresh.unmerged.length > 0
+          ? { output: refresh.unmerged.map((path) => `${path}: needs merge`) }
+          : {}),
       };
     }
 
@@ -1589,6 +1611,14 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     // entries (with the stat of the files just written), every other path keeps its own.
     // git's switch writes a new index (unpack-trees): no resolve-undo records survive it
     this.staging.clearResolveUndo?.();
+    // the refresh's stats, for the entries the switch keeps (written with this index only:
+    // a refused switch rolls the lock back, as git does)
+    if (refresh) {
+      await applyIndexStatUpdates(
+        this.staging,
+        refresh.updates.filter((update) => !switching.has(update.path)),
+      );
+    }
     if (targetTreeId && this.force) {
       // oneway_merge: an unchanged entry keeps its flags and stat, a changed one its
       // skip-worktree bit
