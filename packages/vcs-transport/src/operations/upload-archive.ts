@@ -46,7 +46,7 @@ export interface UploadArchiveSink {
  */
 export type UploadArchiveWriter = (args: string[], sink: UploadArchiveSink) => Promise<number>;
 
-/** git's `MAX_ARGS` of upload-archive.c. */
+/** git's `MAX_ARGS` of upload-archive.c: the writer dies reading the argument after these. */
 const MAX_ARGS = 64;
 /** upload-archive.c's buffer: side-band packets carry at most this much of the writer's output. */
 const CHUNK = 16384;
@@ -61,7 +61,11 @@ export interface ServeUploadArchiveResult {
   success: boolean;
   /** The arguments the client sent */
   args?: string[];
-  /** What git's upload-archive dies with on its own stderr (`sent error to the client: ...`) */
+  /**
+   * What git's upload-archive dies with on its own stderr (`sent error to the client: ...`):
+   * set whenever the writer failed, even when the client was gone by then (nothing more is
+   * sent to it, as git's upload-archive dies silently on EPIPE)
+   */
   error?: string;
 }
 
@@ -72,7 +76,7 @@ export interface ServeUploadArchiveResult {
  *
  * @example
  * ```ts
- * await serveUploadArchive(duplex, (args) => runArchiveWriter(repository, args));
+ * await serveUploadArchive(duplex, (args, sink) => runArchiveWriter(workingCopy, args, sink));
  * ```
  */
 export async function serveUploadArchive(
@@ -94,7 +98,8 @@ export async function serveUploadArchive(
       }
       if (packet.type === "flush") break;
       if (args.length + 1 > MAX_ARGS) {
-        death = `Too many options (>${MAX_ARGS})`;
+        // git counts its own argv[0] in `sent_argv`, so its message says one less
+        death = `Too many options (>${MAX_ARGS - 1})`;
         break;
       }
       // git's bytes: a non-UTF-8 pathspec or prefix passes as decodeGitPath's escapes
@@ -152,16 +157,17 @@ export async function serveUploadArchive(
     }
   }
   await pending.catch(() => {});
+  const error = exitCode !== 0 ? `fatal: sent error to the client: ${ARCHIVER_DIED}` : undefined;
+  if (!gone) {
+    try {
+      if (error) await send(encodeSidebandPacket(3, encoder.encode(ARCHIVER_DIED)));
+      else await send(encodeFlush());
+    } catch {
+      // the client is gone
+    }
+  }
+  if (error) return { success: false, args, error };
   if (gone) return { success: false, args };
-  try {
-    if (exitCode !== 0) await send(encodeSidebandPacket(3, encoder.encode(ARCHIVER_DIED)));
-    else await send(encodeFlush());
-  } catch {
-    // the client is gone
-  }
-  if (exitCode !== 0) {
-    return { success: false, args, error: `fatal: sent error to the client: ${ARCHIVER_DIED}` };
-  }
   return { success: true, args };
 }
 
@@ -172,7 +178,11 @@ function clientGone(): Error {
 
 /** What `git archive --remote` gave: its stdout, stderr and exit status. */
 export interface RemoteArchiveOutput {
-  /** 0, 1 when the server reported an error (band 3), 128 when the client died */
+  /**
+   * 0, 1 when the server reported an error (band 3), 128 when the client died, 141 when
+   * the request could not be written (the server stopped reading and went away: git's
+   * client is killed by SIGPIPE, 128 + 13, and prints nothing)
+   */
   exitCode: number;
   /**
    * The archive (the remote writer's stdout); empty when
@@ -206,7 +216,9 @@ export interface RemoteArchiveOptions {
 /**
  * Asks the upload-archive at the other end of `duplex` for an archive (builtin/archive.c's
  * `run_remote_archiver`): `args` are `git archive`'s arguments without `--remote`, `--exec`
- * and `--output`. The stream is ended after the request and not closed.
+ * and `--output`. The request goes one `argument` packet per write, as git's
+ * `packet_write_fmt`; a write that fails is git's death by SIGPIPE (exit 141, nothing
+ * printed). The stream is ended after the request and not closed.
  *
  * @example
  * ```ts
@@ -218,12 +230,16 @@ export async function requestRemoteArchive(
   args: readonly string[],
   options: RemoteArchiveOptions = {},
 ): Promise<RemoteArchiveOutput> {
-  const request: Uint8Array[] = [];
   const line = (arg: string) => encodePacket(encodeGitPath(`argument ${arg}\n`));
-  if (options.formatHint) request.push(line(`--format=${options.formatHint}`));
-  for (const arg of args) request.push(line(arg));
-  request.push(encodeFlush());
-  await duplex.write(concat(request));
+  const request = [...(options.formatHint ? [`--format=${options.formatHint}`] : []), ...args];
+  try {
+    for (const arg of request) await duplex.write(line(arg));
+    await duplex.write(encodeFlush());
+  } catch {
+    // the server stopped reading (a writer's death: `Too many options`) and went away
+    // before the rest of the request fit: git's write gets EPIPE and SIGPIPE kills it
+    return { exitCode: 141, archive: new Uint8Array(0), stderr: "" };
+  }
   await endDuplex(duplex);
 
   const input = new PktStream(duplex);
