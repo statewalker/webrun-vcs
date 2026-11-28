@@ -239,6 +239,20 @@ async function compactionPlan(
   }
   let m = tip;
   if (geometry.tipRewritten) m = m?.base;
+  // git master's midx_compaction_step_include_packs, before the absorption: the included packs
+  // the new layer and the chain kept below it lack, their objects counted toward the merging
+  // condition
+  if (options.includedPacks) {
+    const have = new Set(write.packs.map((p) => p.name));
+    for (const name of [...new Set(options.includedPacks(m))].sort()) {
+      if (have.has(name) || m?.containsPack(name)) continue;
+      const count = await idxObjectCount(options.files, joinPath(packDir, name));
+      if (count === undefined) throw fail(`error: cannot open index for ${packDir}/${name}`);
+      have.add(name);
+      write.packs.push({ name, preferred: false });
+      write.objects += count;
+    }
+  }
   // absorb old layers while the merging condition holds
   while (m) {
     if (write.objects < Math.floor(m.numObjects / factor)) break;
@@ -251,16 +265,6 @@ async function compactionPlan(
     }
     write.objects += m.numObjects;
     m = m.base;
-  }
-  // git master's midx_compaction_step_include_packs: the included packs the new layer and the
-  // chain below it lack
-  if (options.includedPacks) {
-    const have = new Set(write.packs.map((p) => p.name));
-    for (const name of [...new Set(options.includedPacks(m))].sort()) {
-      if (have.has(name) || m?.containsPack(name)) continue;
-      have.add(name);
-      write.packs.push({ name, preferred: false });
-    }
   }
   if (write.packs.length > 0) steps.push(write);
   // the rest of the chain: runs of adjacent layers compacted, the others copied
@@ -281,4 +285,23 @@ async function compactionPlan(
     m = next.base;
   }
   return steps;
+}
+
+/** A pack index's object count (its last fan-out entry; version 2 after its 8-byte header). */
+async function idxObjectCount(files: FilesApi, path: string): Promise<number | undefined> {
+  const head = new Uint8Array(8 + 256 * 4);
+  let n = 0;
+  try {
+    for await (const chunk of files.read(path, { start: 0, length: head.length })) {
+      head.set(chunk.subarray(0, head.length - n), n);
+      n += Math.min(chunk.length, head.length - n);
+      if (n >= head.length) break;
+    }
+  } catch {
+    return undefined;
+  }
+  const view = new DataView(head.buffer);
+  const v2 = n >= 8 && view.getUint32(0) === 0xff744f63;
+  const at = (v2 ? 8 : 0) + 255 * 4;
+  return n >= at + 4 ? view.getUint32(at) : undefined;
 }

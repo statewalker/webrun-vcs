@@ -552,6 +552,9 @@ export async function snapshotPacks(packs: PackSet): Promise<PackSnapshot> {
  */
 export async function repack(options: RepackOptions): Promise<RepackResult | null> {
   assertObjectsAtGitDir(options.gitDir ?? ".git", "repack", options.objects, options.packs);
+  // 2.43 has no --write-midx=incremental (refused before anything is written)
+  if (options.writeMidx === "incremental" && options.compatibility === "2.43")
+    throw new Error("repack --write-midx=incremental needs git 2.55 or later");
   // repack deletes what the new pack replaces: not in a precious-objects repo (git: "cannot
   // delete packs in a precious-objects repo")
   // git's errors reading the alternates are printed and repack goes on (see gc)

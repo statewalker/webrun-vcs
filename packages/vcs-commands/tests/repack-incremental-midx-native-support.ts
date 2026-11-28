@@ -513,6 +513,28 @@ function twinCases(): void {
     },
   );
 
+  it.runIf(master)("git master: included packs count toward absorbing the tip layer", async () => {
+    // a kept pack outside the chain, larger than half the tip layer: git master's new layer
+    // takes it before the merging condition is checked, so the tip is absorbed, not copied
+    const { caseDir, t } = scenario("included-packs-absorb");
+    t.layer("tip", 10);
+    t.bulk("kept", 20);
+    t.git(["repack", "-d"]);
+    const inChain = new Set(
+      chainOf(t.r.gitDir).flatMap((h) =>
+        pnam(join(chainDir(t.r.gitDir), `multi-pack-index-${h}.midx`)),
+      ),
+    );
+    const kept = packNames(t.r.gitDir).find((n) => !inChain.has(n)) as string;
+    t.r.put(join(".git/objects/pack", kept.replace(/\.idx$/, ".keep")), "");
+    t.commit("fresh");
+    const r = await repackTwins(caseDir, ["--geometric=2", "-d", "--write-midx=incremental"], (c) =>
+      c.setGeometric(2).setDeleteRedundant(true).setWriteMidx("incremental"),
+    );
+    expect(r.oursChain).toHaveLength(1);
+    expect(r.oursChain).not.toEqual(r.before);
+  });
+
   it.runIf(master)(
     't7705-repack-incremental-midx.sh: "incremental MIDX includes cruft without a new pack"',
     async () => {
