@@ -27,7 +27,7 @@ import {
   inflateWhole,
   type StreamInflater,
 } from "@statewalker/vcs-utils/compression";
-import { applyGitDelta, DeltaError } from "@statewalker/vcs-utils/diff";
+import { applyGitDelta, DeltaError, DeltaResultTooLargeError } from "@statewalker/vcs-utils/diff";
 import { type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import { CRC32 } from "@statewalker/vcs-utils/hash/crc32";
 import type { Hasher } from "@statewalker/vcs-utils/hash/hasher";
@@ -44,6 +44,32 @@ import type { PackEntryInfo } from "./unpack-objects.js";
 /** A pack refused by `installPack`: corrupt, hostile, over a limit, or with unresolvable deltas. */
 export class PackError extends CorruptObjectError {
   override name = "PackError";
+}
+
+/**
+ * A pack refused for an object larger than the import's `maxObjectSize`: an entry whose
+ * header declares more, a delta whose result would be more, or a repository object over it
+ * needed as a delta base. receive-pack tells it from other refusals by this class.
+ */
+export class ObjectTooLargeError extends PackError {
+  override name = "ObjectTooLargeError";
+  constructor(
+    message: string,
+    /** The object's size (declared, or the base's) */
+    readonly size: number,
+    /** The limit it is over */
+    readonly limit: number,
+  ) {
+    super(message);
+  }
+}
+
+/** The error a delta's {@link DeltaError} becomes in a pack at `offset`. */
+export function deltaPackError(err: DeltaError, offset: number | undefined): PackError {
+  const message = `delta at ${offset}: ${err.message}`;
+  return err instanceof DeltaResultTooLargeError
+    ? new ObjectTooLargeError(message, err.resultSize, err.maxSize)
+    : new PackError(message);
 }
 
 /**
@@ -537,8 +563,10 @@ async function parseWith(
       if (mul > 2 ** 53) throw new PackError(`object size overflow at ${offset}`);
     }
     if (size > maxObjectSize) {
-      throw new PackError(
+      throw new ObjectTooLargeError(
         `entry at ${offset} declares ${size} bytes, over the limit of ${maxObjectSize}`,
+        size,
+        maxObjectSize,
       );
     }
     t.offset[i] = offset;
@@ -879,7 +907,7 @@ class Resolver {
       return applyGitDelta(base, d, this.opts.maxObjectSize, allocBytes);
     } catch (err) {
       // only format errors become PackError; anything else (e.g. allocation failure) is not ours
-      if (err instanceof DeltaError) throw new PackError(`delta at ${at}: ${err.message}`);
+      if (err instanceof DeltaError) throw deltaPackError(err, at);
       throw err;
     }
   }
@@ -1237,7 +1265,11 @@ async function completeThin(
     const code = TYPE_CODE[base.type];
     if (!code) throw new PackError(`base ${id}: unknown type ${base.type}`);
     if (base.data.length > maxObjectSize)
-      throw new PackError(`base ${id} is larger than the limit of ${maxObjectSize}`);
+      throw new ObjectTooLargeError(
+        `base ${id} is larger than the limit of ${maxObjectSize}`,
+        base.data.length,
+        maxObjectSize,
+      );
     const actual = hex(objectId(base.type, base.data, t.format));
     if (actual !== id) throw new PackError(`base ${id} from the repository hashes to ${actual}`);
     // zlib level 6, as pako's default: valid for git, not byte-identical to git's own zlib
