@@ -174,15 +174,23 @@ describe.each(backends)("PullCommand ($name backend)", ({ factory }) => {
   });
 
   describe("error handling", () => {
-    it("should throw for detached HEAD", async () => {
+    it("should fetch before refusing a detached HEAD (pull.c's die_no_merge_candidates)", async () => {
       const workingCopy = await createTestWorkingCopy();
       const git = Git.fromWorkingCopy(workingCopy);
 
       // Set up detached HEAD by pointing directly to a commit
       await workingCopy.history.refs.set("HEAD", `${"abc".repeat(13)}a`);
 
-      // Pull requires a branch, not a detached HEAD
-      await expect(git.pull().call()).rejects.toThrow("Cannot pull with detached HEAD");
+      // git fetches first: here the fetch fails (no origin), not a detached-HEAD check
+      const error = await git
+        .pull()
+        .call()
+        .then(
+          () => undefined,
+          (e: Error) => e,
+        );
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).not.toContain("Cannot pull with detached HEAD");
     });
 
     it("should throw for missing HEAD", async () => {
