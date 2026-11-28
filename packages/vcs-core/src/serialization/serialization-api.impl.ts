@@ -211,6 +211,7 @@ export class DefaultSerializationApi implements SerializationApi {
       packs: this.packs,
       unpackLimit: options.keepPack ? 1 : (options.unpackLimit ?? this.unpackLimit),
       quarantine: options.quarantine,
+      ...(options.maxObjectSize !== undefined ? { maxObjectSize: options.maxObjectSize } : {}),
       ...(options.onObject ? { onObject: options.onObject } : {}),
       ...(options.onContent ? { onContent: options.onContent } : {}),
       ...(options.progress ? { progress: options.progress } : {}),

@@ -10,6 +10,19 @@ export class DeltaError extends Error {
   override name = "DeltaError";
 }
 
+/** A delta whose declared result is larger than the caller's limit (`applyGitDelta`'s `maxSize`). */
+export class DeltaResultTooLargeError extends DeltaError {
+  override name = "DeltaResultTooLargeError";
+  constructor(
+    /** The result size the delta's header declares */
+    readonly resultSize: number,
+    /** The limit it is over */
+    readonly maxSize: number,
+  ) {
+    super(`delta result of ${resultSize} bytes exceeds the limit of ${maxSize}`);
+  }
+}
+
 /**
  * Apply a git binary delta (pack format) to its base, with the bounds git's
  * patch-delta.c and JGit's BinaryDelta check.
@@ -58,7 +71,7 @@ export function applyGitDelta(
     throw new DeltaError(`delta base length mismatch: expected ${baseSize}, got ${base.length}`);
   }
   if (resultSize > maxSize) {
-    throw new DeltaError(`delta result of ${resultSize} bytes exceeds the limit of ${maxSize}`);
+    throw new DeltaResultTooLargeError(resultSize, maxSize);
   }
   const checkSize = (produced: number) => {
     if (produced !== resultSize) {

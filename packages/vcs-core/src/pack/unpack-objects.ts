@@ -31,7 +31,7 @@ import {
   objectFormatOf,
 } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
-import { PackError } from "./index-pack.js";
+import { deltaPackError, ObjectTooLargeError, PackError } from "./index-pack.js";
 import { DeltaBaseCache, type ResolvedObject } from "./pack-file.js";
 
 /** An incoming object whose id the store already holds with other bytes (a SHA-1 collision). */
@@ -316,7 +316,7 @@ export async function unpackObjects(
     try {
       return applyGitDelta(base, delta, maxObjectSize);
     } catch (err) {
-      if (err instanceof DeltaError) throw new PackError(`delta at ${t.offset[i]}: ${err.message}`);
+      if (err instanceof DeltaError) throw deltaPackError(err, t.offset[i]);
       throw err;
     }
   };
@@ -329,7 +329,11 @@ export async function unpackObjects(
     if (!obj) return undefined;
     if (obj.size > maxObjectSize) {
       await obj.content[Symbol.asyncIterator]().return?.();
-      throw new PackError(`base ${id} is larger than the limit of ${maxObjectSize}`);
+      throw new ObjectTooLargeError(
+        `base ${id} is larger than the limit of ${maxObjectSize}`,
+        obj.size,
+        maxObjectSize,
+      );
     }
     const data = new Uint8Array(obj.size);
     let o = 0;
@@ -452,8 +456,10 @@ export async function unpackObjects(
         if (mul > 2 ** 53) throw new PackError(`object size overflow at ${offset}`);
       }
       if (size > maxObjectSize)
-        throw new PackError(
+        throw new ObjectTooLargeError(
           `entry at ${offset} declares ${size} bytes, over the limit of ${maxObjectSize}`,
+          size,
+          maxObjectSize,
         );
       let baseIndex = -1;
       let baseId: ObjectId | undefined;

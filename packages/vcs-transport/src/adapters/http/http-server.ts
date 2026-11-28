@@ -342,6 +342,8 @@ export interface ReceivePackServerOptions {
   advertiseAtomic?: boolean;
   /** git's `receive.maxInputSize` (see `ReceivePackConfig.maxInputSize`) */
   maxInputSize?: number;
+  /** The largest object a pushed pack may hold (see `ReceivePackConfig.maxObjectSize`) */
+  maxObjectSize?: number;
   /** Signed pushes (see `ReceivePackConfig.pushCertificates`) */
   pushCertificates?: PushCertSettings;
   /** git's `receive.certNonceSeed` (over `pushCertificates.nonceSeed`) */
@@ -1322,6 +1324,7 @@ export async function handleReceivePack(
       maxCommands: rp.maxCommands,
       keepAliveMs: rp.receiveKeepAliveMs ?? rp.keepAliveMs,
       ...(rp.maxInputSize ? { maxInputSize: rp.maxInputSize } : {}),
+      ...(rp.maxObjectSize !== undefined ? { maxObjectSize: rp.maxObjectSize } : {}),
       ...pushCertificatesOf(rp),
       ...(rp.unpackLimit !== undefined ? { unpackLimit: rp.unpackLimit } : {}),
       ...(rp.afterPush ? { afterPush: rp.afterPush } : {}),
