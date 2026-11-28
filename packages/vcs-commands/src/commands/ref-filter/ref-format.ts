@@ -23,6 +23,7 @@ import { RefFilterError } from "../../errors/index.js";
 import { type DateMode, parseDateMode, type ShowDateContext, showDate } from "../date-format.js";
 import type { Mailmap } from "../mailmap.js";
 import { sanitizedSubject } from "../pretty-format.js";
+import type { SignatureCheck } from "../signature-check.js";
 import { appendTrailers, type TrailerConfig } from "../trailers.js";
 import { MAX_REF_FILTER_PEEL_DEPTH } from "./peel-limit.js";
 import { type AtomCmpType, parseAtom, type UsedAtom } from "./ref-atoms.js";
@@ -118,6 +119,12 @@ export interface RefFormatSource {
   headDescription?(): Promise<string>;
   /** The clock and local zone dates are shown with */
   dateContext?: ShowDateContext;
+  /**
+   * check_commit_signature: a commit's signature (its bytes as stored) checked through the
+   * host's verifier, as `verify-commit` checks it; without this, `%(signature)` of a signed
+   * commit refuses.
+   */
+  commitSignature?(bytes: Uint8Array): Promise<SignatureCheck>;
 }
 
 /** How {@link RefFormat} expands its format. */
@@ -432,9 +439,13 @@ export class RefFormat {
   private readonly quoteStyle: RefQuoteStyle;
   private readonly useColor: boolean;
   private readonly peelNested: boolean;
+  /** The git version followed (see {@link RefFormatOptions.compatibility}) */
+  readonly compatibility: "2.43" | "2.56";
   private headTarget?: Promise<string | undefined>;
   private mailmapLoad?: Promise<Mailmap>;
   private dateModes = new Map<string, DateMode>();
+  /** What the signature checks printed on stderr (`error: cannot run gpg: ...`), in order */
+  readonly messages: string[] = [];
 
   /**
    * `format` verified as git's verify_ref_format does (atoms parsed, `%(rest)` refused,
@@ -450,6 +461,7 @@ export class RefFormat {
     this.quoteStyle = options.quoteStyle ?? "none";
     this.useColor = options.useColor ?? false;
     this.peelNested = options.compatibility !== "2.43";
+    this.compatibility = options.compatibility ?? "2.56";
     let cp = 0;
     for (;;) {
       const sp = findNext(format, cp);
@@ -862,7 +874,7 @@ export class RefFormat {
       await this.grabContents(mine, object, buf);
       await this.grabPerson("author", mine, buf);
       await this.grabPerson("committer", mine, buf);
-      this.grabSignature(mine, buf);
+      await this.grabSignature(mine, object.bytes, buf);
       await this.grabDescribe(mine, id, object);
     } else {
       await this.grabContents(mine, object, buf);
@@ -992,17 +1004,55 @@ export class RefFormat {
     v.value = timestamp;
   }
 
-  /** grab_signature for an unsigned commit; a signed one cannot be verified here. */
-  private grabSignature(values: AtomValue[], buf: string): void {
+  /**
+   * grab_signature: the commit's signature checked once (check_commit_signature) and each
+   * `%(signature...)` atom given its field; an unsigned commit is `N`, trust `undefined`.
+   */
+  private async grabSignature(values: AtomValue[], bytes: Uint8Array, buf: string) {
     const atoms = values.filter((v) => v.atom.type === "signature");
     if (atoms.length === 0) return;
-    const header = buf.slice(0, Math.max(buf.indexOf("\n\n"), 0));
-    if (/(^|\n)gpgsig(-sha256)? /.test(header)) {
-      throw fatal("%(signature) is not supported: signatures cannot be verified");
+    let check: SignatureCheck;
+    if (this.source.commitSignature) {
+      check = await this.source.commitSignature(bytes);
+      for (const line of check.messages) this.messages.push(line);
+    } else {
+      const header = buf.slice(0, Math.max(buf.indexOf("\n\n"), 0));
+      if (/(^|\n)gpgsig(-sha256)? /.test(header)) {
+        throw fatal("%(signature) is not supported: signatures cannot be verified");
+      }
+      check = { result: "N", trustLevel: "undefined", failed: true, messages: [] };
     }
     for (const v of atoms) {
-      const option = v.atom.signature;
-      v.s = option === "grade" ? "N" : option === "trustlevel" ? "undefined" : "";
+      switch (v.atom.signature) {
+        case "":
+          v.s = check.output ?? "";
+          break;
+        case "signer":
+          v.s = check.signer ?? "";
+          break;
+        case "grade":
+          v.s =
+            check.result === "G"
+              ? check.trustLevel === "undefined" || check.trustLevel === "never"
+                ? "U"
+                : "G"
+              : check.result;
+          break;
+        case "key":
+          v.s = check.key ?? "";
+          break;
+        case "fingerprint":
+          v.s = check.fingerprint ?? "";
+          break;
+        case "primarykeyfingerprint":
+          v.s = check.primaryKeyFingerprint ?? "";
+          break;
+        case "trustlevel":
+          v.s = check.trustLevel;
+          break;
+        default:
+          v.s = "";
+      }
     }
   }
 
