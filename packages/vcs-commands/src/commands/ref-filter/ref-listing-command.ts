@@ -24,6 +24,7 @@ import { applyRefspecs } from "../branch-tracking.js";
 import { createDescriber } from "../git-describe.js";
 import { hostEnvironmentOf } from "../git-ident.js";
 import { type Mailmap, readRepositoryMailmap } from "../mailmap.js";
+import { verifyCommitBytes } from "../signature-check.js";
 import { trailerConfigOf } from "../trailers.js";
 import type { ListedRef, RefFilterSource } from "./ref-filter.js";
 import type { RefFormatObject, RefFormatSource } from "./ref-format.js";
@@ -372,6 +373,13 @@ export abstract class RefListingCommand<T> extends GitCommand<T> {
         });
       },
       trailerConfig: () => trailerConfigOf(this._workingCopy),
+      commitSignature: async (bytes) => {
+        const cwd = await this.hostWorkingDir();
+        return verifyCommitBytes(this._workingCopy, bytes, {
+          objectFormat: this.objectFormat,
+          ...(cwd !== undefined ? { cwd } : {}),
+        });
+      },
     };
   }
 

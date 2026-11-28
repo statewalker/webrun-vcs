@@ -103,6 +103,11 @@ import {
   saveAutostash,
 } from "./sequencer-support.js";
 import { showCommit } from "./show-commit.js";
+import {
+  readStoredObjectBytes,
+  type SignatureCheck,
+  verifyCommitBytes,
+} from "./signature-check.js";
 import { SigningFailedError, type SignRequest, signRequestOf } from "./signing.js";
 import {
   amendWithTrailers,
@@ -374,7 +379,10 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
   private readonly subjects = new Map<ObjectId, string>();
   /** The refs' decorations, for `%d` in rebase.instructionFormat (loaded once) */
   private decorations?: RefDecorations;
-  /** What loading the decorations printed (`warning: invalid replace ref <name>`) */
+  /**
+   * What writing the todo list printed: loading the decorations (`warning: invalid replace
+   * ref <name>`), the `%G` checks (check_signature's `error:` lines)
+   */
   private decorationWarnings: string[] = [];
   /** `--exec <command>` (each run after every pick) */
   private execCommands: string[] = [];
@@ -5048,8 +5056,26 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       ...(this.decorations ? { decorations: this.decorations } : {}),
       ...(format.includes("%(trailers") ? { trailers: trailerConfigOf(this.workingCopy) } : {}),
       ...(format.includes("%(describe") ? { describe: this.describer() } : {}),
+      ...(format.includes("%G") ? { signature: () => this.instructionSignature(id) } : {}),
     });
     return text.replace(/[ \t]+$/, "");
+  }
+
+  /**
+   * The `%G` placeholders of rebase.instructionFormat: the commit's signature checked through
+   * the host's verifier (pretty.c's check_commit_signature, as log's), the check's own error
+   * lines on stderr with the rebase's other messages.
+   */
+  private async instructionSignature(id: ObjectId): Promise<SignatureCheck> {
+    const bytes = await readStoredObjectBytes(this._workingCopy, id);
+    if (!bytes) return { result: "N", trustLevel: "undefined", failed: true, messages: [] };
+    const cwd = await this.hostWorkingDir();
+    const check = await verifyCommitBytes(this._workingCopy, bytes, {
+      objectFormat: this.objectFormat,
+      ...(cwd !== undefined ? { cwd } : {}),
+    });
+    this.decorationWarnings.push(...check.messages);
+    return check;
   }
 
   /** `%(describe)` of rebase.instructionFormat: git describe over this repository's tags. */
