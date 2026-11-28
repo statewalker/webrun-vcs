@@ -8,20 +8,14 @@ import { EMPTY_TREE_ID, FileMode } from "@statewalker/vcs-core";
 import { MemoryStagingStore } from "@statewalker/vcs-store-mem";
 import type { XdiffAlgorithm } from "@statewalker/vcs-utils";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
-import {
-  applyStatUpdate,
-  compareWithWorktree,
-  type IndexStatUpdate,
-  type StagingEntry,
-  statUpdateOf,
-  withWorktreeEntries,
-} from "@statewalker/vcs-working-tree";
+import type { StagingEntry } from "@statewalker/vcs-working-tree";
 
 import { GitCommand } from "../../git-command.js";
 import type { WorkingCopy } from "../../types.js";
 import { ApplyCommand, bytesToLatin1, latin1ToBytes } from "../apply/index.js";
 import { worktreeModeTrust } from "../core-config.js";
 import { DiffCommand } from "../diff-command.js";
+import { applyIndexStatUpdates, refreshIndexEntries } from "../index-refresh.js";
 import type { PatchBackend } from "./add-patch.js";
 import type { PatchMode } from "./patch-modes.js";
 
@@ -207,46 +201,14 @@ export class IndexRefresh extends GitCommand<string> {
     await this.readCurrentIndex(false);
     const staging = this.staging;
     const worktree = this.workingCopy.worktree;
-    const entries: StagingEntry[] = [];
-    for await (const entry of staging.entryList?.() ?? staging.entries()) entries.push(entry);
     let out = "";
     let hasErrors = false;
-    const updates: IndexStatUpdate[] = [];
     if (worktree) {
       const trust = worktreeModeTrust(this.workingCopy, worktree);
-      const indexTime = staging.getUpdateTime();
-      // refresh_cache_ent passes over what it cannot or need not stat
-      const stated = (entry: StagingEntry) =>
-        entry.stage === 0 &&
-        !entry.skipWorktree &&
-        !entry.assumeValid &&
-        !entry.intentToAdd &&
-        entry.mode !== FileMode.GITLINK;
-      let lastUnmerged: string | undefined;
-      for await (const { item: entry, current } of withWorktreeEntries(worktree, entries, stated)) {
-        if (entry.stage !== 0) {
-          if (entry.path !== lastUnmerged) out += `${entry.path}: needs merge\n`;
-          hasErrors = true;
-          lastUnmerged = entry.path;
-          continue;
-        }
-        if (!stated(entry)) continue;
-        const compared = await compareWithWorktree(worktree, entry, { trust, indexTime }, current);
-        if (compared.kind) continue;
-        const update = statUpdateOf(entry, compared);
-        if (update && !update.smudge) updates.push(update);
-      }
-    }
-    if (updates.length > 0) {
-      const now = Date.now();
-      const editor = staging.createEditor();
-      for (const update of updates) {
-        editor.add({
-          path: update.path,
-          apply: (existing) => applyStatUpdate(existing, update, now) ?? existing,
-        });
-      }
-      await editor.finish();
+      const refresh = await refreshIndexEntries(staging, worktree, { trust });
+      for (const path of refresh.unmerged) out += `${path}: needs merge\n`;
+      hasErrors = refresh.unmerged.length > 0;
+      await applyIndexStatUpdates(staging, refresh.updates);
     }
     // written whether or not an entry changed (write_locked_index); a gentle refresh that
     // cannot take the lock keeps its result in memory
