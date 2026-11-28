@@ -36,9 +36,9 @@ export interface CheckoutMetadata {
 /**
  * Thrown by a driver that fails as git's external filter command does, with the lines git
  * prints for that failure (`external filter '<cmd>' failed <status>`, or `cannot run
- * <cmd>: ...` and `cannot fork to run external filter '<cmd>'`). A driver that is not
- * required then has them reported as `error:` lines, followed by convert.c's own
- * `external filter '<cmd>' failed`, and the content passes through unfiltered.
+ * <cmd>: ...` and `cannot fork to run external filter '<cmd>'`). They are reported as
+ * `error:` lines, followed by convert.c's own `external filter '<cmd>' failed`; then a
+ * driver that is not required passes the content through unfiltered, a required one dies.
  *
  * @example
  * ```typescript
