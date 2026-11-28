@@ -21,7 +21,7 @@ import type {
   IgnoreSource,
   MatchResultValue,
 } from "./ignore-manager.js";
-import { MatchResult } from "./ignore-manager.js";
+import { MatchResult, PrepExcludeError } from "./ignore-manager.js";
 import { createIgnoreNode } from "./ignore-node.js";
 import { createIgnoreRule } from "./ignore-rule.js";
 
@@ -146,37 +146,78 @@ class GitIgnoreManagerImpl implements IgnoreManager {
     return normalizedPath === "" ? undefined : this.matchOf(normalizedPath, isDirectory);
   }
 
+  matchingPatternAsWritten(
+    path: string,
+    isDirectory: boolean,
+    rulesOf: (rawDirectory: string) => string | undefined,
+  ): IgnoreMatch | undefined {
+    // prep_exclude's stack: the top's rules, then each raw leading directory's, pushed only
+    // once the directory itself is not excluded by the rules above it
+    const nodeOf = (raw: string) => {
+      const dir = rulesOf(raw);
+      return dir === undefined ? undefined : this.directoryNodes.find((n) => n.path === dir)?.node;
+    };
+    const lists: { raw: string; node: IgnoreNode | undefined }[] = [{ raw: "", node: nodeOf("") }];
+    const matchAll = (p: string, dir: boolean): IgnoreMatch | undefined => {
+      for (let i = lists.length - 1; i >= 0; i--) {
+        const { raw, node } = lists[i] as { raw: string; node: IgnoreNode | undefined };
+        if (!node) continue;
+        const relative = raw === "" ? p : p.slice(raw.length + 1);
+        const found = this.matchIn(node, relative, dir, { kind: "directory", directory: raw });
+        if (found) return found;
+      }
+      return this.matchExcludes(p, dir);
+    };
+    const slash = path.lastIndexOf("/");
+    const leading = slash < 0 ? [] : path.slice(0, slash).split("/");
+    let current = "";
+    for (const name of leading) {
+      if (name === "") throw new PrepExcludeError();
+      current = current ? `${current}/${name}` : name;
+      const found = matchAll(current, true);
+      if (found && !found.negated) return found;
+      lists.push({ raw: current, node: nodeOf(current) });
+    }
+    return path === "" ? undefined : matchAll(path, isDirectory);
+  }
+
   /** The last matching pattern of `normalizedPath` by the rules alone. */
   private matchOf(normalizedPath: string, isDirectory: boolean): IgnoreMatch | undefined {
-    const matchIn = (node: IgnoreNode, relative: string, source: IgnoreSource) => {
-      const found = node.matchingRule?.(relative, isDirectory, this.ignoreCase);
-      if (!found) return undefined;
-      return {
-        source,
-        line: found.line,
-        pattern: found.rule.pattern,
-        negated: found.rule.isNegated,
-      };
-    };
     for (const dirNode of this.directoryNodes) {
       // a directory's own .gitignore is read only for what lies below it
       if (dirNode.path !== "" && this.sameDirectory(normalizedPath, dirNode.path)) continue;
       if (!this.isUnderDirectory(normalizedPath, dirNode.path)) continue;
       const relative = this.getRelativePath(normalizedPath, dirNode.path);
-      const found = matchIn(dirNode.node, relative, {
+      const found = this.matchIn(dirNode.node, relative, isDirectory, {
         kind: "directory",
         directory: dirNode.path,
       });
       if (found) return found;
     }
+    return this.matchExcludes(normalizedPath, isDirectory);
+  }
+
+  /** The last matching pattern of `path` in the exclude files, then the global patterns. */
+  private matchExcludes(path: string, isDirectory: boolean): IgnoreMatch | undefined {
     const rank = (source: string) =>
       source === "info/exclude" ? 0 : source === "core.excludesFile" ? 1 : 2;
     for (const name of [...this.excludeNodes.keys()].sort((a, b) => rank(a) - rank(b))) {
       const node = this.excludeNodes.get(name) as IgnoreNode;
-      const found = matchIn(node, normalizedPath, { kind: "exclude", name });
+      const found = this.matchIn(node, path, isDirectory, { kind: "exclude", name });
       if (found) return found;
     }
-    return matchIn(this.globalNode, normalizedPath, { kind: "global" });
+    return this.matchIn(this.globalNode, path, isDirectory, { kind: "global" });
+  }
+
+  private matchIn(
+    node: IgnoreNode,
+    relative: string,
+    isDirectory: boolean,
+    source: IgnoreSource,
+  ): IgnoreMatch | undefined {
+    const found = node.matchingRule?.(relative, isDirectory, this.ignoreCase);
+    if (!found) return undefined;
+    return { source, line: found.line, pattern: found.rule.pattern, negated: found.rule.isNegated };
   }
 
   private sameDirectory(path: string, dirPath: string): boolean {

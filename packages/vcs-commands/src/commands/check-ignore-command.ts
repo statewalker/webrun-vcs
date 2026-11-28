@@ -10,7 +10,13 @@
  * ```
  */
 
-import { expandUserPath, type IgnoreMatch, xdgConfigPath } from "@statewalker/vcs-working-tree";
+import {
+  expandUserPath,
+  type IgnoreMatch,
+  PrepExcludeError,
+  rawPathSteps,
+  xdgConfigPath,
+} from "@statewalker/vcs-working-tree";
 
 import { GitCommand } from "../git-command.js";
 import { quotePath } from "../results/quote-path.js";
@@ -142,7 +148,9 @@ export class CheckIgnoreCommand extends GitCommand<PlumbingTextOutput> {
      * refused), PATHSPEC_SYMLINK_LEADING_PATH, then die_path_inside_submodule: the path
      * from the top, or git's death.
      */
-    const parse = async (original: string): Promise<{ path: string } | { death: string }> => {
+    const parse = async (
+      original: string,
+    ): Promise<{ path: string; asWritten: boolean } | { death: string }> => {
       if (original === "") return { death: EMPTY };
       let parsed: { magic: Set<string>; rest: string };
       try {
@@ -155,22 +163,37 @@ export class CheckIgnoreCommand extends GitCommand<PlumbingTextOutput> {
       if (magic.has("literal") && magic.has("glob")) {
         return { death: `${original}: 'literal' and 'glob' are incompatible` };
       }
-      const full = prefixPath(magic.has("top") ? "" : this.prefix, rest, top);
+      // init_pathspec_item: a `:/` element is taken as written (`match = xstrdup(copyfrom)`:
+      // no prefix_path_gently, so no normalisation and no "outside repository" death)
+      const asWritten = magic.has("top");
+      const full = asWritten ? rest : prefixPath(this.prefix, rest, top);
       if (full === undefined) {
         return { death: `${original}: '${rest}' is outside repository at '${top ?? ""}'` };
       }
       const unsupported = unsupportedPathspecMagic(original, magic, ["top"]);
       if (unsupported) return { death: unsupported };
+      const beyondLink = { death: `pathspec '${original}' is beyond a symbolic link` };
+      // PATHSPEC_SYMLINK_LEADING_PATH: has_symlink_leading_path's lstat of each leading
+      // component, stopping at one that is missing or no directory
+      if (asWritten) {
+        const slash = full.lastIndexOf("/");
+        for (const step of rawPathSteps(slash < 0 ? "" : full.slice(0, slash), top)) {
+          if (step.name === "." || step.name === ".." || step.name === "") continue;
+          if (step.above || step.inside === "") continue;
+          if (step.inside === undefined) break;
+          const entry = await worktree.getEntry(step.inside).catch(() => undefined);
+          if (entry && (entry.mode & S_IFMT) === S_IFLNK) return beyondLink;
+          if (!entry?.isDirectory) break;
+        }
+        return { path: full, asWritten };
+      }
       const path = full.replace(/\/+$/, "");
-      // PATHSPEC_SYMLINK_LEADING_PATH
       const parts = path.split("/");
       for (let k = 1; k < parts.length; k++) {
         const entry = await worktree.getEntry(parts.slice(0, k).join("/")).catch(() => undefined);
-        if (entry && (entry.mode & S_IFMT) === S_IFLNK) {
-          return { death: `pathspec '${original}' is beyond a symbolic link` };
-        }
+        if (entry && (entry.mode & S_IFMT) === S_IFLNK) return beyondLink;
       }
-      return { path: full };
+      return { path: full, asWritten };
     };
     const insideSubmodule = (original: string, full: string): string | undefined => {
       if (!staging) return undefined;
@@ -183,32 +206,53 @@ export class CheckIgnoreCommand extends GitCommand<PlumbingTextOutput> {
       }
       return undefined;
     };
-    const checkOne = async (original: string, full: string): Promise<void> => {
-      const path = full.replace(/\/+$/, "");
+    /** One path of check_ignore's loop; git's death in prep_exclude as its message. */
+    const checkOne = async (
+      original: string,
+      full: string,
+      asWritten: boolean,
+    ): Promise<string | undefined> => {
       let match: IgnoreMatch | undefined;
-      if (!staging || !this.seenInIndex(full, index)) {
-        match = await worktree.ignoreMatch?.(path);
+      // no index entry has a `.` or `..` component (verify_path), so match_pathspec of such
+      // an element as written finds none
+      const seen =
+        !!staging &&
+        !(asWritten && full.split("/").some((p) => p === "." || p === "..")) &&
+        this.seenInIndex(full, index);
+      if (!seen) {
+        try {
+          match = asWritten
+            ? await worktree.ignoreMatch?.(full, false, { asWritten, hostTop: top })
+            : await worktree.ignoreMatch?.(full.replace(/\/+$/, ""));
+        } catch (error) {
+          if (error instanceof PrepExcludeError) return error.message;
+          throw error;
+        }
         if (!this.verbose && match?.negated) match = undefined;
       }
       if (!this.quiet && (match || this.nonMatching))
         stdout += this.line(original, match, sources, quoteFully);
       if (match) ignored++;
+      return undefined;
     };
     /** check_ignore of the paths of one call: every element parsed before any output. */
     const checkAll = async (originals: string[]): Promise<string | undefined> => {
       if (originals.includes("")) return EMPTY;
-      const paths: string[] = [];
+      const paths: { path: string; asWritten: boolean }[] = [];
       for (const original of originals) {
         const parsed = await parse(original);
         if ("death" in parsed) return parsed.death;
-        paths.push(parsed.path);
+        paths.push(parsed);
       }
       for (let i = 0; i < originals.length; i++) {
-        const death = insideSubmodule(originals[i] as string, paths[i] as string);
+        const death = insideSubmodule(originals[i] as string, paths[i]?.path as string);
         if (death) return death;
       }
-      for (let i = 0; i < originals.length; i++)
-        await checkOne(originals[i] as string, paths[i] as string);
+      for (let i = 0; i < originals.length; i++) {
+        const { path, asWritten } = paths[i] as { path: string; asWritten: boolean };
+        const death = await checkOne(originals[i] as string, path, asWritten);
+        if (death) return death;
+      }
       return undefined;
     };
 
