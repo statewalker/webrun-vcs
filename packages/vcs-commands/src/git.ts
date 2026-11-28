@@ -80,6 +80,8 @@ import {
   MaintenanceRunCommand,
   MergeBaseCommand,
   MergeCommand,
+  MergeIndexCommand,
+  MergeOneFileCommand,
   MergeTreeCommand,
   MktagCommand,
   MvCommand,
@@ -946,6 +948,34 @@ export class Git implements Disposable {
   updateIndex(): UpdateIndexCommand {
     this.checkClosed();
     return new UpdateIndexCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MergeIndexCommand running a merge program over the index's unmerged paths
+   * (`git merge-index`).
+   *
+   * @example
+   * ```typescript
+   * await git.mergeIndex().setArguments(["-o", "git-merge-one-file", "-a"]).call();
+   * ```
+   */
+  mergeIndex(): MergeIndexCommand {
+    this.checkClosed();
+    return new MergeIndexCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MergeOneFileCommand merging one unmerged path from its stages
+   * (`git merge-one-file`, git's default merge program for `merge-index`).
+   *
+   * @example
+   * ```typescript
+   * await git.mergeOneFile().setArguments([base, ours, theirs, "f", "100644", "100644", "100644"]).call();
+   * ```
+   */
+  mergeOneFile(): MergeOneFileCommand {
+    this.checkClosed();
+    return new MergeOneFileCommand(this._workingCopy);
   }
 
   /**

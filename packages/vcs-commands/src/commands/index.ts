@@ -87,6 +87,8 @@ export {
   type MergeDriverResult,
   mergeDriversOf,
 } from "./merge-drivers.js";
+export * from "./merge-index-command.js";
+export * from "./merge-one-file.js";
 export {
   applyStrategyOption,
   type MergeStrategyOptions,
