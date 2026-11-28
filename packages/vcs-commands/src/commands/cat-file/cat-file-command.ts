@@ -21,6 +21,7 @@ import { GitApiError } from "../../errors/index.js";
 import { RemoteConfigStore } from "../../remote-config/index.js";
 import { quotePath } from "../../results/quote-path.js";
 import { DiffCommand } from "../diff-command.js";
+import { type ObjectDiskInfo, objectDiskInfoOf } from "../object-disk-info.js";
 import { PlumbingCommand, PlumbingError } from "../plumbing-command.js";
 import { concatBytes, objectTypeOfMode } from "../plumbing-shared.js";
 import {
@@ -85,14 +86,17 @@ interface ObjectInfo {
  * printed as `-p` prints it. In the batch modes the path is each line's rest (the header keeps
  * the object's own size, as git's) and a converted blob is held whole, as git holds it.
  *
- * Not implemented: `--follow-symlinks`, `--filter`
- * (2.5x), and the `%(objectsize:disk)` and `%(deltabase)` atoms (refused: the stores report
- * neither; git's `remote-object-info` would print them empty). `--unordered` lists objects in
+ * `%(objectsize:disk)` and `%(deltabase)` read the object's pack entry header or loose file
+ * (`objectDiskInfoOf`); a `remote-object-info` line prints them empty, as git.
+ *
+ * Not implemented: `--follow-symlinks`, `--filter` (2.5x). `--unordered` lists objects in
  * the store's listing order, not pack order. The promisor-remote warning of
  * `--batch-all-objects` is not printed.
  */
 export class CatFileCommand extends PlumbingCommand {
   private mode?: CatFileMode;
+  /** The on-disk measures, for `%(objectsize:disk)` and `%(deltabase)` */
+  private diskInfo?: Promise<ObjectDiskInfo>;
   private type?: string;
   private object?: string;
   private path?: string;
@@ -634,11 +638,9 @@ export class CatFileCommand extends PlumbingCommand {
   /** batch_objects */
   private async runBatch(): Promise<number> {
     const compatibility = this.compatibility;
-    // --batch-command defers %(objectsize:disk)/%(deltabase) to the first local object: a
-    // remote-object-info line prints them empty, as git
-    const format = parseBatchFormat(this.format ?? DEFAULT_BATCH_FORMAT, compatibility, {
-      deferUnsupported: this.batch === "command",
-    });
+    // a remote-object-info line of --batch-command prints %(objectsize:disk)/%(deltabase)
+    // empty, as git
+    const format = parseBatchFormat(this.format ?? DEFAULT_BATCH_FORMAT, compatibility);
     const plain = this.format === undefined || this.format === DEFAULT_BATCH_FORMAT;
     const state: BatchState = {
       format,
@@ -874,6 +876,16 @@ export class CatFileCommand extends PlumbingCommand {
     await this.write(state.delim);
   }
 
+  /** `disk_sizep` and `delta_base_oid` of the object info batch_object_write asks for. */
+  private async onDisk(id: ObjectId, data: BatchObjectData): Promise<void> {
+    this.diskInfo ??= objectDiskInfoOf(this._workingCopy);
+    const info = await this.diskInfo;
+    const diskSize = await info.diskSize(id);
+    const deltaBase = await info.deltaBase(id);
+    if (diskSize !== undefined) data.diskSize = diskSize;
+    if (deltaBase !== undefined) data.deltaBase = deltaBase;
+  }
+
   /** batch_object_write */
   private async batchObjectWrite(
     state: BatchState,
@@ -896,6 +908,7 @@ export class CatFileCommand extends PlumbingCommand {
     }
     data.type = info.type;
     data.size = info.size;
+    if (state.format.needsDisk) await this.onDisk(target, data);
     let content: Uint8Array | undefined;
     if (this.useMailmap && (info.type === "commit" || info.type === "tag")) {
       const object = await this.read(target);

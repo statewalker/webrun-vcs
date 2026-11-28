@@ -125,6 +125,12 @@ export interface RefFormatSource {
    * commit refuses.
    */
   commitSignature?(bytes: Uint8Array): Promise<SignatureCheck>;
+  /**
+   * An object's size on disk (its pack entry or loose file) and delta base (the null id when
+   * not stored as a delta), for `%(objectsize:disk)` and `%(deltabase)`; undefined when no
+   * pack or loose file of the repository holds it. Without this, those atoms refuse.
+   */
+  objectOnDisk?(id: ObjectId): Promise<{ diskSize: number; deltaBase: ObjectId } | undefined>;
 }
 
 /** How {@link RefFormat} expands its format. */
@@ -819,6 +825,20 @@ export class RefFormat {
     }
   }
 
+  /** `disk_sizep` and `delta_base_oid` of get_object's object info. */
+  private async onDisk(
+    id: ObjectId,
+    atom: UsedAtom,
+    refname: string,
+  ): Promise<{ diskSize: number; deltaBase: ObjectId }> {
+    if (!this.source.objectOnDisk) {
+      throw fatal(`%(${atom.name}) is not supported: this store does not keep objects on disk`);
+    }
+    const found = await this.source.objectOnDisk(id);
+    if (!found) throw fatal(`missing object ${id} for ${refname}`);
+    return found;
+  }
+
   /** grab_values (and grab_common_values) of one object, the ref's own or the peeled one. */
   private async grabValues(
     values: AtomValue[],
@@ -836,12 +856,15 @@ export class RefFormat {
       if (atom.type === "objecttype") v.s = object.type;
       else if (atom.type === "objectsize") {
         if (atom.objectsize === "disk") {
-          throw fatal(`%(${atom.name}) is not supported: object disk sizes are not available`);
+          const { diskSize } = await this.onDisk(id, atom, refname);
+          v.value = diskSize;
+          v.s = String(diskSize);
+          continue;
         }
         v.value = object.bytes.length;
         v.s = String(object.bytes.length);
       } else if (atom.type === "deltabase") {
-        throw fatal(`%(${atom.name}) is not supported: delta bases are not available`);
+        v.s = (await this.onDisk(id, atom, refname)).deltaBase;
       } else if (atom.type === "objectname" && deref) v.s = await this.oidText(id, atom);
     }
     if (object.type === "tag") {
