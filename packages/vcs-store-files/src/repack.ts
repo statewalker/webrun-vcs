@@ -223,6 +223,12 @@ export interface RepackOptions extends RepackTarget {
    */
   incrementalMidxClosure?: boolean;
   /**
+   * git master (after 2.56) for a non-geometric `writeMidx`: the cruft packs that stay go into
+   * the midx whatever `repack.midxMustContainCruft` says when kept packs exist or the repack is
+   * an incremental one (no `all`); 2.56 leaves them out under `midxMustContainCruft: false`.
+   */
+  masterMidxCruft?: boolean;
+  /**
    * The `pack.*` settings (`readPackWriteSettings`): read from the config (with
    * `environment`'s system, global and command-line config) when not given. `deltaSearch`
    * given as an object overrides their window and depth.
@@ -327,6 +333,17 @@ export class BitmapWriteError extends Error {
   override name = "BitmapWriteError";
   constructor(readonly warnings: string[]) {
     super(BITMAP_WRITE_FAILED);
+  }
+}
+
+/**
+ * `git repack --write-midx` whose multi-pack-index write failed (a bitmap it could not close):
+ * the child's lines; git's repack then returns its status (exit 255) before removing anything.
+ */
+export class RepackMidxError extends Error {
+  override name = "RepackMidxError";
+  constructor(readonly lines: readonly string[]) {
+    super(lines.join("\n"));
   }
 }
 
@@ -1028,10 +1045,41 @@ export async function repackListed(
       });
       midxWritten = hashes.at(-1);
     } else if (options.writeMidx) {
+      // midx_included_packs: kept packs, the new ones, the existing packs that stay, then the
+      // cruft packs that stay when the midx must contain them
       const removed = new Set(removable.map((r) => r.pack.packId));
       for (const p of [...kept, ...keptInCore]) include.add(`${packNameOf(p)}.idx`);
       for (const id of newPacks) include.add(`pack-${id}.idx`);
-      for (const p of replaced) if (!removed.has(p.packId)) include.add(`${packNameOf(p)}.idx`);
+      const cruft: Pack[] = [];
+      for (const p of replaced) {
+        if (removed.has(p.packId)) continue;
+        if (await files.exists(joinPath(packDir, `${packNameOf(p)}.mtimes`))) cruft.push(p);
+        else include.add(`${packNameOf(p)}.idx`);
+      }
+      if (cruft.length > 0) {
+        // 2.43 has no repack.midxMustContainCruft: its midx takes every pack that stays
+        let mustContainCruft =
+          options.compatibility === "2.43" ||
+          (options.midxMustContainCruft ?? bitmaps.settings?.midxMustContainCruft ?? true);
+        // git master: an incremental repack copies no packed object, so the cruft packs may be
+        // needed for the midx's closure; so may they for kept packs no walk went through
+        if (options.masterMidxCruft && (!all || kept.length + keptInCore.length > 0))
+          mustContainCruft = true;
+        const existingMidx = (
+          await loadMultiPackIndex(files, packDir, { objectFormat: objectFormatOf(objects) }).catch(
+            () => undefined,
+          )
+        )?.midx;
+        // nothing written and no midx before: the packs may refer to once-cruft objects (git's
+        // `!names.nr`, checked after the main pack-objects run, before the cruft and filtered
+        // packs are written)
+        if (!mainPack && !promisorPack && !existingMidx) mustContainCruft = true;
+        // midx_has_unknown_packs: git looks the midx's `.pack` names up among the base names of
+        // the packs that stay, so none matches: any pack an existing midx names is unknown
+        const unknownPacks = !!existingMidx && existingMidx.packNames.length > 0;
+        if (mustContainCruft || unknownPacks)
+          for (const p of cruft) include.add(`${packNameOf(p)}.idx`);
+      }
     }
     // write_midx_included_packs writes nothing when no pack stays (nothing reachable)
     if (options.writeMidx && !incrementalMidx && include.size > 0) {
@@ -1045,7 +1093,9 @@ export async function repackListed(
         bitmap: midxBitmap,
         ...(options.writeMidxBitmap ? { writeBitmap: options.writeMidxBitmap } : {}),
       });
-      if (midx.exitCode !== 0) throw new Error(midx.stderr.join("\n"));
+      if (midx.exitCode !== 0) throw new RepackMidxError(midx.stderr);
+      // the midx's own lines (a bitmap it could not close: git's warning and error, exit 0)
+      warnings.push(...midx.stderr);
       midxWritten = midx.written;
       // remove_redundant_bitmaps: the packs' own bitmaps give way to the midx's
       if (midxBitmap)

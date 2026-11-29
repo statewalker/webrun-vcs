@@ -104,7 +104,10 @@ export const serverV2Transitions: FsmTransition[] = [
   ["SEND_ACKNOWLEDGMENTS", "ACKS_DONE", "SEND_SHALLOW_INFO"],
   ["SEND_ACKNOWLEDGMENTS", "ERROR", ""],
 
-  // Send shallow-info section (if shallow requested)
+  // Send shallow-info section (if shallow requested), then wanted-refs: git master's order,
+  // under every compatibility. Released upload-pack (2.43 to 2.56) writes wanted-refs first,
+  // which released fetch-pack refuses (`expected 'packfile', received 'shallow-info'`): a
+  // deliberate divergence (statewalker/webrun-vcs#571, tests/v2-section-order-native.test.ts)
   ["SEND_SHALLOW_INFO", "SHALLOW_DONE", "SEND_WANTED_REFS"],
   ["SEND_SHALLOW_INFO", "NO_SHALLOW", "SEND_WANTED_REFS"],
   ["SEND_SHALLOW_INFO", "INVALID_REQUEST", "SEND_ERROR"],
