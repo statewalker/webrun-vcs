@@ -1,0 +1,154 @@
+/**
+ * Native twins of the reference-transaction hook's lines when git refuses a transaction while
+ * preparing it (statewalker/webrun-vcs#630, follow-up of the JGit ref-store twins, #628).
+ *
+ * - A symbolic root ref (`ORIG_HEAD` naming a branch) updated with an old value it does not
+ *   have: 2.5x's hook hears `preparing` with the name as asked (`ORIG_HEAD`), never the
+ *   branch the update would go through to; 2.43 has no `preparing`.
+ * - `files_transaction_prepare` locks the updates in order and queues each deletion in a
+ *   nested packed-refs transaction; a refusal found while locking (an old-value mismatch, a
+ *   conflict with a loose ref) aborts it holding the deletions before the refused update.
+ *   git 2.5x checks names against the packed refs (and a new ref against a new one under it,
+ *   the parent first) only after every update is locked (`refs_verify_refnames_available`),
+ *   so such a conflict aborts it holding every deletion; 2.43 found those while locking.
+ *
+ * Batches run through `git update-ref --stdin` (one start/prepare/commit transaction) and
+ * our files store's `batch`.
+ */
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { git3, type NativeGit, PATH_GIT, RefTwins } from "./jgit-refs-native-support.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
+
+const gits = [PATH_GIT, git3()].filter((g): g is NativeGit => g !== undefined);
+
+type Ids = { A: string; B: string };
+
+/** A transaction's lines (`update-ref --stdin`) and our commands for it. */
+interface Step {
+  kind: "delete" | "create" | "update";
+  name: string;
+  value?: keyof Ids;
+  old?: keyof Ids;
+}
+
+const del = (name: string): Step => ({ kind: "delete", name });
+const create = (name: string): Step => ({ kind: "create", name, value: "A" });
+
+/** Packed: b, d1, d2, p, z (at A); loose: d3 (at A), master (at B). */
+function setup(t: RefTwins, ids: Ids): void {
+  t.writeGitFile(
+    "packed-refs",
+    `# pack-refs with: peeled fully-peeled sorted \n${["b", "d1", "d2", "p", "z"]
+      .map((n) => `${ids.A} refs/heads/${n}\n`)
+      .join("")}`,
+  );
+  t.writeGitFile("refs/heads/d3", `${ids.A}\n`);
+  t.writeGitFile("refs/heads/master", `${ids.B}\n`);
+}
+
+const CASES: Record<string, Step[]> = {
+  "a new ref under a packed ref, deletions before and after it": [
+    del("refs/heads/d1"),
+    create("refs/heads/p/x"),
+    del("refs/heads/d2"),
+    del("refs/heads/d3"),
+  ],
+  "two new refs in D/F conflict, the parent first": [
+    del("refs/heads/d1"),
+    create("refs/heads/n"),
+    del("refs/heads/d3"),
+    create("refs/heads/n/x"),
+    del("refs/heads/d2"),
+  ],
+  "two new refs in D/F conflict, the child first": [
+    del("refs/heads/d1"),
+    create("refs/heads/n/x"),
+    del("refs/heads/d3"),
+    create("refs/heads/n"),
+    del("refs/heads/d2"),
+  ],
+  "a new ref under a loose ref": [
+    del("refs/heads/d1"),
+    create("refs/heads/d3/x"),
+    del("refs/heads/d2"),
+  ],
+  "a packed conflict, then an old-value mismatch": [
+    del("refs/heads/d1"),
+    create("refs/heads/p/x"),
+    del("refs/heads/d2"),
+    { kind: "update", name: "refs/heads/z", value: "B", old: "B" },
+    del("refs/heads/d3"),
+  ],
+  "deletions, then a packed conflict": [
+    del("refs/heads/d1"),
+    del("refs/heads/d2"),
+    create("refs/heads/p/x"),
+  ],
+};
+
+for (const git of gits) {
+  describe(`hook lines of refused transactions (${git.label})`, () => {
+    let root = "";
+    beforeEach(() => {
+      root = mkdtempSync(join(tmpdir(), "refused-batch-hook-"));
+    });
+    afterEach(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+    for (const [label, steps] of Object.entries(CASES)) {
+      it(`update-ref --stdin: ${label}`, async () => {
+        const twins = new RefTwins(root, git, "files");
+        const ids = twins.objects();
+        setup(twins, ids);
+        twins.split();
+        const line = (s: Step) =>
+          s.kind === "delete"
+            ? `delete ${s.name}`
+            : s.kind === "create"
+              ? `create ${s.name} ${ids[s.value as keyof Ids]}`
+              : `update ${s.name} ${ids[s.value as keyof Ids]} ${ids[s.old as keyof Ids]}`;
+        const input = `start\n${steps.map(line).join("\n")}\nprepare\ncommit\n`;
+        const theirs = twins.run(twins.theirs, ["update-ref", "--stdin"], input);
+        const refs = await twins.oursRefs();
+        const ours = await refs.batch(
+          steps.map((s) => ({
+            name: s.name,
+            new: s.kind === "delete" ? null : ids[s.value as keyof Ids],
+            ...(s.old ? { old: ids[s.old] } : {}),
+          })),
+        );
+        expect(theirs.status, theirs.stderr).toBe(128);
+        expect(ours.ok).toBe(false);
+        expect(twins.ourHookLog).toEqual(twins.theirHookLog());
+        expect(twins.packedRefs(twins.ours)).toBe(twins.packedRefs(twins.theirs));
+        // (git leaves the directory of a refused lock behind, `refs/heads/p/`: refs compared)
+        expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
+      });
+    }
+
+    for (const viaStdin of [true, false]) {
+      it(`a symbolic ORIG_HEAD updated with a wrong old value (${viaStdin ? "update-ref --stdin" : "update-ref"})`, async () => {
+        const twins = new RefTwins(root, git, "files");
+        const ids = twins.objects();
+        setup(twins, ids);
+        twins.writeGitFile("ORIG_HEAD", "ref: refs/heads/b\n");
+        twins.split();
+        const theirs = viaStdin
+          ? twins.run(
+              twins.theirs,
+              ["update-ref", "--stdin"],
+              `start\nupdate ORIG_HEAD ${ids.B} ${ids.B}\nprepare\ncommit\n`,
+            )
+          : twins.run(twins.theirs, ["update-ref", "ORIG_HEAD", ids.B, ids.B]);
+        const refs = await twins.oursRefs();
+        const ours = await refs.batch([{ name: "ORIG_HEAD", old: ids.B, new: ids.B }]);
+        expect(theirs.status, theirs.stderr).toBe(128);
+        expect(ours.ok).toBe(false);
+        expect(twins.ourHookLog).toEqual(twins.theirHookLog());
+        expect(twins.refsTree(twins.ours)).toEqual(twins.refsTree(twins.theirs));
+      });
+    }
+  });
+}

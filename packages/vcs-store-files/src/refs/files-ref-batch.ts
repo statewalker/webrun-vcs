@@ -828,28 +828,122 @@ export function createFilesRefOps(
 
   /**
    * The hook of a transaction git refuses while preparing it (files_transaction_prepare):
-   * `preparing` with the updates as asked, then, when updates before the first refused one
-   * delete refs, the nested packed-refs transaction those deletions opened, aborted (its
-   * `<zero> <zero> <ref>` lines); `git update-ref` dies without telling the outer one more.
+   * `preparing` with the updates as asked (a symbolic root ref written through, `requestedAs`,
+   * by its own name), then, when updates before the refusal delete refs, the nested
+   * packed-refs transaction those deletions opened, aborted (its `<zero> <zero> <ref>`
+   * lines); `git update-ref` dies without telling the outer one more. Which deletions were
+   * queued depends on where git finds the refusal ({@link refusalPoints}), and so on the
+   * version.
    */
   async function tellRefusedPrepare(
     hook: RefTransactionHook,
     commands: RefCommand[],
     plan: { rejected: RefRejection[] },
+    packed: Map<string, PackedEntry>,
+    requestedAs?: string,
   ): Promise<void> {
-    const asked = abortedTransactionUpdates(commands);
+    const asked = abortedTransactionUpdates(
+      requestedAs === undefined ? commands : commands.map((c) => ({ ...c, name: requestedAs })),
+    );
     const verdict = await hook("preparing", asked, { asAsked: true });
     if (verdict === false || typeof verdict === "string") {
       await hook("aborted", asked, { asAsked: true });
       throw new RefTransactionAbortedError("preparing", verdict || undefined);
     }
-    const refused = new Set(plan.rejected.map((r) => r.name));
-    const first = commands.findIndex((c) => refused.has(c.name));
-    const deleted = commands
-      .slice(0, first < 0 ? commands.length : first)
-      .filter((c) => c.new === null && c.name.startsWith("refs/"))
-      .map((c) => c.name);
-    if (deleted.length) await hook("aborted", packedUpdates(deleted), { packed: true });
+    // (a root ref written through is one update, refused before it queues a deletion)
+    if (requestedAs !== undefined) return;
+    const points = await refusalPoints(commands, plan, packed);
+    const deletedBefore = (end: number) =>
+      commands
+        .slice(0, end)
+        .filter((c) => c.new === null && c.name.startsWith("refs/"))
+        .map((c) => c.name);
+    const legacy = deletedBefore(points.legacy);
+    const current = deletedBefore(points.current);
+    if (legacy.join("\n") === current.join("\n")) {
+      if (current.length) await hook("aborted", packedUpdates(current), { packed: true });
+      return;
+    }
+    if (legacy.length) {
+      await hook("aborted", packedUpdates(legacy), { packed: true, only: "2.43" });
+    }
+    if (current.length) {
+      await hook("aborted", packedUpdates(current), { packed: true, only: "2.56" });
+    }
+  }
+
+  /**
+   * Where git refuses a transaction `planRefBatch` refused, as the index of the update whose
+   * lock fails (the deletions before it are queued in the nested packed transaction), or
+   * `Infinity` when git finds the refusal only after locking every update:
+   * `files_transaction_prepare` locks in order, and `lock_raw_ref` refuses there an old value
+   * that does not match and a conflict with a loose ref (an ancestor's file, a directory of
+   * refs, the directory a new ref locked before it made: a child created before its parent);
+   * git 2.5x checks names against the packed refs, and a new ref against another under it,
+   * only afterwards (`refs_verify_refnames_available`), where 2.43's `lock_raw_ref` checked
+   * every name, the first of two new refs in conflict refused.
+   */
+  async function refusalPoints(
+    commands: RefCommand[],
+    plan: { rejected: RefRejection[] },
+    packed: Map<string, PackedEntry>,
+  ): Promise<{ legacy: number; current: number }> {
+    let legacy = Number.POSITIVE_INFINITY;
+    let current = Number.POSITIVE_INFINITY;
+    const early = (i: number, both = true) => {
+      legacy = Math.min(legacy, i);
+      if (both) current = Math.min(current, i);
+    };
+    // (a directory, even an empty one a refused lock left, is no loose ref: its read fails)
+    const isLooseFile = async (name: string) =>
+      (await readText(name).catch(() => undefined)) !== undefined;
+    const hasLooseChildren = async (name: string) => {
+      try {
+        for await (const p of files.list(name)) if (!p.endsWith(".lock")) return true;
+      } catch {
+        // not a directory
+      }
+      return false;
+    };
+    const isAncestor = (a: string, b: string) => b.startsWith(`${a}/`);
+    const isNew = async (c: RefCommand) =>
+      c.new !== null && !packed.has(c.name) && !(await isLooseFile(c.name));
+    const refused = new Map(plan.rejected.map((r) => [r.name, r.reason]));
+    for (const [i, c] of commands.entries()) {
+      const reason = refused.get(c.name);
+      if (reason === "mismatch" || reason === "locked") early(i);
+      // an old value planRefBatch did not get to (it stops at name conflicts)
+      if (c.old !== undefined && reason !== "mismatch") {
+        if (mismatch(c.old, await resolveId(c.name).catch(() => undefined))) early(i);
+      }
+      // two new refs of the batch in conflict (an existing ref's lock checks no name)
+      for (const [j, other] of commands.entries()) {
+        if (j === i || !isAncestor(c.name, other.name)) continue;
+        if (!(await isNew(c)) || !(await isNew(other))) continue;
+        // (a new ref's lock makes its directories: the parent, locked later, finds one)
+        legacy = Math.min(legacy, i, j);
+        if (j < i) current = Math.min(current, i);
+      }
+      if (reason !== "df-conflict" || c.new === null) continue;
+      // a conflict with an existing ref: a loose one (or loose refs below) found while
+      // locking, a packed one only by 2.5x's later check
+      const parts = c.name.split("/");
+      let loose = await hasLooseChildren(c.name);
+      for (let k = 3; !loose && k < parts.length; k++) {
+        loose = await isLooseFile(parts.slice(0, k).join("/"));
+      }
+      const inPacked = [...packed.keys()].some(
+        (k) => isAncestor(k, c.name) || isAncestor(c.name, k),
+      );
+      if (loose) early(i);
+      else if (inPacked) early(i, false);
+    }
+    if (legacy === Number.POSITIVE_INFINITY) {
+      // (none recognised: git's first refused update)
+      const first = commands.findIndex((c) => refused.has(c.name));
+      legacy = first < 0 ? commands.length : first;
+    }
+    return { legacy, current };
   }
 
   /** The updates as the transaction hook is told them. */
@@ -1447,7 +1541,9 @@ export function createFilesRefOps(
     });
     if (!plan.ok) {
       const hook = batchOptions.transactionHook ?? options.transactionHook?.();
-      if (hook && refusedInPrepare(plan.rejected)) await tellRefusedPrepare(hook, commands, plan);
+      if (hook && refusedInPrepare(plan.rejected)) {
+        await tellRefusedPrepare(hook, commands, plan, packed, requestedAs);
+      }
       return fail(plan.rejected);
     }
     const updates: Update[] = plan.updates.map((u, i) => ({
