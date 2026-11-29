@@ -7,9 +7,8 @@
  * bytes, stdout, stderr and the exit status. Native `multi-pack-index verify` and `fsck` must
  * accept ours.
  *
- * One known difference: native git writes a bitmap for every layer written with `--bitmap`
- * (incremental multi-pack bitmaps), ours writes none (statewalker/webrun-vcs#486's follow-up),
- * so the `.bitmap` files of `multi-pack-index.d/` are left out of the comparison.
+ * Every layer written with `--bitmap` has its bitmap (`multi-pack-index.d/*.bitmap`), compared
+ * byte for byte too.
  *
  * The git on PATH must be 2.55+ (CI's); the cases are skipped otherwise. Locally:
  * `PATH=<git 2.55+>/bin:$PATH`.
@@ -96,16 +95,16 @@ const chainOf = (dir: string) => {
   return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : [];
 };
 
-/** The midx files of a twin: the pack directory's and the chain directory's, bitmaps aside. */
+/** The midx files of a twin: the pack directory's and the chain directory's, bitmaps too. */
 function midxFiles(dir: string): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
   const packDir = join(dir, ".git/objects/pack");
   for (const f of readdirSync(packDir))
-    if (f.startsWith("multi-pack-index") && !f.endsWith(".bitmap") && f !== "multi-pack-index.d")
+    if (f.startsWith("multi-pack-index") && f !== "multi-pack-index.d")
       out.set(f, readFileSync(join(packDir, f)));
   if (existsSync(chainDirOf(dir)))
     for (const f of readdirSync(chainDirOf(dir)))
-      if (!f.endsWith(".bitmap")) out.set(`d/${f}`, readFileSync(join(chainDirOf(dir), f)));
+      out.set(`d/${f}`, readFileSync(join(chainDirOf(dir), f)));
   return out;
 }
 

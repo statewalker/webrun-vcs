@@ -10,9 +10,9 @@
  * objects left (`gcSnapshot`), stdout, and git's deaths (line and status). Native `fsck
  * --strict` and `multi-pack-index verify` must accept ours.
  *
- * Native git writes a bitmap for every layer written with `--bitmap`; ours writes none
- * (incremental multi-pack bitmaps are not supported yet), so `.bitmap` files of
- * `multi-pack-index.d/` are not compared.
+ * Every layer written with `--bitmap` has its bitmap (`multi-pack-index.d/*.bitmap`) on both
+ * sides; a layer of the same checksum (the same packs) has the same bitmap bytes, and native
+ * `rev-list --test-bitmap HEAD` accepts ours (t7705 runs it after an incremental repack).
  *
  * Run by `repack-incremental-midx-native.test.ts` (the git on PATH, skipped before 2.55; locally
  * `PATH=<git 2.55+>/bin:$PATH`) and `repack-incremental-midx-git3-native.test.ts` (`$GIT3`, git
@@ -278,6 +278,26 @@ async function repackTwins(
       env: gcEnv(root),
     });
     expect(v.status, `multi-pack-index verify: ${v.stderr}`).toBe(0);
+  }
+  // every layer's bitmap: present where native's is, the same bytes for the same layer
+  const bitmapOf = (gitDir: string, h: string) =>
+    join(chainDir(gitDir), `multi-pack-index-${h}.bitmap`);
+  const hasBitmaps = (gitDir: string) =>
+    chainOf(gitDir).map((h) => existsSync(bitmapOf(gitDir, h)));
+  expect(hasBitmaps(b)).toEqual(hasBitmaps(a));
+  nativeChain.forEach((h, i) => {
+    if (oursChain[i] !== h || !existsSync(bitmapOf(a, h))) return;
+    expect(readFileSync(bitmapOf(b, h)).equals(readFileSync(bitmapOf(a, h))), h).toBe(true);
+  });
+  // native's own result passes --test-bitmap only when HEAD's layer has a bitmap: ours as it
+  if (hasBitmaps(a).some(Boolean)) {
+    const testBitmap = (twin: string) =>
+      spawnSync("git", ["rev-list", "--test-bitmap", "HEAD"], {
+        cwd: join(twin, "repo"),
+        env: gcEnv(root),
+      });
+    const t = testBitmap(oursTwin);
+    expect(t.status, `rev-list --test-bitmap: ${t.stderr}`).toBe(testBitmap(nativeTwin).status);
   }
   return { native: nativeTwin, ours: oursTwin, nativeChain, oursChain, before };
 }
@@ -653,5 +673,14 @@ function twinCases(): void {
     t.git(["multi-pack-index", "write", "--bitmap"]);
     t.commit("second");
     await repackTwins(caseDir, ["--write-midx=incremental"], (c) => c.setWriteMidx("incremental"));
+  });
+
+  it("dies on the first unparsable repack.midx* value in config order, whichever key it is", async () => {
+    const { caseDir, t } = scenario("bad-values-order");
+    t.commit("base");
+    await dieTwins(caseDir, ["-d"], (c) => c.setDeleteRedundant(true), [
+      "repack.midxNewLayerThreshold=x",
+      "repack.midxSplitFactor=y",
+    ]);
   });
 }
