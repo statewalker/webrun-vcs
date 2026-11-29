@@ -14,7 +14,7 @@
  * `wanted-refs` in `GIT_TRACE_PACKET`; against its own upload-pack the order is the version's.
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -219,9 +219,14 @@ describeGit("v2 fetch: shallow-info before wanted-refs (statewalker/webrun-vcs#5
     it(`our client fetching --deepen=1 from ${client.name}'s upload-pack succeeds`, async () => {
       const repo = serverRepo(`theirs-${counter++}`);
       const daemonEnv = client.env(root);
+      let serverTrace: string | undefined;
       const transports = createDefaultTransports({
         openSocket: async () =>
-          childDuplex(spawn(client.bin, daemonArgs(srv, false), { env: daemonEnv })),
+          childDuplex(
+            spawn(client.bin, daemonArgs(srv, false), {
+              env: serverTrace ? { ...daemonEnv, GIT_TRACE_PACKET: serverTrace } : daemonEnv,
+            }),
+          ),
       });
       const dir = join(root, `ours-${counter++}`);
       git(root, "init", "-q", "-b", "main", dir);
@@ -236,7 +241,21 @@ describeGit("v2 fetch: shallow-info before wanted-refs (statewalker/webrun-vcs#5
       const url = `git://localhost/${repo.slice(srv.length + 1)}`;
       await (await open()).clone().setURI(url).setDepth(1).setTransports(transports).call();
       advance(repo);
+      serverTrace = join(root, `trace-${counter++}`);
       await (await open()).fetch().setDeepen(1).setTransports(transports).call();
+      // the answer carried wanted-refs (our want-ref was used), in the server version's order
+      const answered = readFileSync(serverTrace, "latin1")
+        .split("\n")
+        .map((l) => / upload-pack> (shallow-info|wanted-refs|packfile)$/.exec(l)?.[1])
+        .filter((l): l is string => l !== undefined);
+      const master = execFileSync(client.bin, ["--version"], { env: daemonEnv, encoding: "utf8" })
+        .trim()
+        .endsWith(".GIT");
+      expect(answered).toEqual(
+        master
+          ? ["shallow-info", "wanted-refs", "packfile"]
+          : ["wanted-refs", "shallow-info", "packfile"],
+      );
       expect(git(dir, "rev-parse", "refs/remotes/origin/main")).toBe(
         git(repo, "rev-parse", "main"),
       );
