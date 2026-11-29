@@ -21,7 +21,7 @@
  * Memory is a map of flags per visited id and the parsed parents of walked commits; objects are
  * read one at a time and never kept.
  */
-import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import { bytesToHex } from "@statewalker/vcs-utils/hash/utils";
 import type { ObjectId } from "../common/id/index.js";
@@ -128,6 +128,29 @@ export interface ListObjectsOptions {
    * best-effort walks, as pack-objects' `--stdin-packs` hint walk.
    */
   ignoreMissingLinks?: boolean;
+  /**
+   * The commits a revision walk chose (`git rev-list --objects` with its walk options:
+   * `--max-count`, `--first-parent`, pathspecs, filters...), in the walk's order: these are
+   * the commits listed and whose trees are walked, in place of the walk's own. The trees
+   * left out are still those of the uninteresting parents of what the wants reach and the
+   * haves do not (mark_edges_uninteresting over the walk).
+   */
+  commits?: readonly ObjectId[];
+  /**
+   * git's pathspec over the tree walk (list-objects.c's process_tree_contents asking
+   * `tree_entry_interesting` with the revision's pathspec): for an entry of `tree` (its name
+   * the bytes `nameStart` to `nameEnd`, its `mode`) under `base` (its parent's path with a
+   * trailing `/`, empty at a root), 2 when every entry from it on matches, 1 when it does,
+   * 0 when it does not, -1 when no entry from it on can. Root trees are always listed. Not
+   * applied with `filter`.
+   */
+  entryInteresting?: (
+    tree: Uint8Array,
+    nameStart: number,
+    nameEnd: number,
+    mode: number,
+    base: Uint8Array,
+  ) => number;
 }
 
 /** git's default `core.maxTreeDepth` (`DEFAULT_MAX_ALLOWED_TREE_DEPTH`, outside MSVC builds). */
@@ -387,6 +410,8 @@ export async function* listObjects(
 
   const listed: ObjectId[] = [];
   let slop = SLOP;
+  // the commits chosen elsewhere and nothing excluded: no edges to find, nothing to walk
+  if (options.commits && !heap.some((e) => has(e.id, UNINTERESTING))) heap.length = 0;
   while (heap.length) {
     if (heap.every((e) => has(e.id, UNINTERESTING))) {
       if (slop-- <= 0) break;
@@ -402,8 +427,8 @@ export async function* listObjects(
   }
 
   // the trees of uninteresting parents of listed commits (git's mark_edges_uninteresting)
-  const kept = listed.filter((id) => !has(id, UNINTERESTING));
-  for (const id of kept) {
+  const walked = listed.filter((id) => !has(id, UNINTERESTING));
+  for (const id of walked) {
     for (const p of parentsOf(id, commits.get(id) as CommitInfo)) {
       if (!has(p, UNINTERESTING)) continue;
       const pc = await parseCommit(p, false);
@@ -411,6 +436,9 @@ export async function* listObjects(
     }
   }
   for (const t of boundaryTrees) await markTreeUninteresting(t);
+  // the commits listed: the walk's own, or those a revision walk chose
+  const kept = options.commits ? [...options.commits] : walked;
+  for (const id of kept) if (!commits.has(id)) await parseCommit(id, true);
 
   /** Marks a tree and everything below it uninteresting; each tree is read once. */
   async function markTreeUninteresting(root: ObjectId) {
@@ -582,6 +610,7 @@ export async function* listObjects(
   }
 
   async function* plainOutput(): AsyncGenerator<ListedObject> {
+    const prune = options.entryInteresting;
     for (const id of kept) {
       set(id, ADDED);
       yield { id, type: "commit" };
@@ -612,10 +641,19 @@ export async function* listObjects(
         yield { id, type: "tree", path };
         const entries: Item[] = [];
         const data = o.data;
+        // process_tree_contents: the pathspec asked until it says every entry matches
+        let match = prune ? 0 : 2;
+        const base = prune && path ? encodeGitPath(`${path}/`) : EMPTY_TREE;
         // entries already listed or excluded are skipped before their names are decoded
         for (let at = 0; at < data.length; ) {
+          const entryStart = at;
           const e = scanTreeEntry(data, at, raw);
           at = e.next;
+          if (prune && match !== 2) {
+            match = prune(data, e.nameStart, e.nul, entryMode(data, entryStart, e.nameStart), base);
+            if (match === -1) break;
+            if (match === 0) continue;
+          }
           if (e.kind === GITLINK) continue;
           if (flags.getAt(data, e.nul + 1) & (UNINTERESTING | ADDED)) continue;
           const eid = bytesToHex(data.subarray(e.nul + 1, e.nul + 1 + raw));
@@ -776,6 +814,13 @@ export const TREE_ENTRY_BLOB = 1;
 export const TREE_ENTRY_GITLINK = 2;
 const TREE = TREE_ENTRY_TREE;
 const GITLINK = TREE_ENTRY_GITLINK;
+
+/** A tree entry's octal mode (the digits from `start` up to the space before `nameStart`) */
+function entryMode(data: Uint8Array, start: number, nameStart: number): number {
+  let mode = 0;
+  for (let i = start; i < nameStart - 1; i++) mode = mode * 8 + ((data[i] as number) - 0x30);
+  return mode;
+}
 
 /**
  * @internal
