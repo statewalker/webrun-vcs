@@ -254,6 +254,11 @@ type SwitchPlan =
       kind: "create";
       branch: string;
       startName: string;
+      /**
+       * No start point given (`checkout -b <new>`): switch_branches names the target `HEAD`
+       * without setup_branch_path, so its checkout metadata names no ref
+       */
+      implicitStart: boolean;
       targetId: ObjectId;
       logName: string;
       tracking: CreateTracking;
@@ -271,9 +276,11 @@ type SwitchPlan =
 
 /**
  * The revision a switch was given as git's `setup_branch_path` reads it (`@` for HEAD, `-`
- * for `@{-1}`): the start point of a branch created, else the name checked out.
+ * for `@{-1}`): the start point of a branch created, else the name checked out; undefined
+ * for a branch created without a start point (no `setup_branch_path`: no ref).
  */
 function switchArgument(plan: SwitchPlan, name: string | undefined): string | undefined {
+  if (plan.kind === "create" && plan.implicitStart) return undefined;
   const arg = plan.kind === "create" ? plan.startName : name;
   return arg === "@" ? "HEAD" : arg === "-" ? "@{-1}" : arg;
 }
@@ -1027,7 +1034,8 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
       await this.staging.write();
       await sparse?.finish(
         { workingCopy: this.workingCopy, worktree, staging: this.staging, blobs: this.blobs },
-        { written },
+        // reset_head's metadata, as for the switch's own writes
+        { written, metadata: { treeish: headId } },
       );
     }
   }
@@ -1592,6 +1600,11 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     const switching = new Set(switched);
     /** The paths whose files the switch wrote */
     const written = new Set<string>();
+    // merge_working_tree's init_checkout_metadata: the name given (none without
+    // setup_branch_path) and its commit, which check_updates hands every write
+    const metadata = targetId
+      ? await this.checkoutRefOf(switchArgument(switchTo, this.name), targetId)
+      : undefined;
     if (worktree && (targetTreeId || switched.length > 0 || this.force)) {
       const plan = targetTreeId
         ? await planTreeRestore(this.trees, this.blobs, targetTreeId, CHECKOUT, {
@@ -1688,9 +1701,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
           attributes: { direction: "checkout", index: attributesIndexOf(result) },
           progress,
           // merge_working_tree's init_checkout_metadata: the name given and its commit
-          ...(targetId
-            ? { metadata: await this.checkoutRefOf(switchArgument(switchTo, this.name), targetId) }
-            : {}),
+          ...(metadata ? { metadata } : {}),
         });
         updated.push(...only.entries.map((e) => e.path));
         for (const e of [...only.entries, ...only.gitlinks]) written.add(e.path);
@@ -1767,7 +1778,11 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
           staging: this.staging,
           blobs: this.blobs,
         },
-        { written, overwrite: this.force && !this.protectUntracked },
+        {
+          written,
+          overwrite: this.force && !this.protectUntracked,
+          ...(metadata ? { metadata } : {}),
+        },
       );
       pushSparseWarnings(sparseWarnings, sparse, outcome, true);
     }
@@ -1964,6 +1979,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
         kind: "create",
         branch: given,
         startName,
+        implicitStart: this.startPoint === undefined,
         targetId,
         logName: given,
         tracking: await this.planCreateTracking(given, startName),
@@ -2000,6 +2016,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
           kind: "create",
           branch: arg,
           startName: remote,
+          implicitStart: false,
           targetId: remoteId,
           logName: arg,
           tracking: await this.planCreateTracking(arg, remote),
