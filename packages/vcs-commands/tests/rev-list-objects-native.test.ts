@@ -221,6 +221,10 @@ describeGit("git rev-list --objects against native git", () => {
         await twin(repo, ["--objects", "treetag", "nested", "main~2"]);
         await twin(repo, ["--objects", "main", "^HEAD~1^{tree}"]);
         await twin(repo, ["--objects", "HEAD:", "main~3"]);
+        // an object given twice: named by its first mention
+        const d = ok(git, repo, "rev-parse", "HEAD:d").trim();
+        await twin(repo, ["--objects", d, "HEAD:d"]);
+        await twin(repo, ["--objects", "HEAD:d", d]);
       });
 
       it("takes the walk's options: counts, first parents, boundaries, dates, filters", async () => {

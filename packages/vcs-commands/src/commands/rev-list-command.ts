@@ -644,7 +644,12 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       throw new GitApiError("fatal: object filtering requires --objects", { exitCode: 128 });
     }
     if (this.diskUsage !== false) return this.diskUsageText(human);
-    if (this.objects) return this.objectsText();
+    if (this.objects) {
+      if (this.bisect) {
+        throw new GitApiError("rev-list --objects is not supported with --bisect");
+      }
+      return this.objectsText();
+    }
     let out = "";
     // git rev-list has no default revision: nothing given, nothing listed
     const log = await this.prepare(false);
@@ -758,9 +763,13 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
     const wants: ObjectId[] = [];
     const haves: ObjectId[] = [];
     const tipPaths = new Map<ObjectId, string>();
+    // an object given twice is named by its first pending entry (the later one is SEEN)
+    const named = new Set<ObjectId>();
     for (const entry of entries) {
       (entry.exclude ? haves : wants).push(entry.id);
-      if (!entry.exclude && entry.path !== undefined) tipPaths.set(entry.id, entry.path);
+      if (entry.exclude || named.has(entry.id)) continue;
+      named.add(entry.id);
+      if (entry.path !== undefined) tipPaths.set(entry.id, entry.path);
     }
     if (wants.length === 0) return { commits, objects: [] };
     const filter = await this.resolvedFilter();
