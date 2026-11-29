@@ -13,9 +13,11 @@ import type { PatchRequest, PatchSelector } from "./add-patch/index.js";
 import {
   COL_COLUMN,
   COL_DENSE,
+  COL_ENABLE_MASK,
   COL_ENABLED,
   COL_PLAIN,
   COL_ROW,
+  ColumnOptionError,
   printColumns,
 } from "./column/index.js";
 
@@ -42,6 +44,11 @@ export interface CleanInteractiveOptions {
   columns?: number;
   /** The layout of the item listing (default `column`, not dense) */
   layout?: ColumnLayout;
+  /**
+   * git's `colopts` from `column.ui`/`column.clean` (`columnConfigOf(workingCopy, "clean")`),
+   * which win over {@link layout}: the listing always lays out (pretty_print_dels enables it)
+   */
+  colopts?: number;
   /** `core.quotePath` (default true) */
   quotePath?: boolean;
   /** `core.ignoreCase`: patterns match ignoring case */
@@ -50,7 +57,12 @@ export interface CleanInteractiveOptions {
   compatibility?: "2.43" | "2.56";
 }
 
-/** Reads `column.ui` / `column.clean` values (the later one wins for each part). */
+/**
+ * Reads `column.ui` / `column.clean` values (the later one wins for each part), leniently.
+ *
+ * @deprecated git's reading is `columnConfigOf(workingCopy, "clean")` (a bad value dies),
+ *   given as {@link CleanInteractiveOptions.colopts}
+ */
 export function parseColumnLayout(values: readonly string[]): ColumnLayout {
   const out: ColumnLayout = { layout: "column", dense: false };
   for (const value of values) {
@@ -147,7 +159,9 @@ class CleanInteractiveSession {
   private prettyPrintDels(): void {
     this.out += printColumns(
       this.del.map((item) => this.quote(item)),
-      layoutColopts(this.options.layout ?? { layout: "column", dense: false }),
+      this.options.colopts !== undefined
+        ? (this.options.colopts & ~COL_ENABLE_MASK) | COL_ENABLED
+        : layoutColopts(this.options.layout ?? { layout: "column", dense: false }),
       { indent: "  ", padding: 2, termColumns: this.termColumns },
     );
   }
@@ -159,6 +173,16 @@ class CleanInteractiveSession {
   }
 
   async run(): Promise<{ items: string[]; output: string }> {
+    try {
+      return await this.loop();
+    } catch (error) {
+      // git dies in print_columns: what it printed before stays on its stdout
+      if (error instanceof ColumnOptionError) error.output = this.out;
+      throw error;
+    }
+  }
+
+  private async loop(): Promise<{ items: string[]; output: string }> {
     while (this.del.length > 0) {
       this.out += `Would remove the following item${this.del.length === 1 ? "" : "s"}:\n`;
       this.prettyPrintDels();

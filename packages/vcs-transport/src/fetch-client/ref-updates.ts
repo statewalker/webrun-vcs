@@ -326,6 +326,12 @@ export async function applyRefUpdates(
      */
     batchNonAtomic?: boolean;
     /**
+     * Without `atomic` or `batchNonAtomic`: the local refs whose transactions come first,
+     * the others after them, each group in the order given (git 2.43's store_updated_refs:
+     * the refs for merge in its first pass)
+     */
+    writeFirst?: ReadonlySet<string>;
+    /**
      * With nothing to write, still commit an empty transaction its reference-transaction
      * hook hears (git 2.5x's do_fetch always, 2.43's with `--atomic`); not when an atomic
      * fetch refused an update (git aborts its transaction then)
@@ -449,6 +455,13 @@ export async function applyRefUpdates(
       },
     );
     if (result.ok) return undefined;
+  }
+  if (options.writeFirst && !options.batchNonAtomic) {
+    const first = options.writeFirst;
+    rest = [
+      ...rest.filter((u) => first.has(u.localRef)),
+      ...rest.filter((u) => !first.has(u.localRef)),
+    ];
   }
   for (const u of rest) {
     let result: Awaited<ReturnType<NonNullable<RefStore["batch"]>>>;

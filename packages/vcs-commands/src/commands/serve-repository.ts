@@ -17,7 +17,11 @@ import {
   type ServerConfigReader,
   servedGitFilesOf,
 } from "@statewalker/vcs-transport";
-import { type OpenedRepository, sparseFilterMatcher } from "@statewalker/vcs-working-tree";
+import {
+  type OpenedRepository,
+  sparseFilterMatcher,
+  withoutCommandLineConfig,
+} from "@statewalker/vcs-working-tree";
 import { uploadArchiveWriterOf } from "./archive/upload-archive-writer.js";
 import type { HookSession } from "./git-hooks.js";
 import {
@@ -200,9 +204,11 @@ export async function servedRepositoryOf(
  * pack-objects ...` through the shell, in the git directory). Undefined when none is set or
  * no runner can start it.
  *
- * With `commandLine: false` the command line's entries (scope `command`) do not count: git's
- * local transport starts `git-upload-pack '<path>'` with connect.c's `local_repo_env` cleared
- * (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`), so only the system and global files reach it.
+ * With `commandLine: false` the protected configuration is read without the command line's
+ * config: git's local transport starts `git-upload-pack '<path>'` with connect.c's
+ * `local_repo_env` cleared (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`), so only the system
+ * and global files reach it, and only their remote URLs match a `hasconfig:remote.*.url:`
+ * include.
  *
  * @example
  * ```ts
@@ -214,11 +220,13 @@ export async function packObjectsHookOf(
   hooks: HookSession | undefined,
   options: { commandLine?: boolean } = {},
 ): Promise<PackObjectsHook | undefined> {
-  const environment = hooks?.hostEnvironment;
-  if (!hooks?.enabled || !environment) return undefined;
+  const host = hooks?.hostEnvironment;
+  if (!hooks?.enabled || !host) return undefined;
+  // without the command line at all: neither its entries nor its remote URLs for the files'
+  // `hasconfig:remote.*.url:` includes (populate_remote_urls) reach a local upload-pack
+  const environment = options.commandLine === false ? withoutCommandLineConfig(host) : host;
   let command: string | undefined;
   for (const entry of await readProtectedConfig(environment)) {
-    if (options.commandLine === false && entry.scope === "command") continue;
     if (entry.key.toLowerCase() === "uploadpack.packobjectshook") command = entry.value;
   }
   if (!command) return undefined;
