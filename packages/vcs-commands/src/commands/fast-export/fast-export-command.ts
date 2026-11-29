@@ -20,7 +20,10 @@
 
 import type { ObjectId, TreeEntry } from "@statewalker/vcs-core";
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { DEFAULT_RENAME_LIMIT } from "../../rename/index.js";
+import { ChangeType, type DiffEntry } from "../../results/diff-entry.js";
 import { quoteCStyleBody } from "../../results/quote-path.js";
+import { DiffCommand } from "../diff-command.js";
 import type { LogResult } from "../log-command.js";
 import { configValue } from "../merge-config.js";
 import {
@@ -56,10 +59,15 @@ const NULL_SHA1 = "0".repeat(40);
 
 /** One changed path of a commit's diff against its parent (diff_filepair). */
 interface FilePair {
-  status: "A" | "D" | "M" | "T";
+  /** `=`: an unchanged path `-C -C` lists (find_copies_harder), a copy source only */
+  status: "A" | "D" | "M" | "T" | "R" | "C" | "=";
   path: string;
   mode: number;
   id: ObjectId | undefined;
+  /** The old side's path (a rename's or copy's source), mode and id */
+  oldPath?: string;
+  oldMode?: number;
+  oldId?: ObjectId;
 }
 
 /**
@@ -163,7 +171,12 @@ function applyRefspecs(specs: readonly ExportRefspec[], name: string): string | 
  * to the nearest exported ancestor (git's `rewrite_commit`), or are reset to the null id when
  * none is left. With `--import-marks`, paths imply `--full-tree`, as in git.
  *
- * Not supported: `--anonymize`, rename and copy detection (`-M`, `-C`).
+ * `-M`, `-C` and `-C -C` ({@link setFindRenames}, {@link setFindCopies}) run diffcore's
+ * rename and copy detection over each commit's diff and write `R`/`C` lines as git does: a
+ * copy or rename whose source was already changed in the commit is written as the new
+ * file's `M` line, one that changes its content also gets one.
+ *
+ * Not supported: `--anonymize`.
  *
  * Version differences (`setCompatibility`): 2.43 finds a tag's signature only as a PGP
  * signature after a newline and words several messages with a capital letter; 2.5x knows
@@ -172,6 +185,11 @@ function applyRefspecs(specs: readonly ExportRefspec[], name: string): string | 
 export class FastExportCommand extends PlumbingCommand {
   private readonly revisions: string[] = [];
   private readonly paths: string[] = [];
+  /** diff_options' `detect_rename`: the last of `-M`/`-C` wins, as git parses them. */
+  private detectRename?: "rename" | "copy";
+  /** diff_options' `rename_score`, as the last `-M`/`-C` gave it (`true`: the default). */
+  private renameScore: true | string = true;
+  private findCopiesHarder = false;
   private progressEvery = 0;
   private signedTags: SignMode = "abort";
   private signedCommits: SignMode = "strip";
@@ -233,6 +251,46 @@ export class FastExportCommand extends PlumbingCommand {
   addArgument(arg: string): this {
     this.checkCallable();
     this.revisions.push(arg);
+    return this;
+  }
+
+  /**
+   * `-M[<n>]` / `--find-renames[=<n>]`: renames written as `R` lines (`true` for the default
+   * 50% threshold, else git's `90%`, `9`, `.9`).
+   */
+  setFindRenames(value: boolean | string = true): this {
+    this.checkCallable();
+    if (value === false) {
+      this.detectRename = undefined;
+      return this;
+    }
+    // diff_opt_find_renames: the score is reset, the mode is renames whatever came before
+    this.renameScore = value;
+    this.detectRename = "rename";
+    return this;
+  }
+
+  /**
+   * `-C[<n>]` / `--find-copies[=<n>]`: renames and copies written as `R`/`C` lines; given
+   * twice, as git's `-C -C`, unchanged paths are copy sources too ({@link setFindCopiesHarder}).
+   */
+  setFindCopies(value: boolean | string = true): this {
+    this.checkCallable();
+    if (value === false) {
+      this.detectRename = undefined;
+      return this;
+    }
+    // diff_opt_find_copies: a second -C while copies are on finds them harder
+    this.renameScore = value;
+    if (this.detectRename === "copy") this.findCopiesHarder = true;
+    else this.detectRename = "copy";
+    return this;
+  }
+
+  /** `--find-copies-harder`: every path of the parent is a copy source. */
+  setFindCopiesHarder(harder: boolean): this {
+    this.checkCallable();
+    this.findCopiesHarder = harder;
     return this;
   }
 
@@ -698,6 +756,7 @@ export class FastExportCommand extends PlumbingCommand {
         ? await this.diffTrees(await this.treeOf(first), tree, "", [], ps)
         : await this.diffTrees(undefined, tree, "", [], ps);
     for (const p of pairs) if (p.mode !== GITLINK_MODE) await this.exportBlob(p.id);
+    const changes = await this.detectRenames(pairs);
 
     const mark = this.markNext(id, true);
     let reencoded: string | undefined;
@@ -752,21 +811,121 @@ export class FastExportCommand extends PlumbingCommand {
       i++;
     }
     if (this.fullTree) text += "deleteall\n";
-    text += this.fileChanges(pairs);
+    text += this.fileChanges(changes);
     text += "\n";
     await this.out(text);
     await this.showProgress();
   }
 
+  /**
+   * diffcore_std's rename and copy detection over the queue (`-M`, `-C`, `-C -C`); the
+   * queue itself without them. Unchanged pairs (`-C -C`) are copy sources only.
+   */
+  private async detectRenames(pairs: readonly FilePair[]): Promise<FilePair[]> {
+    const changed = pairs.filter((p) => p.status !== "=");
+    // diff_setup_done: find_copies_harder turns copy detection on, whatever -M said after it
+    const detect = this.findCopiesHarder ? "copy" : this.detectRename;
+    if (detect === undefined) return changed;
+    const queue: DiffEntry[] = changed.map((p) => {
+      if (p.status === "A") {
+        return {
+          changeType: ChangeType.ADD,
+          newPath: p.path,
+          newId: p.id,
+          newMode: p.mode,
+        } as DiffEntry;
+      }
+      if (p.status === "D") {
+        return {
+          changeType: ChangeType.DELETE,
+          oldPath: p.path,
+          oldId: p.oldId,
+          oldMode: p.oldMode,
+        } as DiffEntry;
+      }
+      return {
+        changeType: ChangeType.MODIFY,
+        oldPath: p.path,
+        newPath: p.path,
+        oldId: p.oldId,
+        newId: p.id,
+        oldMode: p.oldMode,
+        newMode: p.mode,
+      } as DiffEntry;
+    });
+    const sources = new Map<string, { mode: number; id: ObjectId }>();
+    for (const p of pairs) {
+      if (p.status === "=")
+        sources.set(p.path, { mode: p.oldMode as number, id: p.oldId as ObjectId });
+    }
+    const diff = new DiffCommand(this.workingCopy)
+      .setOptions({
+        ...(detect === "rename"
+          ? { findRenames: this.renameScore }
+          : { findCopies: this.renameScore }),
+        ...(this.findCopiesHarder ? { findCopiesHarder: true } : {}),
+      })
+      // fast-export reads only git_default_config: never diff.renameLimit
+      .setRenameLimit(DEFAULT_RENAME_LIMIT);
+    diff.setQueue(queue, {
+      diffcore: true,
+      ...(this.findCopiesHarder ? { copySources: async () => sources } : {}),
+    });
+    const entries = await diff.call();
+    return entries.map((e): FilePair => {
+      switch (e.changeType) {
+        case ChangeType.ADD:
+          return { status: "A", path: e.newPath as string, mode: e.newMode as number, id: e.newId };
+        case ChangeType.DELETE:
+          return {
+            status: "D",
+            path: e.oldPath as string,
+            mode: e.oldMode as number,
+            id: undefined,
+          };
+        case ChangeType.RENAME:
+        case ChangeType.COPY:
+          return {
+            status: e.changeType === ChangeType.RENAME ? "R" : "C",
+            path: e.newPath as string,
+            mode: e.newMode as number,
+            id: e.newId,
+            oldPath: e.oldPath as string,
+            oldMode: e.oldMode as number,
+            oldId: e.oldId as ObjectId,
+          };
+        default:
+          return { status: "M", path: e.newPath as string, mode: e.newMode as number, id: e.newId };
+      }
+    });
+  }
+
   /** show_filemodify: the changes sorted depth first, files below a directory before it. */
   private fileChanges(pairs: readonly FilePair[]): string {
-    const sorted = [...pairs].sort((a, b) => depthFirst(a.path, b.path));
+    // depth_first: by the old side's path, a rename after the other entries of its path
+    const sorted = [...pairs].sort(
+      (a, b) =>
+        depthFirst(a.oldPath ?? a.path, b.oldPath ?? b.path) ||
+        Number(a.status === "R") - Number(b.status === "R"),
+    );
+    /** The paths written so far (git's `changed`) */
+    const changed = new Set<string>();
     let text = "";
     for (const p of sorted) {
       if (p.status === "D") {
         text += `D ${this.pathText(p.path)}\n`;
+        changed.add(p.path);
         continue;
       }
+      if (p.status === "R" || p.status === "C") {
+        // declared only when its source was not changed already
+        if (!changed.has(p.oldPath as string)) {
+          text += `${p.status} ${this.pathText(p.oldPath as string)} ${this.pathText(p.path)}\n`;
+          changed.add(p.path);
+          if (p.oldId === p.id && p.oldMode === p.mode) continue;
+        }
+      }
+      changed.add(p.path);
       const mode = p.mode.toString(8).padStart(6, "0");
       const ref =
         this.noData || p.mode === GITLINK_MODE ? p.id : `:${this.marks.get(p.id as string) ?? 0}`;
@@ -835,14 +994,14 @@ export class FastExportCommand extends PlumbingCommand {
           const { entry: re, all } = r as { entry: TreeEntry; all: boolean };
           i++;
           j++;
-          if (le.id === re.id && le.mode === re.mode) continue;
+          const same = le.id === re.id && le.mode === re.mode;
+          if (same && !this.findCopiesHarder) continue;
           const path = prefix + re.name;
-          if (isTree(le.mode)) {
+          if (isTree(le.mode) && isTree(re.mode)) {
             await this.diffTrees(le.id, re.id, `${path}/`, out, all ? undefined : ps);
             continue;
           }
-          const typeChanged = (le.mode & 0o170000) !== (re.mode & 0o170000);
-          out.push({ status: typeChanged ? "T" : "M", path, mode: re.mode, id: re.id });
+          out.push(this.changePair(le, re, path, same));
         }
       }
       return out;
@@ -867,17 +1026,30 @@ export class FastExportCommand extends PlumbingCommand {
         const re = r as TreeEntry;
         i++;
         j++;
-        if (le.id === re.id && le.mode === re.mode) continue;
+        const same = le.id === re.id && le.mode === re.mode;
+        if (same && !this.findCopiesHarder) continue;
         const path = prefix + re.name;
-        if (isTree(le.mode)) {
+        if (isTree(le.mode) && isTree(re.mode)) {
           await this.diffTrees(le.id, re.id, `${path}/`, out);
           continue;
         }
-        const typeChanged = (le.mode & 0o170000) !== (re.mode & 0o170000);
-        out.push({ status: typeChanged ? "T" : "M", path, mode: re.mode, id: re.id });
+        out.push(this.changePair(le, re, path, same));
       }
     }
     return out;
+  }
+
+  /** A path both sides hold as non-trees (`=` when unchanged, listed by `-C -C`). */
+  private changePair(le: TreeEntry, re: TreeEntry, path: string, same: boolean): FilePair {
+    const typeChanged = (le.mode & 0o170000) !== (re.mode & 0o170000);
+    return {
+      status: same ? "=" : typeChanged ? "T" : "M",
+      path,
+      mode: re.mode,
+      id: re.id,
+      oldMode: le.mode,
+      oldId: le.id,
+    };
   }
 
   private async side(
@@ -896,7 +1068,7 @@ export class FastExportCommand extends PlumbingCommand {
     }
     out.push(
       status === "D"
-        ? { status, path, mode: e.mode, id: undefined }
+        ? { status, path, mode: e.mode, id: undefined, oldMode: e.mode, oldId: e.id }
         : { status, path, mode: e.mode, id: e.id },
     );
   }
