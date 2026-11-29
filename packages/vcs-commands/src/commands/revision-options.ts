@@ -1,6 +1,7 @@
 /**
  * The options git's setup_revisions takes: revision.c's handle_revision_opt and
- * handle_revision_pseudo_opt, and diff.c's (diff_opt_parse), as git 2.56 names them.
+ * handle_revision_pseudo_opt, diff-merges.c's and diff.c's (diff_opt_parse), as git 2.56
+ * names them.
  * Commands passing their arguments to setup_revisions (fast-export, history squash) refuse
  * an option of these they cannot apply yet as not supported, and keep git's own refusal
  * for any other option.
@@ -30,7 +31,14 @@ const REVISION_OPTIONS = new Set(
     "skip sparse standard-notes tags topo-order unpacked verify-objects walk-reflogs " +
     "single-worktree filter no-filter after author before committer date encoding grep " +
     "grep-reflog max-age min-age since since-as-filter until stdin " +
-    // diff.c
+    // diff-merges.c
+    "cc dd remerge-diff diff-merges no-diff-merges combined-all-paths"
+  ).split(" "),
+);
+
+/** diff.c's options (parse-options: `--no-<name>` negates them) */
+const DIFF_OPTIONS = new Set(
+  (
     "anchored binary break-rewrites check color color-moved color-moved-ws color-words " +
     "compact-summary cumulative default-prefix diff-algorithm diff-filter dirstat " +
     "dirstat-by-file dst-prefix exit-code ext-diff find-copies find-copies-harder find-object " +
@@ -47,18 +55,17 @@ const REVISION_OPTIONS = new Set(
   ).split(" "),
 );
 
-/** revision.c's one-letter options and diff.c's */
-const REVISION_SHORT_OPTIONS = "EFPginrtv" + "BCDGIMORSUWXablpsuwz";
+/** revision.c's one-letter options, diff-merges.c's and diff.c's */
+const REVISION_SHORT_OPTIONS = "EFPginrtv" + "cm" + "BCDGIMORSUWXablpsuwz";
 
 /** Whether git's setup_revisions takes `arg` as an option (see the module's comment) */
 export function isRevisionOption(arg: string): boolean {
   if (arg.startsWith("--")) {
     const eq = arg.indexOf("=");
-    let name = arg.slice(2, eq < 0 ? undefined : eq);
-    if (REVISION_OPTIONS.has(name)) return true;
-    // parse-options' negations of diff.c's options
-    if (name.startsWith("no-")) name = name.slice(3);
-    return REVISION_OPTIONS.has(name);
+    const name = arg.slice(2, eq < 0 ? undefined : eq);
+    if (REVISION_OPTIONS.has(name) || DIFF_OPTIONS.has(name)) return true;
+    // parse-options' negations of diff.c's options (revision.c's `--no-*` are listed)
+    return name.startsWith("no-") && DIFF_OPTIONS.has(name.slice(3));
   }
   return arg.length >= 2 && arg[0] === "-" && REVISION_SHORT_OPTIONS.includes(arg[1] as string);
 }

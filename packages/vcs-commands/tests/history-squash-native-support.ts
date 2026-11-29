@@ -248,6 +248,7 @@ export function historySquashTwins(h: HistoryHarness, enabled: boolean, signing:
         ["--stdin", "--stdin"],
         ["--cherry", "--cherry"],
         ["--relative=sub", "--relative"],
+        ["--cc", "--cc"],
       ]) {
         const t = h.twins(dir);
         // git master takes each of them
@@ -264,6 +265,7 @@ export function historySquashTwins(h: HistoryHarness, enabled: boolean, signing:
       // what setup_revisions leaves in argv stays git's error
       await squash(h.twins(dir), ["--no-edit", "--use-bitmap-index", "start.."]);
       await squash(h.twins(dir), ["--no-edit", "--bogus", "start.."]);
+      await squash(h.twins(dir), ["--no-edit", "--no-tags", "start.."]);
     },
   );
 
