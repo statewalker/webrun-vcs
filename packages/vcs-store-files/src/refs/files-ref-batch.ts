@@ -49,7 +49,7 @@ import {
   RefTransactionAbortedError,
   type RefTransactionHook,
   type RefTransactionUpdate,
-  reflogInChain,
+  refusedInPrepare,
   symrefReflogWrites,
 } from "@statewalker/vcs-core";
 import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
@@ -738,7 +738,7 @@ export function createFilesRefOps(
         // REF_FORCE_CREATE_REFLOG reaches the symbolic refs the update went through
         // (split_symref_update keeps the flags), not HEAD logging its branch's update
         for (const n of u.reflogAlso) {
-          await append(n, line, o.createReflog === true && reflogInChain(u, n));
+          await append(n, line, o.createReflog === true);
         }
       } catch (error) {
         if (strict) {
@@ -824,6 +824,32 @@ export function createFilesRefOps(
   /** The updates of the packed store's nested transaction (see `packedPhase`). */
   function packedUpdates(names: string[]): RefTransactionUpdate[] {
     return names.map((name) => ({ requested: name, name, new: null }));
+  }
+
+  /**
+   * The hook of a transaction git refuses while preparing it (files_transaction_prepare):
+   * `preparing` with the updates as asked, then, when updates before the first refused one
+   * delete refs, the nested packed-refs transaction those deletions opened, aborted (its
+   * `<zero> <zero> <ref>` lines); `git update-ref` dies without telling the outer one more.
+   */
+  async function tellRefusedPrepare(
+    hook: RefTransactionHook,
+    commands: RefCommand[],
+    plan: { rejected: RefRejection[] },
+  ): Promise<void> {
+    const asked = abortedTransactionUpdates(commands);
+    const verdict = await hook("preparing", asked, { asAsked: true });
+    if (verdict === false || typeof verdict === "string") {
+      await hook("aborted", asked, { asAsked: true });
+      throw new RefTransactionAbortedError("preparing", verdict || undefined);
+    }
+    const refused = new Set(plan.rejected.map((r) => r.name));
+    const first = commands.findIndex((c) => refused.has(c.name));
+    const deleted = commands
+      .slice(0, first < 0 ? commands.length : first)
+      .filter((c) => c.new === null && c.name.startsWith("refs/"))
+      .map((c) => c.name);
+    if (deleted.length) await hook("aborted", packedUpdates(deleted), { packed: true });
   }
 
   /** The updates as the transaction hook is told them. */
@@ -1419,7 +1445,11 @@ export function createFilesRefOps(
         return false;
       },
     });
-    if (!plan.ok) return fail(plan.rejected);
+    if (!plan.ok) {
+      const hook = batchOptions.transactionHook ?? options.transactionHook?.();
+      if (hook && refusedInPrepare(plan.rejected)) await tellRefusedPrepare(hook, commands, plan);
+      return fail(plan.rejected);
+    }
     const updates: Update[] = plan.updates.map((u, i) => ({
       ...u,
       ...(requestedAs !== undefined ? { requested: requestedAs } : {}),

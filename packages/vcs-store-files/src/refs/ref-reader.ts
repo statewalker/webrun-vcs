@@ -15,6 +15,7 @@ import {
   type FilesApi,
   HEAD,
   isSymbolicRef,
+  isValidRefName,
   joinPath,
   OBJECT_ID_STRING_LENGTH,
   type ObjectId,
@@ -29,8 +30,12 @@ import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { isBeyondSymlinkError } from "@statewalker/vcs-utils/files";
 import { findPackedRef, readPackedRefs } from "./packed-refs-reader.js";
 
-/** Maximum depth for resolving symbolic refs */
-const MAX_SYMBOLIC_REF_DEPTH = 5;
+/**
+ * At most 5 refs are read along a chain of symbolic refs (git's SYMREF_MAXDEPTH in
+ * `refs_resolve_ref_unsafe`): 4 symbolic refs and the ref they end at. A longer chain
+ * resolves to nothing, as `for-each-ref` and `rev-parse` read it.
+ */
+const MAX_SYMREF_READS = 5;
 
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -58,6 +63,9 @@ export async function readRef(
   gitDir: string,
   refName: string,
 ): Promise<Ref | SymbolicRef | undefined> {
+  // a name git's check_refname_format refuses (`refs/heads/x.lock`, `a..b`) names no ref
+  // (refs_resolve_ref_unsafe), whatever file lies there
+  if (!isValidRefName(refName, { allowOneLevel: true })) return undefined;
   // Try reading as loose ref first
   const looseRef = await readLooseRef(files, gitDir, refName);
   if (looseRef !== undefined) {
@@ -130,20 +138,22 @@ export function parseRefContent(refName: string, content: Uint8Array): Ref | Sym
     // Decode and extract target
     const str = decodeGitPath(content);
     const target = str.substring(SYMREF_PREFIX.length).trim();
+    // (a target that is no valid ref name, `ref: ` alone included, is read as it stands, as
+    // git's files_read_raw_ref reads it; resolving it finds nothing)
     return createSymbolicRef(refName, target, RefStorage.LOOSE);
   }
 
-  // Parse as object ID
+  // An object id at the start of the file, then the end or whitespace (git's
+  // parse_loose_ref_contents: `parse_oid_hex`, then `*p == '\0' || isspace(*p)`); anything
+  // else (`zoo<id>`, `<id>012345 junk`, an empty line) is a broken ref
   const str = decodeGitPath(content);
-  const objectId = str.trim().toLowerCase() as ObjectId;
-
-  if (objectId.length < OBJECT_ID_STRING_LENGTH) {
+  if (str.trim().length < OBJECT_ID_STRING_LENGTH) {
     throw new Error(`Invalid ref content in ${refName}: too short`);
   }
-
-  // a SHA-256 id (64 hex digits), else a SHA-1 one (40) and whatever follows it
-  const length = /^[0-9a-f]{64}(?:\s|$)/.test(objectId) ? 64 : OBJECT_ID_STRING_LENGTH;
-  return createRef(refName, objectId.substring(0, length) as ObjectId, RefStorage.LOOSE);
+  // a SHA-256 id (64 hex digits), else a SHA-1 one (40)
+  const id = /^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40})(?=\s|$)/.exec(str)?.[0];
+  if (id === undefined) throw new Error(`Invalid ref content in ${refName}: not an object id`);
+  return createRef(refName, id.toLowerCase() as ObjectId, RefStorage.LOOSE);
 }
 
 /**
@@ -183,14 +193,14 @@ export async function resolveRef(
     current = refOrName;
   }
 
-  let depth = 0;
+  let reads = 1;
 
   while (current !== undefined && isSymbolicRef(current)) {
-    if (depth >= MAX_SYMBOLIC_REF_DEPTH) {
+    if (reads >= MAX_SYMREF_READS) {
       throw new Error(`Symbolic ref depth exceeded for ${current.name}`);
     }
     current = await readRef(files, gitDir, current.target);
-    depth++;
+    reads++;
   }
 
   return current as Ref | undefined;
