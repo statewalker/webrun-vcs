@@ -11,7 +11,17 @@
  * Sections A, B, C, E and F are replayed for their state only (their twins live in
  * `fast-export-import-native.test.ts`).
  *
+ * Series Y (submodule rewriting) is twinned in `fast-import-rewrite-submodules-native.test.ts`;
+ * the pinned t9300 has no series Z. Beside the script's tests: `--date-format=now` (commits
+ * compared without their time, which each side reads from its clock), `core.ignorecase`
+ * (fast-import's `fspathncmp`), a SHA-256 repository, `option git` argument checks and many
+ * branches updated past `--active-branches`; every twin compares the reflogs (with their
+ * raw dates) of every ref.
+ *
  * Not ported as such:
+ * - `X: replace ref that becomes useless is removed`: git warns `dropping <ref> since it would
+ *   point to itself` only without `--quiet`, and ours prints as `--quiet`; the twin compares
+ *   the refs (the replace ref gone in 2.5x, written by 2.43).
  * - `verify_packs` (`D: verify pack`, `G: verify pack`, `H: verify pack`): ours writes
  *   loose objects, not packs; the objects themselves are compared.
  * - `P: superproject & submodule mix`: the script's checkout of the superproject and its
@@ -26,7 +36,7 @@
  */
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -81,7 +91,7 @@ function repositoryState(dir: string) {
     .filter(Boolean)
     .map((line) => {
       const ref = line.split(" ")[0] as string;
-      return `${ref}\n${gitIn(dir, ["log", "-g", "--format=%H %gn <%ge> %gs", ref]).stdout}`;
+      return `${ref}\n${gitIn(dir, ["log", "-g", "--date=raw", "--format=%H %gn <%ge> %gd %gs", ref]).stdout}`;
     })
     .join("");
   const objects = gitIn(dir, ["cat-file", "--batch-all-objects", "--batch-check"]).stdout;
@@ -158,9 +168,15 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
    * answers it read and everything else are compared.
    */
   async function interactive(
-    frontend: (send: (text: string) => void, readLine: () => Promise<string>) => Promise<void>,
+    frontend: (
+      send: (text: string) => void,
+      readLine: () => Promise<string>,
+      dir: string,
+    ) => Promise<void>,
+    options: { stdout?: boolean; exportMarks?: string } = {},
   ) {
     const run = async (
+      dir: string,
       start: (input: ReadableStream<Uint8Array>) => {
         answers: ReadableStream<Uint8Array>;
         done: Promise<{ status: number; stderr: string }>;
@@ -187,14 +203,16 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
         }
       };
       const sent: Promise<void>[] = [];
-      await frontend((text) => sent.push(writer.write(Buffer.from(text, "latin1"))), readLine);
+      await frontend((text) => sent.push(writer.write(Buffer.from(text, "latin1"))), readLine, dir);
       await Promise.all(sent);
       await writer.close();
       const result = await done;
       return { ...result, lines };
     };
-    const native = await run((input) => {
-      const child = spawn("git", ["fast-import", "--quiet", "--cat-blob-fd=3"], {
+    const native = await run(nativeDir, (input) => {
+      const argv = ["fast-import", "--quiet", ...(options.stdout ? [] : ["--cat-blob-fd=3"])];
+      if (options.exportMarks) argv.push(`--export-marks=${options.exportMarks}`);
+      const child = spawn("git", argv, {
         cwd: nativeDir,
         env: env(),
         stdio: ["pipe", "pipe", "pipe", "pipe"],
@@ -207,11 +225,11 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
         for await (const chunk of input) child.stdin?.write(chunk);
         child.stdin?.end();
       })();
-      const fd3 = child.stdio[3] as NodeJS.ReadableStream;
+      const fd = child.stdio[options.stdout ? 1 : 3] as NodeJS.ReadableStream;
       const answers = new ReadableStream<Uint8Array>({
         start(controller) {
-          fd3.on("data", (d: Buffer) => controller.enqueue(new Uint8Array(d)));
-          fd3.on("end", () => controller.close());
+          fd.on("data", (d: Buffer) => controller.enqueue(new Uint8Array(d)));
+          fd.on("end", () => controller.close());
         },
       });
       const done = new Promise<{ status: number; stderr: string }>((resolve) =>
@@ -220,10 +238,15 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
       return { answers, done };
     });
     const git = await openOurs(oursDir, createNodeGitHostEnvironment({ env: env() }));
-    const ours = await run((input) => {
+    const ours = await run(oursDir, (input) => {
       const output = new TransformStream<Uint8Array, Uint8Array>();
-      const done = git
-        .fastImport()
+      const cmd = git.fastImport();
+      if (options.exportMarks) {
+        cmd
+          .setExportMarks(options.exportMarks)
+          .setMarksFiles(marksFilesOf(createNodeFilesApi({ rootDir: oursDir })));
+      }
+      const done = cmd
         .setInput(input)
         .setOutput(output.writable)
         .setCompatibility(compatibility)
@@ -1299,4 +1322,321 @@ D ${root}
       both("diff-tree", "-M", "-r", "U", "U-delete-root");
     });
   }
+  // ------------------------------------------------------------------ series V
+
+  /** background_import_then_checkpoint: the refs and marks are written at the checkpoint. */
+  async function checkpointTwin(
+    input: string,
+    check: (dir: string) => void,
+    options: { exportMarks?: string } = {},
+  ) {
+    await interactive(
+      async (send, readLine, dir) => {
+        send(`${input}checkpoint\nprogress checkpoint\n`);
+        for (;;) {
+          const line = await readLine();
+          if (line === "progress checkpoint" || line === "") break;
+        }
+        // fast-import is still running: what the checkpoint wrote is there
+        check(dir);
+      },
+      { stdout: true, ...options },
+    );
+  }
+
+  it('t9300-fast-import.sh: "V: checkpoint helper does not get stuck with extra output"', async () => {
+    await checkpointTwin("progress foo\nprogress bar\n", () => undefined);
+  });
+
+  it('t9300-fast-import.sh: "V: checkpoint updates refs after reset"', async () => {
+    await checkpointTwin("reset refs/heads/V\nfrom refs/heads/U\n", (dir) => {
+      expect(gitIn(dir, ["rev-parse", "--verify", "V"]).stdout).toBe(
+        gitIn(dir, ["rev-parse", "--verify", "U"]).stdout,
+      );
+    });
+  });
+
+  it('t9300-fast-import.sh: "V: checkpoint updates refs and marks after commit", "V: checkpoint updates refs and marks after commit (no new objects)"', async () => {
+    for (const [ref, mark] of [
+      ["V", ":1"],
+      ["V2", ":2"],
+    ] as const) {
+      await checkpointTwin(
+        `commit refs/heads/${ref}\nmark ${mark}\n${committerNow()}\ndata 0\nfrom refs/heads/U\n`,
+        (dir) => {
+          const id = gitIn(dir, ["rev-parse", "--verify", ref]).stdout.trim();
+          expect(readFileSync(join(dir, "marks.actual"), "latin1")).toBe(`${mark} ${id}\n`);
+          expect(gitIn(dir, ["rev-parse", "--verify", `${ref}^`]).stdout).toBe(
+            gitIn(dir, ["rev-parse", "--verify", "U"]).stdout,
+          );
+        },
+        { exportMarks: "marks.actual" },
+      );
+    }
+    expect(both("rev-parse", "V2")).toBe(both("rev-parse", "V"));
+  });
+
+  it('t9300-fast-import.sh: "V: checkpoint updates tags after tag"', async () => {
+    await checkpointTwin(
+      `tag Vtag\nfrom refs/heads/V\n${committerNow().replace("committer", "tagger")}\ndata 0\n`,
+      (dir) => {
+        expect(gitIn(dir, ["show-ref", "-d", "Vtag"]).status).toBe(0);
+      },
+    );
+  });
+
+  // ------------------------------------------------------------------ series X
+
+  it('t9300-fast-import.sh: "X: handling encoding"', async () => {
+    const c = testTick();
+    await fastImport(
+      `commit refs/heads/encoding\n${c}\nencoding iso-8859-7\ndata <<COMMIT\nPi: \xf0\nCOMMIT\n`,
+    );
+    both("log", "-1", "--format=%B", "encoding");
+  });
+
+  /** Runs `body` with the twins switched to two fresh repositories. */
+  async function inFreshTwins(name: string, init: string[], body: () => Promise<void>) {
+    const saved = [nativeDir, oursDir];
+    nativeDir = join(root, `${name}-native`);
+    oursDir = join(root, `${name}-ours`);
+    for (const dir of [nativeDir, oursDir]) {
+      gitOk(root, root, "init", "-q", "-b", "main", ...init, dir);
+    }
+    try {
+      await body();
+    } finally {
+      [nativeDir, oursDir] = saved as [string, string];
+    }
+  }
+
+  it('t9300-fast-import.sh: "X: replace ref that becomes useless is removed"', async () => {
+    await inFreshTwins("testrepo", [], async () => {
+      for (const dir of [nativeDir, oursDir]) {
+        const g = (...args: string[]) => {
+          const r = gitIn(dir, args);
+          if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+          return r.stdout.trim();
+        };
+        // test_commit test; test_commit msg somename content
+        writeFileSync(join(dir, "test.t"), "test\n");
+        g("add", "test.t");
+        g("commit", "-q", "-m", "test");
+        g("tag", "test");
+        writeFileSync(join(dir, "somename"), "content\n");
+        g("add", "somename");
+        g("commit", "-q", "-m", "msg");
+        g("tag", "msg");
+        g("mv", "somename", "othername");
+        const tree = g("write-tree");
+        const msg = g("log", "-1", "--format=%B", "HEAD");
+        const commit = g("commit-tree", "-p", "HEAD^1", "-m", msg, tree);
+        g("replace", "main", commit);
+        writeFileSync(join(dir, "othername"), "content\nmore\n");
+        g("add", "othername");
+        g("commit", "-qm", "more");
+      }
+      const stream = gitIn(nativeDir, ["fast-export", "--all"]).stdout.replaceAll(
+        "othername",
+        "somename",
+      );
+      await fastImport(stream, ["--force"]);
+    });
+  });
+
+  // ------------------------------------------------------------------ options
+
+  it('t9300-fast-import.sh: "R: supported feature is accepted" (--date-format=now, compared without the time)', async () => {
+    await inFreshTwins("date-now", [], async () => {
+      const stream =
+        "feature date-format=now\ncommit refs/heads/now\ncommitter C O Mitter <committer@example.com> now\ndata 2\nn\n\n";
+      const before = Math.floor(Date.now() / 1000);
+      const native = gitIn(nativeDir, ["fast-import", "--quiet"], stream);
+      const git = await openOurs(oursDir, createNodeGitHostEnvironment({ env: env() }));
+      const out = await git
+        .fastImport()
+        .setInput(stream)
+        .setCompatibility(compatibility)
+        .callOutput();
+      const after = Math.floor(Date.now() / 1000);
+      expect(out.exitCode).toBe(native.status);
+      expect(out.stderr).toBe(native.stderr);
+      const raw = (dir: string) => gitIn(dir, ["cat-file", "commit", "now"]).stdout;
+      const when = (text: string) => Number(/> (\d+) [+-]\d{4}\n/.exec(text)?.[1]);
+      const shape = (text: string) => text.replace(/> \d+ ([+-]\d{4})\n/g, "> <now> $1\n");
+      expect(shape(raw(oursDir))).toBe(shape(raw(nativeDir)));
+      for (const dir of [nativeDir, oursDir]) {
+        expect(when(raw(dir))).toBeGreaterThanOrEqual(before);
+        expect(when(raw(dir))).toBeLessThanOrEqual(after);
+      }
+    });
+  });
+
+  it('t9300-fast-import.sh: "L: verify internal tree sorting" (core.ignorecase=true: paths matched as fspathncmp matches them)', async () => {
+    await inFreshTwins("icase", [], async () => {
+      both("config", "core.ignorecase", "true");
+      await fastImport(`commit refs/heads/icase
+${committerNow()}
+data 2
+i
+M 644 inline File
+data 2
+a
+M 644 inline file
+data 2
+b
+M 644 inline Dir/one
+data 2
+c
+M 644 inline dir/two
+data 2
+d
+M 644 inline DIR/ONE
+data 2
+e
+D dir/TWO
+C FILE copy
+R dIr/OnE renamed
+ls "FILE"
+
+`);
+      await fastImport(`commit refs/heads/icase
+${committerNow()}
+data 2
+j
+from refs/heads/icase^0
+M 644 inline COPY
+data 2
+f
+D Renamed
+ls "file"
+
+`);
+      // git keeps a removed entry until the tree is stored: a case-only rename, or a delete
+      // and an add of another spelling in one commit, keeps the stored name
+      await fastImport(`commit refs/heads/icase
+${committerNow()}
+data 2
+k
+from refs/heads/icase^0
+M 644 inline sub/other
+data 2
+g
+M 644 inline sub/third
+data 2
+h
+
+commit refs/heads/icase
+${committerNow()}
+data 2
+l
+D file
+M 644 inline FILE
+data 2
+i
+R sub/other sub/Other
+R sub/third Sub/THIRD
+D copy
+ls "File"
+
+commit refs/heads/icase
+${committerNow()}
+data 2
+m
+M 644 inline Copy
+data 2
+j
+
+`);
+    });
+  });
+
+  it('t9300-fast-import.sh: "A: create pack from stdin" (a SHA-256 repository)', async () => {
+    await inFreshTwins("sha256", ["--object-format=sha256"], async () => {
+      await fastImport(`blob
+mark :1
+data 5
+blob
+
+commit refs/heads/main
+mark :2
+${committerNow()}
+data <<COMMIT
+initial
+COMMIT
+M 644 :1 file
+M 755 inline dir/exec
+data 3
+ex
+
+tag v1
+from :2
+${committerNow().replace("committer", "tagger")}
+data 3
+v1
+
+commit refs/notes/commits
+mark :3
+${committerNow()}
+data 6
+notes
+N inline :2
+data 5
+note
+
+commit refs/heads/main
+${committerNow()}
+data 7
+second
+from :2
+C file copy
+ls :2 file
+cat-blob :1
+get-mark :2
+`);
+      const id = both("rev-parse", "main").trim();
+      expect(id).toHaveLength(64);
+      await fastImport(
+        `commit refs/heads/other\n${committerNow()}\ndata 2\no\nfrom ${id}\nM 644 ${both("rev-parse", "main:file").trim()} same\n\n`,
+      );
+    });
+  });
+  it('t9300-fast-import.sh: "R: die on invalid option argument"', async () => {
+    for (const option of [
+      "active-branches=-5",
+      "depth=",
+      "active-branches=x",
+      "active-branches=0x10",
+      "depth=5 elephants",
+      "depth=9000",
+      "depth=010",
+      "max-pack-size=abc",
+      "max-pack-size=100",
+      "max-pack-size=100k",
+      "max-pack-size=2m",
+      "big-file-threshold=-1",
+      "big-file-threshold=1g",
+      // past an unsigned long: strtoumax's ERANGE
+      "max-pack-size=99999999999999999999999",
+      "big-file-threshold=99999999999999999999g",
+    ]) {
+      await fastImport(`option git ${option}\nblob\ndata 0\n`);
+    }
+    // fifteen imports in twin repositories
+  }, 60_000);
+
+  it('t9301-fast-import-notes.sh: "add notes to $num_commits commits in each of $num_notes_refs refs" (many branches: refs updated in fast-import\'s hash-table order, past --active-branches)', async () => {
+    // 40 branches, each already ahead of what the stream writes: every update is refused,
+    // and git warns in the order it walks its branch table
+    let setup = "";
+    let stream = "option git active-branches=2\n";
+    for (let i = 0; i < 40; i++) {
+      const name = `refs/heads/many/b${i}${"x".repeat(i % 7)}`;
+      setup += `commit ${name}\nmark :${i + 1}\n${committerNow()}\ndata 2\na\n\ncommit ${name}\n${committerNow()}\ndata 2\nb\nfrom :${i + 1}\n\n`;
+      stream += `commit ${name}\n${committerNow()}\ndata 2\nc\nfrom ${name}^\n\n`;
+    }
+    await fastImport(setup);
+    const r = await fastImport(stream);
+    expect(r.stderr.split("\n").filter((l) => /^warning: not updating/i.test(l))).toHaveLength(40);
+  });
 });

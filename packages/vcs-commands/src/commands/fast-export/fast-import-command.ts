@@ -87,6 +87,7 @@ const S_IFREG = 0o100000;
 const S_IFLNK = 0o120000;
 const S_IFGITLINK = 0o160000;
 const BRANCH_TABLE_SIZE = 1039;
+const MAX_DEPTH = (1 << 13) - 1;
 
 /** A tree entry being built (fast-import.c's tree_entry): `id` undefined while dirty. */
 interface Node {
@@ -215,6 +216,14 @@ export class FastImportCommand extends PlumbingCommand {
 
   // the import's state
   private readonly marks = new Map<number, MarkedObject>();
+  /** `core.ignorecase`: tree paths match ignoring ASCII case */
+  private ignoreCase = false;
+  /**
+   * Under `core.ignorecase`, the names of entries removed from a tree since it was last stored,
+   * by folded name: git leaves a removed entry in place (mode 0) until `store_tree`, so a later
+   * set of another spelling in the same tree reuses it and keeps the stored name.
+   */
+  private removedNames = new WeakMap<Map<string, Node>, Map<string, string>>();
   /** `rewrite-submodules-from`/`-to`: each submodule's marks, by name */
   private readonly subMarksFrom = new Map<string, Map<number, ObjectId>>();
   private readonly subMarksTo = new Map<string, Map<number, ObjectId>>();
@@ -409,6 +418,7 @@ export class FastImportCommand extends PlumbingCommand {
   }
 
   protected async run(): Promise<number> {
+    this.ignoreCase = coreBool(this.workingCopy, "ignorecase", false);
     try {
       while (await this.readNextCommand()) {
         const cmd = this.line;
@@ -591,6 +601,15 @@ export class FastImportCommand extends PlumbingCommand {
     this.buildMarkMap();
   }
 
+  /** ulong_arg: strtoul's number (base 0), refused when negative or followed by anything. */
+  private ulongArg(option: string, arg: string): number {
+    const m = /^\s*\+?(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)/.exec(arg);
+    if (arg.includes("-") || !m || m[0].length !== arg.length) {
+      this.die(`${option}: argument must be a non-negative integer`);
+    }
+    return strtoulValue((m as RegExpExecArray)[1] as string);
+  }
+
   private checkUnsafe(feature: string, kind: "feature" | "option" = "feature"): void {
     if (!this.allowUnsafe) {
       this.die(`${kind} '${feature}' forbidden in input without --allow-unsafe-features`);
@@ -649,15 +668,38 @@ export class FastImportCommand extends PlumbingCommand {
 
   private parseOption(option: string): void {
     if (this.seenDataCommand) this.die(`got option command '${option}' after data command`);
-    if (
-      option.startsWith("max-pack-size=") ||
-      option.startsWith("big-file-threshold=") ||
-      option.startsWith("depth=") ||
-      option.startsWith("active-branches=") ||
-      option === "stats" ||
-      option === "quiet" ||
-      option === "allow-unsafe-features"
-    ) {
+    const value = (prefix: string) =>
+      option.startsWith(prefix) ? option.slice(prefix.length) : undefined;
+    const depth = value("depth=");
+    const activeBranches = value("active-branches=");
+    if (depth !== undefined) {
+      if (this.ulongArg("--depth", depth) > MAX_DEPTH)
+        this.die(`--depth cannot exceed ${MAX_DEPTH}`);
+      return;
+    }
+    if (activeBranches !== undefined) {
+      this.ulongArg("--active-branches", activeBranches);
+      return;
+    }
+    for (const name of ["max-pack-size", "big-file-threshold"]) {
+      const v = value(`${name}=`);
+      if (v === undefined) continue;
+      const parsed = parseGitUlong(v);
+      if (parsed === undefined) {
+        // git 2.43 took a bad value for an unknown option
+        if (this.compatibility === "2.43") {
+          this.die("", `This version of fast-import does not support option: ${option}`);
+        }
+        this.die(`--${name}: argument must be a non-negative integer`);
+      }
+      if (name === "max-pack-size" && (parsed as number) < 8192) {
+        this.warn(`warning: max-pack-size is now in bytes, assuming --max-pack-size=${parsed}m`);
+      } else if (name === "max-pack-size" && (parsed as number) < 1024 * 1024) {
+        this.warn("warning: minimum max-pack-size is 1 MiB");
+      }
+      return;
+    }
+    if (option === "stats" || option === "quiet" || option === "allow-unsafe-features") {
       return;
     }
     if (option.startsWith("export-pack-edges=")) {
@@ -975,6 +1017,19 @@ export class FastImportCommand extends PlumbingCommand {
     return entries;
   }
 
+  /**
+   * The entry a tree walk takes for `name`: under `core.ignorecase` the first one whose name
+   * matches ignoring ASCII case (fast-import.c's `fspathncmp`), the name it was stored under
+   * kept.
+   */
+  private findEntry(entries: Map<string, Node>, name: string): [string, Node] | undefined {
+    const exact = entries.get(name);
+    if (!this.ignoreCase) return exact ? [name, exact] : undefined;
+    const folded = asciiLower(name);
+    for (const entry of entries) if (asciiLower(entry[0]) === folded) return entry;
+    return undefined;
+  }
+
   /** tree_content_set */
   private async treeSet(
     root: Node,
@@ -988,7 +1043,7 @@ export class FastImportCommand extends PlumbingCommand {
     if (!name) this.die("empty path component found in input");
     if (!isDir(root.mode)) this.die("non-directories cannot have subtrees");
     const entries = await this.loadTree(root);
-    let e = entries.get(name);
+    let e = this.findEntry(entries, name)?.[1];
     if (e) {
       if (slash < 0) {
         if (!isDir(mode) && e.mode === mode && e.id === id) return false;
@@ -1010,7 +1065,7 @@ export class FastImportCommand extends PlumbingCommand {
       return false;
     }
     e = { mode: S_IFDIR, id: undefined, entries: new Map() };
-    entries.set(name, e);
+    entries.set(this.ignoreCase ? this.revivedName(entries, name) : name, e);
     if (slash < 0) {
       e.mode = mode;
       e.id = id;
@@ -1038,11 +1093,11 @@ export class FastImportCommand extends PlumbingCommand {
     }
     const slash = path.indexOf("/");
     const name = slash < 0 ? path : path.slice(0, slash);
-    const e = entries.get(name);
+    const [key, e] = this.findEntry(entries, name) ?? [name, undefined];
     if (!e || (name === "" && slash >= 0)) return undefined;
     if (slash >= 0 && !isDir(e.mode)) return true;
     if (slash < 0 || !isDir(e.mode)) {
-      entries.delete(name);
+      this.removeEntry(entries, key);
       root.id = undefined;
       return e;
     }
@@ -1052,9 +1107,31 @@ export class FastImportCommand extends PlumbingCommand {
       root.id = undefined;
       return removed;
     }
-    entries.delete(name);
+    this.removeEntry(entries, key);
     root.id = undefined;
     return removed;
+  }
+
+  private removeEntry(entries: Map<string, Node>, key: string): void {
+    entries.delete(key);
+    if (!this.ignoreCase) return;
+    let names = this.removedNames.get(entries);
+    if (!names) {
+      names = new Map();
+      this.removedNames.set(entries, names);
+    }
+    const folded = asciiLower(key);
+    if (!names.has(folded)) names.set(folded, key);
+  }
+
+  /** The name a new entry takes: that of an entry of its spelling removed before the store. */
+  private revivedName(entries: Map<string, Node>, name: string): string {
+    const names = this.removedNames.get(entries);
+    const folded = asciiLower(name);
+    const stored = names?.get(folded);
+    if (stored === undefined) return name;
+    names?.delete(folded);
+    return stored;
   }
 
   /** tree_content_get */
@@ -1068,7 +1145,7 @@ export class FastImportCommand extends PlumbingCommand {
       return cloneNode(root);
     }
     const entries = await this.loadTree(root);
-    const e = entries.get(name);
+    const e = this.findEntry(entries, name)?.[1];
     if (!e) return undefined;
     if (slash < 0) return cloneNode(e);
     if (!isDir(e.mode)) return undefined;
@@ -1079,6 +1156,7 @@ export class FastImportCommand extends PlumbingCommand {
   private async storeTree(node: Node): Promise<ObjectId> {
     if (node.id !== undefined) return node.id;
     const entries = await this.loadTree(node);
+    this.removedNames.delete(entries);
     for (const e of entries.values())
       if (isDir(e.mode) && e.id === undefined) await this.storeTree(e);
     const sorted = [...entries.entries()].sort(([a, x], [b, y]) =>
@@ -1880,7 +1958,12 @@ export class FastImportCommand extends PlumbingCommand {
   /** update_branch: true on a failure */
   private async updateBranch(b: Branch): Promise<boolean> {
     const name = this.refName(b.name);
-    if (name.startsWith("refs/replace/") && name.slice(13) === b.oid) {
+    // git 2.5x drops a replace ref that would name itself (2.43 wrote it)
+    if (
+      this.compatibility !== "2.43" &&
+      name.startsWith("refs/replace/") &&
+      name.slice(13) === b.oid
+    ) {
       await this.refsStore.delete(name).catch(() => false);
       return false;
     }
@@ -1963,6 +2046,31 @@ function hexIdAt(text: string, at: number): string | undefined {
     if (hex.length === length && /^[0-9a-fA-F]+$/.test(hex)) return hex;
   }
   return undefined;
+}
+
+/** git_parse_ulong: a number (base 0) with an optional k, m or g; undefined if refused. */
+function parseGitUlong(value: string): number | undefined {
+  if (!value || value.includes("-")) return undefined;
+  const m = /^\s*\+?(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)(.*)$/.exec(value);
+  if (!m) return undefined;
+  const unit = (m[2] as string).toLowerCase();
+  const factor =
+    unit === "" ? 1 : unit === "k" ? 1024 : unit === "m" ? 1 << 20 : unit === "g" ? 1 << 30 : 0;
+  if (!factor) return undefined;
+  const parsed = strtoulValue(m[1] as string) * factor;
+  // git_parse_unsigned refuses what overflows an unsigned 64-bit value (ERANGE)
+  return parsed > 2 ** 64 - 1 ? undefined : parsed;
+}
+
+/** strtoul's digits with base 0: hex after 0x, octal after 0, else decimal */
+function strtoulValue(digits: string): number {
+  if (/^0[xX]/.test(digits)) return Number.parseInt(digits.slice(2), 16);
+  if (digits.length > 1 && digits.startsWith("0")) return Number.parseInt(digits.slice(1), 8);
+  return Number(digits);
+}
+
+function asciiLower(text: string): string {
+  return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
 function compareBinary(a: string, b: string): number {
