@@ -4,6 +4,7 @@ import {
   type NormalizedUrl,
   normalizeUrl,
   selectUrlMatches,
+  urlMatchedEntries,
 } from "../../src/url/index.js";
 
 const norm = (url: string, allowGlobs = false): NormalizedUrl => {
@@ -87,5 +88,34 @@ describe("selectUrlMatches (urlmatch_config_entry)", () => {
     });
     expect(pick("https://a.example.com/", "cookiefile")).toEqual({ "http.cookiefile": "wildcard" });
     expect(pick("https://other.org/")).toEqual({ "http.sslverify": "plain" });
+  });
+});
+
+describe("urlMatchedEntries options (credential.c's select_all, match_partial_url)", () => {
+  const entries = [
+    { key: "credential.https://example.com/repo.git.helper", value: "longer" },
+    { key: "credential.https://example.com.helper", value: "shorter" },
+    { key: "credential.example.com.helper", value: "partial" },
+  ];
+  const url = norm("https://example.com/repo.git");
+
+  it("by default drops a match worse than one already seen", () => {
+    const values = [...urlMatchedEntries(entries, "credential", url)].map((m) => m.entry.value);
+    expect(values).toEqual(["longer"]);
+  });
+
+  it("with selectAll passes on every match, and asks fallbackMatch for what does not normalize", () => {
+    const asked: string[] = [];
+    const values = [
+      ...urlMatchedEntries(entries, "credential", url, undefined, {
+        selectAll: true,
+        fallbackMatch: (configUrl) => {
+          asked.push(configUrl);
+          return true;
+        },
+      }),
+    ].map((m) => m.entry.value);
+    expect(values).toEqual(["longer", "shorter", "partial"]);
+    expect(asked).toEqual(["example.com"]);
   });
 });

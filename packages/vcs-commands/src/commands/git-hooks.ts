@@ -1080,6 +1080,37 @@ export class HookSession {
   }
 
   /**
+   * A credential helper as credential.c's `run_credential_helper` starts it: `command` (the
+   * helper and its operation, `git credential-store get`) through the shell (`use_shell`) in
+   * the directory git runs in, `stdin` written to it, its stdout kept (read only for `get`),
+   * its stderr git's. Undefined without a runner or a layout (no helper runs); an exit code of
+   * 127 when the runner fails to start it.
+   */
+  async runCredentialHelper(
+    command: string,
+    stdin: string,
+  ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array } | undefined> {
+    const runner = this.runner;
+    if (!runner) return undefined;
+    const layout = await this.host.layout();
+    if (!layout) return undefined;
+    const { invocation } = this.invocationOf(
+      layout,
+      "credential-helper",
+      { kind: "configured", name: "credential-helper", command },
+      { keepStdout: true, prefix: false, stdin },
+    );
+    let outcome: HookOutcome | undefined;
+    try {
+      outcome = await runner.run(invocation);
+    } catch {
+      outcome = undefined;
+    }
+    if (!outcome) return { exitCode: 127, stdout: new Uint8Array(0), stderr: new Uint8Array(0) };
+    return { exitCode: outcome.exitCode, stdout: outcome.stdout, stderr: outcome.stderr };
+  }
+
+  /**
    * A program git runs through the shell with variables of its own (diff.c's
    * `run_external_diff`: `use_shell`, the worktree's top as its directory, its stdout git's):
    * its exit code and output as bytes; undefined without a runner or a layout, an exit code
