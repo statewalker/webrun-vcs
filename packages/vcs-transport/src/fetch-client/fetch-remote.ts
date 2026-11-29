@@ -246,6 +246,11 @@ export interface FetchClientOptions {
    */
   cloning?: boolean;
   /**
+   * A clone that does not seek the remote HEAD (clone.c's `wants_head` off: `--single-branch`
+   * with `--branch`, `--revision`; 2.43's wanted_peer_refs drops it with `--branch` too)
+   */
+  cloneWithoutHead?: boolean;
+  /**
    * `git fetch --update-shallow`: the shallow commits of a shallow server that the fetched
    * history needs are added to the shallow file, where without it each ref whose new history
    * needs one is rejected ("shallow roots are not allowed to be updated")
@@ -624,8 +629,14 @@ export async function fetchFromConnection(
       result.packBytes += walked.bytes;
       return;
     }
+    // mark_complete_and_common_ref: the remote refs complete here are told as common, except
+    // when deepening (nothing is marked COMPLETE then: the haves start from the local tips)
+    const deepeningRequest =
+      request.depth !== undefined ||
+      request.deepenSince !== undefined ||
+      (request.deepenNot?.length ?? 0) > 0;
     const knownCommon: string[] = [];
-    for (const ref of options.refetch ? [] : remoteRefs) {
+    for (const ref of options.refetch || deepeningRequest ? [] : remoteRefs) {
       if (ref.oid && !knownCommon.includes(ref.oid) && (await complete.isComplete(ref.oid))) {
         knownCommon.push(ref.oid);
       }
@@ -898,6 +909,8 @@ export async function fetchFromConnection(
     }
   }
 
+  // a clone seeks the remote HEAD unless clone.c's wants_head is off
+  const seeksHead = options.cloning === true && !options.cloneWithoutHead;
   // wants: the selected tips not here yet (all of them when deepening: their history changes)
   const wants: string[] = [];
   const wanted = new Set<string>();
@@ -910,12 +923,19 @@ export async function fetchFromConnection(
     if (listedNames.has(p.remoteRef)) soughtByName.push({ name: p.remoteRef, oid: p.oid });
     else soughtById.push({ oid: p.oid });
   };
+  // the refs fetch-pack is asked for (transport_fetch_refs): those not up to date here, all
+  // of them when none is left (a deepening fetch whose refs did not move)
+  const sought: PlannedRef[] = [];
+  for (const p of planned) {
+    if (!p.localRef || (await refStore.get(p.localRef)) !== p.oid) sought.push(p);
+  }
+  const askedFor = new Set(sought.length > 0 ? sought : planned);
   for (const p of planned) {
     if (wanted.has(p.oid)) {
-      seek(p);
+      if (askedFor.has(p) || !deepen) seek(p);
       continue;
     }
-    if (deepen || options.refetch || !(await complete.isComplete(p.oid))) {
+    if ((deepen && askedFor.has(p)) || options.refetch || !(await complete.isComplete(p.oid))) {
       wants.push(p.oid);
       wanted.add(p.oid);
       seek(p);
@@ -946,7 +966,7 @@ export async function fetchFromConnection(
   // (get_shallow_commits: a shallow server's shallow-info follows it)
   {
     const soughtNames = new Set([...planned.map((p) => p.remoteRef), ...tagsOfTips]);
-    if (options.cloning) soughtNames.add("HEAD");
+    if (seeksHead) soughtNames.add("HEAD");
     const firstName = new Map<string, string>();
     for (const ref of remoteRefs) {
       if (!ref.oid || !soughtNames.has(ref.name)) continue;
@@ -962,23 +982,18 @@ export async function fetchFromConnection(
       return compareRefNames(x, y);
     });
   }
-  // the refs fetch-pack was asked for (transport_fetch_refs: those not up to date here)
-  const sought: PlannedRef[] = [];
-  for (const p of planned) {
-    if (!p.localRef || (await refStore.get(p.localRef)) !== p.oid) sought.push(p);
-  }
   const shallowRejected = new Set<PlannedRef>();
   if (wants.length > 0) {
     // clone's mapped refs start with the remote HEAD (wanted_peer_refs)
     const soughtNames = new Set([...sought, ...opportunistic].map((p) => p.remoteRef));
-    if (options.cloning) soughtNames.add("HEAD");
+    if (seeksHead) soughtNames.add("HEAD");
     promisorSought = remoteRefs.filter((r) => r.oid && soughtNames.has(r.name));
     // add_wants' order: one pass over the sought refs sorted by name (do_fetch_pack, a clone's
     // remote HEAD first: wanted_peer_refs), then the ids no listed ref matched, sorted as
     // fetch-pack sorts its sought array (an exact id's name is its hex)
     const ordered: WantEntry[] = [];
     if (soughtByName.length > 0) {
-      const head = options.cloning ? remoteRefs.find((r) => r.name === "HEAD") : undefined;
+      const head = seeksHead ? remoteRefs.find((r) => r.name === "HEAD") : undefined;
       if (head?.oid && wanted.has(head.oid)) {
         soughtByName.push({ name: "HEAD", oid: head.oid });
       }
@@ -1079,7 +1094,12 @@ export async function fetchFromConnection(
     } else {
       const backfillWants = [...new Set(backfill.map((r) => r.oid as string))];
       promisorSought = backfill;
-      await runFetchPack(backfillWants, {});
+      // backfill_tags passes the tags to fetch-pack as sought refs: `want-ref <tag>` lines
+      // where the server takes them, in add_wants' order (by name)
+      const wantRefs: WantEntry[] = backfill
+        .map((r) => ({ name: r.name, oid: r.oid as string }))
+        .sort((x, y) => compareRefNames(x.name, y.name));
+      await runFetchPack(backfillWants, { wantRefs });
       for (const ref of backfill) {
         if (await complete.isComplete(ref.oid as string)) {
           followed.push({
