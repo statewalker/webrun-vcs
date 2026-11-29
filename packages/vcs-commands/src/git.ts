@@ -65,6 +65,7 @@ import {
   HistoryFixupCommand,
   HistoryRewordCommand,
   HistorySplitCommand,
+  HistorySquashCommand,
   HookListCommand,
   HookRunCommand,
   InitCommand,
@@ -557,6 +558,20 @@ export class Git implements Disposable {
   historyFixup(): HistoryFixupCommand {
     this.checkClosed();
     return new HistoryFixupCommand(this._workingCopy);
+  }
+
+  /**
+   * `git history squash <revision-range>` (git master): the commits of the range folded into
+   * one, its descendants replayed, the branches on them moved; trees, index and worktree stay.
+   *
+   * @example
+   * ```typescript
+   * await git.historySquash().addArgument("main~3..main").setEdit(false).call();
+   * ```
+   */
+  historySquash(): HistorySquashCommand {
+    this.checkClosed();
+    return new HistorySquashCommand(this._workingCopy);
   }
 
   /**
