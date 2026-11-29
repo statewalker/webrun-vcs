@@ -166,6 +166,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
   private rerereAutoUpdate?: boolean;
   private commit = true;
   private message?: string;
+  private compatibility?: "2.43" | "2.56";
   private cleanupMode?: CleanupMode;
   private inProcess = false;
   private noVerify = false;
@@ -587,6 +588,21 @@ export class MergeCommand extends GitCommand<MergeResult> {
   /** git sets `warn_on_auto_comment_char`: 2.5x warns of `core.commentChar=auto` here. */
   protected override autoCommentCharWarningEntryPoints(): readonly string[] {
     return ["call"];
+  }
+
+  /**
+   * Which git's behaviour to follow where 2.43 and 2.5x differ (the `core.commentChar=auto`
+   * warning, merge-ort's messages under `merge.verbosity`). Default: the hook runner's
+   * compatibility, else 2.56. `git pull` passes its own.
+   */
+  setCompatibility(version: "2.43" | "2.56"): this {
+    this.checkCallable();
+    this.compatibility = version;
+    return this;
+  }
+
+  protected override gitCompatibility(): "2.43" | "2.56" {
+    return this.compatibility ?? this.hooks.compatibility;
   }
 
   /**
@@ -1244,7 +1260,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
       };
     }
     // merge_ort_recursive's show_msgs (git 2.50+): no messages at verbosity 0
-    if (this.hooks.compatibility === "2.43" || mergeVerbosityOf(this.workingCopy) !== 0) {
+    if (this.gitCompatibility() === "2.43" || mergeVerbosityOf(this.workingCopy) !== 0) {
       output.push(...(merge?.messages ?? []));
     }
     // git's merge_msg: the message given, or fmt-merge-msg's, without its last newline

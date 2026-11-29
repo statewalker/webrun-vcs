@@ -58,6 +58,12 @@ export interface FetchRefUpdate {
    */
   aborted?: boolean;
   /**
+   * git's refusal of the new value (`trying to write non-commit object <id> to branch
+   * '<ref>'`, ...; `FetchClientOptions.verifyRefTarget`), which git reports as `error: ` (set
+   * with {@link storeError})
+   */
+  targetError?: string;
+  /**
    * How git prints it: `[new branch]`, `[new tag]`, `abc1234..def5678`, `+ abc1234...def5678`,
    * `[tag update]` (a forced tag), `[rejected]`, `[up to date]`; ids as long as git's
    * find_unique_abbrev makes them under `core.abbrev`
@@ -337,6 +343,12 @@ export async function applyRefUpdates(
      * fetch refused an update (git aborts its transaction then)
      */
     emptyTransaction?: boolean;
+    /**
+     * git 2.43's check of each new value while its transaction is prepared
+     * (`write_ref_to_lockfile`): git's message for a value it refuses. Without `atomic` the
+     * ref is refused on its own (its `targetError`), with it the whole transaction fails.
+     */
+    verifyTarget?: (localRef: string, oid: string) => Promise<string | undefined>;
   } = {},
 ): Promise<string | undefined> {
   const writes = updates.filter((u) => u.status !== "rejected" && u.status !== "up-to-date");
@@ -388,6 +400,19 @@ export async function applyRefUpdates(
     // the zero id deletes, as in a push command
     for (const name of deletes) await refStore.update(name, nullObjectIdLike(writes[0]?.newOid));
     return undefined;
+  }
+  if (options.atomic && options.verifyTarget) {
+    // git 2.43 checks while preparing the one transaction: a refusal fails it as a whole
+    for (const u of writes) {
+      const error = await options.verifyTarget(u.localRef, u.newOid);
+      if (error === undefined) continue;
+      for (const w of writes) {
+        reject(w, w === u ? error : "atomic transaction failed");
+        w.aborted = true;
+      }
+      u.targetError = error;
+      return error;
+    }
   }
   if (options.atomic) {
     // one batch, each ref logged with its own message, as git's transaction logs it; the
@@ -464,6 +489,13 @@ export async function applyRefUpdates(
     ];
   }
   for (const u of rest) {
+    // git 2.43 checks the new value while preparing the ref's own transaction
+    const targetError = await options.verifyTarget?.(u.localRef, u.newOid);
+    if (targetError !== undefined) {
+      reject(u, targetError);
+      u.targetError = targetError;
+      continue;
+    }
     let result: Awaited<ReturnType<NonNullable<RefStore["batch"]>>>;
     try {
       result = await refStore.batch([command(u)], logOf(u));

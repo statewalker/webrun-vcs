@@ -255,7 +255,8 @@ export class MergeOneFileCommand extends GitCommand<PlumbingTextOutput> {
   /** @internal What the shared runner needs of this command. */
   get oneFileHost(): OneFileHost {
     return {
-      worktree: this.worktreeAccess,
+      // a bare repository's working copy refuses its worktree: none, asked without touching it
+      worktree: this.optionalWorktree,
       blobs: this.blobs,
       style: () => conflictStyleOf(this.workingCopy),
       updateIndex: () => new UpdateIndexCommand(this.workingCopy).shareHooksOf(this),
@@ -323,7 +324,8 @@ export async function runMergeOneFile(
   const worktree = host.worktree;
   if (!worktree) {
     out.error("fatal: this operation must be run in a work tree");
-    out.error("Cannot chdir to , the toplevel of the working tree");
+    // (gettextln of a literal `\$cdup`: git prints the name, not its value)
+    out.error("Cannot chdir to $cdup, the toplevel of the working tree");
     return out.done(1);
   }
   if (args.length !== 7) {

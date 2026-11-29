@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { Refs, RefTransactionHook } from "@statewalker/vcs-core";
+import type { GitObjects, Refs, RefTransactionHook } from "@statewalker/vcs-core";
 import { createGitFilesBackend } from "@statewalker/vcs-store-files";
 import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 import { type HookSession, refTransactionHookOf } from "../src/index.js";
@@ -76,6 +76,7 @@ export class RefTwins {
   readonly ours: string;
   private readonly env: Record<string, string>;
   private cachedRefs: Refs | undefined;
+  private cachedObjects: GitObjects | undefined;
   /** What our store's reference-transaction hook heard, as git's hook script logs it */
   readonly ourHookLog: string[] = [];
 
@@ -185,7 +186,9 @@ export class RefTwins {
   async oursRefs(): Promise<Refs> {
     if (this.cachedRefs) return this.cachedRefs;
     const files = createNodeFilesApi({ rootDir: this.ours });
-    const refs = (await createGitFilesBackend({ files })).history.refs;
+    const history = (await createGitFilesBackend({ files })).history;
+    this.cachedObjects = history.objects;
+    const refs = history.refs;
     const log = this.ourHookLog;
     const session = {
       compatibility: this.git.compatibility,
@@ -201,6 +204,12 @@ export class RefTwins {
     );
     this.cachedRefs = refs;
     return refs;
+  }
+
+  /** The objects of our twin (what commands verify ref targets against). */
+  async oursObjects(): Promise<GitObjects> {
+    await this.oursRefs();
+    return this.cachedObjects as GitObjects;
   }
 
   /** The refs of a twin as native git lists them. */
@@ -270,7 +279,8 @@ export class RefTwins {
 
 /**
  * What a refusal of native `git update-ref` is about, from its `fatal:` line, in the words of
- * ours' `RefRejectReason` (`missing-object` has no reason of ours: our stores do not check
+ * ours' `RefRejectReason` (`missing-object` and `non-commit` are `verifyRefTargets`' reasons,
+ * which commands check before a batch: our stores do not check
  * that a written object exists).
  */
 export function refusalOf(stderr: string): { name: string; reason: string } | undefined {
@@ -278,6 +288,7 @@ export function refusalOf(stderr: string): { name: string; reason: string } | un
   if (!line) return undefined;
   const named = /'([^']+)'/.exec(line)?.[1] ?? "";
   if (/with nonexistent object/.test(line)) return { name: named, reason: "missing-object" };
+  if (/trying to write non-commit object/.test(line)) return { name: named, reason: "non-commit" };
   if (/cannot process '([^']+)' and '([^']+)' at the same time/.test(line)) {
     return { name: named, reason: "df-conflict" };
   }

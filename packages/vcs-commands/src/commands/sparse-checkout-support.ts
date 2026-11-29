@@ -36,7 +36,7 @@ import {
 } from "@statewalker/vcs-working-tree";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import { worktreeModeTrust } from "./core-config.js";
-import { planFlatRestore, writeTreeRestorePlan } from "./tree-restore.js";
+import { type CheckoutRef, planFlatRestore, writeTreeRestorePlan } from "./tree-restore.js";
 import {
   flaggedEntryDiffers,
   pruneEmptyParents,
@@ -432,6 +432,11 @@ export class SparseUnpack {
       overwrite?: boolean;
       warnUnmerged?: boolean;
       preserveIgnored?: boolean;
+      /**
+       * git's checkout metadata of the unpack (`o->meta`: the ref and commit
+       * `init_checkout_metadata` gave), which check_updates hands every write, these included
+       */
+      metadata?: CheckoutRef;
     } = {},
   ): Promise<SparseApplyOutcome> {
     const { staging, worktree } = ctx;
@@ -528,6 +533,7 @@ export class SparseUnpack {
         replaceInTheWay: true,
         ...(options.overwrite ? { discardUntracked: true } : {}),
         attributes: { direction: "checkout", index: attributesIndexOf(index) },
+        ...(options.metadata ? { metadata: options.metadata } : {}),
       });
       written.push(...writing.map((e) => e.path));
     }

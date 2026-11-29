@@ -1126,7 +1126,33 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
         await this.files.write(path, [new TextEncoder().encode(`${before}${content}`)]);
       },
     };
-    return { history: this.history, config, worktrees: this, bareRepository };
+    // $GIT_INDEX_FILE (else <git dir>/index): the index git's index-only plumbing uses here
+    const indexFile =
+      this.options.indexFile !== undefined
+        ? normalizePath(this.options.indexFile)
+        : `${this.commonDir}/index`;
+    const staging = new FileStagingStore(this.files, indexFile, {
+      defaultTrees: this.history.trees,
+      gitDir: this.commonDir,
+      objectFormat: objectFormatOf(this.history.objects),
+    });
+    // git reads no index for a command that does not use it: an unreadable index file is
+    // kept as `stagingReadError` (the staging left empty), refused by the commands that read
+    // it (worktreeAdminWorkingCopy's `readStaging`), not by opening the repository
+    let stagingReadError: unknown;
+    try {
+      await staging.read();
+    } catch (error) {
+      stagingReadError = error;
+    }
+    return {
+      history: this.history,
+      config,
+      worktrees: this,
+      bareRepository,
+      staging,
+      ...(stagingReadError !== undefined ? { stagingReadError } : {}),
+    };
   }
 
   async updateHead(

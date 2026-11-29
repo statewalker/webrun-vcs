@@ -470,4 +470,79 @@ describeGit("filter.<driver>.process against native git (t0021)", () => {
       expect(state(tw.ours)).toEqual(state(tw.native));
     });
   }
+
+  it("checkout -b over an unborn index: no ref= without a start point, HEAD's branch with HEAD", async () => {
+    // no .git/index and no files: the HEAD -> HEAD switch of `checkout -q -b` is an initial
+    // checkout writing every file through the filter
+    const config = PROTOCOL();
+    const tw = twins(
+      [
+        filesScript({ "in.r": "x\n" }),
+        "git add .",
+        "git commit -q -m one",
+        "rm -f .git/index in.r .gitattributes debug.log",
+      ].join("\n"),
+      config,
+    );
+    let r = await both(tw, config, ["checkout", "-q", "-b", "new"], (repo) =>
+      repo.checkout().setCreateBranch(true).setName("new").call(),
+    );
+    expect(r.nativeLog).toContain("IN: smudge in.r treeish=");
+    expect(logWithoutClean(r.oursLog)).toBe(logWithoutClean(r.nativeLog));
+    expect(state(tw.ours)).toEqual(state(tw.native));
+    for (const dir of [tw.native, tw.ours])
+      sh(dir, "rm -f .git/index in.r .gitattributes debug.log");
+    r = await both(tw, config, ["checkout", "-q", "-b", "new2", "HEAD"], (repo) =>
+      repo.checkout().setCreateBranch(true).setName("new2").setStartPoint("HEAD").call(),
+    );
+    expect(r.nativeLog).toContain("IN: smudge in.r ref=refs/heads/new treeish=");
+    expect(logWithoutClean(r.oursLog)).toBe(logWithoutClean(r.nativeLog));
+    expect(state(tw.ours)).toEqual(state(tw.native));
+  });
+
+  it("checkout -b without a start point sends no ref= (switch_branches names it HEAD, no setup_branch_path)", async () => {
+    // a sparse checkout whose patterns now take `out/` back in: the HEAD -> HEAD two-way merge
+    // of `checkout -q -b` writes `out/a.r` through the filter
+    const config = PROTOCOL();
+    const tw = twins(
+      [
+        "mkdir out",
+        filesScript({ "out/a.r": "hello\n", "in.r": "x\n" }),
+        "git add .",
+        `git commit -q -m one`,
+        "git sparse-checkout set --no-cone /.gitattributes /in.r 2>/dev/null",
+        "echo '/*' >.git/info/sparse-checkout",
+        "rm -f debug.log",
+      ].join("\n"),
+      config,
+    );
+    const back = () => {
+      for (const dir of [tw.native, tw.ours]) {
+        sh(
+          dir,
+          [
+            "printf '/.gitattributes\\n/in.r\\n' >.git/info/sparse-checkout",
+            "git sparse-checkout reapply 2>/dev/null",
+            "echo '/*' >.git/info/sparse-checkout",
+            "rm -f debug.log",
+          ].join("\n"),
+          envOf(config),
+        );
+      }
+    };
+    let r = await both(tw, config, ["checkout", "-q", "-b", "new"], (repo) =>
+      repo.checkout().setCreateBranch(true).setName("new").call(),
+    );
+    expect(r.nativeLog).toContain("IN: smudge out/a.r treeish=");
+    expect(logWithoutClean(r.oursLog)).toBe(logWithoutClean(r.nativeLog));
+    expect(state(tw.ours)).toEqual(state(tw.native));
+    // an explicit HEAD goes through setup_branch_path: dwim_ref's HEAD is its branch
+    back();
+    r = await both(tw, config, ["checkout", "-q", "-b", "new2", "HEAD"], (repo) =>
+      repo.checkout().setCreateBranch(true).setName("new2").setStartPoint("HEAD").call(),
+    );
+    expect(r.nativeLog).toContain("IN: smudge out/a.r ref=refs/heads/new treeish=");
+    expect(logWithoutClean(r.oursLog)).toBe(logWithoutClean(r.nativeLog));
+    expect(state(tw.ours)).toEqual(state(tw.native));
+  });
 });
