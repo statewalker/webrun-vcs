@@ -63,8 +63,8 @@ export const DEFAULT_FOR_EACH_REF_FORMAT = "%(objectname) %(objecttype)\t%(refna
  * command-line order (the last one is the primary key), `refname` after them unless
  * {@link setNoSort}; `-key` reverses and `version:key` compares as versions
  * (`versionsort.suffix`). `%(signature...)` checks a commit's signature through the host's
- * verifier, as `verify-commit` does (its error lines in `warnings`). Not supported:
- * `%(objectsize:disk)` and `%(deltabase)` refuse with a {@link RefFilterError}.
+ * verifier, as `verify-commit` does (its error lines in `warnings`). `%(objectsize:disk)` and
+ * `%(deltabase)` read the object's pack entry header or loose file (`objectDiskInfoOf`).
  */
 export class ForEachRefCommand extends RefListingCommand<ForEachRefResult> {
   private format = DEFAULT_FOR_EACH_REF_FORMAT;
