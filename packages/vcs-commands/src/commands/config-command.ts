@@ -425,6 +425,34 @@ export class ConfigCommand extends GitCommand<ConfigCommandResult> {
     }
   }
 
+  /**
+   * The values of the key {@link get} names, as git's `git_configset_get_string_multi` reads
+   * them before checking them: in order, `undefined` for a key written without a value. Reads
+   * what `get` reads (the scope's file or `--file`, else the whole configuration); a file it
+   * cannot open has no values.
+   *
+   * @example
+   * ```typescript
+   * const repos = await new ConfigCommand(wc).setScope("global").get("maintenance.repo").callValues();
+   * ```
+   */
+  async callValues(): Promise<(string | undefined)[]> {
+    this.checkCallable();
+    this.setCallable(false);
+    const action = this.action;
+    if (action?.kind !== "get") throw new GitApiError("callValues() needs a key: call get()");
+    const parsed = parseConfigKey(action.key);
+    if ("status" in parsed) throw new GitApiError(parsed.error);
+    try {
+      return (await this.readEntries(false)).filter((e) => e.key === parsed.key).map((e) => e.text);
+    } catch (error) {
+      if (error instanceof Refusal) {
+        throw new GitApiError(error.lines.join("\n"), { exitCode: error.exitCode });
+      }
+      throw error;
+    }
+  }
+
   private async run(action: ConfigAction): Promise<ConfigCommandResult> {
     if (this.type !== undefined && !CONFIG_VALUE_TYPES.includes(this.type)) {
       throw fatal(`unrecognized --type argument, ${this.type}`);

@@ -279,6 +279,14 @@ export interface GitHostEnvironment {
    */
   fsmonitor?: FsmonitorProvider;
   /**
+   * The operating system's scheduler that runs `git maintenance run --schedule=<frequency>`
+   * in the background (`git maintenance start`/`stop`, builtin/gc.c's `scheduler_fn`): the
+   * host writes the crontab, systemd timers, launchd plists or scheduled tasks itself.
+   * Absent: no scheduler is available, as for a git that finds none (`start` dies, `stop`
+   * has nothing to disable).
+   */
+  maintenanceScheduler?: MaintenanceScheduler;
+  /**
    * Opens a byte port to a local IPC endpoint git talks to over simple-ipc: today the builtin
    * file system monitor daemon (`core.fsmonitor=true`), at `<git dir>/fsmonitor--daemon.ipc`.
    * The port speaks webrun-rpc's stream tier (`duplexOverPort` on the commands' side, one
@@ -765,3 +773,63 @@ export interface FsmonitorProvider {
   /** Asks the monitor; undefined (or a throw) is a failed query: git checks every entry */
   query(query: FsmonitorQuery): Promise<FsmonitorAnswer | undefined>;
 }
+
+/**
+ * git's background schedulers by the names it prints (`<name> scheduler is not available`):
+ * cron, systemd timers, launchd and the Windows Task Scheduler.
+ */
+export type MaintenanceSchedulerName = "crontab" | "systemctl" | "launchctl" | "schtasks";
+
+/** `git maintenance run --schedule=<frequency>`'s frequencies, in git's order. */
+export type MaintenanceFrequency = "hourly" | "daily" | "weekly";
+
+/**
+ * One scheduler's update (git's `update_schedule(run_maintenance, fd)`): enable the
+ * background runs of every registered repository, or remove them.
+ */
+export interface MaintenanceScheduleRequest {
+  scheduler: MaintenanceSchedulerName;
+  /** true: schedule the runs (`start`); false: remove them (`start` with another scheduler, `stop`) */
+  enable: boolean;
+  /** The runs git schedules: hourly, daily and weekly */
+  frequencies: readonly MaintenanceFrequency[];
+  /**
+   * What git schedules for a frequency, as the arguments after `git` (git puts
+   * `"<exec-path>/git" --exec-path=<exec-path>` before them): 2.5x's
+   * `-c credential.interactive=false -c core.askPass=true for-each-repo --keep-going
+   * --config=maintenance.repo maintenance run --schedule=<frequency>`, 2.43's without the
+   * `-c` pairs and `--keep-going`
+   */
+  command(frequency: MaintenanceFrequency): string[];
+  /** The minute past the hour git runs them at (`get_random_minute`, 0 to 59) */
+  minute: number;
+}
+
+/**
+ * The host side of `git maintenance start`/`stop`: which schedulers it can drive and the
+ * update of one. An update that fails returns `false` (or `{ ok: false }` with git's
+ * `error:` lines to print, such as `error: failed to run 'crontab'; your system might not
+ * support 'cron'`); `start` then dies with `fatal: failed to set up maintenance schedule`.
+ *
+ * @example
+ * ```typescript
+ * const maintenanceScheduler: MaintenanceScheduler = {
+ *   isAvailable: (name) => name === "crontab",
+ *   async updateSchedule(request) {
+ *     await writeCrontab(request.enable ? request.frequencies.map((f) => request.command(f)) : []);
+ *   },
+ * };
+ * ```
+ */
+export interface MaintenanceScheduler {
+  isAvailable(scheduler: MaintenanceSchedulerName): boolean | Promise<boolean>;
+  updateSchedule(
+    request: MaintenanceScheduleRequest,
+  ): MaintenanceScheduleOutcome | Promise<MaintenanceScheduleOutcome>;
+}
+
+/**
+ * What a scheduler update answers: `undefined` or `true` for success, `false` for a failure,
+ * or `{ ok, errors }` with the `error:` lines git would print.
+ */
+export type MaintenanceScheduleOutcome = boolean | { ok: boolean; errors?: string[] } | undefined;
