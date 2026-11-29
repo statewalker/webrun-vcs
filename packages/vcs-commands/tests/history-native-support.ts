@@ -1,9 +1,10 @@
 /**
- * `git history reword`, `split` (builtin/history.c, git 2.54+) and `drop` (2.56+), native
- * twins of t3450-history.sh, t3451-history-reword.sh, t3452-history-split.sh and
- * t3454-history-drop.sh (skipped where the native git has no `drop`): each fixture is
- * built with native git and copied (`cp -a`); one copy runs native `git history`, the other
- * our `HistoryRewordCommand`/`HistorySplitCommand`/`HistoryDropCommand`, with the same
+ * `git history reword`, `split` (builtin/history.c, git 2.54+), `fixup` (2.55+) and `drop`
+ * (2.56+), native twins of t3450-history.sh, t3451-history-reword.sh, t3452-history-split.sh,
+ * t3453-history-fixup.sh and t3454-history-drop.sh (skipped where the native git lacks the
+ * subcommand): each fixture is built with native git and copied (`cp -a`); one copy runs
+ * native `git history`, the other our `HistoryRewordCommand`/`HistorySplitCommand`/
+ * `HistoryFixupCommand`/`HistoryDropCommand`, with the same
  * editor answers (the messages a fake editor writes, in order) and the same hunk answers (git's stdin). Compared: exit
  * status, stdout (dry-run ref updates, split's hunk transcript), stderr, what each editor was
  * shown, `COMMIT_EDITMSG`, then every ref, HEAD, the reflogs, the commits reachable (their
@@ -67,6 +68,15 @@ export function hasHistoryDrop(native: NativeGit): boolean {
   return /usage: git history drop/.test(r.stdout + r.stderr);
 }
 
+/** Whether `binary` has `git history fixup` (2.55+). */
+export function hasHistoryFixup(native: NativeGit): boolean {
+  const r = spawnSync(native.binary, ["history", "fixup", "-h"], {
+    env: native.env(tmpdir()),
+    encoding: "utf8",
+  });
+  return /usage: git history fixup/.test(r.stdout + r.stderr);
+}
+
 /**
  * Whether `binary`'s `git history` signs its rewrites (`-S`, `--[no-]gpg-sign`,
  * `commit.gpgSign`): git master, after 2.56.1, whose `git history` signs nothing and refuses
@@ -87,6 +97,8 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
   const itSigning = native && historySigns(native) ? it : it.skip;
   // drop is 2.56+
   const itDrop = native && hasHistoryDrop(native) ? it : it.skip;
+  // fixup is 2.55+
+  const itFixup = native && hasHistoryFixup(native) ? it : it.skip;
 
   describeGit(title, () => {
     const nat = native as NativeGit;
@@ -741,6 +753,22 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
           expect(ok(t.ours, "cat-file", "commit", "HEAD~2").includes("gpgsig ")).toBe(signs);
         },
       );
+      itSigning(
+        `t3453-history-fixup.sh: 'fixup ${args.join(" ")} with commit.gpgsign=${conf} ${will} sign rewritten history'`,
+        async () => {
+          const t = twins(linear());
+          for (const d of [t.native, t.ours]) {
+            writeFileSync(join(d, "second.t"), "fix\n", { flag: "a" });
+            ok(d, "add", "second.t");
+          }
+          await step(t, ["fixup", ...args, "HEAD~"], {
+            config: { "gpg.program": fakeGpg(), "commit.gpgsign": conf },
+          });
+          for (const rev of ["HEAD~", "HEAD"]) {
+            expect(ok(t.ours, "cat-file", "commit", rev).includes("gpgsig ")).toBe(signs);
+          }
+        },
+      );
     }
 
     itSigning(
@@ -1088,6 +1116,407 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
       expect(readFileSync(join(t.ours, "f"), "utf8")).toContain("kept change");
     });
 
+    // t3453-history-fixup.sh (git 2.55+)
+
+    /** `git history fixup <argv>` in both twins (the native outcome). */
+    const fixup = (t: { native: string; ours: string }, argv: string[], options?: StepOptions) =>
+      step(t, ["fixup", ...argv], options);
+
+    /** Runs `edit(dir)` in both twins (staging the same change). */
+    const stage = (t: { native: string; ours: string }, edit: (dir: string) => void) => {
+      edit(t.native);
+      edit(t.ours);
+    };
+
+    /** `echo <line> >><file> && git add <file>` */
+    const append = (file: string, line: string) => (dir: string) => {
+      writeFileSync(join(dir, file), `${line}\n`, { flag: "a" });
+      ok(dir, "add", "--", file);
+    };
+
+    /** initial; file.txt "content" added as "add file" */
+    const withFile = (more?: (dir: string) => void) => {
+      const dir = repository();
+      commit(dir, "initial");
+      writeFileSync(join(dir, "file.txt"), "content\n");
+      ok(dir, "add", "file.txt");
+      commitAll(dir, "add file");
+      more?.(dir);
+      return dir;
+    };
+
+    /** base, remove-me removed as "remove", then reintroduced (t3453's empty-replay history) */
+    const reintroduced = () => {
+      const dir = repository();
+      writeFileSync(join(dir, "base"), "");
+      writeFileSync(join(dir, "remove-me"), "");
+      ok(dir, "add", ".");
+      commitAll(dir, "base");
+      ok(dir, "rm", "-q", "remove-me");
+      commitAll(dir, "remove");
+      writeFileSync(join(dir, "reintroduce"), "");
+      writeFileSync(join(dir, "remove-me"), "");
+      ok(dir, "add", ".");
+      commitAll(dir, "reintroduce");
+      return dir;
+    };
+
+    /** base; branch at base; tip on main; branch-tip on branch (back on main unless stay) */
+    const forked = (tip: string, branchTip: string, stay = false) => {
+      const dir = repository();
+      commit(dir, "base");
+      ok(dir, "branch", "branch");
+      commit(dir, tip);
+      ok(dir, "switch", "-q", "branch");
+      commit(dir, branchTip);
+      if (!stay) ok(dir, "switch", "-q", "main");
+      return dir;
+    };
+
+    const addFix = (dir: string) => {
+      writeFileSync(join(dir, "fix.txt"), "fix\n");
+      ok(dir, "add", "fix.txt");
+    };
+
+    itFixup('t3453-history-fixup.sh: "errors on missing commit argument"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      await fixup(twins(dir), []);
+    });
+
+    itFixup('t3453-history-fixup.sh: "errors on too many arguments"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      await fixup(twins(dir), ["HEAD", "HEAD"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "errors on unknown revision"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      await fixup(twins(dir), ["does-not-exist"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "errors when nothing is staged"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      await fixup(twins(dir), ["HEAD"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "errors in a bare repository"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      const bare = join(root, `bare-${counter++}.git`);
+      ok(root, "clone", "-q", "--bare", dir, bare);
+      bareDirs.add(bare);
+      await fixup(twins(bare), ["HEAD"], { bare: true });
+    });
+
+    itFixup('t3453-history-fixup.sh: "errors with invalid --empty= value"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      await fixup(twins(dir), ["--empty=bogus", "HEAD"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "can fixup the tip commit"', async () => {
+      const t = twins(withFile());
+      stage(t, append("file.txt", "fix"));
+      await fixup(t, ["HEAD"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "can fixup a commit in the middle of history"', async () => {
+      const t = twins(withFile((dir) => commit(dir, "third")));
+      stage(t, append("file.txt", "fix"));
+      await fixup(t, ["HEAD~"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "can fixup root commit"', async () => {
+      const dir = repository();
+      writeFileSync(join(dir, "root.txt"), "initial\n");
+      ok(dir, "add", "root.txt");
+      commitAll(dir, "root");
+      commit(dir, "second");
+      const t = twins(dir);
+      stage(t, append("root.txt", "fix"));
+      await fixup(t, ["HEAD~"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "preserves commit message and authorship"', async () => {
+      const dir = repository();
+      commit(dir, "initial");
+      writeFileSync(join(dir, "file.txt"), "content\n");
+      ok(dir, "add", "file.txt");
+      commitAll(dir, "original message", "--author=Original <original@example.com>");
+      const t = twins(dir);
+      stage(t, append("file.txt", "fix"));
+      await fixup(t, ["HEAD"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "updates all descendant branches by default"', async () => {
+      const t = twins(forked("ours", "theirs"));
+      stage(t, addFix);
+      await fixup(t, ["base"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "can fixup commit on a different branch"', async () => {
+      const dir = repository();
+      commit(dir, "base");
+      ok(dir, "branch", "theirs");
+      commit(dir, "ours");
+      ok(dir, "switch", "-q", "theirs");
+      commit(dir, "theirs");
+      const t = twins(dir);
+      stage(t, addFix);
+      await fixup(t, ["theirs"]);
+    });
+
+    itFixup(
+      't3453-history-fixup.sh: "--dry-run prints ref updates without modifying repo"',
+      async () => {
+        const t = twins(forked("main-tip", "branch-tip"));
+        stage(t, addFix);
+        await fixup(t, ["--dry-run", "base"]);
+        await fixup(t, ["-n", "--update-refs=head", "base"]);
+      },
+    );
+
+    itFixup('t3453-history-fixup.sh: "--update-refs=head updates only HEAD"', async () => {
+      const t = twins(forked("main-tip", "branch-tip", true));
+      stage(t, addFix);
+      await fixup(t, ["--update-refs=head", "base"]);
+    });
+
+    itFixup(
+      't3453-history-fixup.sh: "--update-refs=head refuses to rewrite commits not in HEAD ancestry"',
+      async () => {
+        const dir = repository();
+        commit(dir, "base");
+        ok(dir, "branch", "other");
+        commit(dir, "main-tip");
+        ok(dir, "switch", "-q", "other");
+        commit(dir, "other-tip");
+        const t = twins(dir);
+        stage(t, addFix);
+        await fixup(t, ["--update-refs=head", "main-tip"]);
+      },
+    );
+
+    /** file.txt "line one" as first, "line two" as second, then `staged` staged */
+    const overwritten = (first: string, second: string, staged: string) => {
+      const dir = repository();
+      writeFileSync(join(dir, "file.txt"), `${first}\n`);
+      ok(dir, "add", "file.txt");
+      commitAll(dir, first === "base" ? "base" : "first");
+      writeFileSync(join(dir, "file.txt"), `${second}\n`);
+      ok(dir, "add", "file.txt");
+      commitAll(dir, second === "change" ? "change" : "second");
+      const t = twins(dir);
+      stage(t, (d) => {
+        writeFileSync(join(d, "file.txt"), `${staged}\n`);
+        ok(d, "add", "file.txt");
+      });
+      return t;
+    };
+
+    itFixup('t3453-history-fixup.sh: "aborts when fixup would produce conflicts"', async () => {
+      await fixup(overwritten("line one", "line two", "conflicting change"), ["HEAD~"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "index is unchanged on conflict"', async () => {
+      await fixup(overwritten("base", "change", "conflict"), ["HEAD~"]);
+    });
+
+    itFixup(
+      't3453-history-fixup.sh: "--reedit-message opens editor for the commit message"',
+      async () => {
+        const t = twins(withFile());
+        stage(t, append("file.txt", "fix"));
+        await fixup(t, ["--reedit-message", "HEAD"], { messages: ["add file with fix"] });
+      },
+    );
+
+    itFixup(
+      't3453-history-fixup.sh: "retains unstaged working tree changes after fixup"',
+      async () => {
+        const dir = repository();
+        writeFileSync(join(dir, "a"), "");
+        writeFileSync(join(dir, "b"), "");
+        ok(dir, "add", ".");
+        commitAll(dir, "initial commit");
+        const t = twins(dir);
+        stage(t, (d) => {
+          writeFileSync(join(d, "a"), "staged\n");
+          writeFileSync(join(d, "b"), "unstaged\n");
+          ok(d, "add", "a");
+        });
+        await fixup(t, ["HEAD"]);
+      },
+    );
+
+    itFixup(
+      't3453-history-fixup.sh: "index is clean after fixup when target is HEAD"',
+      async () => {
+        const dir = repository();
+        commit(dir, "initial");
+        const t = twins(dir);
+        stage(t, addFix);
+        await fixup(t, ["HEAD"]);
+      },
+    );
+
+    itFixup(
+      't3453-history-fixup.sh: "--empty=drop removes target commit and replays descendants onto its parent"',
+      async () => {
+        const t = twins(linear());
+        stage(t, (d) => ok(d, "rm", "-q", "second.t"));
+        await fixup(t, ["--empty=drop", "HEAD~"]);
+      },
+    );
+
+    itFixup(
+      't3453-history-fixup.sh: "--empty=drop errors out when dropping the root commit"',
+      async () => {
+        const dir = repository();
+        commit(dir, "first");
+        commit(dir, "second");
+        const t = twins(dir);
+        stage(t, (d) => ok(d, "rm", "-q", "first.t"));
+        await fixup(t, ["--empty=drop", "HEAD~"]);
+      },
+    );
+
+    itFixup('t3453-history-fixup.sh: "--empty=drop can drop the HEAD commit"', async () => {
+      const dir = repository();
+      commit(dir, "first");
+      commit(dir, "second");
+      const t = twins(dir);
+      stage(t, (d) => ok(d, "rm", "-q", "second.t"));
+      await fixup(t, ["--empty=drop", "HEAD"]);
+    });
+
+    itFixup('t3453-history-fixup.sh: "--empty=drop drops empty replayed commits"', async () => {
+      const t = twins(reintroduced());
+      stage(t, (d) => ok(d, "rm", "-q", "remove-me"));
+      await fixup(t, ["--empty=drop", "HEAD~2"]);
+    });
+
+    itFixup(
+      't3453-history-fixup.sh: "--empty=keep keeps commit when fixup target becomes empty"',
+      async () => {
+        const t = twins(linear());
+        stage(t, (d) => ok(d, "rm", "-q", "second.t"));
+        await fixup(t, ["--empty=keep", "HEAD~"]);
+      },
+    );
+
+    itFixup(
+      't3453-history-fixup.sh: "--empty=keep keeps commit when replayed commit becomes empty"',
+      async () => {
+        const t = twins(reintroduced());
+        stage(t, (d) => ok(d, "rm", "-q", "remove-me"));
+        await fixup(t, ["--empty=keep", "HEAD~2"]);
+      },
+    );
+
+    itFixup(
+      't3453-history-fixup.sh: "--empty=abort errors out when fixup target becomes empty"',
+      async () => {
+        const dir = repository();
+        commit(dir, "first");
+        commit(dir, "second");
+        const t = twins(dir);
+        stage(t, (d) => ok(d, "rm", "-q", "first.t"));
+        await fixup(t, ["--empty=abort", "HEAD~"]);
+      },
+    );
+
+    itFixup(
+      't3453-history-fixup.sh: "--empty=abort errors out when a descendant becomes empty during replay"',
+      async () => {
+        const t = twins(reintroduced());
+        stage(t, (d) => ok(d, "rm", "-q", "remove-me"));
+        await fixup(t, ["--empty=abort", "HEAD~2"]);
+      },
+    );
+
+    itFixup("fixup: the default --empty drops a commit the fixup empties", async () => {
+      const t = twins(linear());
+      stage(t, (d) => ok(d, "rm", "-q", "second.t"));
+      await fixup(t, ["HEAD~"]);
+    });
+
+    itFixup(
+      "fixup: --reedit-message of a kept empty commit, a failing editor, an empty message",
+      async () => {
+        const t = twins(linear());
+        stage(t, (d) => ok(d, "rm", "-q", "second.t"));
+        await fixup(t, ["--reedit-message", "HEAD~"], { failingEditor: true });
+        await fixup(t, ["--reedit-message", "--empty=keep", "HEAD~"], { messages: [""] });
+        await fixup(t, ["--reedit-message", "--empty=keep", "HEAD~"], {
+          messages: ["second, now empty"],
+        });
+      },
+    );
+
+    itFixup("fixup: a three-way merge into an older commit, its descendants replayed", async () => {
+      // the staged change and the later commits touch one file in separate hunks
+      const dir = repository();
+      const lines = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
+      const write = (message: string) => {
+        writeFileSync(join(dir, "f"), `${lines.join("\n")}\n`);
+        ok(dir, "add", "f");
+        commitAll(dir, message);
+      };
+      write("base");
+      lines[1] = "target change";
+      write("target");
+      lines[10] = "later change";
+      write("later");
+      commit(dir, "tip");
+      ok(dir, "branch", "side", "HEAD~");
+      const t = twins(dir);
+      stage(t, (d) => {
+        const now = readFileSync(join(d, "f"), "utf8").replace("line 6", "staged fix");
+        writeFileSync(join(d, "f"), now);
+        ok(d, "add", "f");
+      });
+      await fixup(t, ["HEAD~2"]);
+      expect(readFileSync(join(t.ours, "f"), "utf8")).toContain("staged fix");
+    });
+
+    itFixup("fixup: a descendant the fixed-up commit conflicts with", async () => {
+      // the staged change of f merges into the target, then conflicts with the later commit
+      const dir = repository();
+      const lines = Array.from({ length: 6 }, (_, i) => `line ${i + 1}`);
+      const write = (message: string) => {
+        writeFileSync(join(dir, "f"), `${lines.join("\n")}\n`);
+        ok(dir, "add", "f");
+        commitAll(dir, message);
+      };
+      write("base");
+      writeFileSync(join(dir, "g"), "g\n");
+      ok(dir, "add", "g");
+      commitAll(dir, "target");
+      lines[2] = "later";
+      write("later");
+      const t = twins(dir);
+      stage(t, (d) => {
+        writeFileSync(join(d, "f"), `${lines.join("\n").replace("later", "staged")}\n`);
+        ok(d, "add", "f");
+      });
+      await fixup(t, ["HEAD~"]);
+    });
+
+    itFixup("fixup: an intent-to-add entry counts as staged, on a detached HEAD", async () => {
+      const dir = linear();
+      ok(dir, "checkout", "-q", "--detach");
+      const t = twins(dir);
+      stage(t, (d) => {
+        writeFileSync(join(d, "new.t"), "new\n");
+        ok(d, "add", "-N", "new.t");
+      });
+      await fixup(t, ["HEAD~"]);
+    });
+
     it("split: hunks within one file, help and quit", async () => {
       const dir = repository();
       const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
@@ -1111,7 +1540,13 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
 function historyArgs(git: Git, argv: string[]) {
   const [sub, ...rest] = argv;
   const command =
-    sub === "split" ? git.historySplit() : sub === "drop" ? git.historyDrop() : git.historyReword();
+    sub === "split"
+      ? git.historySplit()
+      : sub === "drop"
+        ? git.historyDrop()
+        : sub === "fixup"
+          ? git.historyFixup()
+          : git.historyReword();
   let options = true;
   for (const arg of rest) {
     if (options && arg === "--") {
@@ -1124,7 +1559,9 @@ function historyArgs(git: Git, argv: string[]) {
       else if (arg === "--no-gpg-sign") command.setSign(false);
       else if (arg.startsWith("--gpg-sign=")) command.setSigningKey(arg.slice(11));
       else if (arg.startsWith("-S")) command.setSigningKey(arg.slice(2));
-      else if (arg.startsWith("--empty=") && "setEmpty" in command) {
+      else if (arg === "--reedit-message" && "setReeditMessage" in command) {
+        command.setReeditMessage(true);
+      } else if (arg.startsWith("--empty=") && "setEmpty" in command) {
         command.setEmpty(arg.slice("--empty=".length));
       } else if (arg.startsWith("--update-refs=")) {
         command.setUpdateRefs(arg.slice("--update-refs=".length) as "branches" | "head");
