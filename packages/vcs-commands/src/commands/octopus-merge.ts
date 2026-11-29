@@ -10,14 +10,14 @@
  * the strategy gave up, leaves everything as it was (git's restore_state).
  */
 
-import { type Blobs, EMPTY_BLOB_ID, type ObjectId } from "@statewalker/vcs-core";
-import { type ConflictStyle, mergeLines } from "@statewalker/vcs-utils";
+import type { Blobs, ObjectId } from "@statewalker/vcs-core";
+import type { ConflictStyle } from "@statewalker/vcs-utils";
 
 import type { CommandCommits, CommandTrees } from "../git-command.js";
-import { isBinaryContent } from "../rename/index.js";
 import { commitsBaseSource, MergeBaseGraph } from "./merge-bases.js";
+import { planOneFile } from "./merge-one-file.js";
 import { flatTree } from "./merge-support.js";
-import { type OrtConflict, readBlob } from "./ort-merge.js";
+import type { OrtConflict } from "./ort-merge.js";
 import type { CheckedEntry } from "./worktree-overwrite-checks.js";
 
 /** A head to merge and the name git's messages give it (as the user named it). */
@@ -263,140 +263,49 @@ async function mergeOneFile(
   tempName: () => string,
 ): Promise<boolean> {
   const { path, base: o, ours: a, theirs: b } = s;
-  const leave = () => {
+  const plan = await planOneFile(
+    { blobs: ctx.blobs, style: ctx.style, tempName },
+    {
+      path,
+      ids: [o?.objectId ?? "", a?.objectId ?? "", b?.objectId ?? ""],
+      modes: [octal(o), octal(a), octal(b)],
+    },
+  );
+  output.push(...plan.output);
+  const leave = (tree?: CheckedEntry) => {
     conflicts.push({
       stagePath: path,
       mode: (a ?? b ?? o)?.mode ?? 0,
       ...(o ? { base: o } : {}),
       ...(a ? { ours: a } : {}),
       ...(b ? { theirs: b } : {}),
-      ...(a ? { tree: a } : {}),
+      ...((tree ?? a) ? { tree: tree ?? a } : {}),
     });
-    // the worktree keeps what it had (ours)
-    if (a) worktree.set(path, a);
+    // the worktree keeps what it had (ours), or holds the merge's result
+    const kept = tree ?? a;
+    if (kept) worktree.set(path, kept);
     return false;
   };
-  const [m1, m2, m3] = [octal(o), octal(a), octal(b)];
-  // deleted in both, or deleted in one and unchanged in the other
-  if (
-    o &&
-    ((!a && !b) || (!a && b?.objectId === o.objectId) || (!b && a?.objectId === o.objectId))
-  ) {
-    if ((!a && m1 !== m3) || (!b && m1 !== m2)) {
-      errors.push(
-        `ERROR: File ${path} deleted on one branch but had its`,
-        "ERROR: permissions changed on the other.",
-      );
+  switch (plan.kind) {
+    case "fail":
+      errors.push(...plan.errors);
       return leave();
+    case "remove":
+      return true;
+    case "add":
+      index.set(path, { objectId: plan.id, mode: Number.parseInt(plan.mode, 8) });
+      return true;
+    case "merge": {
+      errors.push(...plan.errors);
+      const objectId = plan.contentId ?? (await ctx.blobs.store([plan.content]));
+      // the worktree file: ours (its mode), holding the merge's result
+      const result = { objectId, mode: (a as CheckedEntry).mode };
+      if (plan.message) {
+        errors.push(`ERROR: ${plan.message} in ${path}`);
+        return leave(result);
+      }
+      index.set(path, result);
+      return true;
     }
-    if (a) output.push(`Removing ${path}`);
-    return true;
   }
-  if (!o && a && !b) {
-    index.set(path, a);
-    return true;
-  }
-  if (!o && !a && b) {
-    output.push(`Adding ${path}`);
-    index.set(path, b);
-    return true;
-  }
-  if (!o && a && b && a.objectId === b.objectId) {
-    if (m2 !== m3) {
-      errors.push(
-        `ERROR: File ${path} added identically in both branches,`,
-        `ERROR: but permissions conflict ${m2}->${m3}.`,
-      );
-      return leave();
-    }
-    output.push(`Adding ${path}`);
-    index.set(path, a);
-    return true;
-  }
-  if (a && b) {
-    if (m2 === "120000" || m3 === "120000") {
-      errors.push(`ERROR: ${path}: Not merging symbolic link changes.`);
-      return leave();
-    }
-    if (m2 === "160000" || m3 === "160000") {
-      errors.push(`ERROR: ${path}: Not merging conflicting submodule changes.`);
-      return leave();
-    }
-    const [n1, n2] = [tempName(), tempName()];
-    output.push(o ? `Auto-merging ${path}` : `Added ${path} in both, but differently.`);
-    const emptyBlob = ctx.blobs.objectFormat?.emptyBlobId ?? EMPTY_BLOB_ID;
-    if (!o && !(await ctx.blobs.has(emptyBlob))) {
-      // the script's base is the empty blob, which `hash-object` never stored: unpack-file
-      // and merge-file fail, ours stays in the worktree
-      errors.push(
-        `fatal: unable to read blob object ${emptyBlob}`,
-        "error: Could not stat : No such file or directory",
-        `ERROR: content conflict in ${path}`,
-      );
-      return leave();
-    }
-    const nO = tempName();
-    const contents = {
-      ours: await readBlob(ctx.blobs, a.objectId),
-      base: o ? await readBlob(ctx.blobs, o.objectId) : new Uint8Array(0),
-      theirs: await readBlob(ctx.blobs, b.objectId),
-    };
-    // `git merge-file` reads its three files in order and stops at the first binary one
-    // ("Cannot merge binary files: <its temporary name>"), leaving ours in the worktree
-    const binary = (
-      [
-        [contents.ours, n1],
-        [contents.base, nO],
-        [contents.theirs, n2],
-      ] as const
-    ).find(([content]) => isBinaryContent(content));
-    if (binary) {
-      errors.push(`error: Cannot merge binary files: ${binary[1]}`);
-      let msg = "content conflict";
-      if (m2 !== m3) msg = `${msg}, permissions conflict: ${m1}->${m2},${m3}`;
-      errors.push(`ERROR: ${msg} in ${path}`);
-      conflicts.push({
-        stagePath: path,
-        mode: a.mode,
-        ...(o ? { base: o } : {}),
-        ours: a,
-        theirs: b,
-        tree: a,
-      });
-      worktree.set(path, a);
-      return false;
-    }
-    const merged = mergeLines(contents.base, contents.ours, contents.theirs, {
-      oursLabel: n1,
-      baseLabel: nO,
-      theirsLabel: n2,
-      style: ctx.style,
-      algorithm: "myers",
-      level: "zealous-alnum",
-    });
-    const objectId = await ctx.blobs.store([merged.content]);
-    // the worktree file: ours (its mode), holding the merge's result
-    const result = { objectId, mode: a.mode };
-    let msg = merged.conflicts > 0 || !o ? "content conflict" : "";
-    if (m2 !== m3) msg = `${msg ? `${msg}, ` : ""}permissions conflict: ${m1}->${m2},${m3}`;
-    if (msg) {
-      errors.push(`ERROR: ${msg} in ${path}`);
-      conflicts.push({
-        stagePath: path,
-        mode: a.mode,
-        ...(o ? { base: o } : {}),
-        ours: a,
-        theirs: b,
-        tree: result,
-      });
-      worktree.set(path, result);
-      return false;
-    }
-    index.set(path, result);
-    return true;
-  }
-  errors.push(
-    `ERROR: ${path}: Not handling case ${o?.objectId ?? ""} -> ${a?.objectId ?? ""} -> ${b?.objectId ?? ""}`,
-  );
-  return leave();
 }
