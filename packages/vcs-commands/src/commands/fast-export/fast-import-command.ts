@@ -660,7 +660,8 @@ export class FastImportCommand extends PlumbingCommand {
       return;
     }
     if (option.startsWith("export-pack-edges=")) {
-      this.checkUnsafe("export-pack-edges", "option");
+      // git 2.43 let a stream name this file without --allow-unsafe-features
+      if (this.compatibility !== "2.43") this.checkUnsafe("export-pack-edges", "option");
       return;
     }
     const mode = option.startsWith("signed-commits=")
