@@ -485,17 +485,18 @@ export function defineRemoteObjectInfoTwins(bin: string | undefined): void {
       }
     }
 
-    // divergence: the stores report no on-disk size or delta base, so a local object still
-    // refuses these atoms (git answers them); only remote-object-info lines print them empty
-    it("refuses %(objectsize:disk) and %(deltabase) for a local object only", async () => {
-      const result = await ours
-        .catFile()
-        .setBatch("command", "%(objectname) %(deltabase)")
-        .setStdin(`info ${ids.unstored}\ninfo ${ids.local}\n`)
-        .callOutput();
-      expect(Buffer.from(result.stdout).toString("latin1")).toBe(`${ids.unstored} missing\n`);
-      expect(fatalLine(result.stderr)).toBe("fatal: cat-file: %(deltabase) is not supported");
-      expect(result.exitCode).toBe(128);
+    // a local object answers %(objectsize:disk) and %(deltabase) as git does
+    it("answers %(objectsize:disk) and %(deltabase) for a local object", async () => {
+      const format = "%(objectname) %(objectsize:disk) %(deltabase)";
+      const input = `info ${ids.unstored}\ninfo ${ids.local}\n`;
+      const native = execFileSync("git", ["cat-file", `--batch-command=${format}`], {
+        cwd: clientDir,
+        env: testEnv(root),
+        input,
+      }).toString("latin1");
+      const result = await ours.catFile().setBatch("command", format).setStdin(input).callOutput();
+      expect(Buffer.from(result.stdout).toString("latin1")).toBe(native);
+      expect(result.exitCode).toBe(0);
     });
 
     // the object-info answers cat-file builds on, through the command API
