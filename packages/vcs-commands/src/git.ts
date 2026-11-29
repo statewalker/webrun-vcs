@@ -62,6 +62,7 @@ import {
   GarbageCollectCommand,
   GrepCommand,
   HistoryDropCommand,
+  HistoryFixupCommand,
   HistoryRewordCommand,
   HistorySplitCommand,
   HookListCommand,
@@ -540,6 +541,20 @@ export class Git implements Disposable {
   historyDrop(): HistoryDropCommand {
     this.checkClosed();
     return new HistoryDropCommand(this._workingCopy);
+  }
+
+  /**
+   * `git history fixup <commit>` (git 2.55): the staged changes merged into the commit, its
+   * descendants replayed, the branches on them moved; the index and worktree stay.
+   *
+   * @example
+   * ```typescript
+   * await git.historyFixup().addArgument("HEAD~1").call();
+   * ```
+   */
+  historyFixup(): HistoryFixupCommand {
+    this.checkClosed();
+    return new HistoryFixupCommand(this._workingCopy);
   }
 
   /**
