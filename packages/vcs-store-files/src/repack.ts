@@ -52,6 +52,7 @@ import { CompatObjectConversionError, LooseObjectMap } from "./compat/index.js";
 import { objectLinks, recentPackedObjects, writeCruftPacks } from "./cruft-pack.js";
 import { type MultiPackIndexWriteOptions, multiPackIndexWrite } from "./multi-pack-index.js";
 import { keepPackNames, objectIdPattern } from "./object-names.js";
+import { removeUnwrittenPackFiles } from "./pack/generated-pack-install.js";
 import {
   type PackWriteSettings,
   packDeltaSearch,
@@ -802,12 +803,12 @@ export async function repackListed(
   const installOptions = { writeReverseIndex: settings.writeReverseIndex };
   const install = async (source: Parameters<typeof packs.install>[0]) => {
     const written = await packs.install(source, installOptions);
-    // generated_pack_install: a pack written under the name of one already there loses the
-    // `.rev` it did not write (installPack keeps or adds one when it writes them)
-    if (settings.writeReverseIndex === false) {
-      const rev = joinPath(packDir, `pack-${written.packId}.rev`);
-      if ((await files.stats(rev))?.kind === "file") await files.remove(rev);
-    }
+    // generated_pack_install: a pack written under the name of one already there (a cruft or
+    // promisor pack of the same objects) loses the optional files this run did not write; the
+    // `.promisor` and `.bitmap` are written after this (installPack keeps or adds a `.rev`)
+    await removeUnwrittenPackFiles(files, packDir, `pack-${written.packId}`, {
+      rev: settings.writeReverseIndex !== false,
+    });
     return written;
   };
   // the promisor pack first, with its (empty) `.promisor` file, as repack-promisor.c writes it
