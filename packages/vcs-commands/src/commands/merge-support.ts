@@ -1100,12 +1100,18 @@ async function switchTreesWith(
         refuse(staged, path);
         continue;
       }
-      // verify_absent_if_directory: a directory there loses the index entries below it
+      // verify_absent_if_directory: a directory there loses the index entries below it, and
+      // verify_clean_subdirectory's read_directory refuses untracked files in it (checked
+      // with the absent directories); a file there is the conflict's own, written unchecked
+      let directory = false;
       if (worktree && !quiet(path)) {
         const there = await worktree.getEntry(path);
-        if (there?.isDirectory && !(await cleanSubdirectory(path))) continue;
+        directory = there?.isDirectory === true;
+        if (directory && !(await cleanSubdirectory(path))) continue;
+        // (a path the target writes is checked with the writes)
+        if (directory && !t) absentDirs.push(path);
       }
-      if (t) markers.add(path);
+      if (t && !directory) markers.add(path);
       (t ? updates : removes).push(path);
       continue;
     }

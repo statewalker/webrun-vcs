@@ -22,6 +22,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1066,6 +1067,20 @@ export function historyTwins(
         await drop(t, ["HEAD~"]);
         for (const dir of [t.native, t.ours])
           expect(readFileSync(join(dir, "a.t"), "utf8")).toBe("m\n");
+      },
+    );
+
+    itDrop(
+      "an unfinished merge's conflicted path now a directory with an untracked file: refused",
+      async () => {
+        const dir = conflicted("kept");
+        rmSync(join(dir, "a.t"));
+        mkdirSync(join(dir, "a.t"));
+        writeFileSync(join(dir, "a.t", "u"), "untracked\n");
+        const t = twins(dir);
+        await drop(t, ["--dry-run", "HEAD~"]);
+        const native = await drop(t, ["HEAD~"]);
+        expect(native.status).not.toBe(0);
       },
     );
 
