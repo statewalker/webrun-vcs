@@ -67,16 +67,24 @@ function subjectOfMessage(msg: string): string {
   const at = msg.indexOf("\n\n");
   if (at < 0) return "";
   let p = at + 2;
-  // skip_blank_lines
-  for (;;) {
+  // skip_blank_lines: a line (its newline included, or the rest) of git's isspace alone
+  while (p < msg.length) {
     const nl = msg.indexOf("\n", p);
-    const line = nl < 0 ? msg.slice(p) : msg.slice(p, nl);
-    if (nl < 0 || line.trim() !== "") break;
-    p = nl + 1;
+    const end = nl < 0 ? msg.length : nl + 1;
+    if (!/^[ \t\n\r]*$/.test(msg.slice(p, end))) break;
+    p = end;
   }
   const eol = msg.indexOf("\n", p);
   return eol < 0 ? msg.slice(p) : msg.slice(p, eol);
 }
+
+/** A command-line option whose place among the others matters (git's argv order). */
+type CliOption =
+  | { kind: "import-marks"; path: string; ifExists: boolean }
+  | { kind: "export-marks"; path: string }
+  | { kind: "relative-marks"; relative: boolean }
+  | { kind: "rewrite-submodules"; from: boolean; spec: string }
+  | { kind: "signed"; which: "commits" | "tags"; value: string };
 
 /** `--date-format=<fmt>` */
 export type FastImportDateFormat = "raw" | "raw-permissive" | "rfc2822" | "now";
@@ -184,15 +192,13 @@ export class FastImportCommand extends PlumbingCommand {
   private cliForce?: boolean;
   private cliDone?: boolean;
   private cliDateFormat?: FastImportDateFormat;
-  private cliImportMarks?: { path: string; ifExists: boolean };
-  private cliExportMarks?: string;
-  private cliRelativeMarks?: boolean;
   private allowUnsafe = false;
-  /** The `--signed-*` options as given, in order (git 2.43 dies on the first) */
-  private readonly cliSignedOptions: string[] = [];
-  private cliSignedTags?: { mode: ImportSignMode; keyid?: string };
-  private cliSignedCommits?: { mode: ImportSignMode; keyid?: string };
-  private readonly cliRewriteSubmodules: { from: boolean; spec: string }[] = [];
+  /**
+   * The marks, signing and submodule options as given, applied in this order as git applies
+   * argv (a marks path takes `--relative-marks` as it stands then; git 2.43 dies at the first
+   * `--signed-*`, the options before it applied).
+   */
+  private readonly cliOptions: CliOption[] = [];
 
   // effective settings
   private force = false;
@@ -321,21 +327,21 @@ export class FastImportCommand extends PlumbingCommand {
   /** `--import-marks=<file>` (or `--import-marks-if-exists=<file>` with `ifExists`). */
   setImportMarks(path: string, options: { ifExists?: boolean } = {}): this {
     this.checkCallable();
-    this.cliImportMarks = { path, ifExists: options.ifExists === true };
+    this.cliOptions.push({ kind: "import-marks", path, ifExists: options.ifExists === true });
     return this;
   }
 
   /** `--export-marks=<file>` */
   setExportMarks(path: string): this {
     this.checkCallable();
-    this.cliExportMarks = path;
+    this.cliOptions.push({ kind: "export-marks", path });
     return this;
   }
 
   /** `--[no-]relative-marks` */
   setRelativeMarks(relative: boolean): this {
     this.checkCallable();
-    this.cliRelativeMarks = relative;
+    this.cliOptions.push({ kind: "relative-marks", relative });
     return this;
   }
 
@@ -360,14 +366,14 @@ export class FastImportCommand extends PlumbingCommand {
    */
   addRewriteSubmodulesFrom(spec: string): this {
     this.checkCallable();
-    this.cliRewriteSubmodules.push({ from: true, spec });
+    this.cliOptions.push({ kind: "rewrite-submodules", from: true, spec });
     return this;
   }
 
   /** `--rewrite-submodules-to=<name>:<file>`: the marks file the submodule was imported with. */
   addRewriteSubmodulesTo(spec: string): this {
     this.checkCallable();
-    this.cliRewriteSubmodules.push({ from: false, spec });
+    this.cliOptions.push({ kind: "rewrite-submodules", from: false, spec });
     return this;
   }
 
@@ -378,8 +384,7 @@ export class FastImportCommand extends PlumbingCommand {
    */
   setSignedTags(mode: FastImportSignMode): this {
     this.checkCallable();
-    this.cliSignedTags = parseImportSignMode(mode);
-    this.cliSignedOptions.push(`--signed-tags=${mode}`);
+    this.cliOptions.push({ kind: "signed", which: "tags", value: mode });
     return this;
   }
 
@@ -391,8 +396,7 @@ export class FastImportCommand extends PlumbingCommand {
    */
   setSignedCommits(mode: FastImportSignMode): this {
     this.checkCallable();
-    this.cliSignedCommits = parseImportSignMode(mode);
-    this.cliSignedOptions.push(`--signed-commits=${mode}`);
+    this.cliOptions.push({ kind: "signed", which: "commits", value: mode });
     return this;
   }
 
@@ -553,52 +557,55 @@ export class FastImportCommand extends PlumbingCommand {
 
   /** parse_argv: the command line's options win over the stream's features. */
   private async parseArgv(): Promise<void> {
-    if (this.cliExportMarks !== undefined) {
-      this.exportMarksFile = { path: this.cliExportMarks, relative: this.relativeMarks };
-    }
-    for (const option of this.cliSignedOptions) {
-      // git 2.43 has no --signed-commits or --signed-tags
-      if (this.compatibility === "2.43") {
-        this.die(`unknown option ${option}`, `unknown option ${option}`);
-      }
-      const at = option.indexOf("=");
-      const value = option.slice(at + 1);
-      if (!parseImportSignMode(value)) {
-        // usagef: no crash report, no marks
-        const which = option.slice(2, at);
-        throw new PlumbingError(`usage: unknown --${which} mode '${value}'`, 129);
-      }
-    }
     if (this.cliForce !== undefined) this.force = this.cliForce;
     if (this.cliDone !== undefined) this.requireDone = this.cliDone;
     if (this.cliDateFormat !== undefined) this.dateFormat = this.cliDateFormat;
-    if (this.cliRelativeMarks !== undefined) this.relativeMarks = this.cliRelativeMarks;
-    if (this.cliSignedTags !== undefined) {
-      this.signedTags = this.cliSignedTags.mode;
-      this.signedTagKeyid = this.cliSignedTags.keyid;
-    }
-    if (this.cliSignedCommits !== undefined) {
-      this.signedCommits = this.cliSignedCommits.mode;
-      this.signedCommitKeyid = this.cliSignedCommits.keyid;
-    }
-    if (this.cliImportMarks) {
-      if (this.importMarksFile && !this.importMarksFromStream) await this.readMarks();
-      this.importMarksFile = {
-        path: this.cliImportMarks.path,
-        relative: this.relativeMarks,
-        ifExists: this.cliImportMarks.ifExists,
-      };
-      this.importMarksFromStream = false;
-    }
-    if (this.cliExportMarks !== undefined) {
-      this.exportMarksFile = { path: this.cliExportMarks, relative: this.relativeMarks };
-    }
-    for (const { from, spec } of this.cliRewriteSubmodules) {
-      await this.optionRewriteSubmodules(spec, from ? this.subMarksFrom : this.subMarksTo);
+    for (const option of this.cliOptions) {
+      if (option.kind === "relative-marks") this.relativeMarks = option.relative;
+      else if (option.kind === "export-marks") {
+        this.exportMarksFile = { path: option.path, relative: this.relativeMarks };
+      } else if (option.kind === "import-marks") {
+        if (this.importMarksFile && !this.importMarksFromStream) await this.readMarks();
+        this.importMarksFile = {
+          path: option.path,
+          relative: this.relativeMarks,
+          ifExists: option.ifExists,
+        };
+        this.importMarksFromStream = false;
+      } else if (option.kind === "rewrite-submodules") {
+        await this.optionRewriteSubmodules(
+          option.spec,
+          option.from ? this.subMarksFrom : this.subMarksTo,
+        );
+      } else {
+        const flag = `--signed-${option.which}=${option.value}`;
+        // git 2.43 has no --signed-commits or --signed-tags
+        if (this.compatibility === "2.43")
+          this.die(`unknown option ${flag}`, `unknown option ${flag}`);
+        this.optionSigned(option.which, option.value);
+      }
     }
     this.seenDataCommand = true;
     if (this.importMarksFile) await this.readMarks();
     this.buildMarkMap();
+  }
+
+  /**
+   * option_signed_commits / option_signed_tags: parse_sign_mode, which leaves the key as it
+   * was unless `sign-if-invalid=<keyid>` names one; an unknown mode is a usage error.
+   */
+  private optionSigned(which: "commits" | "tags", value: string): void {
+    const parsed = parseImportSignMode(value);
+    // usagef: no crash report, no marks
+    if (!parsed) throw new PlumbingError(`usage: unknown --signed-${which} mode '${value}'`, 129);
+    const { mode, keyid } = parsed as { mode: ImportSignMode; keyid?: string };
+    if (which === "commits") {
+      this.signedCommits = mode;
+      if (keyid !== undefined) this.signedCommitKeyid = keyid;
+    } else {
+      this.signedTags = mode;
+      if (keyid !== undefined) this.signedTagKeyid = keyid;
+    }
   }
 
   /** ulong_arg: strtoul's number (base 0), refused when negative or followed by anything. */
@@ -713,18 +720,7 @@ export class FastImportCommand extends PlumbingCommand {
         ? "tags"
         : undefined;
     if (mode && this.compatibility !== "2.43") {
-      const value = option.slice(option.indexOf("=") + 1);
-      const parsed = parseImportSignMode(value);
-      // usagef: no crash report, no marks
-      if (!parsed) throw new PlumbingError(`usage: unknown --signed-${mode} mode '${value}'`, 129);
-      const { mode: m, keyid } = parsed as { mode: ImportSignMode; keyid?: string };
-      if (mode === "commits") {
-        this.signedCommits = m;
-        this.signedCommitKeyid = keyid;
-      } else {
-        this.signedTags = m;
-        this.signedTagKeyid = keyid;
-      }
+      this.optionSigned(mode, option.slice(option.indexOf("=") + 1));
       return;
     }
     this.die(
@@ -1778,14 +1774,30 @@ export class FastImportCommand extends PlumbingCommand {
         : subject.length > 0
           ? ` '${subject}'`
           : "";
-    this.warn(`warning: ${verb} invalid signature for commit${what}\n  allegedly by ${signer}`);
+    // warning()'s vreportf shows control characters but tab and newline as `?`
+    this.warn(
+      `warning: ${verb} invalid signature for commit${what}\n  allegedly by ${signer}`.replace(
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: git's iscntrl
+        /[\x00-\x08\x0b-\x1f\x7f]/g,
+        "?",
+      ),
+    );
     let out = header;
     if (mode === "sign-if-invalid") {
       if (this.workingCopy.history?.objects?.compat) {
         this.die("signing commits in interoperability mode is unsupported");
       }
+      // the commit is signed only in the other hash's header: verify_commit_buffer gives no
+      // payload (git 2.56.1 crashes on it); refuse rather than sign an empty buffer
+      if (check.payload === undefined) {
+        const first = msg.slice(0, msg.includes("\n") ? msg.indexOf("\n") : msg.length);
+        const name =
+          first.length > 100 ? ` '${first.slice(0, 100)}...'` : first ? ` '${first}'` : "";
+        const other = this.objectFormat.signatureHeader === "gpgsig" ? "gpgsig-sha256" : "gpgsig";
+        this.die(`cannot sign commit${name}: its only signature is in the ${other} header`);
+      }
       const signature = await this.signOrDie(
-        check.payload ?? new Uint8Array(0),
+        check.payload as Uint8Array,
         this.signedCommitKeyid,
         "failed to sign commit object",
       );
