@@ -10,19 +10,23 @@
  * from git's t6500-gc, t5304-prune, t5329-pack-objects-cruft, t6501-freshen-objects and
  * t7700-repack, each named by its source.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { GarbageCollectCommand } from "../src/commands/gc-command.js";
 import {
+  copyTwin,
   DAY,
   gcTwins,
   holds,
   initRepo,
   type NativeRepo,
   NOW,
+  nativeGc,
   newCase,
+  openOursGc,
 } from "./gc-native-twins-support.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
@@ -489,3 +493,57 @@ function spawnSyncGit(r: NativeRepo, args: string[]) {
     // stopped on a conflict, as the scenario wants
   }
 }
+
+/** The git on PATH's minor version (2.x). */
+const nativeMinor = (() => {
+  if (!nativeGitAvailable()) return 0;
+  const m = /git version (\d+)\.(\d+)/.exec(execFileSync("git", ["--version"]).toString());
+  return m ? (Number(m[1]) > 2 ? 99 : Number(m[2])) : 0;
+})();
+// git 2.50 to 2.54 know neither setting while our 2.5x compatibility is 2.55+'s
+const describeMidxSettings = nativeMinor === 43 || nativeMinor >= 55 ? describeGit : describe.skip;
+
+describeMidxSettings("gc twins: repack's repack.midx* settings (2.55+'s repack_config)", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "gc-twins-midx-"));
+  });
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  // gc runs `git repack`, which dies on a value it refuses before packing anything; 2.43's repack
+  // reads neither setting
+  for (const [key, value] of [
+    ["repack.midxSplitFactor", "1"],
+    ["repack.midxSplitFactor", "-1"],
+    ["repack.midxNewLayerThreshold", "0"],
+    ["repack.midxSplitFactor", "abc"],
+  ] as const) {
+    it(`t7705-repack-incremental-midx: gc with ${key}=${value}`, async () => {
+      const caseDir = newCase(root, `${key}-${value}`);
+      const r = initRepo(root, caseDir);
+      r.commit("one", { "a.txt": "a\n" });
+      r.git(["tag", "v1"]);
+      r.git(["config", key, value]);
+      const native = copyTwin(caseDir, "native");
+      const ours = copyTwin(caseDir, "ours");
+      const theirs = nativeGc(root, join(native, "repo"), ["-q"]);
+      const git = await openOursGc(root, ours);
+      let status = 0;
+      let stderr = "";
+      try {
+        await git.gc().setQuiet(true).call();
+      } catch (e) {
+        status = (e as { exitCode: number }).exitCode;
+        // the config file as our FilesApi (rooted above the repository) names it
+        stderr = `${(e as Error).message}\n`.replace(" in file repo/.git/", " in file .git/");
+      }
+      expect({ status, stderr }).toEqual({ status: theirs.status, stderr: theirs.stderr });
+      if (nativeMinor !== 43) expect(status).toBe(128);
+      // pack-refs, the reflog expiry, worktree prune and rerere gc ran before the repack died
+      for (const twin of [native, ours])
+        expect(existsSync(join(twin, "repo/.git/packed-refs")), twin).toBe(true);
+      expect(existsSync(join(ours, "repo/.git/objects/pack"))).toBe(
+        existsSync(join(native, "repo/.git/objects/pack")),
+      );
+    });
+  }
+});

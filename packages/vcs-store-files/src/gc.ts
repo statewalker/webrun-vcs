@@ -192,6 +192,12 @@ export interface GcOptions {
   beforeObjects?: () => Promise<void>;
   /** Runs after the prune, before the commit-graph: 2.43's place of the same steps. */
   afterObjects?: () => Promise<void>;
+  /**
+   * Runs right before the repack, after `beforeObjects` (2.5x) and before any pack is touched:
+   * git's repack child starting. A throw stops the gc there, as git's gc dies when its repack
+   * does (`gc.pid` is released).
+   */
+  beforeRepack?: () => Promise<void>;
   /** `rerere gc` in git's place (see `beforeObjects`). Default true. */
   rerereGc?: boolean;
   /**
@@ -510,6 +516,7 @@ async function collect(options: GcOptions): Promise<GcResult> {
   // is not in the snapshot, so it is never removed). A ref that cannot be read throws here,
   // before anything is changed.
   const repacking = (options.repack ?? true) && !dryRun && packs !== undefined;
+  if (repacking) await options.beforeRepack?.();
   let snapshot: PackSnapshot | undefined;
   if (repacking && packs) snapshot = await snapshotPacks(packs);
   const startedAt = snapshot?.walkStartedAt ?? Date.now();

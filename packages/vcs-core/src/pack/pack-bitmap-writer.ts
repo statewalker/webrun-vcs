@@ -94,6 +94,13 @@ export interface PackBitmapWriteOptions {
    */
   nameTags?: boolean;
   /**
+   * Select only the commits `listed` gives (a multi-pack bitmap: git's
+   * find_commits_for_midx_bitmap selects the commits its walk from the refs meets, never one
+   * of a pack no ref reaches); default false, every commit of the pack (pack-objects lists
+   * exactly what it packs).
+   */
+  onlyListedCommits?: boolean;
+  /**
    * Pseudo-merges (git 2.46+'s `bitmapPseudoMerge.*`): the configured groups, the refs in
    * name order with their fully peeled ids, and the table layout (2.55's by default).
    * Without groups (or with no ref matching) the file has no pseudo-merge section.
@@ -187,8 +194,9 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
     if (!o) throw new MissingObjectError(`object ${id} is missing`);
     await o.content[Symbol.asyncIterator]().return?.();
     types[p] = TYPE_CODE[o.type];
-    if (o.type === "commit") commitOrder.push(p);
-    else if (o.type === "tag") tagsToName.push(p);
+    if (o.type === "commit") {
+      if (!options.onlyListedCommits) commitOrder.push(p);
+    } else if (o.type === "tag") tagsToName.push(p);
   }
   // a tag listed without a name is named by its `tag` header, as the revision walk names it
   for (const p of options.nameTags === false ? [] : tagsToName) {

@@ -664,6 +664,7 @@ async function writeMidxBitmap(
     preferredTips: preferred,
     compatibility: c.compatibility,
     nameTags: false,
+    onlyListedCommits: true,
   });
   const target = `${c.packDir}/multi-pack-index-${midx.checksum}.bitmap`;
   const tmp = `${c.packDir}/tmp_bitmap_${Math.random().toString(36).slice(2, 8)}`;

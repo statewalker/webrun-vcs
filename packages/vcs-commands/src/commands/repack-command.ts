@@ -3,6 +3,7 @@ import {
   FileRawStorage,
   IncrementalMidxError,
   parseExpiryDate,
+  RepackMidxError,
   type RepackResult,
   repack as storeRepack,
 } from "@statewalker/vcs-store-files";
@@ -23,6 +24,48 @@ export interface RepackCommandResult {
   output: string[];
   /** git's warnings (`disabling bitmap writing, ...`), and the alternates' read errors. */
   warnings: string[];
+}
+
+/**
+ * git_config_int of `config` as repack_config reads it: every value in config order, the last
+ * one kept (`fallback` when unset), git's death on the first that is no number (`in file <f>`
+ * when it comes from a file).
+ */
+function repackConfigInt(config: RemoteConfigStore, key: string, fallback: number): number {
+  let result = fallback;
+  for (const { text, file } of config.valuesWithOrigin(key)) {
+    const n = text === undefined ? undefined : parseGitInt(text);
+    if (n === undefined) {
+      const where = file !== undefined ? ` in file ${file}` : "";
+      throw new GitApiError(
+        `fatal: bad numeric config value '${text ?? ""}' for '${key.toLowerCase()}'${where}: invalid unit`,
+      );
+    }
+    result = n;
+  }
+  return result;
+}
+
+/**
+ * The deaths of git 2.55+'s repack on `repack.midxSplitFactor` and
+ * `repack.midxNewLayerThreshold`, whatever the mode (repack_config, then cmd_repack's checks):
+ * the `fatal:` line of the first refused value, or undefined. 2.43 reads neither.
+ */
+export function repackMidxSettingsDeath(
+  config: RemoteConfigStore,
+  compatibility: "2.43" | "2.56" | "2.57",
+): string | undefined {
+  if (compatibility === "2.43") return undefined;
+  try {
+    const splitFactor = repackConfigInt(config, "repack.midxSplitFactor", 2);
+    const threshold = repackConfigInt(config, "repack.midxNewLayerThreshold", 8);
+    if (splitFactor < 2) return `fatal: invalid value for --midx-split-factor: ${splitFactor}`;
+    if (threshold < 1) return `fatal: invalid value for --midx-new-layer-threshold: ${threshold}`;
+  } catch (e) {
+    if (e instanceof GitApiError) return e.message;
+    throw e;
+  }
+  return undefined;
 }
 
 /**
@@ -187,14 +230,7 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
 
   /** git_config_int of the configuration: `fallback` when unset, git's death on a bad unit. */
   private configInt(key: string, fallback: number): number {
-    const value = RemoteConfigStore.from(this.workingCopy).value(key);
-    if (value === undefined) return fallback;
-    const n = parseGitInt(value);
-    if (n === undefined)
-      throw new GitApiError(
-        `fatal: bad numeric config value '${value}' for '${key.toLowerCase()}': invalid unit`,
-      );
-    return n;
+    return repackConfigInt(RemoteConfigStore.from(this.workingCopy), key, fallback);
   }
 
   /** `--geometric=<factor>` (`-g`): roll small packs up into a geometric progression. */
@@ -421,7 +457,9 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
         gitDir,
         ...(environment ? { environment } : {}),
         compatibility: legacy ? "2.43" : "2.56",
-        ...(compatibility === "2.57" ? { incrementalMidxClosure: true } : {}),
+        ...(compatibility === "2.57"
+          ? { incrementalMidxClosure: true, masterMidxCruft: true }
+          : {}),
         // -q: no progress (git's show_progress = !quiet && isatty(2))
         ...(this.progress && !this._quiet ? { progress: this.progress } : {}),
         all,
@@ -460,7 +498,7 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
     } catch (e) {
       // write_midx_incremental's failures: git's error lines, repack returning -1 (exit 255);
       // its lock taken by another process is a death (128)
-      if (e instanceof IncrementalMidxError)
+      if (e instanceof IncrementalMidxError || e instanceof RepackMidxError)
         throw new GitApiError(e.lines.join("\n"), {
           exitCode: e.lines[0]?.startsWith("fatal:") ? 128 : 255,
         });
