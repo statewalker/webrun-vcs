@@ -12,7 +12,7 @@ import type { UntrackedCache } from "../status/untracked-cache.js";
 import type { CacheTree } from "./cache-tree.js";
 import type { FsmonitorState } from "./fsmonitor.js";
 import type { ResolveUndoRecord } from "./index-extensions.js";
-import type { IndexHost } from "./index-file.js";
+import type { IndexHost, IndexReadSettings } from "./index-file.js";
 import type { IndexStatUpdate, RacyCheck } from "./stat-refresh.js";
 import type { MergeStageValue, StagingEntry, StagingEntryOptions } from "./types.js";
 
@@ -326,6 +326,11 @@ export interface Staging {
    * untracked cache. A command writing only a changed index (git's `SKIP_IF_UNCHANGED`, as
    * `add`) writes then too. Absent: never.
    */
+  /**
+   * What git prints reading the index file as it is on disk with `index.threads` (a garbled
+   * IEOT: `error: invalid IEOT version <n>`, see `IndexFile.readErrors`); empty without a file.
+   */
+  indexReadErrors?(settings: IndexReadSettings): Promise<string[]>;
   wantsRewrite?(options?: { untrackedCache?: boolean }): Promise<boolean>;
 
   /**
