@@ -17,8 +17,22 @@ export async function objectsDirectoryDisplay(
   hooks: HookSession,
   workingCopy: WorkingCopy,
 ): Promise<string> {
-  const common = await hooks.commonGitFile("objects");
+  return commonGitFileDisplay(hooks, workingCopy, "objects");
+}
+
+/**
+ * A file of the common git directory as git names it in messages (`git_common_path`):
+ * `.git/<name>` from the worktree's top, `./<name>` in a bare repository found in the
+ * current directory, the common directory's absolute path from a linked worktree (read
+ * through `commondir`). `packed-refs` is named so in packed-backend.c's deaths.
+ */
+export async function commonGitFileDisplay(
+  hooks: HookSession,
+  workingCopy: WorkingCopy,
+  name: string,
+): Promise<string> {
+  const common = await hooks.commonGitFile(name);
   if (common && (await inLinkedWorktree(workingCopy))) return hooks.hookPathOf(common.path);
-  const path = await hooks.gitPath("objects");
-  return path === "objects" ? "./objects" : path;
+  const path = await hooks.gitPath(name);
+  return path === name ? `./${name}` : path;
 }
