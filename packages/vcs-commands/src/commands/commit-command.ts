@@ -46,6 +46,7 @@ import {
   runPatchSelection,
   type TemporaryIndex,
 } from "./add-patch/index.js";
+import { columnConfigOf } from "./column/index.js";
 import {
   amendCommitText,
   autosquashSubject,
@@ -849,6 +850,8 @@ export class CommitCommand extends GitCommand<CommitResult> {
     this.checkCallable();
     this.setCallable(false);
     readShowUntrackedFiles(this.workingCopy);
+    // ... its column.ui/column.status (a bad value dies)
+    columnConfigOf(this.workingCopy, "status");
     // ... and git_diff_ui_config: a diff.submodule without a value dies
     readDiffSubmoduleConfig(this.workingCopy);
     await this.readCurrentIndex();
@@ -1338,6 +1341,8 @@ export class CommitCommand extends GitCommand<CommitResult> {
     // git commit reads the status configuration first (git_status_config): a bad
     // status.showUntrackedFiles fails it before anything is done
     readShowUntrackedFiles(this.workingCopy);
+    // ... its column.ui/column.status (a bad value dies)
+    columnConfigOf(this.workingCopy, "status");
     // ... and git_diff_ui_config: a diff.submodule without a value dies
     readDiffSubmoduleConfig(this.workingCopy);
     await this.parseAuthorOptions();
