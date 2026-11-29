@@ -15,6 +15,7 @@ import type { ObjectId } from "@statewalker/vcs-core";
 import { isSymbolicRef, isValidRefName, isValidWorktreePath } from "@statewalker/vcs-core";
 import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { cUnquote } from "../apply/latin1.js";
+import { coreBool } from "../core-config.js";
 import { localTimezoneOffset, parseGitDate } from "../git-date.js";
 import { committerIdentOf } from "../git-ident.js";
 import { PlumbingCommand, PlumbingError } from "../plumbing-command.js";
@@ -1059,9 +1060,14 @@ export class FastImportCommand extends PlumbingCommand {
   /** tree_content_get */
   private async treeGet(root: Node, path: string, allowRoot: boolean): Promise<Node | undefined> {
     if (!path && allowRoot) return cloneNode(root);
-    const entries = await this.loadTree(root);
     const slash = path.indexOf("/");
     const name = slash < 0 ? path : path.slice(0, slash);
+    if (!name) {
+      // tree_content_get: an empty first component is the root, whatever follows it
+      if (!allowRoot) this.die("empty path component found in input");
+      return cloneNode(root);
+    }
+    const entries = await this.loadTree(root);
     const e = entries.get(name);
     if (!e) return undefined;
     if (slash < 0) return cloneNode(e);
@@ -1089,8 +1095,23 @@ export class FastImportCommand extends PlumbingCommand {
   // ---------------------------------------------------------------- paths
 
   /** parse_path: a quoted or plain path, and what follows it */
-  private parsePath(text: string, last: boolean, field: string): { path: string; rest: string } {
-    if (text.startsWith('"')) {
+  private parsePath(
+    text: string,
+    last: boolean,
+    field: string,
+    strict = false,
+  ): { path: string; rest: string } {
+    // git 2.43 took a path whose unquoting failed as written (its `ls` alone refused it),
+    // and one that unquoted only up to a NUL
+    if (this.compatibility === "2.43" && text.startsWith('"')) {
+      const unq = cUnquote(text, 0);
+      if (!unq && strict)
+        this.die(`invalid ${field}: ${this.line}`, `Invalid ${field}: ${this.line}`);
+      if (unq) {
+        const nul = unq.name.indexOf("\0");
+        return { path: nul < 0 ? unq.name : unq.name.slice(0, nul), rest: text.slice(unq.end) };
+      }
+    } else if (text.startsWith('"')) {
       const unq = cUnquote(text, 0);
       if (!unq) this.die(`invalid ${field}: ${this.line}`, `Invalid ${field}: ${this.line}`);
       const { name, end } = unq as { name: string; end: number };
@@ -1104,8 +1125,8 @@ export class FastImportCommand extends PlumbingCommand {
       : { path: text.slice(0, space), rest: text.slice(space) };
   }
 
-  private parsePathEol(text: string, field: string): string {
-    const { path, rest } = this.parsePath(text, true, field);
+  private parsePathEol(text: string, field: string, strict = false): string {
+    const { path, rest } = this.parsePath(text, true, field, strict);
     if (rest !== "") {
       this.die(`garbage after ${field}: ${this.line}`, `Garbage after ${field} in: ${this.line}`);
     }
@@ -1117,7 +1138,7 @@ export class FastImportCommand extends PlumbingCommand {
     if (this.compatibility === "2.43") return;
     const ok = isValidWorktreePath(decodeGitPath(latin1Bytes(path)), mode, {
       protectHFS: false,
-      protectNTFS: true,
+      protectNTFS: coreBool(this.workingCopy, "protectNTFS", true),
     });
     if (!ok) this.die(`invalid path '${path}'`, `Invalid path: ${path}`);
   }
@@ -1212,6 +1233,10 @@ export class FastImportCommand extends PlumbingCommand {
         `missing space after source: ${this.line}`,
         `Missing space after source: ${this.line}`,
       );
+    }
+    // git 2.43 wanted something after the space (an empty dest was `""`)
+    if (this.compatibility === "2.43" && src.rest.length === 1) {
+      this.die(`missing dest: ${this.line}`, `Missing dest: ${this.line}`);
     }
     const dest = this.parsePathEol(src.rest.slice(1), "dest");
     const leaf = rename
@@ -1802,7 +1827,7 @@ export class FastImportCommand extends PlumbingCommand {
       }
       root = { mode: S_IFDIR, id };
     }
-    const path = this.parsePathEol(rest, "path");
+    const path = this.parsePathEol(rest, "path", true);
     const leaf = await this.treeGet(root, path, true);
     const quoted = quotePathBinary(path);
     if (!leaf?.mode) {

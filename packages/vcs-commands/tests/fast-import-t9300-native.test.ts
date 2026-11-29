@@ -14,12 +14,18 @@
  * Not ported as such:
  * - `verify_packs` (`D: verify pack`, `G: verify pack`, `H: verify pack`): ours writes
  *   loose objects, not packs; the objects themselves are compared.
+ * - `P: superproject & submodule mix`: the script's checkout of the superproject and its
+ *   `submodule init`/`update` only set up native git's worktree; the imports are twinned,
+ *   and the `.gitmodules` url is one path in both twins (the script's `$(pwd)/sub`).
+ * - `S: paths at EOL with $test must work`, `S: paths before space with $test must work`:
+ *   git 2.45+'s; under 2.43 they are skipped, while the failing-path cases still run (2.43
+ *   takes most of those paths as written, and ours does under 2.43 compatibility).
  * - `I: export-pack-edges`, `I: export-pack-edges via stdin`: the edges file names the packs
  *   native git wrote and the last commit of each; ours writes no pack and no edges file. The
  *   imports are twinned (refs, objects, output), the edges file is not compared.
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -144,6 +150,100 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
     expect(o.stdout).toBe(n.stdout);
     expect(o.status).toBe(n.status);
     return n.stdout;
+  }
+
+  /**
+   * A frontend that reads fast-import's answers (`--cat-blob-fd`) before it writes on, run
+   * against native git (answers on fd 3) and ours (answers on its output stream); the
+   * answers it read and everything else are compared.
+   */
+  async function interactive(
+    frontend: (send: (text: string) => void, readLine: () => Promise<string>) => Promise<void>,
+  ) {
+    const run = async (
+      start: (input: ReadableStream<Uint8Array>) => {
+        answers: ReadableStream<Uint8Array>;
+        done: Promise<{ status: number; stderr: string }>;
+      },
+    ) => {
+      const input = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = input.writable.getWriter();
+      const { answers, done } = start(input.readable);
+      const reader = answers.getReader();
+      let buffered = "";
+      const lines: string[] = [];
+      const readLine = async () => {
+        for (;;) {
+          const nl = buffered.indexOf("\n");
+          if (nl >= 0) {
+            const line = buffered.slice(0, nl);
+            buffered = buffered.slice(nl + 1);
+            lines.push(line);
+            return line;
+          }
+          const { done: end, value } = await reader.read();
+          if (end) return "";
+          buffered += Buffer.from(value).toString("latin1");
+        }
+      };
+      const sent: Promise<void>[] = [];
+      await frontend((text) => sent.push(writer.write(Buffer.from(text, "latin1"))), readLine);
+      await Promise.all(sent);
+      await writer.close();
+      const result = await done;
+      return { ...result, lines };
+    };
+    const native = await run((input) => {
+      const child = spawn("git", ["fast-import", "--quiet", "--cat-blob-fd=3"], {
+        cwd: nativeDir,
+        env: env(),
+        stdio: ["pipe", "pipe", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr?.on("data", (d) => {
+        stderr += d.toString("latin1");
+      });
+      (async () => {
+        for await (const chunk of input) child.stdin?.write(chunk);
+        child.stdin?.end();
+      })();
+      const fd3 = child.stdio[3] as NodeJS.ReadableStream;
+      const answers = new ReadableStream<Uint8Array>({
+        start(controller) {
+          fd3.on("data", (d: Buffer) => controller.enqueue(new Uint8Array(d)));
+          fd3.on("end", () => controller.close());
+        },
+      });
+      const done = new Promise<{ status: number; stderr: string }>((resolve) =>
+        child.on("close", (code) => resolve({ status: code ?? 1, stderr })),
+      );
+      return { answers, done };
+    });
+    const git = await openOurs(oursDir, createNodeGitHostEnvironment({ env: env() }));
+    const ours = await run((input) => {
+      const output = new TransformStream<Uint8Array, Uint8Array>();
+      const done = git
+        .fastImport()
+        .setInput(input)
+        .setOutput(output.writable)
+        .setCompatibility(compatibility)
+        .callOutput()
+        .then(async (out) => {
+          await output.writable.close();
+          return { status: out.exitCode, stderr: out.stderr };
+        });
+      return { answers: output.readable, done };
+    });
+    expect(ours.lines).toEqual(native.lines);
+    expect(ours.stderr).toBe(
+      native.stderr
+        .split("\n")
+        .filter((l) => !l.startsWith("fast-import: dumping crash report"))
+        .join("\n"),
+    );
+    expect(ours.status).toBe(native.status);
+    expect(repositoryState(oursDir)).toEqual(repositoryState(nativeDir));
+    return native;
   }
 
   beforeAll(async () => {
@@ -397,4 +497,806 @@ from refs/heads/branch^1
 `);
     expect(both("rev-parse", "--verify", "K^1")).toBe(both("rev-parse", "--verify", "branch^1"));
   });
+  // ------------------------------------------------------------------ series N
+
+  it('t9300-fast-import.sh: "N: copy file in same subdirectory"', async () => {
+    const c = testTick();
+    await fastImport(`commit refs/heads/N1
+${c}
+data <<COMMIT
+file copy
+COMMIT
+
+from refs/heads/branch^0
+C file2/newf file2/n.e.w.f
+
+`);
+    both("diff-tree", "-C", "--find-copies-harder", "-r", "N1^", "N1");
+  });
+
+  it('t9300-fast-import.sh: "N: copy then modify subdirectory"', async () => {
+    await fastImport(`commit refs/heads/N2
+${committerNow()}
+data <<COMMIT
+clean directory copy
+COMMIT
+
+from refs/heads/branch^0
+C file2 file3
+
+commit refs/heads/N2
+${committerNow()}
+data <<COMMIT
+modify directory copy
+COMMIT
+
+M 644 inline file3/file5
+data <<EOF
+${file5}
+EOF
+
+`);
+    both("diff-tree", "-C", "--find-copies-harder", "-r", "N2^^", "N2");
+  });
+
+  it('t9300-fast-import.sh: "N: copy dirty subdirectory"', async () => {
+    await fastImport(`commit refs/heads/N3
+${committerNow()}
+data <<COMMIT
+dirty directory copy
+COMMIT
+
+from refs/heads/branch^0
+M 644 inline file2/file5
+data <<EOF
+${file5}
+EOF
+
+C file2 file3
+D file2/file5
+
+`);
+    expect(both("rev-parse", "N3^{tree}")).toBe(both("rev-parse", "N2^{tree}"));
+  });
+
+  it('t9300-fast-import.sh: "N: copy directory by id"', async () => {
+    const subdir = both("rev-parse", "refs/heads/branch^0:file2").trim();
+    await fastImport(`commit refs/heads/N4
+${committerNow()}
+data <<COMMIT
+copy by tree hash
+COMMIT
+
+from refs/heads/branch^0
+M 040000 ${subdir} file3
+
+`);
+    both("diff-tree", "-C", "--find-copies-harder", "-r", "N4^", "N4");
+  });
+
+  it('t9300-fast-import.sh: "N: read and copy directory"', async () => {
+    both("update-ref", "-d", "refs/heads/N4");
+    await interactive(async (send, readLine) => {
+      send(`commit refs/heads/N4
+${committerNow()}
+data <<COMMIT
+copy by tree hash, part 2
+COMMIT
+
+from refs/heads/branch^0
+ls "file2"
+`);
+      const [, , tree] = (await readLine()).split(/\s+/);
+      send(`M 040000 ${tree} file3\n`);
+    });
+    both("diff-tree", "-C", "--find-copies-harder", "-r", "N4^", "N4");
+  });
+
+  it('t9300-fast-import.sh: "N: empty directory reads as missing"', async () => {
+    both("update-ref", "-d", "refs/heads/read-empty");
+    await interactive(async (send, readLine) => {
+      send(`commit refs/heads/read-empty
+${committerNow()}
+data <<COMMIT
+read "empty" (missing) directory
+COMMIT
+
+M 100644 inline src/greeting
+data <<BLOB
+hello
+BLOB
+C src/greeting dst1/non-greeting
+C src/greeting unrelated
+# leave behind "empty" src directory
+D src/greeting
+ls "src"
+`);
+      expect(await readLine()).toBe("missing src");
+      send("D dst1\nD dst2\n");
+    });
+  });
+
+  for (const root of ['""', ""]) {
+    it(`t9300-fast-import.sh: "N: copy root ($root) by tree hash" (${root || "empty"})`, async () => {
+      const rootTree = both("rev-parse", "refs/heads/branch^0^{tree}").trim();
+      await fastImport(`commit refs/heads/N6
+${committerNow()}
+data <<COMMIT
+copy root directory by tree hash
+COMMIT
+
+from refs/heads/branch^0
+M 040000 ${rootTree} ${root}
+
+`);
+      both("diff-tree", "-C", "--find-copies-harder", "-r", "N4", "N6");
+    });
+
+    it(`t9300-fast-import.sh: "N: copy root ($root) by path" (${root || "empty"})`, async () => {
+      await fastImport(`commit refs/heads/N-copy-root-path
+${committerNow()}
+data <<COMMIT
+copy root directory by (empty) path
+COMMIT
+
+from refs/heads/branch^0
+C ${root} oldroot
+
+`);
+      both("diff-tree", "-C", "--find-copies-harder", "-r", "branch", "N-copy-root-path");
+    });
+  }
+
+  // not in t9300: git's tree_content_get takes a source whose first component is empty as the
+  // root, whatever follows it (`C /d x` copies the whole tree to `x`)
+  for (const source of ["/", "/d", "//d", "/d/"]) {
+    it(`fast-import: copy source ${source} names the root`, async () => {
+      await fastImport(`commit refs/heads/N-leading-slash
+${committerNow()}
+data <<COMMIT
+copy with a leading slash
+COMMIT
+
+deleteall
+M 100644 inline d/f
+data <<DATA_END
+hello
+DATA_END
+C ${source} x
+ls "${source}"
+
+`);
+      expect(both("ls-tree", "-r", "--name-only", "N-leading-slash")).toBe("d/f\nx/d/f\n");
+      both("branch", "-D", "N-leading-slash");
+    });
+  }
+
+  it('t9300-fast-import.sh: "N: delete directory by copying"', async () => {
+    const emptyTree = both("mktree").trim();
+    await fastImport(`commit refs/heads/N-delete
+${committerNow()}
+data <<COMMIT
+collect data to be deleted
+COMMIT
+
+deleteall
+M 100644 inline foo/bar/baz
+data <<DATA_END
+hello
+DATA_END
+C "foo/bar/baz" "foo/bar/qux"
+C "foo/bar/baz" "foo/bar/quux/1"
+C "foo/bar/baz" "foo/bar/quuux"
+M 040000 ${emptyTree} foo/bar/quux
+M 040000 ${emptyTree} foo/bar/quuux
+
+commit refs/heads/N-delete
+${committerNow()}
+data <<COMMIT
+delete subdirectory
+COMMIT
+
+M 040000 ${emptyTree} foo/bar/qux
+
+`);
+  });
+
+  it('t9300-fast-import.sh: "N: modify copied tree"', async () => {
+    const subdir = both("rev-parse", "refs/heads/branch^0:file2").trim();
+    await fastImport(`commit refs/heads/N5
+${committerNow()}
+data <<COMMIT
+copy by tree hash
+COMMIT
+
+from refs/heads/branch^0
+M 040000 ${subdir} file3
+
+commit refs/heads/N5
+${committerNow()}
+data <<COMMIT
+modify directory copy
+COMMIT
+
+M 644 inline file3/file5
+data <<EOF
+${file5}
+EOF
+
+`);
+    both("diff-tree", "-C", "--find-copies-harder", "-r", "N5^^", "N5");
+  });
+
+  it('t9300-fast-import.sh: "N: reject foo/ syntax", "N: reject foo/ syntax in copy source", "N: reject foo/ syntax in rename source", "N: reject foo/ syntax in ls argument"', async () => {
+    const subdir = both("rev-parse", "refs/heads/branch^0:file2").trim();
+    for (const [ref, msg, change] of [
+      ["N5B", "copy with invalid syntax", `M 040000 ${subdir} file3/`],
+      ["N5C", "copy with invalid syntax", "C file2/ file3"],
+      ["N5D", "rename with invalid syntax", "R file2/ file3"],
+      ["N5E", "copy with invalid syntax", 'ls "file2/"'],
+    ]) {
+      const r = await fastImport(`commit refs/heads/${ref}
+${committerNow()}
+data <<COMMIT
+${msg}
+COMMIT
+
+from refs/heads/branch^0
+${change}
+`);
+      expect(r.status, ref).not.toBe(0);
+    }
+  });
+
+  for (const root of ['""', ""]) {
+    it(`t9300-fast-import.sh: "N: copy to root ($root) by id and modify" (${root || "empty"})`, async () => {
+      await fastImport(`commit refs/heads/N7
+${committerNow()}
+data <<COMMIT
+hello, tree
+COMMIT
+
+deleteall
+M 644 inline foo/bar
+data <<EOF
+hello
+EOF
+`);
+      const tree = both("rev-parse", "--verify", "N7:").trim();
+      await fastImport(`commit refs/heads/N8
+${committerNow()}
+data <<COMMIT
+copy to root by id and modify
+COMMIT
+
+M 040000 ${tree} ${root}
+M 644 inline foo/foo
+data <<EOF
+hello, world
+EOF
+`);
+      expect(both("show", "N8:foo/foo")).toBe("hello, world\n");
+      expect(both("show", "N8:foo/bar")).toBe("hello\n");
+    });
+
+    it(`t9300-fast-import.sh: "N: extract subtree to the root ($root)" (${root || "empty"})`, async () => {
+      const branch = both("rev-parse", "--verify", "refs/heads/branch^{tree}").trim();
+      await fastImport(`commit refs/heads/N9
+${committerNow()}
+data <<COMMIT
+extract subtree branch:newdir
+COMMIT
+
+M 040000 ${branch} ${root}
+C "newdir" ${root}
+`);
+      both("diff", "--exit-code", "branch:newdir", "N9");
+    });
+
+    it(`t9300-fast-import.sh: "N: modify subtree, extract it to the root ($root), and modify again" (${root || "empty"})`, async () => {
+      await fastImport(`commit refs/heads/N10
+${committerNow()}
+data <<COMMIT
+hello, tree
+COMMIT
+
+deleteall
+M 644 inline foo/bar/baz
+data <<EOF
+hello
+EOF
+`);
+      const tree = both("rev-parse", "--verify", "N10:").trim();
+      await fastImport(`commit refs/heads/N11
+${committerNow()}
+data <<COMMIT
+copy to root by id and modify
+COMMIT
+
+M 040000 ${tree} ${root}
+M 100644 inline foo/bar/qux
+data <<EOF
+hello, world
+EOF
+R "foo" ${root}
+C "bar/qux" "bar/quux"
+`);
+      expect(both("show", "N11:bar/baz")).toBe("hello\n");
+      expect(both("show", "N11:bar/qux")).toBe("hello, world\n");
+      expect(both("show", "N11:bar/quux")).toBe("hello, world\n");
+    });
+  }
+  // ------------------------------------------------------------------ series P
+
+  // the .gitmodules url is the same path in both twins (the script's $(pwd)/sub)
+  const gitmodules = '[submodule "sub"]\n\tpath = sub\n\turl = "/work/sub"';
+
+  it('t9300-fast-import.sh: "P: superproject & submodule mix"', async () => {
+    await fastImport(`blob
+mark :1
+data 10
+test file
+
+reset refs/heads/sub
+commit refs/heads/sub
+mark :2
+${committerNow()}
+data 12
+sub_initial
+M 100644 :1 file
+
+blob
+mark :3
+data <<DATAEND
+${gitmodules}
+DATAEND
+
+commit refs/heads/subuse1
+mark :4
+${committerNow()}
+data 8
+initial
+from refs/heads/main
+M 100644 :3 .gitmodules
+M 160000 :2 sub
+
+blob
+mark :5
+data 20
+test file
+more data
+
+commit refs/heads/sub
+mark :6
+${committerNow()}
+data 11
+sub_second
+from :2
+M 100644 :5 file
+
+commit refs/heads/subuse1
+mark :7
+${committerNow()}
+data 7
+second
+from :4
+M 160000 :6 sub
+
+`);
+  });
+
+  let subPrev = "";
+
+  it('t9300-fast-import.sh: "P: verbatim SHA gitlinks"', async () => {
+    const subLast = both("rev-parse", "--verify", "sub").trim();
+    subPrev = both("rev-parse", "--verify", "sub^").trim();
+    both("branch", "-D", "sub");
+    both("gc", "--prune=now");
+    await fastImport(`blob
+mark :1
+data <<DATAEND
+${gitmodules}
+DATAEND
+
+commit refs/heads/subuse2
+mark :2
+${committerNow()}
+data 8
+initial
+from refs/heads/main
+M 100644 :1 .gitmodules
+M 160000 ${subPrev} sub
+
+commit refs/heads/subuse2
+mark :3
+${committerNow()}
+data 7
+second
+from :2
+M 160000 ${subLast} sub
+
+`);
+    expect(both("rev-parse", "--verify", "subuse2")).toBe(both("rev-parse", "--verify", "subuse1"));
+  });
+
+  it('t9300-fast-import.sh: "P: fail on inline gitlink", "P: fail on blob mark in gitlink"', async () => {
+    let c = testTick();
+    await fastImport(`commit refs/heads/subuse3
+mark :1
+${c}
+data <<COMMIT
+corrupt
+COMMIT
+
+from refs/heads/subuse2
+M 160000 inline sub
+data <<DATA
+${subPrev}
+DATA
+
+`);
+    c = testTick();
+    await fastImport(`blob
+mark :1
+data <<DATA
+${subPrev}
+DATA
+
+commit refs/heads/subuse3
+mark :2
+${c}
+data <<COMMIT
+corrupt
+COMMIT
+
+from refs/heads/subuse2
+M 160000 :1 sub
+
+`);
+  });
+
+  // ------------------------------------------------------------------ series S
+
+  it('t9300-fast-import.sh: "S: initialize for S tests"', async () => {
+    const c = testTick();
+    await fastImport(
+      `commit refs/heads/S
+mark :301
+${c}
+data <<COMMIT
+commit 1
+COMMIT
+M 100644 inline hello.c
+data <<BLOB
+blob 1
+BLOB
+
+commit refs/heads/S
+mark :302
+${c}
+data <<COMMIT
+commit 2
+COMMIT
+from :301
+M 100644 inline hello.c
+data <<BLOB
+blob 2
+BLOB
+
+blob
+mark :403
+data <<BLOB
+blob 3
+BLOB
+
+blob
+mark :202
+data <<BLOB
+note 2
+BLOB
+`,
+      ["--export-marks=marks"],
+    );
+  });
+
+  const markOf = (mark: string) =>
+    (readFileSync(join(nativeDir, "marks"), "latin1").match(new RegExp(`^${mark} (\\S+)`, "m")) ??
+      [])[1] as string;
+
+  it('t9300-fast-import.sh: "S: filemodify with garbage after mark must fail", "S: filemodify with garbage after inline must fail", "S: filemodify with garbage after sha1 must fail", "S: notemodify with garbage after mark dataref must fail", "S: notemodify with garbage after inline dataref must fail", "S: notemodify with garbage after sha1 dataref must fail", "S: notemodify with garbage after mark commit-ish must fail"', async () => {
+    const c = committerNow();
+    const commit = (ref: string, msg: string, body: string) =>
+      `commit refs/heads/${ref}\n${c}\ndata <<COMMIT\n${msg}\nCOMMIT\n${body}\n`;
+    for (const stream of [
+      commit("S", "commit N", "M 100644 :403x hello.c"),
+      commit("S", "commit N", "M 100644 inlineX hello.c\ndata <<BLOB\ninline\nBLOB"),
+      commit("S", "commit N", `M 100644 ${markOf(":403")}x hello.c`),
+      commit("S", "commit S note dataref markref", "N :202x :302"),
+      commit("S", "commit S note dataref inline", "N inlineX :302\ndata <<BLOB\nnote blob\nBLOB"),
+      commit("S", "commit S note dataref sha1", `N ${markOf(":202")}x :302`),
+      commit("Snotes", "commit S note commit-ish", "N :202 :302x"),
+    ]) {
+      const r = await fastImport(stream, ["--import-marks=marks"]);
+      expect(r.status).not.toBe(0);
+    }
+  });
+
+  it('t9300-fast-import.sh: "S: from with garbage after mark must fail", "S: merge with garbage after mark must fail", "S: tag with garbage after mark must fail", "S: cat-blob with garbage after mark must fail", "S: ls with garbage after mark must fail", "S: ls with garbage after sha1 must fail"', async () => {
+    const c = committerNow();
+    const s2 = (from: string) => `commit refs/heads/S2
+mark :303
+${c}
+data <<COMMIT
+commit 3
+COMMIT
+from ${from}
+M 100644 :403 hello.c
+`;
+    await fastImport(s2(":301x"), ["--import-marks=marks", "--export-marks=marks"]);
+    await fastImport(s2(":301"), ["--import-marks=marks", "--export-marks=marks"]);
+    for (const stream of [
+      `commit refs/heads/S
+mark :304
+${c}
+data <<COMMIT
+merge 4
+COMMIT
+from :302
+merge :303x
+M 100644 :403 hello.c
+`,
+      `tag refs/tags/Stag
+from :302x
+${c.replace("committer", "tagger")}
+data <<TAG
+tag S
+TAG
+`,
+      "cat-blob :403x\n",
+      "ls :302x hello.c\n",
+      `ls ${markOf(":302")}x hello.c\n`,
+    ]) {
+      const r = await fastImport(stream, ["--import-marks=marks"]);
+      expect(r.status).not.toBe(0);
+    }
+  });
+
+  /** The S path tests run with core.protectNTFS=false (`git -c`), in both twins' config. */
+  async function withoutNtfs(body: () => Promise<void>) {
+    both("config", "core.protectNTFS", "false");
+    try {
+      await body();
+    } finally {
+      both("config", "--unset", "core.protectNTFS");
+    }
+  }
+
+  it('t9300-fast-import.sh: "S: paths at EOL with $test must work"', async () => {
+    if (compatibility === "2.43") return; // these tests are git 2.45+'s
+    for (const path of ['" hello world.c "', " hello world.c ", '"\\150\\151\\056\\143"']) {
+      const c = committerNow();
+      await withoutNtfs(() =>
+        fastImport(
+          `blob
+mark :401
+data <<BLOB
+hello world
+BLOB
+blob
+mark :402
+data <<BLOB
+hallo welt
+BLOB
+commit refs/heads/S-path-eol
+mark :301
+${c}
+data <<COMMIT
+initial commit
+COMMIT
+M 100644 :401 hello.c
+commit refs/heads/S-path-eol
+mark :302
+${c}
+data <<COMMIT
+commit filemodify
+COMMIT
+from :301
+M 100644 :402 ${path}
+commit refs/heads/S-path-eol
+mark :303
+${c}
+data <<COMMIT
+commit filedelete
+COMMIT
+from :302
+D ${path}
+commit refs/heads/S-path-eol
+mark :304
+${c}
+data <<COMMIT
+commit filecopy dest
+COMMIT
+from :301
+C hello.c ${path}
+commit refs/heads/S-path-eol
+mark :305
+${c}
+data <<COMMIT
+commit filerename dest
+COMMIT
+from :301
+R hello.c ${path}
+ls :305 ${path}
+`,
+          ["--export-marks=marks.out"],
+        ).then(() => undefined),
+      );
+      both("branch", "-D", "S-path-eol");
+    }
+  });
+
+  it('t9300-fast-import.sh: "S: paths before space with $test must work"', async () => {
+    if (compatibility === "2.43") return; // these tests are git 2.45+'s
+    for (const path of ['" hello world.c "', "hello_world.c", '"\\150\\151\\056\\143"']) {
+      const c = committerNow();
+      await withoutNtfs(() =>
+        fastImport(
+          `blob
+mark :401
+data <<BLOB
+hello world
+BLOB
+commit refs/heads/S-path-space
+mark :301
+${c}
+data <<COMMIT
+initial commit
+COMMIT
+M 100644 :401 ${path}
+commit refs/heads/S-path-space
+mark :302
+${c}
+data <<COMMIT
+commit filecopy source
+COMMIT
+from :301
+C ${path} hello2.c
+commit refs/heads/S-path-space
+mark :303
+${c}
+data <<COMMIT
+commit filerename source
+COMMIT
+from :301
+R ${path} hello2.c
+`,
+          ["--export-marks=marks.out"],
+        ).then(() => undefined),
+      );
+      both("branch", "-D", "S-path-space");
+    }
+  });
+
+  it('t9300-fast-import.sh: "S: $change with $what must fail"', async () => {
+    const cases: [string, string, string][] = [];
+    const base = (prefix: string, suffix: string) => {
+      for (const path of ['"hello.c', '"hello\\xff"', '"hello\\000"'])
+        cases.push([prefix, path, suffix]);
+    };
+    const eolQuoted = (prefix: string) => {
+      base(prefix, "");
+      cases.push([prefix, '"hello.c"', "x"], [prefix, '"hello.c"', " "]);
+    };
+    const space = (prefix: string) => {
+      base(prefix, " world.c");
+      cases.push([prefix, '"hello.c"', "x world.c"], [prefix, "hello.c", ""]);
+    };
+    eolQuoted("M 100644 :1 ");
+    eolQuoted("D ");
+    space("C ");
+    eolQuoted("C hello.c ");
+    space("R ");
+    eolQuoted("R hello.c ");
+    eolQuoted("ls :2 ");
+    eolQuoted("ls ");
+    for (const [prefix, path, suffix] of cases) {
+      const c = committerNow();
+      const r = await fastImport(`blob
+mark :1
+data <<BLOB
+hello world
+BLOB
+commit refs/heads/S-path-fail
+mark :2
+${c}
+data <<COMMIT
+commit setup
+COMMIT
+M 100644 :1 hello.c
+commit refs/heads/S-path-fail
+${c}
+data <<COMMIT
+commit with bad path
+COMMIT
+from :2
+${prefix}${path}${suffix}
+`);
+      // git 2.43 took most of these paths as written (the tests are 2.45+'s)
+      if (compatibility !== "2.43") expect(r.status, `${prefix}${path}${suffix}`).not.toBe(0);
+    }
+    // under 2.43 most of these imports succeed, in both twins
+  }, 120_000);
+
+  // ------------------------------------------------------------------ series T
+
+  for (const root of ['""', ""]) {
+    it(`t9300-fast-import.sh: "T: ls root ($root) tree" (${root || "empty"})`, async () => {
+      const sha1 = both("rev-parse", "--verify", "S").trim();
+      const r = await fastImport(`ls ${sha1} ${root}\n`, ["--import-marks=marks"]);
+      expect(r.stdout).toBe(`040000 tree ${both("rev-parse", "S^{tree}").trim()}\t\n`);
+    });
+  }
+
+  it('t9300-fast-import.sh: "T: delete branch", "T: empty reset doesnt delete branch"', async () => {
+    both("branch", "to-delete");
+    await fastImport(`reset refs/heads/to-delete\nfrom ${"0".repeat(40)}\n`);
+    both("branch", "not-to-delete");
+    await fastImport("reset refs/heads/not-to-delete\n");
+    both("rev-parse", "--verify", "refs/heads/not-to-delete");
+  });
+
+  // ------------------------------------------------------------------ series U
+
+  it('t9300-fast-import.sh: "U: initialize for U tests", "U: filedelete file succeeds", "U: validate file delete result", "U: filedelete directory succeeds", "U: validate directory delete result"', async () => {
+    const c = committerNow();
+    await fastImport(`commit refs/heads/U
+${c}
+data <<COMMIT
+test setup
+COMMIT
+M 100644 inline hello.c
+data <<BLOB
+blob 1
+BLOB
+M 100644 inline good/night.txt
+data <<BLOB
+sleep well
+BLOB
+M 100644 inline good/bye.txt
+data <<BLOB
+au revoir
+BLOB
+
+`);
+    for (const [msg, path] of [
+      ["delete good/night.txt", "good/night.txt"],
+      ["delete good dir", "good"],
+    ]) {
+      await fastImport(`commit refs/heads/U
+${c}
+data <<COMMIT
+${msg}
+COMMIT
+from refs/heads/U^0
+D ${path}
+
+`);
+      both("diff-tree", "-M", "-r", "U^1", "U");
+    }
+  });
+
+  for (const root of ['""', ""]) {
+    it(`t9300-fast-import.sh: "U: filedelete root ($root) succeeds", "U: validate root ($root) delete result" (${root || "empty"})`, async () => {
+      await fastImport(`commit refs/heads/U-delete-root
+${committerNow()}
+data <<COMMIT
+must succeed
+COMMIT
+from refs/heads/U^0
+D ${root}
+
+`);
+      both("diff-tree", "-M", "-r", "U", "U-delete-root");
+    });
+  }
 });
