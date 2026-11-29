@@ -395,7 +395,8 @@ describeGit("EOIE and IEOT index extensions against native git", () => {
  * (an extension of 4 bytes); the EOIE's hash of the headers and the trailer are made again,
  * so the EOIE stays valid and git goes on to the IEOT.
  */
-function garbleIeot(dir: string, how: "version" | "empty"): void {
+function garbleIeot(dir: string, how: "version" | "empty", rawLength = 20): void {
+  const hashName = rawLength === 32 ? "sha256" : "sha1";
   const index = join(dir, ".git", "index");
   const bytes = readFileSync(index);
   const at = bytes.lastIndexOf(Buffer.from("IEOT", "latin1"));
@@ -485,6 +486,34 @@ describeGit("index reads and writes against git's IEOT errors and config deaths"
         const nativeLs = run(dir, ["ls-files"]);
         expect(await oursLsFiles(dir), label).toEqual(nativeLs);
       }
+    }
+  });
+
+  it("SHA-256: git's reader takes no EOIE (EOIE_SIZE is SHA-1's), so a garbled IEOT prints nothing", async () => {
+    const dir = fixture(
+      { "index.threads": "3" },
+      (d) => {
+        manyFiles(d, 12);
+        gitOk(root, d, "add", ".");
+      },
+      ["--object-format=sha256"],
+    );
+    garbleIeot(dir, "version", 32);
+    const nativeStatus = run(dir, ["status", "--porcelain"]);
+    expect(nativeStatus.stderr).toBe("");
+    expect(await oursStatus(dir)).toEqual(nativeStatus);
+    expect(await oursLsFiles(dir)).toEqual(run(dir, ["ls-files"]));
+  });
+
+  it("an index.threads past an int dies 'out of range'", async () => {
+    for (const value of ["4294967296", "3g", "-3000000000"]) {
+      label = value;
+      const dir = threaded({ "index.threads": value });
+      const native = run(dir, ["ls-files"]);
+      expect(native.stderr, label).toMatch(/out of range\n$/);
+      expect(await oursLsFiles(dir), label).toEqual(native);
+      put(dir, "new.txt", "new\n");
+      await step(dir, { kind: "add", paths: ["new.txt"] });
     }
   });
 

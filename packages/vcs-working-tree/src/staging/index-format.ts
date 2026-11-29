@@ -365,7 +365,8 @@ function signatureAt(data: Uint8Array, at: number): string {
 /**
  * read-cache.c `read_eoie_extension`: where the extensions start, from an EOIE that is last,
  * of the right size, pointing between the header and itself, whose hash of the extension
- * headers matches and whose walk ends at it; undefined otherwise.
+ * headers matches and whose walk ends at it; undefined otherwise. Its size is SHA-1's in
+ * every repository (git's `EOIE_SIZE`), so a SHA-256 index's EOIE is never valid here.
  */
 function endOfEntriesOffset(
   data: Uint8Array,
@@ -373,7 +374,9 @@ function endOfEntriesOffset(
   format: ObjectFormat,
 ): number | undefined {
   const raw = format.rawLength;
-  const eoieSize = 4 + raw;
+  // read-cache.c's EOIE_SIZE is 4 + GIT_SHA1_RAWSZ whatever the hash: git's reader never
+  // takes the 36-byte EOIE its SHA-256 writer writes, so no IEOT is read there
+  const eoieSize = 4 + 20;
   const withHeader = 8 + eoieSize;
   if (data.length < 12 + withHeader + raw) return undefined;
   const eoie = data.length - withHeader - raw;
