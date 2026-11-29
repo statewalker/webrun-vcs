@@ -33,6 +33,7 @@ import {
   createGitObjects,
   joinPath,
   loadMultiPackIndex,
+  MIN_PACK_SIZE_LIMIT,
   objectFormatOf,
   objectsWithoutLazyFetch,
   type PackFile,
@@ -42,6 +43,7 @@ import {
   resolveObjectFilter,
   writePack,
   writePackBitmap,
+  writePackSplit,
 } from "@statewalker/vcs-core";
 import { type ProgressMonitor, startProgress } from "@statewalker/vcs-utils";
 import { parseGitBool } from "@statewalker/vcs-utils/encoding";
@@ -167,6 +169,14 @@ export interface RepackOptions extends RepackTarget {
   cruftExpiration?: number;
   /** `--max-cruft-size` (bytes, at least 1 MiB as git's): cruft packs are split to stay under it. */
   maxCruftSize?: number;
+  /**
+   * `--max-pack-size=<bytes>` (else `pack.packSizeLimit`; 0 or unset: no limit): the packs
+   * pack-objects writes are split there (`writePackSplit`), at least 1 MiB (git's warning
+   * otherwise). A split pack gets no bitmap (git's warning when one was asked for), and later
+   * packs are dated a second apart, older each, as write_pack_file dates them. Also the cruft
+   * packs' limit when `maxCruftSize` is not given.
+   */
+  maxPackSize?: number;
   /**
    * Reads the grafts file in place of `info/grafts` (git's `GIT_GRAFT_FILE`;
    * `graftFileReader(environment)` makes one): what its grafts reach is packed.
@@ -469,6 +479,12 @@ export interface RepackResult {
   promisorPack?: { packName: string; objectCount: number };
   /** `filter`: the pack of the objects the filter left out (`pack-<id>`), when any was */
   filteredPack?: string;
+  /** `maxPackSize`: every pack of the main run (`pack-<id>`), when it was split */
+  packNames?: string[];
+  /** `maxPackSize`: every filtered pack, when split */
+  filteredPacks?: string[];
+  /** `maxPackSize`: every promisor pack, when split */
+  promisorPacks?: string[];
   /**
    * pack-objects wrote no pack (`packName` is "" unless `filteredPack` was written): git prints
    * `Nothing new to pack.`, then still removes the replaced packs (`-a -d`), writes the cruft
@@ -810,29 +826,78 @@ export async function repackListed(
     }
     return written;
   };
+  // --max-pack-size, else pack.packSizeLimit (pack-objects reads it when the option is 0)
+  let packSizeLimit = options.maxPackSize || settings.packSizeLimit || 0;
+  if (packSizeLimit > 0 && packSizeLimit < MIN_PACK_SIZE_LIMIT) {
+    warnings.push("warning: minimum pack size limit is 1 MiB");
+    packSizeLimit = MIN_PACK_SIZE_LIMIT;
+  }
+  /** One pack-objects run: its packs (several when split), each installed in turn. */
+  const installAll = async (
+    list: ListedObject[],
+    extra: { progress?: ProgressMonitor } = {},
+  ): Promise<Awaited<ReturnType<typeof install>>[]> => {
+    if (!packSizeLimit)
+      return [await install(writePack(objects, list, { ...packOptions, ...extra }))];
+    const out: Awaited<ReturnType<typeof install>>[] = [];
+    let lastMtime: number | undefined;
+    for await (const part of writePackSplit(objects, list, {
+      ...packOptions,
+      ...extra,
+      maxPackSize: packSizeLimit,
+    })) {
+      const written = await install(chunksOf(part.chunks));
+      // write_pack_file: each later pack a second older than the one before
+      const pack = joinPath(packDir, `pack-${written.packId}.pack`);
+      if (lastMtime === undefined) {
+        const modified = (await files.stats(pack))?.lastModified;
+        if (modified !== undefined) lastMtime = Math.floor(modified / 1000);
+      } else {
+        lastMtime--;
+        await files.touch?.(pack, lastMtime * 1000);
+      }
+      out.push(written);
+    }
+    return out;
+  };
   // the promisor pack first, with its (empty) `.promisor` file, as repack-promisor.c writes it
   let promisorPack: string | undefined;
+  const promisorPacks: string[] = [];
   if (promised.length > 0) {
-    const written = await install(writePack(objects, promised, packOptions));
-    promisorPack = written.packId;
-    if (packs.writePromisor) await packs.writePromisor(promisorPack, "");
-    else await files.write(joinPath(packDir, `pack-${promisorPack}.promisor`), []);
+    for (const written of await installAll(promised)) {
+      promisorPacks.push(written.packId);
+      if (packs.writePromisor) await packs.writePromisor(written.packId, "");
+      else await files.write(joinPath(packDir, `pack-${written.packId}.promisor`), []);
+    }
+    promisorPack = promisorPacks[0];
   }
   if (ids.length === 0 && unreachable.length === 0) {
     await packs.refresh();
     return finishRepack(promisorPack, promised.length, false);
   }
   // One stream: objects are read one at a time, the pack goes straight into its temporary file
-  const stream = writePack(objects, unreachable.length ? [...ids, ...unreachable] : ids, {
-    ...packOptions,
-    ...(options.progress ? { progress: options.progress } : {}),
-  });
-  const installed = await install(stream);
+  const parts = await installAll(
+    unreachable.length ? [...ids, ...unreachable] : ids,
+    options.progress ? { progress: options.progress } : {},
+  );
+  // the main pack: the first in name order (git's string list of names, which the midx's
+  // preferred pack is picked from)
+  const installed = [...parts].sort((a, b) =>
+    a.packId < b.packId ? -1 : 1,
+  )[0] as (typeof parts)[number];
+  const splitPacks = parts.map((p) => p.packId);
   // Install before remove: every reader finds each object in the new pack from now on
   await packs.refresh();
-  let bitmapWritten: boolean;
+  let bitmapWritten = false;
+  // write_pack_file: packs split by the limit get no bitmap
+  if (parts.length > 1) {
+    if (bitmaps.mode === "loud")
+      warnings.push("warning: disabling bitmap writing, packs are split due to pack.packSizeLimit");
+    bitmaps.mode = "off";
+  }
   try {
-    bitmapWritten = await installBitmap(options, packDir, installed.packId, ids, bitmaps);
+    if (parts.length === 1)
+      bitmapWritten = await installBitmap(options, packDir, installed.packId, ids, bitmaps);
   } catch (e) {
     // pack-objects died before naming the pack: repack replaces nothing, and the new pack is
     // not left installed (unless it is one of the packs already there, which stays)
@@ -844,7 +909,12 @@ export async function repackListed(
     throw e;
   }
 
-  return finishRepack(installed.packId, installed.count, bitmapWritten);
+  return finishRepack(
+    installed.packId,
+    parts.reduce((n, p) => n + p.count, 0),
+    bitmapWritten,
+    splitPacks,
+  );
 
   /** Removes what the new packs replace (`-d`), then the loose objects now packed. */
   async function finishRepack(
@@ -852,14 +922,14 @@ export async function repackListed(
     mainPack: string | undefined,
     mainCount: number,
     bitmapWritten: boolean,
+    /** every pack of the main run (several under the pack size limit) */
+    mainPacks: string[] = mainPack ? [mainPack] : [],
   ): Promise<RepackResult | null> {
-    const newPacks = new Set([
-      ...(mainPack ? [mainPack] : []),
-      ...(promisorPack ? [promisorPack] : []),
-    ]);
+    const newPacks = new Set([...mainPacks, ...promisorPacks]);
     // --filter (write_filtered_pack, -a or not): what the existing packs hold and the new packs
     // do not, in a pack of its own
     let filteredPack: string | undefined;
+    const filteredPacks: string[] = [];
     let filteredCount = 0;
     if (options.filter) {
       const fresh = (await packs.packs()).filter((p) => newPacks.has(p.packId));
@@ -877,9 +947,11 @@ export async function repackListed(
         }
       }
       if (left.length > 0) {
-        filteredPack = (await install(writePack(objects, left, packOptions))).packId;
+        const written = await installAll(left);
+        for (const w of written) newPacks.add(w.packId);
+        filteredPacks.push(...written.map((w) => w.packId));
+        filteredPack = filteredPacks[0];
         filteredCount = left.length;
-        newPacks.add(filteredPack);
         await packs.refresh();
       }
     }
@@ -914,7 +986,10 @@ export async function repackListed(
         packOptions,
         writeReverseIndex: settings.writeReverseIndex,
         ...(options.cruftExpiration !== undefined ? { expiration: options.cruftExpiration } : {}),
-        ...(options.maxCruftSize !== undefined ? { maxSize: options.maxCruftSize } : {}),
+        // repack.c: --max-cruft-size, else --max-pack-size (pack-objects then pack.packSizeLimit)
+        ...(options.maxCruftSize || packSizeLimit
+          ? { maxSize: options.maxCruftSize || packSizeLimit }
+          : {}),
         skip: async (id) => {
           // -l: what an alternate holds; a partial clone's promisor objects stay out
           if (exclusions?.excluded.has(id)) return true;
@@ -945,7 +1020,7 @@ export async function repackListed(
           ...kept,
           ...keptInCore,
           ...(await packs.packs()).filter(
-            (p) => p.packId === promisorPack || p.packId === filteredPack,
+            (p) => promisorPacks.includes(p.packId) || filteredPacks.includes(p.packId),
           ),
         ],
         reachable: new Set(reachable.map((o) => o.id)),
@@ -1079,6 +1154,13 @@ export async function repackListed(
         ? { promisorPack: { packName: `pack-${promisorPack}`, objectCount: promised.length } }
         : {}),
       ...(filteredPack ? { filteredPack: `pack-${filteredPack}` } : {}),
+      ...(mainPacks.length > 1 ? { packNames: mainPacks.map((id) => `pack-${id}`) } : {}),
+      ...(filteredPacks.length > 1
+        ? { filteredPacks: filteredPacks.map((id) => `pack-${id}`) }
+        : {}),
+      ...(promisorPacks.length > 1
+        ? { promisorPacks: promisorPacks.map((id) => `pack-${id}`) }
+        : {}),
       ...(mainPack ? {} : { nothingNew: true }),
       ...(cruft ? { cruftPacks: cruft.packNames, cruftObjects: cruft.objectCount } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
@@ -1418,4 +1500,9 @@ async function deltaIslandsOf(
     idLength: objectFormatOf(options.objects).rawLength,
     warn: (line) => warnings.push(line),
   });
+}
+
+/** A pack held whole, as the stream `install` reads. */
+async function* chunksOf(chunks: Uint8Array[]): AsyncGenerator<Uint8Array> {
+  yield* chunks;
 }

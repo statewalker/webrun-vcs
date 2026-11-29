@@ -52,6 +52,7 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
   private _cruft = false;
   private _cruftExpiration?: string;
   private _maxCruftSize?: number;
+  private _maxPackSize?: number;
   private _local = false;
   private _keepUnreachable = false;
   private _unpackUnreachable?: string;
@@ -112,6 +113,16 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
   setMaxCruftSize(bytes: number): this {
     this.checkCallable();
     this._maxCruftSize = bytes;
+    return this;
+  }
+
+  /**
+   * `--max-pack-size=<bytes>`: pack-objects splits its packs there (else `pack.packSizeLimit`;
+   * at least 1 MiB, with git's warning). Split packs get no bitmap.
+   */
+  setMaxPackSize(bytes: number): this {
+    this.checkCallable();
+    this._maxPackSize = bytes;
     return this;
   }
 
@@ -442,6 +453,7 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
               ...(this._maxCruftSize !== undefined ? { maxCruftSize: this._maxCruftSize } : {}),
             }
           : {}),
+        ...(this._maxPackSize ? { maxPackSize: this._maxPackSize } : {}),
         ...(this._writeBitmaps !== undefined ? { writeBitmaps: this._writeBitmaps } : {}),
         ...(writeMidx ? { writeMidx, midxSplitFactor, midxNewLayerThreshold } : {}),
         ...(geometric !== undefined ? { geometric } : {}),
