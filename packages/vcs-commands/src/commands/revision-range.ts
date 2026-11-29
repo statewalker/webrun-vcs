@@ -93,7 +93,7 @@ export interface ParsedRevisionArgs {
 }
 
 /** The state of a revision parse that options share (git's `rev_info`). */
-interface RevisionArgState {
+export interface RevisionArgState {
   /** `--exclude=` patterns, for the next ref option */
   excludes: string[];
   inputGiven: boolean;
@@ -112,7 +112,7 @@ const hasGlobSpecials = (text: string) => /[*?[\\]/.test(text);
  * `main` for `--branches`, `refs/heads/main` for `--all` and `--glob`), and clears the
  * patterns.
  */
-async function handleRefOption(
+export async function handleRefOption(
   args: readonly string[],
   at: number,
   exclude: boolean,

@@ -1097,6 +1097,27 @@ export class LogCommand extends GitCommand<AsyncIterable<LogResult>> {
     return this;
   }
 
+  /**
+   * fast-export.c's rewrite_commit over the walk just made: from `id`, the first commit along
+   * first parents that is a merge, UNINTERESTING or not TREESAME (the commit a ref or tag of a
+   * path-limited export is moved to); `null` when the line ends in TREESAME commits (git's
+   * NULL: the ref is filtered to nothing). A commit the walk never met is its own answer.
+   */
+  rewriteCommit(id: ObjectId): ObjectId | null {
+    const t = this.lastWalk;
+    let n = t?.find(id);
+    if (t === undefined || n === undefined) return id;
+    for (;;) {
+      const parents = t.parsed(n) ? t.parentList(n) : [];
+      if (parents.length > 1) break;
+      if (t.flag(n) & UNINTERESTING) break;
+      if (!(t.flag(n) & TREESAME)) break;
+      if (parents.length === 0) return null;
+      n = parents[0] as number;
+    }
+    return t.idOf(n);
+  }
+
   /** What the path-limited walk did so far (see {@link LogPathStatistics}). */
   getStatistics(): LogPathStatistics {
     return {
@@ -4281,6 +4302,16 @@ class RevTable {
     this.ids[n] = id;
     this.byId.set(id, n);
     return n;
+  }
+
+  /** The commit `id` when the table holds it (nothing is added). */
+  find(id: ObjectId): number | undefined {
+    const known = this.byId.get(id);
+    if (known !== undefined) return known;
+    const pos = this.graph ? this.graph.position(id) : -1;
+    if (pos < 0) return undefined;
+    const n = ((this.byPos as Int32Array)[pos] as number) - 1;
+    return n >= 0 ? n : undefined;
   }
 
   /** The commit at graph position `pos`, added when first met. */
