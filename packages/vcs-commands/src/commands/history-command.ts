@@ -18,8 +18,8 @@
  *
  * Commands report as git's process does: {@link HistoryResult} holds the exit status (255
  * after git's `error:` lines), stdout (the ref updates of `--dry-run`, split's hunk
- * selection) and stderr. `git history drop` (2.56) is {@link HistoryDropCommand}; `fixup`
- * and `squash` are not here yet.
+ * selection) and stderr. `git history fixup` (2.55) is {@link HistoryFixupCommand}, `drop`
+ * (2.56) {@link HistoryDropCommand}; `squash` is not here yet.
  */
 
 import type { Commit, ObjectId } from "@statewalker/vcs-core";
@@ -47,6 +47,7 @@ import { ortConfigOptions } from "./merge-drivers.js";
 import {
   flatTree,
   OperationState,
+  readIndex,
   storeFlatTree,
   storeFlatTreeOver,
   switchTrees,
@@ -88,7 +89,11 @@ export type HistoryUpdateRefs = "branches" | "head";
 
 /** One of git's `error()` returns: the command stops with its lines. */
 class HistoryFailure extends Error {
-  constructor(readonly lines: string[]) {
+  constructor(
+    readonly lines: string[],
+    /** the process's status: 255 for `error()` returns */
+    readonly exitCode = 255,
+  ) {
     super(lines.join("\n"));
     this.name = "HistoryFailure";
   }
@@ -180,7 +185,7 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     } catch (error) {
       if (!(error instanceof HistoryFailure)) throw error;
       for (const line of error.lines) this.stderr += `${line}\n`;
-      exitCode = 255;
+      exitCode = error.exitCode;
     }
     return { exitCode, stdout: this.stdout, stderr: this.stderr, updates };
   }
@@ -256,7 +261,7 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
 
   /**
    * commit_tree_ext: a commit of `tree` over `parents` with `original`'s author and the
-   * message given (default: `original`'s), edited first when `edit` names the action;
+   * message given (default: `original`'s), edited first (unless `edit` is false) for `action`;
    * undefined when the editor failed or the message came back empty (git's lines are in
    * stderr).
    */
@@ -266,9 +271,10 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     oldTree: ObjectId,
     tree: ObjectId,
     action: string,
+    edit = true,
   ): Promise<ObjectId | undefined> {
     const body = original.message.replace(/^(?:[ \t\r]*\n)+/, "");
-    const message = await this.editMessage(body, oldTree, tree, action);
+    const message = edit ? await this.editMessage(body, oldTree, tree, action) : body;
     if (message === undefined) return undefined;
     return this.writeCommit({
       tree,
@@ -620,6 +626,19 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
   }
 }
 
+/** parse_opt_empty's death while the options are parsed (exit 128), else undefined. */
+const checkEmptyAction = (empty: string): HistoryResult | undefined =>
+  empty === "drop" || empty === "keep" || empty === "abort"
+    ? undefined
+    : {
+        exitCode: 128,
+        stdout: "",
+        stderr:
+          `fatal: unrecognized '--empty=' action '${empty}'; ` +
+          `valid values are "drop", "keep", and "abort".\n`,
+        updates: [],
+      };
+
 const typeOf = (mode: number | undefined) =>
   mode === undefined
     ? undefined
@@ -766,20 +785,7 @@ export class HistoryDropCommand extends HistoryCommandBase {
   }
 
   override async call(): Promise<HistoryResult> {
-    if (this.empty !== "drop" && this.empty !== "keep" && this.empty !== "abort") {
-      // parse_opt_empty dies while the options are parsed
-      this.checkCallable();
-      this.setCallable(false);
-      return {
-        exitCode: 128,
-        stdout: "",
-        stderr:
-          `fatal: unrecognized '--empty=' action '${this.empty}'; ` +
-          `valid values are "drop", "keep", and "abort".\n`,
-        updates: [],
-      };
-    }
-    return super.call();
+    return checkEmptyAction(this.empty) ?? super.call();
   }
 
   protected async run(): Promise<HistoryRefUpdate[]> {
@@ -878,5 +884,162 @@ export class HistoryDropCommand extends HistoryCommandBase {
       },
     );
     return refused ? refused.message.split("\n") : undefined;
+  }
+}
+
+/**
+ * `git history fixup <commit>` (git 2.55+): the staged changes (the index against HEAD)
+ * merged into the commit with merge-ort, HEAD's tree as the base, the commit's tree and the
+ * index's as the sides (as a cherry-pick of the staged changes), the commit rewritten with
+ * its author and message (edited under {@link setReeditMessage}), its descendants replayed
+ * through replay.c's merging pick and the refs on them moved. The index and worktree are
+ * left as they are, and a bare repository is refused. A merge that conflicts changes
+ * nothing; a commit the changes leave empty follows {@link setEmpty}.
+ *
+ * @example
+ * ```typescript
+ * await git.add().addFilepattern("file.txt").call();
+ * const result = await git.historyFixup().addArgument("HEAD~2").call();
+ * // result.exitCode 0; result.updates: the refs moved
+ * ```
+ */
+export class HistoryFixupCommand extends HistoryCommandBase {
+  private empty = "drop";
+  private reedit = false;
+
+  /**
+   * `--empty=(drop|keep|abort)` (default `drop`): a commit the fixup leaves empty is dropped
+   * (its descendants replayed onto its parent; a root commit refuses), kept, or refused, and
+   * so is a descendant the replay leaves empty. Another value is git's death (exit 128).
+   */
+  setEmpty(empty: HistoryEmptyAction | string): this {
+    this.checkCallable();
+    this.empty = empty;
+    return this;
+  }
+
+  /** `--reedit-message`: the commit's message goes through the editor (see `setEditor`). */
+  setReeditMessage(reedit = true): this {
+    this.checkCallable();
+    this.reedit = reedit;
+    return this;
+  }
+
+  override async call(): Promise<HistoryResult> {
+    return checkEmptyAction(this.empty) ?? super.call();
+  }
+
+  protected async run(): Promise<HistoryRefUpdate[]> {
+    if (this.args.length !== 1) fail("error: command expects a single revision");
+    const name = this.args[0] as string;
+    if (!this.worktreeOrNone()) fail("error: cannot run fixup in a bare repository");
+    const originalId = await this.commitNamed(name);
+    if (!originalId) fail(`error: commit cannot be found: ${name}`);
+    const id = originalId as ObjectId;
+    const headId = await this.commitNamed("HEAD");
+    if (!headId) fail("error: cannot look up HEAD");
+    const headTree = await this.commits.getTree(headId as ObjectId);
+    if (!headTree) fail("error: cannot get tree for HEAD");
+    const { index, unmerged } = await readIndex(this.staging);
+    if (!(await this.indexHasChanges(headTree as ObjectId, index, unmerged))) {
+      fail("error: nothing to fixup: no staged changes");
+    }
+    if (unmerged.length > 0) {
+      // write_in_core_index_as_tree: git's BUG() (an abort) on unmerged entries
+      return this.unmergedBug(unmerged);
+    }
+    // write_in_core_index_as_tree: the trees stored, the index file left as it is
+    const indexTree = await this.staging.writeTree(this.trees);
+    const original = await this.loadCommit(id);
+    const originalTree = original.tree;
+    const trees = this.trees;
+    const blobs = this.blobs;
+    const merge = await mergeStoredTrees(
+      { trees, blobs },
+      storedBase(headTree as ObjectId, "HEAD", () => flatTree(trees, headTree as ObjectId)),
+      originalTree,
+      indexTree,
+      {
+        style: conflictStyleOf(this.workingCopy),
+        ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
+        ...ortConfigOptions(this.workingCopy, this.worktreeOrNone()),
+        oursLabel: name,
+        theirsLabel: "staged",
+        baseLabel: "HEAD",
+      },
+    );
+    // merge-ort writes its result tree (and conflicted blobs) whether clean or not
+    const target = await ortResultEntries(blobs, merge);
+    const resultTree = await storeFlatTreeOver(trees, originalTree, merge.ours, target);
+    if (!merge.clean) fail("error: fixup would produce conflicts; aborting");
+    let rewritten: ObjectId | undefined;
+    let skip = false;
+    if (resultTree === (await this.firstParentTree(original))) {
+      if (this.empty === "drop") {
+        rewritten = original.parents[0];
+        if (!rewritten) {
+          fail(`error: cannot drop root commit ${name}: it has no parent to replay onto`);
+        }
+        skip = true;
+      } else if (this.empty === "abort") {
+        fail(`error: fixup makes commit ${name} empty`);
+      }
+    }
+    const descendants = await this.descendants(id);
+    if (!skip) {
+      rewritten = await this.rewriteCommit(
+        original,
+        original.parents,
+        originalTree,
+        resultTree,
+        "fixup",
+        this.reedit,
+      );
+      if (!rewritten) fail("error: failed writing fixed-up commit");
+    }
+    const updates = await this.pendingUpdates(
+      id,
+      rewritten as ObjectId,
+      descendants,
+      this.empty as HistoryEmptyAction,
+    );
+    if (!updates) fail("error: failed replaying descendants");
+    return this.applyPendingUpdates(
+      updates as HistoryRefUpdate[],
+      `fixup: updating ${name}`,
+      "error: failed replaying descendants",
+    );
+  }
+
+  /**
+   * repo_index_has_changes: whether the index differs from HEAD's tree (diff-index --cached
+   * with intent-to-add entries visible, as new empty files, and unmerged paths as changes).
+   */
+  private async indexHasChanges(
+    headTree: ObjectId,
+    index: Map<string, { mode: number; objectId: ObjectId; intentToAdd?: boolean }>,
+    unmerged: string[],
+  ): Promise<boolean> {
+    if (unmerged.length > 0) return true;
+    const head = await flatTree(this.trees, headTree, { asIndex: true });
+    if (head.size !== index.size) return true;
+    for (const [path, entry] of index) {
+      const other = head.get(path);
+      if (!other || entry.intentToAdd) return true;
+      if (other.mode !== entry.mode || other.objectId !== entry.objectId) return true;
+    }
+    return false;
+  }
+
+  /** git's BUG() in write_in_core_index_as_tree: its lines, the abort's status (134). */
+  private unmergedBug(paths: string[]): never {
+    throw new HistoryFailure(
+      [
+        "BUG: there are unmerged index entries:",
+        ...paths.map((p) => `BUG: ${p}`),
+        "BUG: unmerged index entries when writing in-core index",
+      ],
+      134,
+    );
   }
 }
