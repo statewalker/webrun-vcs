@@ -19,7 +19,14 @@
  * master, its directory put first on PATH, on the files ref backend).
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, utimesSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -31,6 +38,7 @@ import {
   type GcSnapshot,
   gcEnv,
   gcSnapshot,
+  genrandom,
   initRepo,
   type NativeRepo,
   newCase,
@@ -673,6 +681,36 @@ function twinCases(): void {
     t.git(["multi-pack-index", "write", "--bitmap"]);
     t.commit("second");
     await repackTwins(caseDir, ["--write-midx=incremental"], (c) => c.setWriteMidx("incremental"));
+  });
+
+  it('t7705-repack-incremental-midx.sh: "incremental MIDX with --max-pack-size"', async () => {
+    const { caseDir, t } = scenario("max-pack-size");
+    t.git(["config", "repack.midxnewlayerthreshold", "1"]);
+    t.git(["config", "repack.midxsplitfactor", "2"]);
+    t.layer("base", 1);
+    writeFileSync(join(t.r.dir, "big1"), genrandom("foo", 1024 * 1024));
+    writeFileSync(join(t.r.dir, "big2"), genrandom("bar", 1024 * 1024));
+    t.r.git(["add", "big1", "big2"]);
+    t.r.git(["commit", "-q", "-m", "big blobs"]);
+    t.git(["repack", "-d"]);
+    const { nativeChain } = await repackTwins(
+      caseDir,
+      [
+        "--geometric=2",
+        "-d",
+        "--write-midx=incremental",
+        "--write-bitmap-index",
+        "--max-pack-size=1M",
+      ],
+      (c) =>
+        c
+          .setGeometric(2)
+          .setDeleteRedundant(true)
+          .setWriteMidx("incremental")
+          .setWriteBitmaps(true)
+          .setMaxPackSize(1024 * 1024),
+    );
+    expect(nativeChain.length).toBe(1);
   });
 
   it("dies on the first unparsable repack.midx* value in config order, whichever key it is", async () => {
