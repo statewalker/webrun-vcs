@@ -27,8 +27,8 @@ export interface PackWriteSettings {
   /** `pack.compression`, else `core.compression` (-1 to 9) */
   compression?: number;
   /**
-   * `pack.packSizeLimit`: read, but webrun-vcs writes one pack per repack (no splitting), so
-   * it has no effect
+   * `pack.packSizeLimit`: repack's pack size limit when `--max-pack-size` is not given
+   * (`writePackSplit`; 0 or unset: no limit)
    */
   packSizeLimit?: number;
 }

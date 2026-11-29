@@ -37,10 +37,12 @@ import {
   joinPath,
   listObjects,
   loadMultiPackIndex,
+  MIN_PACK_SIZE_LIMIT,
   objectFormatOf,
   packNameOf,
   parseCommitHeader,
   writePack,
+  writePackSplit,
 } from "@statewalker/vcs-core";
 import { multiPackIndexWrite } from "./multi-pack-index.js";
 import { keepPackNames, looseObjectIdsInGitOrder, objectIdPattern } from "./object-names.js";
@@ -468,7 +470,9 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       .sort((a, b) => seconds(b.g) - seconds(a.g))
       .map(({ g }) => g);
-    for (const g of byMtime) for (const id of g.pack.ids()) await add(id, false);
+    // each pack's objects in pack order (for_each_object_in_pack, FOR_EACH_OBJECT_PACK_ORDER):
+    // write_pack_file writes them so, and a size limit splits there
+    for (const g of byMtime) for (const id of packOrderIds(g.pack)) await add(id, false);
     if (unpacked) for (const key of await looseIds()) await add(key, true);
     if (open) {
       // follow: what the walk reaches is packed too (with its name); the objects listed so far
@@ -527,20 +531,53 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
     return refs;
   };
 
+  // --max-pack-size, else pack.packSizeLimit (pack-objects reads it when the option is 0)
+  let packSizeLimit = options.maxPackSize || settings.packSizeLimit || 0;
+  if (packSizeLimit > 0 && packSizeLimit < MIN_PACK_SIZE_LIMIT) {
+    warnings.push("warning: minimum pack size limit is 1 MiB");
+    packSizeLimit = MIN_PACK_SIZE_LIMIT;
+  }
+  /** One pack-objects run: its packs, several when the size limit splits them. */
   const install = async (listed: PackObjectRef[]) => {
-    const written = await packs.install(
-      writePack(objects, listed, {
-        packs,
-        reuseObjects: options.reuseObjects ?? true,
-        reuseDeltas: options.reuseDeltas ?? true,
-        deltaSearch: packDeltaSearch(settings, options.deltaSearch),
-        ...(options.bigFileThreshold !== undefined
-          ? { bigFileThreshold: options.bigFileThreshold }
-          : {}),
-        ...(settings.compression !== undefined ? { compression: settings.compression } : {}),
-      }),
-      { writeReverseIndex: settings.writeReverseIndex },
-    );
+    const packOptions = {
+      packs,
+      reuseObjects: options.reuseObjects ?? true,
+      reuseDeltas: options.reuseDeltas ?? true,
+      deltaSearch: packDeltaSearch(settings, options.deltaSearch),
+      ...(options.bigFileThreshold !== undefined
+        ? { bigFileThreshold: options.bigFileThreshold }
+        : {}),
+      ...(settings.compression !== undefined ? { compression: settings.compression } : {}),
+    };
+    if (!packSizeLimit) return [await installOne(writePack(objects, listed, packOptions))];
+    const out: { packId: string; count: number }[] = [];
+    let lastMtime: number | undefined;
+    for await (const part of writePackSplit(objects, listed, {
+      ...packOptions,
+      maxPackSize: packSizeLimit,
+    })) {
+      const written = await installOne(
+        (async function* () {
+          yield* part.chunks;
+        })(),
+      );
+      // write_pack_file: each later pack a second older than the one before (git dates its
+      // temporary file: a pack already there under that name keeps its own time)
+      const pack = joinPath(packDir, `pack-${written.packId}.pack`);
+      const existed = new Set(info.map((i) => i.pack.packId)).has(written.packId);
+      if (lastMtime === undefined) {
+        const modified = existed ? undefined : (await files.stats(pack))?.lastModified;
+        lastMtime = Math.floor((modified ?? Date.now()) / 1000);
+      } else {
+        lastMtime--;
+        if (!existed) await files.touch?.(pack, lastMtime * 1000);
+      }
+      out.push(written);
+    }
+    return out;
+  };
+  const installOne = async (source: AsyncIterable<Uint8Array>) => {
+    const written = await packs.install(source, { writeReverseIndex: settings.writeReverseIndex });
     // generated_pack_install: a pack named as one already there (the same objects in the same
     // order, as a follow walk's rescue of a whole cruft pack) loses the optional files the new
     // pack did not write, so a stale `.mtimes` no longer makes it a cruft pack
@@ -599,16 +636,25 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
     };
   }
 
-  let promisorInstalled: { packId: string; count: number } | undefined;
+  type Installed = { packId: string; count: number };
+  /** the first of a run's packs in name order, with the run's whole count */
+  const mainOf = (parts: Installed[]): Installed | undefined => {
+    const first = [...parts].sort((a, b) => (a.packId < b.packId ? -1 : 1))[0];
+    return first && { packId: first.packId, count: parts.reduce((n, p) => n + p.count, 0) };
+  };
+  let promisorParts: Installed[] = [];
   if (promisorListed.length > 0) {
-    promisorInstalled = await install(promisorListed);
-    if (packs.writePromisor) await packs.writePromisor(promisorInstalled.packId, "");
-    else await files.write(joinPath(packDir, `pack-${promisorInstalled.packId}.promisor`), []);
+    promisorParts = await install(promisorListed);
+    for (const p of promisorParts) {
+      if (packs.writePromisor) await packs.writePromisor(p.packId, "");
+      else await files.write(joinPath(packDir, `pack-${p.packId}.promisor`), []);
+    }
   }
-  let installed: { packId: string; count: number } | undefined;
-  if (listed.length > 0) installed = await install(listed);
+  const promisorInstalled = mainOf(promisorParts);
+  const parts: Installed[] = listed.length > 0 ? await install(listed) : [];
+  const installed = mainOf(parts);
   if (installed || promisorInstalled) await packs.refresh();
-  const newIds = new Set([installed?.packId, promisorInstalled?.packId].filter(Boolean));
+  const newIds = new Set([...parts, ...promisorParts].map((p) => p.packId));
 
   // --write-midx: kept packs, the new ones, the (non-promisor) packs above the split, cruft packs
   let midxWritten: string | undefined;
@@ -730,6 +776,20 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
           },
         }
       : {}),
+    ...(parts.length > 1 ? { packNames: parts.map((p) => `pack-${p.packId}`) } : {}),
+    ...(promisorParts.length > 1
+      ? { promisorPacks: promisorParts.map((p) => `pack-${p.packId}`) }
+      : {}),
     ...(warnings.length ? { warnings } : {}),
   };
+}
+
+/** A pack's ids in pack order (offsets ascending), else in idx order. */
+function* packOrderIds(pack: Pack): Generator<ObjectId> {
+  const p = pack as Pack & { packOrder?(): Uint32Array; idAt?(i: number): ObjectId };
+  if (!p.packOrder || !p.idAt) {
+    yield* pack.ids();
+    return;
+  }
+  for (const i of p.packOrder()) yield p.idAt(i);
 }
