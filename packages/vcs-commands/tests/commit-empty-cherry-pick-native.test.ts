@@ -7,7 +7,8 @@
  * `else` that follows it, so a sequence of picks gets the single advice too (git 2.43 and
  * 2.5x alike: the multi text is never printed). A rebase stopped at a conflicted pick has no
  * CHERRY_PICK_HEAD (the sequencer removes it), so its refusal is a plain commit's; so is an
- * `edit` stop. Nothing is written: HEAD, the refs, CHERRY_PICK_HEAD, `sequencer/` and
+ * `edit` stop, `--no-edit` included though it has no message source (statewalker/webrun-vcs#586:
+ * the status comes first, the empty message is aborted only with something to commit). Nothing is written: HEAD, the refs, CHERRY_PICK_HEAD, `sequencer/` and
  * `rebase-merge/` stay as native git leaves them. statewalker/webrun-vcs#506.
  */
 import { execFileSync } from "node:child_process";
@@ -16,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { type CommitCommand, EmptyCommitError } from "../src/index.js";
+import { type CommitCommand, EmptyCommitError, NoMessageError } from "../src/index.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
 import { gitOut, gitRun, openRepo, putFile } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
@@ -173,9 +174,6 @@ describeGit(
         history(dir);
         setup(dir);
         for (const [wayLabel, args, ours] of ways) {
-          // with no message source (an edit stop has no MERGE_MSG) our --no-edit still throws
-          // NoMessageError before the tree is compared, where git prints the status: not #506's
-          if (wayLabel === "--no-edit" && !existsSync(join(dir, ".git/MERGE_MSG"))) continue;
           const label = `${stateLabel}, ${wayLabel}`;
           const [theirs, mine] = twins(dir);
           const native = tryGit(theirs, ["commit", ...args], { GIT_EDITOR: "true" });
@@ -196,6 +194,30 @@ describeGit(
         }
       }
     }, 180_000);
+
+    it("--no-edit at an edit stop with something staged: aborted for the empty message", async () => {
+      const dir = join(root, "r");
+      history(dir);
+      states[4][1](dir);
+      putFile(dir, "f", "staged\n");
+      git(dir, ["add", "f"]);
+      const [theirs, mine] = twins(dir);
+      const native = tryGit(theirs, ["commit", "--no-edit"], { GIT_EDITOR: "true" });
+      expect(native.status, native.stderr).toBe(1);
+      const error = await (await openRepo(root, mine, { GIT_EDITOR: "true" }))
+        .commit()
+        .setEdit(false)
+        .call()
+        .then(
+          () => undefined,
+          (e: Error) => e,
+        );
+      expect(error).toBeInstanceOf(NoMessageError);
+      expect((error as NoMessageError).exitCode).toBe(1);
+      expect(`${(error as NoMessageError).message}\n`).toBe(native.stderr);
+      expect(native.stdout).toBe("");
+      expectSameState(mine, theirs, "edit stop, staged, --no-edit");
+    }, 60_000);
 
     it("--allow-empty still commits", async () => {
       for (const [label, setup] of states.slice(0, 3)) {
