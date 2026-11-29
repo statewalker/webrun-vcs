@@ -270,8 +270,9 @@ export function createPromisorFetcher(
           // and its GIT_NO_LAZY_FETCH=0: a local promisor's upload-pack fetches what it lacks
           ...localLazyFetchOf(environment, {
             transports: options.transports ?? createDefaultTransports(),
-            // the local promisor's own fetch reads that repository's configuration: never
-            // this one's helpers, only one given in code
+            // the local promisor's own fetch: never this repository's configured helpers
+            // (git's child would read the promisor's own; served lazy fetches run none), only
+            // one given in code
             ...(options.credentialHelper ? { credentialHelper: options.credentialHelper } : {}),
             ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
             ...(options.warningCallback ? { warningCallback: options.warningCallback } : {}),
