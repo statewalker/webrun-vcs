@@ -1,0 +1,491 @@
+/**
+ * `ext::<command>` remotes against native git (builtin/remote-ext.c, t5802-connect-helper):
+ * native git runs the command as its remote-ext helper does, ours hands the expanded argv to
+ * a host callback (here: Node's `spawn`, its stdio served over a `MessagePort`) and speaks
+ * the pack protocol over that port. Compared: the argv and variables each command got (a
+ * recorder script), the refs and objects clones, pulls and pushes leave, the command's own
+ * stderr and git's report, the refusals of `protocol.ext.allow`/`protocol.allow` with
+ * `GIT_PROTOCOL_FROM_USER`, and git's lines for a bad placeholder or a command that cannot run.
+ */
+
+import { spawn } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createDefaultTransports, type ExtCommand } from "@statewalker/vcs-transport";
+import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+  fetchOutputText,
+  type Git,
+  type LsRemoteResult,
+  pushOutputText,
+  pushSucceeded,
+} from "../src/index.js";
+import { cloneStateOf, compatibility, ourClone } from "./clone-options-native-support.js";
+import { openOurs } from "./merge-native-helpers.js";
+import { childProcessPort } from "./native-connect-support.js";
+import { nativeGitAvailable } from "./native-git-http-backend.js";
+import { gitOut, gitRun, testEnv } from "./status-native-support.js";
+
+const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
+
+/** The repository t5802 works in (its trash directory) */
+let src: string;
+let root: string;
+let counter = 0;
+/** The test's `PATH`, with the trash directory first (t5802's fake-daemon) */
+const path = () => `${src}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+/** Native git's (and our host's) environment: t5802's global config, `PATH` */
+const nativeEnv = (extra: Record<string, string> = {}) => ({
+  PATH: path(),
+  GIT_CONFIG_GLOBAL: join(root, "gitconfig"),
+  ...extra,
+});
+const git = (cwd: string, ...args: string[]) => gitOut(root, cwd, args, nativeEnv());
+
+let tick = 1112911993;
+/** test_tick: every commit and tag a second after the last */
+function ticked(cwd: string, ...args: string[]) {
+  tick += 60;
+  const date = `${tick} -0700`;
+  return gitOut(root, cwd, args, nativeEnv({ GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }));
+}
+
+/** What our host's callback saw and printed. */
+interface HostLog {
+  /** Each command: `{ argv, env }` as JSON */
+  calls: string[];
+  /** The commands' stderr, in order */
+  stderr: string[];
+}
+
+/**
+ * The host's `extExec`: runs `argv` in `cwd` without a shell (as remote-ext's `execvp`), the
+ * test environment plus the variables remote-ext sets, its stdin and stdout given back as a
+ * `MessagePort`, its stderr collected (git's child writes to git's stderr).
+ */
+function extExec(cwd: string, log: HostLog) {
+  return async ({ argv, env }: ExtCommand): Promise<MessagePort> => {
+    log.calls.push(JSON.stringify({ argv, env }));
+    const [program = "", ...args] = argv;
+    // execvp of an empty name fails as of a missing program (Node refuses it outright)
+    if (program === "") throw new Error("error: cannot run : No such file or directory");
+    const child = spawn(program, args, {
+      cwd,
+      env: { ...testEnv(root, nativeEnv()), ...env },
+    });
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => resolve());
+      child.once("error", (error: NodeJS.ErrnoException) =>
+        reject(
+          new Error(
+            `error: cannot run ${program}: ${error.code === "ENOENT" ? "No such file or directory" : error.message}`,
+          ),
+        ),
+      );
+    });
+    child.stderr.on("data", (chunk: Buffer) => log.stderr.push(chunk.toString("latin1")));
+    return childProcessPort(child);
+  };
+}
+
+const transportsFor = (cwd: string, log: HostLog) =>
+  createDefaultTransports({ extExec: extExec(cwd, log) });
+
+/** Our working copy at `<root>/<rel>` with `extra` in its environment. */
+async function ours(rel: string, extra: Record<string, string> = {}): Promise<Git> {
+  return openOurs(
+    root,
+    createNodeGitHostEnvironment({ env: testEnv(root, nativeEnv(extra)) }),
+    undefined,
+    rel,
+  );
+}
+
+const refsOf = (dir: string) => git(dir, "for-each-ref", "refs/heads/", "refs/tags/");
+const rel = (dir: string) => dir.slice(root.length + 1);
+
+/** Lines of a native stderr the ext command wrote, and the rest (git's own). */
+function splitStderr(stderr: string): { command: string[]; git: string[] } {
+  const lines = stderr.split("\n").filter(Boolean);
+  return {
+    command: lines.filter((l) => l.startsWith("ext::")),
+    git: lines.filter((l) => !l.startsWith("ext::")),
+  };
+}
+
+/** git ls-remote's stdout for our result: HEAD first, each ref, a tag's peeled line after it. */
+function lsRemoteText(result: LsRemoteResult): string {
+  const lines = result.head ? [`${result.head}\tHEAD`] : [];
+  for (const r of result.refs) {
+    lines.push(`${r.objectId}\t${r.name}`);
+    if (r.peeledObjectId) lines.push(`${r.peeledObjectId}\t${r.name}^{}`);
+  }
+  return lines.map((l) => `${l}\n`).join("");
+}
+
+/** Our failure as git prints it: message and exit status. */
+async function failure(
+  run: () => Promise<unknown>,
+): Promise<{ message: string; exitCode?: number } | undefined> {
+  try {
+    await run();
+    return undefined;
+  } catch (error) {
+    const e = error as Error & { exitCode?: number };
+    return { message: e.message, exitCode: e.exitCode };
+  }
+}
+
+describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "ext-transport-native-"));
+    src = join(root, "trash");
+    mkdirSync(src);
+    // t5802's `git config --global protocol.ext.allow user`
+    writeFileSync(
+      join(root, "gitconfig"),
+      '[protocol "ext"]\n\tallow = user\n[init]\n\tdefaultBranch = main\n',
+    );
+    git(src, "init", "-q", "-b", "main");
+    // t5802-connect-helper.sh: "setup"
+    ticked(src, "commit", "-q", "--allow-empty", "-m", "initial");
+    ticked(src, "commit", "-q", "--allow-empty", "-m", "second");
+    ticked(src, "commit", "-q", "--allow-empty", "-m", "third");
+    ticked(src, "tag", "-a", "-m", "tip three", "three");
+    ticked(src, "commit", "-q", "--allow-empty", "-m", "fourth");
+  });
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  const nDst = () => join(src, "ndst");
+  const oDst = () => join(src, "odst");
+  /** t5802's `ext::sh -c $cmd` with an `echo` to stderr before upload-pack */
+  const cmd = "echo% >&2% ext::sh% invoked% &&% %S% ..";
+
+  it('t5802-connect-helper.sh: "clone"', async () => {
+    const url = "ext::sh -c %S% .";
+    const native = gitRun(root, src, ["clone", url, "ndst"], nativeEnv());
+    expect(native.status, native.stderr).toBe(0);
+    const log: HostLog = { calls: [], stderr: [] };
+    await ourClone(root, oDst(), (c) => c.setURI(url).setTransports(transportsFor(src, log)), {
+      extraEnv: nativeEnv(),
+    });
+    // git runs the command with the service in its argument, no shell, remote-ext's variables
+    expect(log.calls).toEqual([
+      JSON.stringify({
+        argv: ["sh", "-c", "git-upload-pack ."],
+        env: { GIT_EXT_SERVICE: "git-upload-pack", GIT_EXT_SERVICE_NOPREFIX: "upload-pack" },
+      }),
+    ]);
+    const nState = cloneStateOf(root, nDst());
+    const oState = cloneStateOf(root, oDst());
+    expect(oState.refs).toBe(nState.refs);
+    expect(oState.objects).toEqual(nState.objects);
+    expect(oState.config).toBe(nState.config);
+    expect(oState.files).toEqual(nState.files);
+    expect(refsOf(oDst())).toBe(refsOf(src));
+    for (const dst of [nDst(), oDst()])
+      git(dst, "config", "remote.origin.url", `ext::sh -c ${cmd}`);
+  });
+
+  /** A pull in both clones through `ext::sh -c $cmd`, compared as t5802 compares it. */
+  async function pullBoth() {
+    const native = gitRun(root, nDst(), ["pull"], nativeEnv());
+    expect(native.status, native.stderr).toBe(0);
+    const log: HostLog = { calls: [], stderr: [] };
+    const g = await ours(rel(oDst()));
+    const result = await g
+      .pull()
+      .setCompatibility(compatibility)
+      .setTransports(transportsFor(oDst(), log))
+      .call();
+    const theirs = splitStderr(native.stderr);
+    expect(log.stderr.join("").split("\n").filter(Boolean)).toEqual(theirs.command);
+    expect(
+      fetchOutputText(result.fetchResult ?? ({} as never), false)
+        .split("\n")
+        .filter(Boolean),
+    ).toEqual(theirs.git);
+    expect(refsOf(nDst())).toBe(refsOf(src));
+    expect(refsOf(oDst())).toBe(refsOf(nDst()));
+  }
+
+  it('t5802-connect-helper.sh: "update following tag"', async () => {
+    ticked(src, "commit", "-q", "--allow-empty", "-m", "fifth");
+    ticked(src, "tag", "-a", "-m", "tip five", "five");
+    await pullBoth();
+  });
+
+  it('t5802-connect-helper.sh: "update backfilled tag"', async () => {
+    ticked(src, "commit", "-q", "--allow-empty", "-m", "sixth");
+    ticked(src, "tag", "-a", "-m", "tip two", "two", "three^1");
+    await pullBoth();
+  });
+
+  it('t5802-connect-helper.sh: "update backfilled tag without primary transfer"', async () => {
+    ticked(src, "tag", "-a", "-m", "tip one ", "one", "two^1");
+    await pullBoth();
+  });
+
+  it("push through ext:: (`%s`: git receive-pack)", async () => {
+    const targets = { n: join(src, "remote-push-n.git"), o: join(src, "remote-push-o.git") };
+    for (const t of Object.values(targets)) git(src, "init", "-q", "--bare", t);
+    const native = gitRun(
+      root,
+      nDst(),
+      ["push", `ext::git %s ${targets.n}`, "main", "refs/tags/five"],
+      nativeEnv(),
+    );
+    const log: HostLog = { calls: [], stderr: [] };
+    const g = await ours(rel(oDst()));
+    const url = `ext::git %s ${targets.o}`;
+    const result = await g
+      .push()
+      .setRemote(url)
+      .setRefSpecs("main", "refs/tags/five")
+      .setTransports(transportsFor(oDst(), log))
+      .call();
+    expect(pushSucceeded(result)).toBe(native.status === 0);
+    expect(log.calls).toEqual([
+      JSON.stringify({
+        argv: ["git", "receive-pack", targets.o],
+        env: { GIT_EXT_SERVICE: "git-receive-pack", GIT_EXT_SERVICE_NOPREFIX: "receive-pack" },
+      }),
+    ]);
+    expect(pushOutputText(result).replaceAll(targets.o, "<t>")).toBe(
+      native.stderr.replaceAll(targets.n, "<t>"),
+    );
+    expect(git(targets.o, "for-each-ref")).toBe(git(targets.n, "for-each-ref"));
+  });
+
+  describe("a fake git-daemon behind %G and %V", () => {
+    beforeAll(() => {
+      // t5802-connect-helper.sh: "set up fake git-daemon"
+      mkdirSync(join(src, "remote"));
+      git(src, "init", "-q", "--bare", "remote/one.git");
+      mkdirSync(join(src, "remote/host"));
+      git(src, "init", "-q", "--bare", "remote/host/two.git");
+      ticked(
+        join(src, "remote/host/two.git"),
+        "--work-tree=.",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "two",
+      );
+      const daemon = join(src, "fake-daemon");
+      writeFileSync(
+        daemon,
+        `#!/bin/sh\nexec git daemon --inetd --informative-errors --export-all --base-path="${src}/remote" --interpolated-path="${src}/remote/%H%D" "${src}/remote"\n`,
+      );
+      chmodSync(daemon, 0o755);
+    });
+
+    for (const [title, url] of [
+      ["ext command can connect to git daemon (no vhost)", "ext::fake-daemon %G/one.git"],
+      ["ext command can connect to git daemon (vhost)", "ext::fake-daemon %G/two.git %Vhost"],
+    ] as const) {
+      it(`t5802-connect-helper.sh: "${title}"`, async () => {
+        const k = counter++;
+        const n = join(src, `dn${k}`);
+        const o = join(src, `do${k}`);
+        const native = gitRun(root, src, ["clone", url, n], nativeEnv());
+        expect(native.status, native.stderr).toBe(0);
+        const log: HostLog = { calls: [], stderr: [] };
+        await ourClone(root, o, (c) => c.setURI(url).setTransports(transportsFor(src, log)), {
+          extraEnv: nativeEnv(),
+        });
+        expect(log.calls).toEqual([
+          JSON.stringify({
+            argv: ["fake-daemon"],
+            env: { GIT_EXT_SERVICE: "git-upload-pack", GIT_EXT_SERVICE_NOPREFIX: "upload-pack" },
+          }),
+        ]);
+        const nState = cloneStateOf(root, n);
+        const oState = cloneStateOf(root, o);
+        expect(oState.refs).toBe(nState.refs);
+        expect(oState.objects).toEqual(nState.objects);
+        expect(oState.head).toBe(nState.head);
+      });
+    }
+  });
+
+  describe("command lines expanded as remote-ext's strip_escapes", () => {
+    let recorder: string;
+    beforeAll(() => {
+      // logs its argv (each argument bracketed), remote-ext's variables and, with a `%G`
+      // request, the packet read first; then exits without answering
+      recorder = join(src, "rec");
+      writeFileSync(
+        recorder,
+        [
+          "#!/bin/sh",
+          '{ printf "[%s]" "$0" "$@"; echo; echo "$GIT_EXT_SERVICE $GIT_EXT_SERVICE_NOPREFIX"',
+          '  if [ -n "$REC_STDIN" ]; then len=$(head -c 4); printf "%s" "$len"; head -c $((0x$len - 4)) | od -An -c; fi',
+          '} >>"$REC_LOG"',
+          "exit 1",
+        ].join("\n"),
+      );
+      chmodSync(recorder, 0o755);
+    });
+
+    const lines: [string, Record<string, string>?][] = [
+      ["rec %S %s"],
+      ["rec a%%b% c %%s"],
+      ["rec  a"],
+      ["rec a "],
+      ["rec a  b"],
+      [" rec x"],
+      ["rec %Gsome/repo.git y", { REC_STDIN: "1" }],
+      ["rec %G/two.git %Vex% ample% %%", { REC_STDIN: "1" }],
+      ["rec %Vonly x"],
+      ["rec %G/a %G/b", { REC_STDIN: "1" }],
+      ["rec %G", { REC_STDIN: "1" }],
+      ["rec a\\ b 'c d' \"e\""],
+    ];
+    for (const [command, extra = {}] of lines) {
+      for (const op of ["ls-remote", "push"] as const) {
+        it(`${op} "ext::${command}"`, async () => {
+          const k = counter++;
+          const nLog = join(root, `rec-n${k}.log`);
+          const oLog = join(root, `rec-o${k}.log`);
+          const url = `ext::${command}`;
+          const args = op === "ls-remote" ? ["ls-remote", url] : ["push", url, "main"];
+          const native = gitRun(root, src, args, nativeEnv({ ...extra, REC_LOG: nLog }));
+          const log: HostLog = { calls: [], stderr: [] };
+          const env = { ...extra, REC_LOG: oLog };
+          const g = await ours("trash", env);
+          const transports = createDefaultTransports({
+            extExec: (c) => extExec(src, log)({ ...c, env: { ...c.env, ...env } }),
+          });
+          const error = await failure(() =>
+            op === "ls-remote"
+              ? g.lsRemote().setRemote(url).setTransports(transports).call()
+              : g.push().setRemote(url).setRefSpecs("main").setTransports(transports).call(),
+          );
+          const read = (p: string) => (existsSync(p) ? readFileSync(p, "latin1") : "");
+          expect(read(oLog)).toBe(read(nLog));
+          expect(native.status).toBe(128);
+          expect(error?.message).toBe(native.stderr.trim());
+          expect(error?.exitCode).toBe(native.status);
+        });
+      }
+    }
+
+    for (const command of ["rec %x", "rec %", "rec a%Gb", "rec x%V", "rec a%Vb"]) {
+      it(`a bad placeholder: "ext::${command}"`, async () => {
+        const url = `ext::${command}`;
+        const native = gitRun(root, src, ["ls-remote", url], nativeEnv());
+        const log: HostLog = { calls: [], stderr: [] };
+        const g = await ours("trash");
+        const error = await failure(() =>
+          g.lsRemote().setRemote(url).setTransports(transportsFor(src, log)).call(),
+        );
+        expect(log.calls).toEqual([]);
+        expect(error?.message).toBe(native.stderr.trim());
+        expect(error?.exitCode).toBe(native.status);
+      });
+    }
+
+    it("a command that cannot run", async () => {
+      const url = "ext::no-such-program-here x";
+      const native = gitRun(root, src, ["ls-remote", url], nativeEnv());
+      const log: HostLog = { calls: [], stderr: [] };
+      const g = await ours("trash");
+      const error = await failure(() =>
+        g.lsRemote().setRemote(url).setTransports(transportsFor(src, log)).call(),
+      );
+      expect(error?.message).toBe(native.stderr.trim());
+      expect(error?.exitCode).toBe(native.status);
+    });
+  });
+
+  describe("protocol.ext.allow, protocol.allow and GIT_PROTOCOL_FROM_USER", () => {
+    const cases: { name: string; config: [string, string][]; env?: Record<string, string> }[] = [
+      { name: "unset", config: [] },
+      { name: "never", config: [["protocol.ext.allow", "never"]] },
+      { name: "user", config: [["protocol.ext.allow", "user"]] },
+      {
+        name: "user, GIT_PROTOCOL_FROM_USER=0",
+        config: [["protocol.ext.allow", "user"]],
+        env: { GIT_PROTOCOL_FROM_USER: "0" },
+      },
+      {
+        name: "user, GIT_PROTOCOL_FROM_USER=1",
+        config: [["protocol.ext.allow", "user"]],
+        env: { GIT_PROTOCOL_FROM_USER: "1" },
+      },
+      { name: "always", config: [["protocol.ext.allow", "always"]] },
+      {
+        name: "always, GIT_PROTOCOL_FROM_USER=0",
+        config: [["protocol.ext.allow", "always"]],
+        env: { GIT_PROTOCOL_FROM_USER: "0" },
+      },
+      { name: "protocol.allow=always", config: [["protocol.allow", "always"]] },
+      {
+        name: "protocol.allow=user, GIT_PROTOCOL_FROM_USER=0",
+        config: [["protocol.allow", "user"]],
+        env: { GIT_PROTOCOL_FROM_USER: "0" },
+      },
+      {
+        name: "protocol.ext.allow=never over protocol.allow=always",
+        config: [
+          ["protocol.allow", "always"],
+          ["protocol.ext.allow", "never"],
+        ],
+      },
+      { name: "GIT_ALLOW_PROTOCOL=ext", config: [], env: { GIT_ALLOW_PROTOCOL: "ext" } },
+    ];
+    for (const c of cases) {
+      it(`ls-remote: ${c.name}`, async () => {
+        const k = counter++;
+        const dir = join(root, `policy${k}`);
+        git(root, "init", "-q", "-b", "main", dir);
+        for (const [key, value] of c.config) git(dir, "config", key, value);
+        const url = `ext::sh -c %S% ${src}`;
+        // no global config: protocol.ext.allow is the repository's alone
+        const env = { GIT_CONFIG_GLOBAL: "/dev/null", ...c.env };
+        const native = gitRun(root, dir, ["ls-remote", url], nativeEnv(env));
+        const log: HostLog = { calls: [], stderr: [] };
+        const g = await ours(rel(dir), env);
+        let ourOutput = "";
+        const error = await failure(async () => {
+          const result = await g
+            .lsRemote()
+            .setRemote(url)
+            .setTransports(transportsFor(dir, log))
+            .call();
+          ourOutput = lsRemoteText(result);
+        });
+        if (native.status === 0) {
+          expect(error).toBeUndefined();
+          expect(ourOutput).toBe(native.stdout);
+        } else {
+          expect(log.calls).toEqual([]);
+          expect(error?.message).toBe(native.stderr.trim());
+          expect(error?.exitCode).toBe(native.status);
+        }
+      });
+    }
+
+    it("without a host exec callback, an allowed ext:: remote fails with git's helper line", async () => {
+      const g = await ours("trash");
+      const error = await failure(() =>
+        g.lsRemote().setRemote("ext::sh -c %S% .").setTransports(createDefaultTransports()).call(),
+      );
+      expect(error?.message).toBe("fatal: unable to find remote helper for 'ext'");
+      expect(error?.exitCode).toBe(128);
+    });
+  });
+});

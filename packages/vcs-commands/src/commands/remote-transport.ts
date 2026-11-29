@@ -30,7 +30,7 @@ import type {
   OpenedRepository,
   WorkingCopy,
 } from "@statewalker/vcs-working-tree";
-import { InvalidConfigError, TransportError } from "../errors/index.js";
+import { GitApiError, InvalidConfigError, TransportError } from "../errors/index.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import { type BundleRemote, withBundleUploadPack } from "./bundle/bundle-transport.js";
 import { openBundle, verifyBundleIn } from "./bundle/bundle-verify.js";
@@ -427,12 +427,33 @@ export async function withRemoteSession<T>(
   run: (session: GitSession, request: GitConnectRequest) => Promise<T>,
 ): Promise<T> {
   const request = connectRequest(remote, service, options);
-  const session = closingOnce(await remote.connector.connect(request));
+  let session: GitSession | undefined;
   try {
+    session = closingOnce(await remote.connector.connect(request));
     return await run(session, request);
+  } catch (error) {
+    throw connectorDeath(error);
   } finally {
-    if (session.kind === "native") await session.duplex.close?.().catch(() => undefined);
+    if (session?.kind === "native") await session.duplex.close?.().catch(() => undefined);
   }
+}
+
+/**
+ * A connector's or the protocol layer's own death in git's words (a plain transport error
+ * whose message is git's `fatal:` lines: a refused ssh host, an `ext::` placeholder, a
+ * remote that closed before it spoke) as the command error git's exit status goes with (128);
+ * anything else unchanged.
+ */
+function connectorDeath(error: unknown): unknown {
+  if (
+    error instanceof Error &&
+    !(error instanceof GitApiError) &&
+    error.name === "TransportError" &&
+    /^fatal: /m.test(error.message)
+  ) {
+    return new TransportError(error.message, undefined, { cause: error, exitCode: 128 });
+  }
+  return error;
 }
 
 /**
