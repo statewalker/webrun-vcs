@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { PullCommand } from "../src/index.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
-import { NATIVE_25X, PullTwins } from "./pull-native-support.js";
+import { PullTwins } from "./pull-native-support.js";
 import { gitRun } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
@@ -27,7 +27,7 @@ const put = (dir: string, path: string, text: string) => writeFileSync(join(dir,
 /**
  * The reflogs of HEAD and every ref (`%gs` with the new value). git 2.43 logs a rebase's
  * `merge` step under the last pick's action (`(pick)`, sequencer.c's stale
- * `opts->reflog_message`), 2.5x and ours as `(merge)`: under 2.43 both read `(merge)`
+ * `opts->reflog_message`), 2.5x as `(merge)`, ours as the pull's version
  * (statewalker/webrun-vcs#597).
  */
 function reflogs(dir: string): string {
@@ -39,7 +39,7 @@ function reflogs(dir: string): string {
     .map((ref) => {
       const r = gitRun(root, dir, ["reflog", "show", "--format=%H %gs", ref, "--"]);
       const log = r.status === 0 ? r.stdout : "";
-      return `${ref}\n${NATIVE_25X ? log : log.replace(/ \(pick\): (Merge )/g, " (merge): $1")}`;
+      return `${ref}\n${log}`;
     })
     .join("\n");
 }
