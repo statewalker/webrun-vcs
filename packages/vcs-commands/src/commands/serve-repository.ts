@@ -29,6 +29,7 @@ import {
   servedUseBitmaps,
   withReceiveTransactionHook,
 } from "./local-transport.js";
+import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
 
 /** Options of {@link servedRepositoryOf}. */
 export interface ServedRepositoryOptions {
@@ -40,9 +41,10 @@ export interface ServedRepositoryOptions {
    */
   hooks?: HookSession;
   /**
-   * Where receive-pack runs (`ReceivePackHost`): whose fsck messages to give (default the
-   * hooks' runner's compatibility). A served repository's `receive.fsck.skipList` is always
-   * read confined to its own git directories (`confineFiles`), never from the host
+   * Where receive-pack runs (`ReceivePackHost`): whose fsck messages to give and whose v2
+   * upload-pack ACKs (2.43: every have held), by default the hooks' runner's compatibility. A
+   * served repository's `receive.fsck.skipList` is always read confined to its own git
+   * directories (`confineFiles`), never from the host
    */
   host?: ReceivePackHost;
   /**
@@ -52,6 +54,15 @@ export interface ServedRepositoryOptions {
    * host's hook runner in the git directory (`packObjectsHookOf`); `false` runs none
    */
   packObjectsHook?: "protected" | false;
+  /**
+   * Lets upload-pack fetch the absent promisor objects a pack needs from the served
+   * repository's own promisor remotes, through these transports, as git's upload-pack does
+   * when its environment sets `GIT_NO_LAZY_FETCH=0`. Off by default, as git's (`could not
+   * fetch <id> from promisor remote`); never read from the repository's config. The fetch
+   * carries no static credentials or headers: the promisor URLs are the repository's
+   * configuration.
+   */
+  lazyFetch?: ServedLazyFetchOptions;
 }
 
 /** What the served repository's config decides: left to `serveGitService`'s layering. */
@@ -126,20 +137,33 @@ export async function servedRepositoryOf(
     settings.receivePackConfigError = fsckError;
   }
   const hooks = options.hooks;
+  // v2 upload-pack's ACKs: git before 2.45 acknowledges every have it holds
+  if ((options.host?.compatibility ?? hooks?.compatibility) === "2.43") {
+    settings.acknowledgeEveryHave = true;
+  }
   if (options.packObjectsHook !== false && hooks) {
     const hook = await packObjectsHookOf(hooks);
     if (hook) settings.packObjectsHook = hook;
   }
-  return {
-    repository: createRepositoryFacade({
-      history: historyWithoutLazyFetch(remote.history),
+  const facadeOf = (history: typeof remote.history) =>
+    createRepositoryFacade({
+      history,
       // git's pack.useBitmaps (pack-objects reads it from the served repository)
       useBitmaps: servedUseBitmaps(remote),
       // a sparse:oid filter's patterns
       sparseFilterPatterns: sparseFilterMatcher,
       // core.maxTreeDepth (pack-objects' walk)
       maxTreeDepth: servedMaxTreeDepth(remote),
-    }),
+    });
+  // receive-pack never fetches lazily (rev-list --exclude-promisor-objects): the history's
+  // view without lazy fetch
+  const plain = historyWithoutLazyFetch(remote.history);
+  // upload-pack: a view of its own refusing absent promisor objects as git's under its
+  // GIT_NO_LAZY_FETCH, or fetching them when the operator opted in (`lazyFetch`)
+  const forUploadPack = await uploadPackHistory(remote, options.lazyFetch, hooks?.hostEnvironment);
+  return {
+    repository: facadeOf(plain),
+    ...(forUploadPack !== plain ? { uploadPackRepository: facadeOf(forUploadPack) } : {}),
     refStore: createTransportRefStore(remote.history.refs),
     config: remote.config ?? EMPTY_CONFIG,
     settings: settings as GitServeSettings,
@@ -153,14 +177,15 @@ export async function servedRepositoryOf(
       return uploadArchive ? { uploadArchive } : {};
     })(),
     around: <T>(service: string, serve: () => Promise<T>, client?: ServedRequestContext) => {
-      // a served partial clone never fetches lazily (upload-pack's GIT_NO_LAZY_FETCH,
-      // receive-pack's rev-list --exclude-promisor-objects): the facade reads through the
-      // history's view without lazy fetch
       if (service !== "git-receive-pack") return serve();
       if (!hooks?.enabled) return serve();
       // the client's variables (http-backend's REMOTE_USER, ...) reach the
       // reference-transaction hook too, as every child of receive-pack inherits them
-      const env = httpBackendEnv(hooks, client);
+      // (GIT_NAMESPACE too, when the push is served in a namespace)
+      const env: Record<string, string> = {
+        ...(client?.namespace ? { GIT_NAMESPACE: client.namespace } : {}),
+        ...httpBackendEnv(hooks, client),
+      };
       const session = Object.keys(env).length > 0 ? hooks.withEnv(env) : hooks;
       return withReceiveTransactionHook(remote, session, serve);
     },
@@ -175,6 +200,10 @@ export async function servedRepositoryOf(
  * pack-objects ...` through the shell, in the git directory). Undefined when none is set or
  * no runner can start it.
  *
+ * With `commandLine: false` the command line's entries (scope `command`) do not count: git's
+ * local transport starts `git-upload-pack '<path>'` with connect.c's `local_repo_env` cleared
+ * (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`), so only the system and global files reach it.
+ *
  * @example
  * ```ts
  * // ~/.gitconfig: [uploadpack] packObjectsHook = /srv/bin/pack-cache
@@ -183,11 +212,13 @@ export async function servedRepositoryOf(
  */
 export async function packObjectsHookOf(
   hooks: HookSession | undefined,
+  options: { commandLine?: boolean } = {},
 ): Promise<PackObjectsHook | undefined> {
   const environment = hooks?.hostEnvironment;
   if (!hooks?.enabled || !environment) return undefined;
   let command: string | undefined;
   for (const entry of await readProtectedConfig(environment)) {
+    if (options.commandLine === false && entry.scope === "command") continue;
     if (entry.key.toLowerCase() === "uploadpack.packobjectshook") command = entry.value;
   }
   if (!command) return undefined;

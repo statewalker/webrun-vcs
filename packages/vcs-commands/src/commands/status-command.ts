@@ -50,6 +50,12 @@ import {
   type StatusSide,
   submoduleToken,
 } from "../results/status-result.js";
+import {
+  applyColumnOption,
+  columnConfigOf,
+  finalizeColopts,
+  terminalColumnsOf,
+} from "./column/index.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
 import { DiffCommand } from "./diff-command.js";
 import { hostEnvironmentOf } from "./git-ident.js";
@@ -65,6 +71,7 @@ import {
   untrackedScanPathspec,
 } from "./pathspec.js";
 import { PathspecAttributes } from "./pathspec-attributes.js";
+import { readStatusColors } from "./status-color-config.js";
 import {
   type CommitWhence,
   formatStatusText,
@@ -593,6 +600,21 @@ export class StatusCommand extends GitCommand<Status> {
           ? !cfgBool(config, "status.aheadBehind", true)
           : false;
     const showStash = options.showStash ?? cfgBool(config, "status.showStash", false);
+    // git_status_config: the colors (a bad slot dies before anything is read, the commit
+    // template's run too); never in a file (the commit template: GIT_COLOR_NEVER)
+    const palette = readStatusColors(this.workingCopy, {
+      ...(options.color !== undefined ? { color: options.color } : {}),
+      ...(options.colorCompatibility ? { compatibility: options.colorCompatibility } : {}),
+    });
+    const colors = options.toFile ? undefined : palette;
+    // git_status_config's column.ui/column.status (a bad value dies), then --column; the
+    // commit template's s.colopts is 0
+    let colopts: number | undefined;
+    if (options.commitTemplate !== true) {
+      colopts = columnConfigOf(this.workingCopy, "status");
+      if (options.column !== undefined) colopts = applyColumnOption(colopts, options.column);
+      colopts = finalizeColopts(colopts);
+    }
     const status = await this.call();
     const hints = options.hints ?? cfgBool(config, "advice.statusHints", true);
     const commentPrefix =
@@ -621,6 +643,7 @@ export class StatusCommand extends GitCommand<Status> {
         worktreeChanges: info.worktreeChanges,
         referenceId,
         commentPrefix,
+        headerColor: colors?.header ?? "",
       });
     }
     const summaryLimit = resolvedFormat === "long" ? this.submoduleSummaryLimit() : 0;
@@ -646,6 +669,11 @@ export class StatusCommand extends GitCommand<Status> {
       aheadBehindQuick: quick,
       ...(verbose !== undefined ? { verbose } : {}),
       ...(submoduleSummary ? { submoduleSummary } : {}),
+      ...(colors ? { colors } : {}),
+      ...(options.colorCompatibility ? { compatibility: options.colorCompatibility } : {}),
+      ...(colopts
+        ? { colopts, termColumns: terminalColumnsOf(this.workingCopy, options.columns) }
+        : {}),
     });
     return {
       ...out,
@@ -752,10 +780,15 @@ export class StatusCommand extends GitCommand<Status> {
       worktreeChanges: boolean;
       referenceId: ObjectId | undefined;
       commentPrefix: string | undefined;
+      /** The header's color (`-vv`'s headers are status_printf_ln in it) */
+      headerColor: string;
     },
   ): Promise<string> {
-    const p = (text: string) =>
-      o.commentPrefix !== undefined ? `${o.commentPrefix}${text ? ` ${text}` : ""}\n` : `${text}\n`;
+    const p = (text: string) => {
+      const line =
+        o.commentPrefix !== undefined ? `${o.commentPrefix}${text ? ` ${text}` : ""}` : text;
+      return o.headerColor ? `${o.headerColor}${line}\x1b[m\n` : `${line}\n`;
+    };
     let out = "";
     if (o.toFile && !o.cutLineAdded) out += cutLine(o.commentPrefix ?? "#");
     const twoLevels = level > 1;
@@ -1592,6 +1625,21 @@ export interface StatusCallTextOptions {
   toFile?: boolean;
   /** The cut line was written already (`s->added_cut_line`) */
   cutLineAdded?: boolean;
+  /**
+   * A color option over `color.status`/`color.ui` (true is `always`); the long and short
+   * formats only, never in a file ({@link toFile}). `auto` is no color (no terminal).
+   */
+  color?: boolean | "always" | "never" | "auto";
+  /** 2.43 knows no `#rgb` colors and leaves `-s -z`'s `??`/`!!` uncolored (default 2.56) */
+  colorCompatibility?: "2.43" | "2.56";
+  /**
+   * `--column` (`true`: `always`), `--column=<options>` or `--no-column` (`false`) over
+   * `column.ui`/`column.status`: the long format's untracked and ignored lists in columns
+   * (`auto` never: no terminal). The commit template never lays out.
+   */
+  column?: string | boolean;
+  /** The terminal's width columns fill (`$COLUMNS`; default the host's, else 80) */
+  columns?: number;
 }
 
 /** What `StatusCommand.callText` gives: the text, the status, and git's warnings. */

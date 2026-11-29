@@ -46,10 +46,12 @@ import type {
   RefTransactionState,
   RefTransactionUpdate,
   RefUpdateResult,
+  ShallowWriteOptions,
   SymbolicRef,
   SymbolicRefLogOptions,
 } from "@statewalker/vcs-core";
 import {
+  abortedTransactionUpdates,
   createPeeledTagRef,
   createRef,
   createSymbolicRef,
@@ -426,8 +428,12 @@ export class ReftableRefStore implements Refs {
     return this.fileState.removeGrafts();
   }
 
-  setShallow(commits: Iterable<ObjectId>, expected?: Iterable<ObjectId>): Promise<void> {
-    return this.fileState.setShallow(commits, expected);
+  setShallow(
+    commits: Iterable<ObjectId>,
+    expected?: Iterable<ObjectId>,
+    options?: ShallowWriteOptions,
+  ): Promise<void> {
+    return this.fileState.setShallow(commits, expected, options);
   }
 
   // Writes: each one transaction, one table per stack it changes (git's reftable backend)
@@ -807,6 +813,11 @@ export class ReftableRefStore implements Refs {
 
   private async transact(commands: RefCommand[], o: BatchOptions): Promise<BatchResult> {
     const hook = o.transactionHook ?? this.transactionHook;
+    // git's ref_transaction_abort of an open transaction: the hook hears `aborted` alone
+    if (o.abortTransaction) {
+      await hook?.("aborted", abortedTransactionUpdates(commands), { asAsked: true });
+      return { ok: false, rejected: [] };
+    }
     if (commands.length === 0) {
       if (o.emptyTransaction && hook) {
         await this.tell(hook, "preparing", []);

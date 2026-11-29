@@ -46,6 +46,7 @@ import {
   attributesIndexOf,
   cacheTreeOfTree,
   entryStatOf,
+  type FsmonitorState,
   isIndexUnborn,
   type StagingEntry,
   type Worktree,
@@ -85,6 +86,7 @@ import { type CheckoutPathsOutcome, runPathCheckout } from "./checkout-paths.js"
 import { coreBool, worktreeModeTrust } from "./core-config.js";
 import { runPostCheckoutHook } from "./git-hooks.js";
 import { hostEnvironmentOf } from "./git-ident.js";
+import { applyIndexStatUpdates, refreshIndexEntries } from "./index-refresh.js";
 import { OperationState, updateIndexCacheTree } from "./merge-support.js";
 import { globalPathspecMagic } from "./pathspec.js";
 import { PathspecFile } from "./pathspec-file.js";
@@ -105,11 +107,14 @@ import { STASH_REF } from "./stash-list-command.js";
 import { recursesIntoSubmodules, SubmoduleUnpack } from "./submodule-unpack.js";
 import { planTreeRestore, restoreCaseOptions, writeTreeRestorePlan } from "./tree-restore.js";
 import {
+  belowRefused,
   entryNotUptodate,
   findInTheWay,
   flaggedEntryDiffers,
+  leadingFileOf,
   overwriteMessage,
   pruneEmptyParents,
+  takeCleanSubdirectory,
 } from "./worktree-overwrite-checks.js";
 import { firstInvalidPath, withTreePathRefusal, worktreePathRules } from "./worktree-path-rules.js";
 import { refuseIfCheckedOut, shortBranchName } from "./worktree-support.js";
@@ -478,6 +483,12 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     this.checkCallable();
     this.onlyMergeOnSwitchingBranches = only;
     return this;
+  }
+
+  /** The index's file system monitor state for a refresh, when the monitor is on. */
+  private async fsmonitorOf(): Promise<{ fsmonitor?: FsmonitorState }> {
+    const run = await this.fsmonitorRefresh(this.staging);
+    return run ? { fsmonitor: run.state } : {};
   }
 
   /** Whether this switch skips merge_working_tree (see {@link setOnlyMergeOnSwitchingBranches}). */
@@ -1016,10 +1027,17 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
    * checkout do before the write).
    */
   private async writeSwitchedIndex(): Promise<void> {
-    await updateIndexCacheTree(this.staging, this.trees, this.objectFormat);
+    // an index no tree can hold: verify_cache's lines, once from unpack-trees' own
+    // cache_tree_update and once from merge_working_tree's, and the switch goes on
+    await updateIndexCacheTree(this.staging, this.trees, this.objectFormat, (lines) =>
+      this.cacheTreeLines.push(...lines, ...lines),
+    );
     markIndexUpdate(this.staging, { workdir: true });
     await this.staging.write();
   }
+
+  /** verify_cache's lines of the switch's index write (stderr, after the sparse lines) */
+  private cacheTreeLines: string[] = [];
 
   /** The switch an autostash switch makes again: its caller runs post-checkout once. */
   private noPostCheckout = false;
@@ -1248,7 +1266,18 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     // switch --orphan switches to the empty tree)
     const keepAll =
       this.orphan && !this.orphanFromEmptyTree && !orphanCheckout && orphanStart === undefined;
-    if (!this.force && !keepAll && unmerged.size > 0) {
+    // merge_working_tree's refresh_index(REFRESH_QUIET) before the two-way merge (orphans
+    // included): an entry whose stat moved but whose content did not takes its file's
+    // current stat; an unmerged path prints `<path>: needs merge` on stdout
+    const refresh =
+      !this.force && worktree
+        ? await refreshIndexEntries(this.staging, worktree, {
+            trust: worktreeModeTrust(this.workingCopy, worktree),
+            ...(await this.fsmonitorOf()),
+          })
+        : undefined;
+    // (checkout --orphan too: git refuses before it keeps index and worktree)
+    if (!this.force && unmerged.size > 0) {
       return {
         status: CheckoutStatus.CONFLICTS,
         updated: [],
@@ -1256,6 +1285,9 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
         conflicts: [...unmerged].sort(),
         ref: null,
         message: "error: you need to resolve your current index first",
+        ...(refresh && refresh.unmerged.length > 0
+          ? { output: refresh.unmerged.map((path) => `${path}: needs merge`) }
+          : {}),
       };
     }
 
@@ -1270,6 +1302,47 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     const trust = worktree ? worktreeModeTrust(this.workingCopy, worktree) : undefined;
     const ignoreCase = coreBool(this.workingCopy, "ignorecase", false);
     const initial = unborn && !keepAll;
+    const indexTime = this.staging.getUpdateTime();
+    /**
+     * Index entries verify_clean_subdirectory took out (see {@link takeCleanSubdirectory}):
+     * removed, their own paths merged as if the index lacked them
+     */
+    const consumed = new Set<string>();
+    /** Directories deleted_entry's verify_absent checks for untracked files */
+    const absentDirs: string[] = [];
+    /** Paths whose merge failed: git's traverse_trees enters no subtree of theirs */
+    const refused = new Set<string>();
+    /** The paths each refusal list holds (a path is listed once) */
+    const listed = new Map<string[], Set<string>>();
+    const refuse = (list: string[], path: string, at = path) => {
+      let seen = listed.get(list);
+      if (!seen) {
+        seen = new Set(list);
+        listed.set(list, seen);
+      }
+      if (!seen.has(at)) {
+        seen.add(at);
+        list.push(at);
+      }
+      refused.add(path);
+    };
+    /** `switched` as a set: a path verify_clean_subdirectory took out may come up again */
+    const changing = new Set<string>();
+    const change = (path: string) => {
+      if (changing.has(path)) return;
+      changing.add(path);
+      switched.push(path);
+    };
+    /** Whether the switch so far removes the index entry at `path` (CE_REMOVE in its result) */
+    const removesPath = (path: string) => changing.has(path) && !target.has(path);
+    /** verify_absent's directory check of `path`; whether it passed */
+    const cleanSubdirectory = async (wt: Worktree, path: string) => {
+      const result = await takeCleanSubdirectory(wt, path, index, consumed, trust, indexTime);
+      for (const p of result.taken) change(p);
+      if (result.notUptodate === undefined) return true;
+      refuse(local, path, result.notUptodate);
+      return false;
+    };
     const paths = [...new Set([...head.keys(), ...target.keys()])].sort();
     for (const path of keepAll ? [] : paths) {
       const h = head.get(path);
@@ -1284,7 +1357,8 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
         continue;
       }
       if (!this.force && sameSide(h, t)) continue;
-      const i = index.get(path);
+      if (!this.force && belowRefused(path, refused)) continue;
+      const i = consumed.has(path) ? undefined : index.get(path);
       if (this.force) {
         // oneway_merge leaves a skip-worktree entry the target keeps (and its file) alone, as
         // the sparse checkout does whatever stays outside it
@@ -1299,16 +1373,35 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
         continue;
       }
       if (sameSide(i, t)) {
-        // kept; but a staged deletion the target also makes leaves the file untracked in
-        // the worktree, and the switch would remove it (git refuses)
-        if (h && !i && !t && worktree && (await this.untrackedFileAt(worktree, path))) {
-          untrackedRemoved.push(path);
+        // kept; but a staged deletion the target also makes is deleted_entry's verify_absent:
+        // an untracked file there would be removed (git refuses), a directory loses its
+        // entries, a file among the leading directories would be removed too
+        if (h && !i && !t && worktree && !quiet(path)) {
+          const there = await worktree.getEntry(path);
+          if (there?.isDirectory) {
+            if (h.mode !== FileMode.GITLINK && (await cleanSubdirectory(worktree, path))) {
+              absentDirs.push(path);
+            }
+          } else if (there) {
+            if (!consumed.has(path) && (await this.untrackedFileAt(worktree, path))) {
+              refuse(untrackedRemoved, path);
+            }
+          } else {
+            const leading = await leadingFileOf(worktree, path);
+            if (
+              leading !== undefined &&
+              !(index.has(leading) && (consumed.has(leading) || removesPath(leading))) &&
+              !(await worktree.isIgnored(leading))
+            ) {
+              refuse(untrackedRemoved, path, leading);
+            }
+          }
         }
         continue;
       }
       if (!sameSide(i, h)) {
         // staged changes (or a staged deletion) the switch would lose
-        if (i !== undefined || t !== undefined) local.push(path);
+        if (i !== undefined || t !== undefined) refuse(local, path);
         continue;
       }
       if (subs && worktree && !quiet(path)) {
@@ -1317,15 +1410,15 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
           if (!t && (await subs.isSubmodule(path, i)) && (await subs.exists(path))) {
             await subs.refuses(path, (h ?? i).objectId, null);
           }
-          const refused = await subs.notUptodate(path, i);
-          if (refused) {
-            local.push(path);
+          const notUptodate = await subs.notUptodate(path, i);
+          if (notUptodate) {
+            refuse(local, path);
             continue;
           }
-          if (refused === false) {
+          if (notUptodate === false) {
             if (t && t.mode !== FileMode.GITLINK) await subs.fileReplacesRefuses(path, i);
             if (t) await subs.mergedRefuses(path, i, t);
-            switched.push(path);
+            change(path);
             continue;
           }
         } else if (i === undefined && t) {
@@ -1338,13 +1431,19 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
         i !== undefined &&
         worktree &&
         !quiet(path) &&
-        (await entryNotUptodate(worktree, path, i, trust, this.staging.getUpdateTime()))
+        (await entryNotUptodate(worktree, path, i, trust, indexTime))
       ) {
-        local.push(path);
+        refuse(local, path);
         continue;
       }
       if (subs && i !== undefined && t && !quiet(path)) await subs.mergedRefuses(path, i, t);
-      switched.push(path);
+      // merged_entry's verify_absent of a new file: a directory here loses the index
+      // entries below it
+      if (i === undefined && t && worktree && !quiet(path) && t.mode !== FileMode.GITLINK) {
+        const there = await worktree.getEntry(path);
+        if (there?.isDirectory && !(await cleanSubdirectory(worktree, path))) continue;
+      }
+      change(path);
     }
 
     // what stands where the switch writes (git's verify_absent, check_leading_path and
@@ -1352,8 +1451,12 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     // component, untracked files in a directory a file replaces
     if (worktree && !this.force) {
       const found = await findInTheWay(worktree, {
-        writes: switched.filter((p) => target.has(p) && writes(p) && !submodulePaths.has(p)),
-        removes: new Set(switched.filter((p) => !target.has(p))),
+        writes: [
+          ...switched.filter((p) => target.has(p) && writes(p) && !submodulePaths.has(p)),
+          // deleted_entry's directories, checked as a file written there would check them
+          ...absentDirs,
+        ],
+        removes: new Set([...switched.filter((p) => !target.has(p)), ...consumed]),
         index,
         ...(await restoreCaseOptions(worktree, ignoreCase)),
         caseVariantsExpendable: true,
@@ -1418,8 +1521,8 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     // git 2.55+ `checkout -m`: a two-way merge that fails (local changes, untracked files
     // in the way) falls back to an autostash, run by call() outside this worktree batch;
     // with nothing to stash the refusal stands
-    const refused = local.length + untracked.length + untrackedRemoved.length + lostDirs.length;
-    if (this.merge && headId && refused > 0 && this.patchCompatibility === "2.43") {
+    const refusals = local.length + untracked.length + untrackedRemoved.length + lostDirs.length;
+    if (this.merge && headId && refusals > 0 && this.patchCompatibility === "2.43") {
       // git 2.43's merge_working_tree: a failed two-way merge under `-m` dies when the index
       // holds changes against HEAD (repo_index_has_changes), an unborn index's missing
       // entries included (staged deletions of every HEAD file)
@@ -1432,7 +1535,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
         );
       }
     }
-    if (this.merge && headId && refused > 0) {
+    if (this.merge && headId && refusals > 0) {
       const left = await this.getCurrentBranch();
       // the base's label: the branch left, else its commit uniquely abbreviated
       // (strbuf_add_unique_abbrev, DEFAULT_ABBREV)
@@ -1589,6 +1692,14 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     // entries (with the stat of the files just written), every other path keeps its own.
     // git's switch writes a new index (unpack-trees): no resolve-undo records survive it
     this.staging.clearResolveUndo?.();
+    // the refresh's stats, for the entries the switch keeps (written with this index only:
+    // a refused switch rolls the lock back, as git does)
+    if (refresh) {
+      await applyIndexStatUpdates(
+        this.staging,
+        refresh.updates.filter((update) => !switching.has(update.path)),
+      );
+    }
     if (targetTreeId && this.force) {
       // oneway_merge: an unchanged entry keeps its flags and stat, a changed one its
       // skip-worktree bit
@@ -1644,6 +1755,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
       );
       pushSparseWarnings(sparseWarnings, sparse, outcome, true);
     }
+    sparseWarnings.push(...this.cacheTreeLines.splice(0));
 
     return this.updateRefsForSwitch(switchTo, updated, removed, sparseWarnings);
   }

@@ -29,6 +29,13 @@ export class GitApiError extends Error {
    */
   messages?: string[];
 
+  /**
+   * What git printed on stderr before this failure, line by line: git 2.5x's
+   * `core.commentChar=auto` deprecation warning and its advice (commit, merge, rebase,
+   * revert, cherry-pick). Absent when it printed nothing first.
+   */
+  warnings?: readonly string[];
+
   constructor(message: string, options?: GitApiErrorOptions) {
     super(message, options);
     this.name = "GitApiError";

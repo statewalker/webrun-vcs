@@ -771,8 +771,9 @@ export class GitContentFilter implements WorktreeContentFilter {
         ...(options.metadata ? { metadata: options.metadata } : {}),
       });
     } catch (error) {
-      // apply_single_file_filter: the command's own lines, then its failure, content kept
-      if (command !== undefined && !driver.required) {
+      // apply_single_file_filter: the command's own lines, then its failure (printed for a
+      // required driver too, before its death), content kept
+      if (command !== undefined) {
         const warn = options.onWarning ?? this.options.onWarning;
         for (const line of filterFailureLines(error, command)) warn?.(`error: ${line}`);
       }

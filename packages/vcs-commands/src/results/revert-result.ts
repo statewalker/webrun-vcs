@@ -37,9 +37,10 @@ export interface RevertResult {
   /** What is printed on stdout: merge-ort's `Auto-merging f`, `CONFLICT (...)` lines */
   readonly output?: string[];
   /**
-   * What the sparse checkout printed on stderr while the result was written, line by line:
-   * the patterns' warnings, git's "The following paths are not up to date and were left
-   * despite sparse patterns:" block. Absent when there was nothing to say.
+   * Warnings git printed on stderr, line by line: first git 2.5x's `core.commentChar=auto`
+   * deprecation warning and its advice, then what the sparse checkout printed while the
+   * result was written (the patterns' warnings, git's "The following paths are not up to
+   * date and were left despite sparse patterns:" block). Absent when there was nothing to say.
    */
   readonly warnings?: string[];
   /**

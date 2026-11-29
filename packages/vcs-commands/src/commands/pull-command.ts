@@ -2,7 +2,7 @@ import type { FilesApi, ObjectId } from "@statewalker/vcs-core";
 import { parseGitBool } from "@statewalker/vcs-utils";
 import { type Checkout, isIndexUnborn } from "@statewalker/vcs-working-tree";
 
-import { GitApiError, NoHeadError } from "../errors/index.js";
+import { GitApiError } from "../errors/index.js";
 import { GuardedTransportCommand } from "../guarded-transport-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import type { FetchResult } from "../results/fetch-result.js";
@@ -17,15 +17,42 @@ import { isRebaseSuccessful, RebaseStatus } from "../results/rebase-result.js";
 import type { CommitEditor } from "./commit-command.js";
 import { FetchCommand, TagOption } from "./fetch-command.js";
 import { FetchMultipleCommand } from "./fetch-multiple-command.js";
+import { findForkPoint } from "./fork-point.js";
 import { commitsBaseSource, MergeBaseGraph } from "./merge-bases.js";
 import { MergeCommand } from "./merge-command.js";
 import { configValue } from "./merge-config.js";
 import { OperationState, readIndex } from "./merge-support.js";
 import { type CleanupMode, parseCleanupMode } from "./message-cleanup.js";
-import { RebaseCommand } from "./rebase-command.js";
+import { type InteractiveHandler, RebaseCommand } from "./rebase-command.js";
 import { SubmoduleCommandError, type SubmoduleCommandResult } from "./submodule-commands.js";
 import { type FetchRecurseSubmodules, submoduleTouchesInRange } from "./submodule-fetch.js";
 import { SubmoduleUpdateCommand } from "./submodule-update-command.js";
+
+/**
+ * How a pull reconciles (rebase.c's `enum rebase_type`): merge (false), rebase (true),
+ * rebase keeping merges (`merges`, `--rebase-merges`), or rebase interactively
+ * (`interactive`, `--interactive`).
+ */
+export type PullRebaseMode = boolean | "merges" | "interactive";
+
+/**
+ * rebase.c's `rebase_parse_value`: a boolean, `merges`/`m`, `interactive`/`i`; undefined
+ * for anything else, with git's error line for `preserve`/`p` (superseded by `merges`).
+ */
+export function parseRebaseValue(value: string | undefined): {
+  mode?: PullRebaseMode;
+  error?: string;
+} {
+  // git_parse_maybe_bool: a valueless key is true
+  const bool = value === undefined ? true : parseGitBool(value);
+  if (bool !== undefined) return { mode: bool };
+  if (value === "merges" || value === "m") return { mode: "merges" };
+  if (value === "interactive" || value === "i") return { mode: "interactive" };
+  if (value === "preserve" || value === "p") {
+    return { error: `error: ${value}: 'preserve' superseded by 'merges'` };
+  }
+  return {};
+}
 
 /** One `FETCH_HEAD` entry to merge (pull.c's get_merge_heads). */
 interface MergeHead {
@@ -75,8 +102,10 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
   private remoteGiven = false;
   /** The refspecs after the remote (`git pull <remote> <refspec>...`) */
   private refSpecs: string[] = [];
-  /** `--rebase` / `--no-rebase`; undefined: branch.<name>.rebase, then pull.rebase */
-  private rebase?: boolean;
+  /** `--rebase[=<mode>]` / `--no-rebase`; undefined: branch.<name>.rebase, then pull.rebase */
+  private rebase?: PullRebaseMode;
+  /** The editors of an interactive rebase (`--rebase=interactive`) */
+  private interactiveHandler?: InteractiveHandler;
   /** `--verify-signatures` / `--no-verify-signatures`, passed to the merge */
   private verifySignatures?: boolean;
   /** `--autostash` / `--no-autostash`; undefined: pull.autoStash, then rebase.autoStash */
@@ -187,11 +216,21 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
    * configuration decides, as in git: `branch.<name>.rebase`, else `pull.rebase`, else merge
    * (a pull that cannot fast-forward then refuses unless `pull.ff` or a fast-forward mode
    * is given: git's "Need to specify how to reconcile divergent branches.").
-   * Only this option puts `--rebase` in the reflog lines (git's are the command line's).
+   * Only this option puts `--rebase[=<mode>]` in the reflog lines (git's are the command
+   * line's).
    *
-   * @param rebase Whether to use rebase
+   * `"merges"` is `--rebase=merges` (the rebase keeps the branch's merges, `--rebase-merges`),
+   * `"interactive"` is `--rebase=interactive` (the rebase runs interactively: the handler of
+   * {@link runInteractively}, else git's sequence editor program). The configuration takes
+   * the same values (`merges`/`m`, `interactive`/`i`); any other dies as git's does.
+   *
+   * The rebase goes onto what was fetched; its upstream is git's fork point of the branch
+   * (`git merge-base --fork-point` of the upstream's tracking ref, read before the fetch),
+   * so commits the upstream rewrote away are not replayed.
+   *
+   * @param rebase Whether to use rebase, or the rebase mode
    */
-  setRebase(rebase: boolean): this {
+  setRebase(rebase: PullRebaseMode): this {
     this.checkCallable();
     this.rebase = rebase;
     return this;
@@ -201,7 +240,18 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
    * Whether rebase mode was requested with {@link setRebase} (the configuration aside).
    */
   isRebase(): boolean {
-    return this.rebase ?? false;
+    return this.rebase !== undefined && this.rebase !== false;
+  }
+
+  /**
+   * The editors of an interactive rebasing pull (`--rebase=interactive`, `pull.rebase=
+   * interactive`; see `RebaseCommand.runInteractively`). Without one the rebase runs git's
+   * sequence editor program (`GIT_SEQUENCE_EDITOR`, `sequence.editor`, ...).
+   */
+  runInteractively(handler: InteractiveHandler): this {
+    this.checkCallable();
+    this.interactiveHandler = handler;
+    return this;
   }
 
   /**
@@ -435,7 +485,6 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
    * Execute the pull operation.
    *
    * @returns Pull result with fetch and merge results
-   * @throws NoHeadError if HEAD is detached and no refspec is given
    * @throws GitApiError with git's stderr where git's pull dies (exit 128, or 1 when nothing
    *   fetched is to be merged)
    */
@@ -448,10 +497,8 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
     await this.readCurrentIndex();
 
     // Get current branch
+    // a detached HEAD without refspec is refused after the fetch (die_no_merge_candidates)
     const currentBranch = await this.getCurrentBranch();
-    if (!currentBranch && this.refSpecs.length === 0) {
-      throw new NoHeadError("Cannot pull with detached HEAD");
-    }
     const localBranchName = currentBranch?.replace(/^refs\/heads\//, "");
 
     const store = RemoteConfigStore.from(this._workingCopy);
@@ -487,9 +534,9 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
       if (this.rebase !== undefined && ff === FastForwardMode.FF_ONLY) ff = FastForwardMode.FF;
     }
     // git's pull.c: the option, else the configuration
-    const configured =
-      localBranchName !== undefined ? this.configRebase(localBranchName) : undefined;
-    let rebase = this.rebase ?? configured ?? false;
+    // config_get_rebase only without --rebase / --no-rebase (`if (opt_rebase < 0)`)
+    const configured = this.rebase === undefined ? this.configRebase(localBranchName) : undefined;
+    let rebase: PullRebaseMode = this.rebase ?? configured ?? false;
     const rebaseUnspecified = this.rebase === undefined && configured === undefined;
 
     // an index with unmerged entries, or a merge in progress, dies before the fetch
@@ -549,6 +596,11 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
         };
       }
     }
+    // get_rebase_fork_point, before the fetch moves the tracking ref
+    const forkPoint =
+      rebase && localBranchName !== undefined && origHead !== undefined
+        ? await this.rebaseForkPoint(localBranchName, origHead)
+        : undefined;
 
     // a remote read from .git/remotes/ or .git/branches/ (git 2.x) is fetched with its own
     // refspecs, as any other: `git fetch <remote> [<refspec>...]`
@@ -601,7 +653,7 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
     const shown = () => (warnings.length > 0 ? { warnings } : {});
 
     const { heads, text: fetchHead } = await this.mergeHeadsFromFetchHead(checkout);
-    if (heads.length === 0) this.dieNoMergeCandidates(localBranchName, rebase);
+    if (heads.length === 0) this.dieNoMergeCandidates(localBranchName, rebase !== false);
     const mergeIds = heads.map((h) => h.objectId);
 
     // pull_into_void: an unborn branch (rebasing or not) branches off what was fetched, a
@@ -697,10 +749,17 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
     // pull.c: recurse_submodules from the command line, else submodule.recurse
     const recurse = this.recurseSubmodules ?? this.configRecurseSubmodules();
     const updatesSubmodules = recurse === "yes" || recurse === "on-demand";
+    // get_rebase_newbase_and_upstream: onto the fetched head, from the fork point unless
+    // every side already shares it
+    const currHead = (await this.refsStore.resolve("HEAD").catch(() => undefined))?.objectId;
+    const newbase = mergeIds[0] as ObjectId;
+    const upstream = rebase
+      ? await this.rebaseUpstream(currHead ?? origHead, newbase, forkPoint)
+      : newbase;
     if (
       rebase &&
       updatesSubmodules &&
-      (await submoduleTouchesInRange(this._workingCopy, mergeIds[0] as ObjectId, origHead)) > 0
+      (await submoduleTouchesInRange(this._workingCopy, upstream, currHead ?? origHead)) > 0
     ) {
       throw new GitApiError("fatal: cannot rebase with locally recorded submodule modifications", {
         exitCode: 128,
@@ -720,11 +779,17 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
       if (this.verifySignatures === true) {
         warnings = [...warnings, "warning: ignoring --verify-signatures for rebase"];
       }
+      // run_rebase: `git rebase [--rebase-merges|--interactive] --onto <newbase> <upstream>`
       const rebaseCommand = new RebaseCommand(this._workingCopy)
         .shareHooksOf(this)
-        .setUpstream(mergeIds[0] as ObjectId)
+        .setOnto(newbase)
+        .setUpstream(upstream)
         .setReflogAction(action)
-        .setAutoStash(autoStash === true);
+        .setAutoStash(autoStash === true)
+        // the child `git rebase` is the git pull runs (its warnings, its advice)
+        .setCompatibility(this.compatibility ?? this.hooks.compatibility);
+      if (rebase === "merges") rebaseCommand.setRebaseMerges(true);
+      if (rebase === "interactive") rebaseCommand.runInteractively(this.interactiveHandler ?? {});
       if (this.strategy) rebaseCommand.setStrategy(this.strategy);
       if (this.strategyOptions.length > 0) rebaseCommand.setStrategyOptions(this.strategyOptions);
       if (this.signoff !== undefined) rebaseCommand.setSignoff(this.signoff);
@@ -845,7 +910,9 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
       value === true ? [`--${name}`] : value === false ? [`--no-${name}`] : [];
     return [
       "pull",
-      ...flag(this.rebase, "rebase"),
+      ...(typeof this.rebase === "string"
+        ? [`--rebase=${this.rebase}`]
+        : flag(this.rebase, "rebase")),
       ...flag(this.autoStash, "autostash"),
       ...(this.log === undefined
         ? []
@@ -1041,16 +1108,75 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
   }
 
   /**
-   * git's config_get_rebase: `branch.<name>.rebase`, else `pull.rebase`; any value other
-   * than false (`true`, `merges`, `interactive`) rebases. Undefined when neither is set.
+   * git's config_get_rebase: `branch.<name>.rebase` (on a branch), else `pull.rebase`, read
+   * by rebase_parse_value. Undefined when neither is set.
+   *
+   * @throws GitApiError `fatal: invalid value for '<key>': '<value>'` (exit 128), after
+   *   rebase_parse_value's `preserve` error line
    */
-  private configRebase(branch: string): boolean | undefined {
-    for (const key of [`branch.${branch}.rebase`, "pull.rebase"]) {
-      const value = this.config(key);
-      if (value === undefined) continue;
-      return parseGitBool(value) ?? true;
+  private configRebase(branch: string | undefined): PullRebaseMode | undefined {
+    const keys =
+      branch !== undefined ? [`branch.${branch}.rebase`, "pull.rebase"] : ["pull.rebase"];
+    const store = RemoteConfigStore.from(this._workingCopy);
+    for (const key of keys) {
+      const values = store.valuesWithOrigin(key);
+      if (values.length === 0) continue;
+      const text = values[values.length - 1]?.text;
+      const { mode, error } = parseRebaseValue(text);
+      if (mode !== undefined) return mode;
+      throw new GitApiError(
+        [...(error ? [error] : []), `fatal: invalid value for '${key}': '${text}'`].join("\n"),
+        { exitCode: 128 },
+      );
     }
     return undefined;
+  }
+
+  /**
+   * pull.c's get_rebase_fork_point: `git merge-base --fork-point <tracking> <branch>`, where
+   * the tracking ref is the first refspec's (get_tracking_branch) or, without refspec, the
+   * branch's upstream when the pull is from the branch's remote (get_upstream_branch).
+   * Undefined when there is none or the search fails (git hides its stderr).
+   */
+  private async rebaseForkPoint(branch: string, head: ObjectId): Promise<ObjectId | undefined> {
+    const store = RemoteConfigStore.from(this._workingCopy);
+    let tracking: string | undefined;
+    const refspec = this.refSpecs[0];
+    if (refspec !== undefined) {
+      tracking = trackingBranchOf(this.remote, refspec);
+    } else {
+      // remote_get(repo)'s name against remote_for_branch
+      if (this.remote !== store.remoteForBranch(branch)) return undefined;
+      tracking = await this.revisionResolver()
+        .upstreamOf(branch)
+        .catch(() => undefined);
+    }
+    if (tracking === undefined) return undefined;
+    try {
+      const graph = new MergeBaseGraph(commitsBaseSource(this.commits, async () => new Map()));
+      return await findForkPoint(this.forkPointSource(graph), tracking, head);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * get_rebase_newbase_and_upstream's upstream: the fork point, unless the octopus merge
+   * base of HEAD, the fetched head and the fork point is the fork point itself; else the
+   * fetched head.
+   */
+  private async rebaseUpstream(
+    head: ObjectId,
+    mergeHead: ObjectId,
+    forkPoint: ObjectId | undefined,
+  ): Promise<ObjectId> {
+    if (forkPoint === undefined) return mergeHead;
+    const graph = new MergeBaseGraph(commitsBaseSource(this.commits, async () => new Map()));
+    // commit_list_insert prepends: the fork point first, then the merge head, then HEAD
+    const bases = await graph.octopusMergeBases(
+      [forkPoint, mergeHead, head].map((id) => graph.commit(id)),
+    );
+    return bases[0]?.id === forkPoint ? mergeHead : forkPoint;
   }
 
   /**
@@ -1063,4 +1189,24 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
     const bases = await graph.mergeBases(graph.commit(ancestor), graph.commit(commit));
     return bases.some((b) => b.id === ancestor);
   }
+}
+
+/**
+ * pull.c's get_tracking_branch: the ref the first refspec's source is tracked as
+ * (`refs/remotes/<remote>/<branch>`, `refs/heads/<branch>` for `.`; HEAD for an empty
+ * source), undefined for sources under `refs/`, `tags/` or `remotes/` that are no branch.
+ */
+function trackingBranchOf(remote: string, refspec: string): string | undefined {
+  let spec = refspec.startsWith("+") ? refspec.slice(1) : refspec;
+  const colon = spec.indexOf(":");
+  if (colon >= 0) spec = spec.slice(0, colon);
+  let src = spec;
+  if (src === "" || src === "HEAD") src = "HEAD";
+  else if (src.startsWith("heads/")) src = src.slice("heads/".length);
+  else if (src.startsWith("refs/heads/")) src = src.slice("refs/heads/".length);
+  else if (src.startsWith("refs/") || src.startsWith("tags/") || src.startsWith("remotes/")) {
+    src = "";
+  }
+  if (src === "") return undefined;
+  return remote === "." ? `refs/heads/${src}` : `refs/remotes/${remote}/${src}`;
 }

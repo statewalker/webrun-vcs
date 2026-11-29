@@ -24,7 +24,13 @@
  * (`midx_has_unknown_packs`), or nothing was written and there was no midx.
  */
 
-import type { ObjectId, ObjectTypeString, Pack, PackObjectRef } from "@statewalker/vcs-core";
+import type {
+  MultiPackIndex,
+  ObjectId,
+  ObjectTypeString,
+  Pack,
+  PackObjectRef,
+} from "@statewalker/vcs-core";
 import {
   clearMultiPackIndexNaming,
   decodeTreeBytes,
@@ -47,6 +53,7 @@ import {
   type RepackResult,
   readBitmapSettings,
 } from "./repack.js";
+import { writeIncrementalMidx } from "./repack-midx-incremental.js";
 import { readRepositoryFormat } from "./repository-format.js";
 
 /** `options '--geometric' and '-A/-a' cannot be used together` (git dies). */
@@ -303,7 +310,7 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
   // an incremental repack has no pack bitmap (git dies), a midx can have one
   if (writeBitmaps && !options.writeMidx) throw new IncrementalBitmapError();
   // -l with alternates: the midx would not cover every object
-  if ((explicitBitmaps ?? options.writeMidx === true) && options.local && alternates.length > 0) {
+  if ((explicitBitmaps ?? !!options.writeMidx) && options.local && alternates.length > 0) {
     warnings.push(NO_CLOSURE_BITMAP_WARNING);
     writeBitmaps = false;
   }
@@ -312,6 +319,7 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
   let midxMustContainCruft =
     legacy || (options.midxMustContainCruft ?? bitmapSettings.midxMustContainCruft ?? true);
   const follow = !midxMustContainCruft;
+  const incrementalMidx = options.writeMidx === "incremental";
   // 2.43's pack-objects refuses --exclude-promisor-objects (repo_has_promisor_remote) with
   // --stdin-packs
   const hasPromisorRemote = (await readRepositoryFormat(files, gitDir)).partialClone !== undefined;
@@ -337,9 +345,28 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
   );
   // repo_for_each_pack's order (newest first), then the object counts, ascending
   info.sort((a, b) => b.mtime - a.mtime);
+  // the packs the existing midx names (git's existing.midx_packs: `p->multi_pack_index`)
+  const existingMidx = (
+    await loadMultiPackIndex(files, packDir, {
+      objectFormat: format,
+      ...(legacy ? { compatibility: "2.43" as const } : {}),
+    }).catch(() => undefined)
+  )?.midx;
+  const midxPacks = new Set<string>();
+  for (let m = existingMidx; m; m = m.base)
+    for (const n of m.packNames) midxPacks.add(n.replace(/\.idx$/, ""));
+  // --write-midx=incremental: a pack of the chain takes part only when it is in the tip layer
+  // and that layer has at least repack.midxNewLayerThreshold packs
+  const threshold = options.midxNewLayerThreshold ?? 8;
+  const layerAllows = (p: Pack) =>
+    !incrementalMidx ||
+    !existingMidx ||
+    !midxPacks.has(packNameOf(p)) ||
+    (existingMidx.numPacks >= threshold && existingMidx.layerContainsPack(`${packNameOf(p)}.pack`));
   // pack_geometry_init: kept packs only with --pack-kept-objects, never cruft packs; 2.5x keeps
   // the promisor packs in a geometry of their own
   const eligible = info
+    .filter((i) => layerAllows(i.pack))
     .filter((i) => (packKeptObjects || !i.keep) && !i.cruft)
     .map((i, at) => ({ ...i, at }));
   const byCount = (a: (typeof eligible)[number], b: (typeof eligible)[number]) =>
@@ -356,16 +383,6 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
   );
   const rolled = geometry.slice(0, split);
   const above = geometry.slice(split);
-  // the packs the existing midx names (git's existing.midx_packs: `p->multi_pack_index`)
-  const existingMidx = (
-    await loadMultiPackIndex(files, packDir, {
-      objectFormat: format,
-      ...(legacy ? { compatibility: "2.43" as const } : {}),
-    }).catch(() => undefined)
-  )?.midx;
-  const midxPacks = new Set<string>();
-  for (let m = existingMidx; m; m = m.base)
-    for (const n of m.packNames) midxPacks.add(n.replace(/\.idx$/, ""));
   // follow: the packs above the split no midx names are `!` (not known closed), the rest `^`
   const openAbove = follow ? above.filter((g) => !midxPacks.has(packNameOf(g.pack))) : [];
   const promisorIds = new Set<ObjectId>();
@@ -441,7 +458,15 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
       ids.push(id);
       if (walks) hinted.add(id);
     };
-    const byMtime = [...include, ...(open ?? [])].sort((a, b) => b.mtime - a.mtime);
+    // read_packs_list_from_stdin: the packs by base name (string_list_sort), then by mtime in
+    // seconds, newest first (pack_mtime_cmp; glibc's qsort is stable): packs of one second
+    // keep their names' order
+    const seconds = (g: PackInfo) => Math.floor(g.mtime / 1000);
+    const byMtime = [...include, ...(open ?? [])]
+      .map((g) => ({ g, name: `${packNameOf(g.pack)}.pack` }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .sort((a, b) => seconds(b.g) - seconds(a.g))
+      .map(({ g }) => g);
     for (const g of byMtime) for (const id of g.pack.ids()) await add(id, false);
     if (unpacked) for (const key of await looseIds()) await add(key, true);
     if (open) {
@@ -501,8 +526,8 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
     return refs;
   };
 
-  const install = async (listed: PackObjectRef[]) =>
-    packs.install(
+  const install = async (listed: PackObjectRef[]) => {
+    const written = await packs.install(
       writePack(objects, listed, {
         packs,
         reuseObjects: options.reuseObjects ?? true,
@@ -515,6 +540,17 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
       }),
       { writeReverseIndex: settings.writeReverseIndex },
     );
+    // generated_pack_install: a pack named as one already there (the same objects in the same
+    // order, as a follow walk's rescue of a whole cruft pack) loses the optional files the new
+    // pack did not write, so a stale `.mtimes` no longer makes it a cruft pack
+    const base = joinPath(packDir, `pack-${written.packId}`);
+    const stale = ["mtimes", "bitmap", "promisor"];
+    if (settings.writeReverseIndex === false) stale.push("rev");
+    for (const ext of stale)
+      if ((await files.stats(`${base}.${ext}`))?.kind === "file")
+        await files.remove(`${base}.${ext}`);
+    return written;
+  };
 
   // pack_geometry_repack_promisors (2.5x): the promisor packs below their split, `^` those above,
   // into a new promisor pack with an empty `.promisor` file (no loose objects, no --keep-pack)
@@ -578,7 +614,48 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
 
   // --write-midx: kept packs, the new ones, the (non-promisor) packs above the split, cruft packs
   let midxWritten: string | undefined;
-  if (options.writeMidx) {
+  if (incrementalMidx) {
+    // write_midx_incremental's compaction plan over the progression
+    const hashes = await writeIncrementalMidx({
+      files,
+      gitDir,
+      names: [...newIds].sort() as string[],
+      geometry: {
+        packs: geometry.map((g) => ({
+          name: packNameOf(g.pack),
+          count: g.pack.count,
+          midx: midxPacks.has(packNameOf(g.pack)),
+        })),
+        split,
+        tipRewritten: rolled.some((g) => midxPacks.has(packNameOf(g.pack))),
+      },
+      ...(options.midxSplitFactor !== undefined ? { splitFactor: options.midxSplitFactor } : {}),
+      ...(options.incrementalMidxClosure
+        ? {
+            // git master's midx_included_packs over the layers kept: kept packs, the new ones,
+            // the packs above the split, then the cruft packs when the midx must contain them or
+            // the old midx names a pack the kept layers do not (midx_has_unknown_packs)
+            includedPacks: (kept: MultiPackIndex | undefined) => {
+              const names: string[] = [];
+              for (const i of info) if (i.keep) names.push(`${packNameOf(i.pack)}.idx`);
+              for (const id of newIds) names.push(`pack-${id}.idx`);
+              for (const g of above) names.push(`${packNameOf(g.pack)}.idx`);
+              const mustContain = midxMustContainCruft || (newIds.size === 0 && !existingMidx);
+              const unknown = [...midxPacks].some((n) => !kept?.containsPack(`${n}.pack`));
+              if (mustContain || unknown)
+                for (const i of info)
+                  if (i.cruft && !i.keep) names.push(`${packNameOf(i.pack)}.idx`);
+              return names;
+            },
+          }
+        : {}),
+      bitmap: writeBitmaps,
+      compatibility: options.compatibility ?? "2.56",
+      ...(options.environment ? { environment: options.environment } : {}),
+      objectFormat: format,
+    });
+    midxWritten = hashes.at(-1);
+  } else if (options.writeMidx) {
     // midx_included_packs: kept packs, the new ones, the packs above the split, then the cruft
     // packs when the midx must contain them or the old midx names a pack this one would lose
     const include = new Set<string>();
@@ -625,7 +702,7 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
         files,
         packDir,
         names.map((n) => `${n}.pack`),
-        { wroteIncremental: false, objectFormat: format },
+        { wroteIncremental: incrementalMidx, objectFormat: format },
       );
       await packs.remove(gone.map((g) => g.pack));
       packsRemoved.push(...names);

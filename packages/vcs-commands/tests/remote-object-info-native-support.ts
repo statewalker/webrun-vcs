@@ -33,6 +33,7 @@ import { openOurs } from "./merge-native-helpers.js";
 import { daemonOpener, openTcpSocket, startTcpServer } from "./native-connect-support.js";
 import { nativeGitHttpBackend } from "./native-git-http-backend.js";
 import { testEnv } from "./status-native-support.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 /** One run of `git cat-file --batch-command`: its exit status, stdout and fatal line. */
 interface Run {
@@ -449,8 +450,8 @@ export function defineRemoteObjectInfoTwins(bin: string | undefined): void {
       await ourHttp?.close();
       await nativeHttp?.close();
       closeBackend?.();
-      if (root && existsSync(root)) rmSync(root, { recursive: true, force: true });
-    });
+      if (root && existsSync(root)) await removeTempDir(root);
+    }, CLEANUP_TIMEOUT);
 
     /** Our cat-file over the same input. */
     async function runOurs(scenario: Scenario, server: Server, input: string): Promise<Run> {
@@ -484,17 +485,18 @@ export function defineRemoteObjectInfoTwins(bin: string | undefined): void {
       }
     }
 
-    // divergence: the stores report no on-disk size or delta base, so a local object still
-    // refuses these atoms (git answers them); only remote-object-info lines print them empty
-    it("refuses %(objectsize:disk) and %(deltabase) for a local object only", async () => {
-      const result = await ours
-        .catFile()
-        .setBatch("command", "%(objectname) %(deltabase)")
-        .setStdin(`info ${ids.unstored}\ninfo ${ids.local}\n`)
-        .callOutput();
-      expect(Buffer.from(result.stdout).toString("latin1")).toBe(`${ids.unstored} missing\n`);
-      expect(fatalLine(result.stderr)).toBe("fatal: cat-file: %(deltabase) is not supported");
-      expect(result.exitCode).toBe(128);
+    // a local object answers %(objectsize:disk) and %(deltabase) as git does
+    it("answers %(objectsize:disk) and %(deltabase) for a local object", async () => {
+      const format = "%(objectname) %(objectsize:disk) %(deltabase)";
+      const input = `info ${ids.unstored}\ninfo ${ids.local}\n`;
+      const native = execFileSync("git", ["cat-file", `--batch-command=${format}`], {
+        cwd: clientDir,
+        env: testEnv(root),
+        input,
+      }).toString("latin1");
+      const result = await ours.catFile().setBatch("command", format).setStdin(input).callOutput();
+      expect(Buffer.from(result.stdout).toString("latin1")).toBe(native);
+      expect(result.exitCode).toBe(0);
     });
 
     // the object-info answers cat-file builds on, through the command API

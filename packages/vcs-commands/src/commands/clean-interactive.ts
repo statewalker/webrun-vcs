@@ -10,6 +10,14 @@ import { wildmatch } from "@statewalker/vcs-working-tree";
 
 import { quotePath } from "../results/quote-path.js";
 import type { PatchRequest, PatchSelector } from "./add-patch/index.js";
+import {
+  COL_COLUMN,
+  COL_DENSE,
+  COL_ENABLED,
+  COL_PLAIN,
+  COL_ROW,
+  printColumns,
+} from "./column/index.js";
 
 /** What `git clean -i` printed. */
 export interface CleanInteractiveResult {
@@ -56,74 +64,11 @@ export function parseColumnLayout(values: readonly string[]): ColumnLayout {
   return out;
 }
 
-/** utf8_strnwidth: the display width (one column per character here). */
-const itemLength = (s: string) => [...s].length;
-
-/**
- * column.c's `print_columns` with the layout always enabled: `indent` before each line,
- * `padding` spaces between cells, `width` the terminal's columns less one.
- */
-export function printColumns(
-  list: readonly string[],
-  layout: ColumnLayout,
-  options: { indent: string; padding: number; width: number },
-): string {
-  if (list.length === 0) return "";
-  const { indent, padding } = options;
-  if (layout.layout === "plain") return list.map((s) => `${indent}${s}\n`).join("");
-  const n = list.length;
-  const len = list.map(itemLength);
-  const column = layout.layout === "column";
-  let initialWidth = Math.max(...len) + padding;
-  let cols = Math.floor((options.width - indent.length) / initialWidth);
-  if (cols === 0) cols = 1;
-  let rows = Math.ceil(n / cols);
-  const linear = (x: number, y: number) => (column ? x * rows + y : y * cols + x);
-  let width: number[] | undefined;
-  const computeWidths = () => {
-    const w: number[] = [];
-    for (let x = 0; x < cols; x++) {
-      w[x] = linear(x, 0);
-      for (let y = 0; y < rows; y++) {
-        const i = linear(x, y);
-        if (i < n && len[w[x] as number] < len[i]) w[x] = i;
-      }
-    }
-    return w;
-  };
-  if (layout.dense) {
-    while (rows > 1) {
-      const oldRows = rows;
-      const oldCols = cols;
-      rows--;
-      cols = Math.ceil(n / rows);
-      const w = computeWidths();
-      let total = indent.length;
-      for (let x = 0; x < cols; x++) total += len[w[x] as number] + padding;
-      if (total > options.width) {
-        rows = oldRows;
-        cols = oldCols;
-        break;
-      }
-    }
-    width = computeWidths();
-  }
-  initialWidth = Math.max(...len) + padding;
-  let out = "";
-  for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-      const i = linear(x, y);
-      if (i >= n) break;
-      let l = len[i] as number;
-      if (width && len[width[x] as number] < initialWidth) {
-        l += initialWidth - len[width[x] as number];
-        l -= padding;
-      }
-      const newline = column ? i + rows >= n : x === cols - 1 || i === n - 1;
-      out += `${x === 0 ? indent : ""}${list[i]}${newline ? "\n" : " ".repeat(Math.max(0, initialWidth - l))}`;
-    }
-  }
-  return out;
+/** The finalized `colopts` of a layout git clean always uses (column_active). */
+function layoutColopts(layout: ColumnLayout): number {
+  const bits =
+    layout.layout === "row" ? COL_ROW : layout.layout === "plain" ? COL_PLAIN : COL_COLUMN;
+  return COL_ENABLED | bits | (layout.dense ? COL_DENSE : 0);
 }
 
 interface MenuItem {
@@ -187,11 +132,12 @@ function firstPieceOf(input: string): string {
 class CleanInteractiveSession {
   private out = "";
   private del: string[];
-  private readonly width: number;
+  /** term_columns(); git's pretty_print_dels and menus leave copts.width 0 (term_columns - 1) */
+  private readonly termColumns: number;
 
   constructor(private readonly options: CleanInteractiveOptions) {
     this.del = [...options.items];
-    this.width = (options.columns ?? 80) - 1;
+    this.termColumns = options.columns ?? 80;
   }
 
   private quote(item: string): string {
@@ -201,8 +147,8 @@ class CleanInteractiveSession {
   private prettyPrintDels(): void {
     this.out += printColumns(
       this.del.map((item) => this.quote(item)),
-      this.options.layout ?? { layout: "column", dense: false },
-      { indent: "  ", padding: 2, width: this.width },
+      layoutColopts(this.options.layout ?? { layout: "column", dense: false }),
+      { indent: "  ", padding: 2, termColumns: this.termColumns },
     );
   }
 
@@ -366,8 +312,8 @@ class CleanInteractiveSession {
       this.out += printColumns(
         titles.map((_, i) => label(i, chosen[i] === 1)),
         // pretty_print_menus: always in rows
-        { layout: "row", dense: false },
-        { indent: "  ", padding: 2, width: this.width },
+        COL_ENABLED | COL_ROW,
+        { indent: "  ", padding: 2, termColumns: this.termColumns },
       );
       const prompt = `${opts.prompt}${opts.singleton ? "> " : ">> "}`;
       this.out += prompt;

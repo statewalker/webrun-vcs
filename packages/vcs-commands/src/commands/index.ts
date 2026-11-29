@@ -24,6 +24,8 @@ export * from "./cherry-pick-command.js";
 export * from "./clean-command.js";
 export * from "./clean-interactive.js";
 export * from "./clone-command.js";
+export * from "./column/index.js";
+export * from "./column-command.js";
 export * from "./comment-char-config.js";
 export * from "./commit-command.js";
 export * from "./config-command.js";
@@ -72,6 +74,7 @@ export * from "./ls-remote-command.js";
 export * from "./ls-tree-command.js";
 export * from "./mailmap.js";
 export * from "./maintenance-run-command.js";
+export * from "./maintenance-schedule-command.js";
 export * from "./merge-base-command.js";
 export * from "./merge-command.js";
 export {
@@ -86,6 +89,8 @@ export {
   type MergeDriverResult,
   mergeDriversOf,
 } from "./merge-drivers.js";
+export * from "./merge-index-command.js";
+export * from "./merge-one-file.js";
 export {
   applyStrategyOption,
   type MergeStrategyOptions,
@@ -109,6 +114,7 @@ export {
   combineNotesOverwrite,
   NotesTree,
 } from "./notes-tree.js";
+export * from "./object-disk-info.js";
 export * from "./object-store/index.js";
 export * from "./pack-refs-command.js";
 export { type PatchIdTextOptions, patchIdsOfPatchText } from "./patch-id.js";
@@ -155,6 +161,7 @@ export * from "./revision-resolver.js";
 export * from "./rm-command.js";
 export { SequencerOperation } from "./sequencer-pick.js";
 export * from "./serve-repository.js";
+export * from "./served-lazy-fetch.js";
 export * from "./shortlog.js";
 export * from "./shortlog-command.js";
 export * from "./show-branch-command.js";
@@ -176,6 +183,7 @@ export * from "./stash-pop-command.js";
 export * from "./stash-show-command.js";
 export * from "./stash-store-command.js";
 export * from "./stash-working-tree.js";
+export * from "./status-color-config.js";
 export * from "./status-command.js";
 export * from "./status-format.js";
 export * from "./stripspace-command.js";

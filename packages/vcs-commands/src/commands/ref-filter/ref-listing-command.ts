@@ -24,6 +24,8 @@ import { applyRefspecs } from "../branch-tracking.js";
 import { createDescriber } from "../git-describe.js";
 import { hostEnvironmentOf } from "../git-ident.js";
 import { type Mailmap, readRepositoryMailmap } from "../mailmap.js";
+import { type ObjectDiskInfo, objectDiskInfoOf } from "../object-disk-info.js";
+import { verifyCommitBytes } from "../signature-check.js";
 import { trailerConfigOf } from "../trailers.js";
 import type { ListedRef, RefFilterSource } from "./ref-filter.js";
 import type { RefFormatObject, RefFormatSource } from "./ref-format.js";
@@ -51,6 +53,26 @@ export abstract class RefListingCommand<T> extends GitCommand<T> {
   private objectCache = new Map<ObjectId, Promise<RefFormatObject | undefined>>();
   private replacements?: Promise<ReadonlyMap<ObjectId, ObjectId> | undefined>;
   private worktreeHeads?: Promise<Map<string, string>>;
+  private diskInfo?: Promise<ObjectDiskInfo>;
+
+  /**
+   * An object's on-disk size and delta base, through replace refs as {@link readObjectForFilter}
+   * (ref-filter.c's `oid_object_info_extended(..., OBJECT_INFO_LOOKUP_REPLACE)`).
+   */
+  protected async objectOnDisk(
+    id: ObjectId,
+  ): Promise<{ diskSize: number; deltaBase: ObjectId } | undefined> {
+    this.replacements ??= this.objectReplacements().then((r) =>
+      r?.replace.size ? r.replace : undefined,
+    );
+    const replace = await this.replacements;
+    const read = replace ? replacementOf(replace, id) : id;
+    this.diskInfo ??= objectDiskInfoOf(this._workingCopy);
+    const info = await this.diskInfo;
+    const diskSize = await info.diskSize(read);
+    const deltaBase = await info.deltaBase(read);
+    return diskSize === undefined || deltaBase === undefined ? undefined : { diskSize, deltaBase };
+  }
 
   /** An object's type and content, through replace refs (git's OBJECT_INFO_LOOKUP_REPLACE). */
   protected readObjectForFilter(id: ObjectId): Promise<RefFormatObject | undefined> {
@@ -312,6 +334,7 @@ export abstract class RefListingCommand<T> extends GitCommand<T> {
     let describer: ReturnType<typeof createDescriber> | undefined;
     return {
       readObject: (id) => this.readObjectForFilter(id),
+      objectOnDisk: (id) => this.objectOnDisk(id),
       abbreviate: async (id, minLength) => {
         if (minLength === undefined) return this.abbreviateObjectId(id);
         const lengths = await this.idAbbreviator().lengths([id], minLength);
@@ -372,6 +395,13 @@ export abstract class RefListingCommand<T> extends GitCommand<T> {
         });
       },
       trailerConfig: () => trailerConfigOf(this._workingCopy),
+      commitSignature: async (bytes) => {
+        const cwd = await this.hostWorkingDir();
+        return verifyCommitBytes(this._workingCopy, bytes, {
+          objectFormat: this.objectFormat,
+          ...(cwd !== undefined ? { cwd } : {}),
+        });
+      },
     };
   }
 

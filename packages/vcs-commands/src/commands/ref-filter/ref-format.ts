@@ -23,7 +23,9 @@ import { RefFilterError } from "../../errors/index.js";
 import { type DateMode, parseDateMode, type ShowDateContext, showDate } from "../date-format.js";
 import type { Mailmap } from "../mailmap.js";
 import { sanitizedSubject } from "../pretty-format.js";
+import type { SignatureCheck } from "../signature-check.js";
 import { appendTrailers, type TrailerConfig } from "../trailers.js";
+import { MAX_REF_FILTER_PEEL_DEPTH } from "./peel-limit.js";
 import { type AtomCmpType, parseAtom, type UsedAtom } from "./ref-atoms.js";
 import { quoteRefValue, type RefQuoteStyle } from "./ref-quote.js";
 
@@ -117,6 +119,18 @@ export interface RefFormatSource {
   headDescription?(): Promise<string>;
   /** The clock and local zone dates are shown with */
   dateContext?: ShowDateContext;
+  /**
+   * check_commit_signature: a commit's signature (its bytes as stored) checked through the
+   * host's verifier, as `verify-commit` checks it; without this, `%(signature)` of a signed
+   * commit refuses.
+   */
+  commitSignature?(bytes: Uint8Array): Promise<SignatureCheck>;
+  /**
+   * An object's size on disk (its pack entry or loose file) and delta base (the null id when
+   * not stored as a delta), for `%(objectsize:disk)` and `%(deltabase)`; undefined when no
+   * pack or loose file of the repository holds it. Without this, those atoms refuse.
+   */
+  objectOnDisk?(id: ObjectId): Promise<{ diskSize: number; deltaBase: ObjectId } | undefined>;
 }
 
 /** How {@link RefFormat} expands its format. */
@@ -431,9 +445,13 @@ export class RefFormat {
   private readonly quoteStyle: RefQuoteStyle;
   private readonly useColor: boolean;
   private readonly peelNested: boolean;
+  /** The git version followed (see {@link RefFormatOptions.compatibility}) */
+  readonly compatibility: "2.43" | "2.56";
   private headTarget?: Promise<string | undefined>;
   private mailmapLoad?: Promise<Mailmap>;
   private dateModes = new Map<string, DateMode>();
+  /** What the signature checks printed on stderr (`error: cannot run gpg: ...`), in order */
+  readonly messages: string[] = [];
 
   /**
    * `format` verified as git's verify_ref_format does (atoms parsed, `%(rest)` refused,
@@ -449,6 +467,7 @@ export class RefFormat {
     this.quoteStyle = options.quoteStyle ?? "none";
     this.useColor = options.useColor ?? false;
     this.peelNested = options.compatibility !== "2.43";
+    this.compatibility = options.compatibility ?? "2.56";
     let cp = 0;
     for (;;) {
       const sp = findNext(format, cp);
@@ -715,7 +734,7 @@ export class RefFormat {
   private async peel(id: ObjectId, object: RefFormatObject): Promise<ObjectId | undefined> {
     let current = object;
     let currentId = id;
-    for (let depth = 0; current.type === "tag" && depth < 1000; depth++) {
+    for (let depth = 0; current.type === "tag" && depth < MAX_REF_FILTER_PEEL_DEPTH; depth++) {
       const header = tagHeader(decodeGitPath(current.bytes));
       if (!header.object || !header.type) return undefined;
       const next = await this.source.readObject(header.object);
@@ -806,6 +825,20 @@ export class RefFormat {
     }
   }
 
+  /** `disk_sizep` and `delta_base_oid` of get_object's object info. */
+  private async onDisk(
+    id: ObjectId,
+    atom: UsedAtom,
+    refname: string,
+  ): Promise<{ diskSize: number; deltaBase: ObjectId }> {
+    if (!this.source.objectOnDisk) {
+      throw fatal(`%(${atom.name}) is not supported: this store does not keep objects on disk`);
+    }
+    const found = await this.source.objectOnDisk(id);
+    if (!found) throw fatal(`missing object ${id} for ${refname}`);
+    return found;
+  }
+
   /** grab_values (and grab_common_values) of one object, the ref's own or the peeled one. */
   private async grabValues(
     values: AtomValue[],
@@ -823,12 +856,15 @@ export class RefFormat {
       if (atom.type === "objecttype") v.s = object.type;
       else if (atom.type === "objectsize") {
         if (atom.objectsize === "disk") {
-          throw fatal(`%(${atom.name}) is not supported: object disk sizes are not available`);
+          const { diskSize } = await this.onDisk(id, atom, refname);
+          v.value = diskSize;
+          v.s = String(diskSize);
+          continue;
         }
         v.value = object.bytes.length;
         v.s = String(object.bytes.length);
       } else if (atom.type === "deltabase") {
-        throw fatal(`%(${atom.name}) is not supported: delta bases are not available`);
+        v.s = (await this.onDisk(id, atom, refname)).deltaBase;
       } else if (atom.type === "objectname" && deref) v.s = await this.oidText(id, atom);
     }
     if (object.type === "tag") {
@@ -861,7 +897,7 @@ export class RefFormat {
       await this.grabContents(mine, object, buf);
       await this.grabPerson("author", mine, buf);
       await this.grabPerson("committer", mine, buf);
-      this.grabSignature(mine, buf);
+      await this.grabSignature(mine, object.bytes, buf);
       await this.grabDescribe(mine, id, object);
     } else {
       await this.grabContents(mine, object, buf);
@@ -991,17 +1027,55 @@ export class RefFormat {
     v.value = timestamp;
   }
 
-  /** grab_signature for an unsigned commit; a signed one cannot be verified here. */
-  private grabSignature(values: AtomValue[], buf: string): void {
+  /**
+   * grab_signature: the commit's signature checked once (check_commit_signature) and each
+   * `%(signature...)` atom given its field; an unsigned commit is `N`, trust `undefined`.
+   */
+  private async grabSignature(values: AtomValue[], bytes: Uint8Array, buf: string) {
     const atoms = values.filter((v) => v.atom.type === "signature");
     if (atoms.length === 0) return;
-    const header = buf.slice(0, Math.max(buf.indexOf("\n\n"), 0));
-    if (/(^|\n)gpgsig(-sha256)? /.test(header)) {
-      throw fatal("%(signature) is not supported: signatures cannot be verified");
+    let check: SignatureCheck;
+    if (this.source.commitSignature) {
+      check = await this.source.commitSignature(bytes);
+      for (const line of check.messages) this.messages.push(line);
+    } else {
+      const header = buf.slice(0, Math.max(buf.indexOf("\n\n"), 0));
+      if (/(^|\n)gpgsig(-sha256)? /.test(header)) {
+        throw fatal("%(signature) is not supported: signatures cannot be verified");
+      }
+      check = { result: "N", trustLevel: "undefined", failed: true, messages: [] };
     }
     for (const v of atoms) {
-      const option = v.atom.signature;
-      v.s = option === "grade" ? "N" : option === "trustlevel" ? "undefined" : "";
+      switch (v.atom.signature) {
+        case "":
+          v.s = check.output ?? "";
+          break;
+        case "signer":
+          v.s = check.signer ?? "";
+          break;
+        case "grade":
+          v.s =
+            check.result === "G"
+              ? check.trustLevel === "undefined" || check.trustLevel === "never"
+                ? "U"
+                : "G"
+              : check.result;
+          break;
+        case "key":
+          v.s = check.key ?? "";
+          break;
+        case "fingerprint":
+          v.s = check.fingerprint ?? "";
+          break;
+        case "primarykeyfingerprint":
+          v.s = check.primaryKeyFingerprint ?? "";
+          break;
+        case "trustlevel":
+          v.s = check.trustLevel;
+          break;
+        default:
+          v.s = "";
+      }
     }
   }
 

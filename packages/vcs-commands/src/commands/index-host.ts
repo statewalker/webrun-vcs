@@ -193,6 +193,52 @@ function versionOrigin(config: RemoteConfigStore): string | undefined {
   }
 }
 
+/**
+ * `index.recordEndOfIndexEntries`, `index.recordOffsetTable` and `index.threads` as git's
+ * `do_write_index` reads them: two booleans and git's `git_config_get_index_threads` (a
+ * boolean or an integer: true is 0, threads by the entries and processors; false is 1, none),
+ * with the processors online (`online_cpus`, `navigator.hardwareConcurrency`). A value git
+ * cannot parse (it dies) is left unset.
+ *
+ * @example
+ * ```typescript
+ * indexOffsetSettingsOf((key) => (key === "index.threads" ? "true" : undefined));
+ * // { threads: 0, onlineCpus: 8 }
+ * ```
+ */
+export function indexOffsetSettingsOf(value: (key: string) => string | undefined): {
+  recordEndOfIndexEntries?: boolean;
+  recordOffsetTable?: boolean;
+  threads?: number;
+  onlineCpus?: number;
+} {
+  const out: ReturnType<typeof indexOffsetSettingsOf> = {};
+  const eoie = parseGitBool(value("index.recordEndOfIndexEntries"));
+  if (eoie !== undefined) out.recordEndOfIndexEntries = eoie;
+  const ieot = parseGitBool(value("index.recordOffsetTable"));
+  if (ieot !== undefined) out.recordOffsetTable = ieot;
+  const threads = value("index.threads");
+  if (threads !== undefined) {
+    // git_config_bool_or_int: git_parse_maybe_bool_text first, then an int
+    const lower = threads.toLowerCase();
+    if (lower === "" || lower === "false" || lower === "no" || lower === "off") out.threads = 1;
+    else if (lower === "true" || lower === "yes" || lower === "on") out.threads = 0;
+    else {
+      const n = parseGitInt(threads);
+      if (n !== undefined) out.threads = n;
+    }
+    if (out.threads === 0) out.onlineCpus = onlineCpus();
+  }
+  return out;
+}
+
+/** git's `online_cpus`: the processors the runtime reports, else 1. */
+function onlineCpus(): number {
+  const cpus = (globalThis as { navigator?: { hardwareConcurrency?: number } }).navigator
+    ?.hardwareConcurrency;
+  return typeof cpus === "number" && cpus > 0 ? cpus : 1;
+}
+
 /** The settings of the next write of `staging`, from the working copy's configuration. */
 export async function indexSettingsOf(
   workingCopy: WorkingCopy,
@@ -215,6 +261,11 @@ export async function indexSettingsOf(
   if (skipHash === undefined ? manyFilesOn : (parseGitBool(skipHash) ?? manyFilesOn)) {
     settings.skipHash = true;
   }
+  // do_write_index's EOIE and IEOT (record_eoie, record_ieot, git_config_get_index_threads)
+  Object.assign(
+    settings,
+    indexOffsetSettingsOf((key) => configValueOf(config, key)),
+  );
   // tweak_fsmonitor's remove_fsmonitor: with the monitor off, no FSMN is written
   if (fsmonitorModeOf(configValueOf(config, "core.fsmonitor")).kind === "disabled") {
     settings.fsmonitor = false;

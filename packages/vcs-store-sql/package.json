@@ -1,6 +1,6 @@
 {
   "name": "@statewalker/vcs-store-sql",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "SQL-based storage backend for StateWalker VCS",
   "bugs": {
     "url": "https://github.com/statewalker/webrun-vcs/issues"
@@ -33,7 +33,15 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "!**/__tests__",
+    "!**/__mocks__",
+    "!**/__fixtures__",
+    "!**/fixtures",
+    "!**/tests",
+    "!**/test",
+    "!**/*.test.*",
+    "!**/*.spec.*"
   ],
   "scripts": {
     "build": "rm -rf dist && rolldown -c && tsc --emitDeclarationOnly --declaration",
