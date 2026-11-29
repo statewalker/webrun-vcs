@@ -29,6 +29,7 @@ export * from "./column-command.js";
 export * from "./comment-char-config.js";
 export * from "./commit-command.js";
 export * from "./config-command.js";
+export * from "./credential-helper.js";
 export * from "./daemon-access-hook.js";
 export * from "./date-format.js";
 export * from "./default-branch.js";
