@@ -22,6 +22,8 @@ import {
   type SocketPeer,
 } from "@statewalker/vcs-utils-node/files";
 
+import { serveDuplexOverPort } from "@statewalker/webrun-rpc";
+
 import { testEnv } from "./status-native-support.js";
 
 /** A duplex over a readable and a writable Node stream (a socket, a child's stdio). */
@@ -234,4 +236,67 @@ export async function startTcpServer(
     port: typeof address === "object" ? address.port : 0,
     close: () => server.close(),
   };
+}
+
+/**
+ * A child's stdin and stdout as one end of a `MessageChannel` (the other end is returned, not
+ * started), served with webrun-rpc's stream tier as vcs-utils-node's `socketMessagePort`
+ * serves a socket: what the caller sends goes to stdin (closed at the end of its input), what
+ * the child writes is read only as fast as the caller pulls it; once both are over, or the
+ * caller closes its port, the channel is closed.
+ */
+export function childProcessPort(child: ChildProcessWithoutNullStreams): MessagePort {
+  const { port1, port2 } = new MessageChannel();
+  let inputDone = false;
+  let outputDone = false;
+  let closed = false;
+  child.stdin.on("error", () => {});
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      teardown();
+    } catch {
+      // the caller's port is gone already
+    }
+    if (!child.stdin.writableEnded) child.stdin.destroy();
+    port1.close();
+  };
+  const settle = () => {
+    if (inputDone && outputDone) setTimeout(close, 0);
+  };
+  const handler = (input: AsyncIterable<Uint8Array> | Iterable<Uint8Array>) =>
+    (async function* () {
+      void (async () => {
+        try {
+          for await (const chunk of input) {
+            if (chunk.byteLength === 0) continue;
+            if (!child.stdin.write(chunk)) {
+              await new Promise<void>((resolve) => {
+                child.stdin.once("drain", resolve);
+                child.stdin.once("close", resolve);
+              });
+            }
+          }
+        } catch {
+          // an abandoned input: the child reads end of file
+        }
+        if (!child.stdin.writableEnded) child.stdin.end();
+        inputDone = true;
+        settle();
+      })();
+      try {
+        for await (const chunk of child.stdout.iterator({ destroyOnReturn: false })) {
+          yield Uint8Array.prototype.slice.call(chunk as Uint8Array);
+        }
+        outputDone = true;
+        settle();
+      } finally {
+        if (!outputDone) close();
+      }
+    })();
+  const teardown = serveDuplexOverPort(port1, handler);
+  port1.addEventListener("close", close, { once: true });
+  port1.start();
+  return port2;
 }
