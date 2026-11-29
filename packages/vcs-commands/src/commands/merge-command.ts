@@ -679,7 +679,9 @@ export class MergeCommand extends GitCommand<MergeResult> {
     {
       const targetTree = await this.commits.getTree(mergeHead);
       const target = await flatTree(this.trees, targetTree);
+      // pull_into_void's checkout_fast_forward: the commit merged, no ref
       const refused = await switchTrees(this.context(worktree), new Map(), target, {
+        metadata: { treeish: mergeHead },
         action: "merge",
         operation: "merge",
         targetTree,
@@ -728,6 +730,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
       const targetTree = await this.commits.getTree(to);
       const target = await flatTree(this.trees, targetTree);
       const refused = await switchTrees(this.context(worktree), head, target, {
+        metadata: { treeish: to },
         action: "merge",
         operation: "merge",
         targetTree,
@@ -1068,7 +1071,9 @@ export class MergeCommand extends GitCommand<MergeResult> {
     const headTree = await flatTree(this.trees, await this.commits.getTree(headId));
     const srcTreeId = await this.commits.getTree(srcId);
     const srcTree = await flatTree(this.trees, srcTreeId);
+    // checkout_fast_forward's init_checkout_metadata: the commit merged, no ref
     const refused = await switchTrees(this.context(worktree), headTree, srcTree, {
+      metadata: { treeish: srcId },
       action: "merge",
       operation: "merge",
       targetTree: srcTreeId,

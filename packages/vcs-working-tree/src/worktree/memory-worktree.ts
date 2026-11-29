@@ -242,7 +242,14 @@ export class MemoryWorktree implements Worktree {
       throw new Error(`File already exists: ${path}`);
     }
     if (!options?.raw) {
-      content = await smudgeContent(this.filter, path, content, options?.mode, options?.attributes);
+      content = await smudgeContent(
+        this.filter,
+        path,
+        content,
+        options?.mode,
+        options?.attributes,
+        options?.metadata,
+      );
     }
 
     // Collect content

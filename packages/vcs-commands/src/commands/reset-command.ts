@@ -54,7 +54,12 @@ import { reflogMessages } from "./reflog-messages.js";
 import { moveHeadAsReset, removeBranchState, resetKeep, resetMerge } from "./sequencer-support.js";
 import { pushSparseWarnings, SparseUnpack } from "./sparse-checkout-support.js";
 import { recursesIntoSubmodules, SubmoduleUnpack } from "./submodule-unpack.js";
-import { planTreeRestore, restoreCaseOptions, writeTreeRestorePlan } from "./tree-restore.js";
+import {
+  type CheckoutRef,
+  planTreeRestore,
+  restoreCaseOptions,
+  writeTreeRestorePlan,
+} from "./tree-restore.js";
 import { flaggedEntryDiffers, pruneEmptyParents } from "./worktree-overwrite-checks.js";
 import { treePathRefusal, worktreePathRules } from "./worktree-path-rules.js";
 
@@ -846,6 +851,8 @@ export class ResetCommand extends GitCommand<Ref> {
       sparse,
       submodules,
       unchanged,
+      // reset_index's init_checkout_metadata: a ref only when the name dwims under refs/
+      await this.checkoutRefOf(this.ref ?? "HEAD", targetId, { fullRefsOnly: true }),
     );
   }
 
@@ -949,6 +956,8 @@ export async function restoreWorktreeHard(
   submodules?: HardResetSubmodules,
   /** Entries oneway_merge leaves alone (fsmonitor-valid and unchanged: `fsmonitorKeptEntries`) */
   unchanged?: ReadonlySet<string>,
+  /** git's checkout metadata (`o->meta`), for a long-running filter process */
+  metadata?: CheckoutRef,
 ): Promise<Set<string>> {
   const { trees, blobs, workingCopy, worktree } = deps;
   const subs = submodules?.unpack;
@@ -1023,6 +1032,7 @@ export async function restoreWorktreeHard(
     replaceInTheWay: true,
     // git's reset --hard overwrites untracked files (UNPACK_RESET_OVERWRITE_UNTRACKED)
     discardUntracked: true,
+    ...(metadata ? { metadata } : {}),
   });
   if (subs) {
     // check_updates: `.gitmodules` read again, then every submodule checked out (oneway_merge

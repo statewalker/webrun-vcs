@@ -927,7 +927,14 @@ export class FileWorktree implements Worktree {
     assertValidWorktreePath(path, options?.mode, this.pathRules);
     // a regular file is smudged by the content filter (git's convert_to_working_tree)
     if (!options?.raw) {
-      content = await smudgeContent(this.filter, path, content, options?.mode, options?.attributes);
+      content = await smudgeContent(
+        this.filter,
+        path,
+        content,
+        options?.mode,
+        options?.attributes,
+        options?.metadata,
+      );
     }
     try {
       await this.writeFile(path, content, options);

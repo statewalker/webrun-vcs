@@ -676,6 +676,8 @@ export class WorktreeAddCommand extends GitCommand<WorktreeAddResult> {
         symlinks: worktreeModeTrust(workingCopy, worktree).symlinks,
         ignoreCase: coreBool(workingCopy, "ignorecase", false),
         pathRules: worktreePathRules(workingCopy, worktree),
+        // the child `git reset --hard`'s metadata: HEAD's commit, no ref
+        metadata: { treeish: headId },
       },
       commit.tree,
       "worktree add",

@@ -331,6 +331,7 @@ async function writePlan(
       createParents: true,
       ...(options.replaceInTheWay ? { replaceInTheWay: true } : {}),
       ...(options.discardUntracked ? { discardUntracked: true } : {}),
+      metadata: { ...options.metadata, blob: objectId },
     });
     options.progress?.tick();
   }
@@ -368,6 +369,19 @@ export interface TreeWriteOptions {
   attributes?: ContentAttributesContext | false;
   /** Ticked once per file written and per gitlink created ("Updating files") */
   progress?: ProgressTask;
+  /**
+   * git's checkout metadata of the restore (unpack-trees' `o->meta`): the ref and the
+   * tree-ish checked out, handed with each file's blob to a long-running filter process
+   */
+  metadata?: CheckoutRef;
+}
+
+/** The ref and tree-ish of git's checkout metadata (`init_checkout_metadata`). */
+export interface CheckoutRef {
+  /** The ref checked out, when it was named by one (`refs/heads/main`) */
+  ref?: string;
+  /** The commit (or tree) checked out */
+  treeish?: string;
 }
 
 /**
@@ -437,6 +451,8 @@ export interface FreshCheckoutTarget {
   pathRules?: WorktreePathOptions;
   /** clone's `--progress`: "Updating files", one unit per file and gitlink written */
   progress?: ProgressMonitor;
+  /** git's checkout metadata (the ref and commit checked out), for a filter process */
+  metadata?: CheckoutRef;
 }
 
 /**
@@ -482,6 +498,7 @@ export async function checkoutFreshTree(
     symlinks: target.symlinks,
     gitlinks: true,
     progress,
+    ...(target.metadata ? { metadata: target.metadata } : {}),
   });
   progress.stop();
   // the index records what was written (the worktree's stat of each file, a link's own

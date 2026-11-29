@@ -47,6 +47,7 @@ import type { RevisionResolver } from "./revision-resolver.js";
 import { pushSparseWarnings, SparseUnpack } from "./sparse-checkout-support.js";
 import type { SubmoduleUnpack } from "./submodule-unpack.js";
 import {
+  type CheckoutRef,
   planFlatRestore,
   planTreeRestore,
   restoreCaseOptions,
@@ -929,6 +930,11 @@ export async function switchTrees(
 export interface SwitchTreesOptions {
   /** Names the operation in git's refusal messages */
   action: "merge" | "checkout";
+  /**
+   * git's checkout metadata of the switch (unpack-trees' `o->meta`: the ref and commit
+   * checked out), handed with each file's blob to a long-running filter process
+   */
+  metadata?: CheckoutRef;
   /** Names the operation in restore failures */
   operation: string;
   /** The conflicts to stage */
@@ -1307,6 +1313,7 @@ async function switchTreesWith(
           replaceInTheWay: true,
           attributes: { direction: "checkout", index: attributesIndexOf(result) },
           progress,
+          ...(options.metadata ? { metadata: options.metadata } : {}),
         },
       );
     }

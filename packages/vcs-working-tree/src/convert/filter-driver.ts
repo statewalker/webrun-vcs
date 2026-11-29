@@ -97,6 +97,13 @@ export function lookupFilterDriver(
 
 /** Thrown when a required filter driver is missing or fails, with git's message. */
 export class FilterDriverError extends Error {
+  /**
+   * What git printed on stderr before this death, line by line (the filter's `error:` lines
+   * and its own stderr), where the command collects the conversion's warnings itself (`git
+   * add`); absent when nothing was printed first or the lines went to the filter's sink
+   */
+  warnings?: string[];
+
   constructor(message: string) {
     super(message);
     this.name = "FilterDriverError";
