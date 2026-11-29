@@ -1863,6 +1863,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       };
     }
     let todo = loaded.items;
+    // pick_commits: opts->reflog_message is the bare action again
+    this.legacyReflogMessage.pointsToBuffer = false;
     // pick_commits: what a stop left
     await state.remove(`${DIR}/message`, `${DIR}/stopped-sha`, `${DIR}/amend`, `${DIR}/patch`);
     // the commands done so far (`end`, the total, was written as the list was read)
@@ -2497,6 +2499,22 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     return reflogMessages.rebaseStep(this.reflogAction("rebase"), step);
   }
 
+  /**
+   * git 2.43's `opts->reflog_message` as a `merge` step reads it (sequencer.c): pick_commits
+   * sets it to the bare action, pick_one_commit to `reflog_message()`'s static buffer
+   * (`rebase (pick)`), which every later `reflog_message()` call rewrites in place (a
+   * `reset`'s `rebase (reset): '<label>'`); do_merge's `git commit` is given it as
+   * GIT_REFLOG_ACTION. 2.5x passes `rebase (merge)` (statewalker/webrun-vcs#597).
+   */
+  private legacyReflogMessage = { buffer: "", pointsToBuffer: false };
+
+  /** The reflog action of a `merge` step's commit: as {@link legacyReflogMessage} under 2.43. */
+  private mergeStepAction(): string {
+    if (this.gitCompatibility() !== "2.43") return this.stepAction("merge");
+    const { buffer, pointsToBuffer } = this.legacyReflogMessage;
+    return pointsToBuffer ? buffer : this.reflogAction("rebase");
+  }
+
   /** The editor of a `git commit -e` run (the interactive handler; comments kept). */
   private modifyMessage(text: string): string {
     return this.interactiveHandler?.modifyCommitMessage
@@ -2648,6 +2666,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
         await this.updateRefRecord(state, item.rest ?? "");
         return undefined;
       default:
+        // pick_one_commit: reflog_message(opts, command_to_string(item->command), NULL)
+        this.legacyReflogMessage = { buffer: this.stepAction(item.action), pointsToBuffer: true };
         return this.pickOne(state, worktree, todo, output);
     }
   }
@@ -2809,14 +2829,10 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     if (refused) {
       return { status: RebaseStatus.FAILED, message: refused.message, reschedule: true };
     }
-    await this.refsStore.set(
-      "HEAD",
-      found.id,
-      this.reflogLine(
-        `${reflogMessages.rebaseStep(this.reflogAction("rebase"), "reset")}: '${name}'`,
-        this.committer,
-      ),
-    );
+    // do_reset's reflog_message(opts, "reset", "'%.*s'", ...): the static buffer rewritten
+    const resetMessage = `${this.stepAction("reset")}: '${name}'`;
+    this.legacyReflogMessage.buffer = resetMessage;
+    await this.refsStore.set("HEAD", found.id, this.reflogLine(resetMessage, this.committer));
     return undefined;
   }
 
@@ -3001,7 +3017,9 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const committed = (await state.exists(`${DIR}/signoff`)) ? stripspace(message) : message;
     let newId: ObjectId;
     try {
-      newId = await this.commitOnto(state, [headId, head.id], treeId, author, committed, "merge");
+      newId = await this.commitOnto(state, [headId, head.id], treeId, author, committed, {
+        action: this.mergeStepAction(),
+      });
     } catch (error) {
       if (!(error instanceof SigningFailedError)) throw error;
       // do_merge's git commit dies signing: the merge stays staged (MERGE_HEAD, MERGE_MSG)
@@ -3140,7 +3158,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
         message,
       }),
     );
-    const action = reflogMessages.rebaseStep(this.reflogAction("rebase"), "merge");
+    const action = this.mergeStepAction();
     await this.refsStore.set(
       "HEAD",
       newId,
@@ -4196,7 +4214,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     tree: ObjectId,
     picked: PersonIdent,
     message: string,
-    step: string,
+    /** The step (`pick`), or the whole reflog action */
+    step: string | { action: string },
     /**
      * A `git commit` run (sequencer.c `run_git_commit`) with its hooks, `message` its
      * template: post-commit is left to the caller (post-rewrite follows it for an amend)
@@ -4230,7 +4249,10 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const id = await this.commits.store(
       await this.signedRebaseCommit(state, { tree, parents, author, committer, message: hooked }),
     );
-    const action = reflogMessages.rebaseStep(this.reflogAction("rebase"), step);
+    const action =
+      typeof step === "string"
+        ? reflogMessages.rebaseStep(this.reflogAction("rebase"), step)
+        : step.action;
     const log = this.reflogLine(reflogMessages.pick(action, hooked), this.committer);
     const refs = this.refsStore;
     if (refsWatched(refs)) {
