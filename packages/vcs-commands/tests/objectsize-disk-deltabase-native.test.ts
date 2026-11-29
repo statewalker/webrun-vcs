@@ -17,8 +17,8 @@ import {
   createNodeGitHostEnvironment,
 } from "@statewalker/vcs-utils-node/files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { GitApiError } from "../src/errors/index.js";
 import { objectDiskInfoOf } from "../src/commands/index.js";
+import { GitApiError } from "../src/errors/index.js";
 import { Git } from "../src/index.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
 import { nativeGit3Env } from "./native-git3.js";
