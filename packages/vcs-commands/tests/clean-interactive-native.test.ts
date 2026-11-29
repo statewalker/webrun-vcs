@@ -213,4 +213,86 @@ describeGit("clean -i as native git", () => {
       },
     });
   });
+
+  // statewalker/webrun-vcs#612
+  describe("column.* and the terminal's width", () => {
+    const many =
+      (config: [string, string][] = []) =>
+      (dir: string) => {
+        setup(dir);
+        for (let i = 0; i < 14; i++) touch(dir, `file-${"x".repeat(i)}.txt`);
+        for (const [k, v] of config) gitOk(root, dir, ["config", k, v]);
+      };
+
+    it("lays the items out in the host's $COLUMNS without setColumns", async () => {
+      for (const columns of ["40", "100"]) {
+        const dirs = twins(many([["column.clean", "row"]]));
+        const n = native(root, dirs.native, ["clean", "-id"], ["q"], [], { COLUMNS: columns });
+        const git = await openOurs(root, dirs.ours, { COLUMNS: columns });
+        const result = await git
+          .clean()
+          .setDryRun(false)
+          .setCleanDirectories(true)
+          .setInteractive(selector(["q"]))
+          .setCompatibility(compat)
+          .call();
+        expect(n.status).toBe(0);
+        expect(result.interactive?.output).toBe(n.stdout);
+      }
+    });
+
+    it("keeps what it printed before a dense layout one column wide dies", async () => {
+      const dirs = twins(many([["column.ui", "column,dense"]]));
+      const n = native(root, dirs.native, ["clean", "-id"], ["q"], [], { COLUMNS: "1" });
+      const git = await openOurs(root, dirs.ours, { COLUMNS: "1" });
+      const error = await git
+        .clean()
+        .setDryRun(false)
+        .setCleanDirectories(true)
+        .setInteractive(selector(["q"]))
+        .setCompatibility(compat)
+        .call()
+        .then(
+          () => undefined,
+          (e: { message: string; exitCode?: number; output?: string }) => e,
+        );
+      expect(n.status).toBe(128);
+      expect(n.stdout).toBe("Would remove the following items:\n");
+      expect(error?.exitCode).toBe(128);
+      expect(`${error?.message}\n`).toBe(n.stderr);
+      expect(error?.output).toBe(n.stdout);
+      expect(view(root, dirs.ours)).toEqual(view(root, dirs.native));
+    });
+
+    it("dies on a bad column.ui or column.clean before asking anything", async () => {
+      for (const [key, value] of [
+        ["column.ui", "bogus"],
+        ["column.clean", "row,bogus"],
+      ] as [string, string][]) {
+        const dirs = twins(many([[key, value]]));
+        const n = native(root, dirs.native, ["clean", "-id"], ["c"]);
+        const git = await openOurs(root, dirs.ours);
+        const asked: unknown[] = [];
+        const error = await git
+          .clean()
+          .setDryRun(false)
+          .setCleanDirectories(true)
+          .setInteractive((request) => {
+            asked.push(request);
+            return "c";
+          })
+          .call()
+          .then(
+            () => undefined,
+            (e: { message: string }) => e,
+          );
+        expect(n.status).toBe(128);
+        expect(n.stdout).toBe("");
+        expect(`${error?.message}\n`).toBe(n.stderr);
+        expect(asked).toEqual([]);
+        for (const dir of [dirs.ours, dirs.native]) gitOk(root, dir, ["config", "--unset", key]);
+        expect(view(root, dirs.ours)).toEqual(view(root, dirs.native));
+      }
+    });
+  });
 });
