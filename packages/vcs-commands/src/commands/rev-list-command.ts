@@ -596,7 +596,7 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
     return {
       entries: [...parsed.entries, ...more.entries],
       warnings: resolver.warnings,
-      inputGiven: !!parsed.inputGiven || more.entries.length > 0,
+      inputGiven: !!parsed.inputGiven || !!more.inputGiven,
       paths: [...stdinPaths, ...more.paths],
     };
   }
@@ -847,6 +847,14 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       `bisect_steps=${estimateBisectSteps(all)}`,
       "",
     ].join("\n");
+  }
+
+  /**
+   * fast-export.c's rewrite_commit over the walk {@link call} made (see
+   * `LogCommand.rewriteCommit`): `id` itself before a walk.
+   */
+  rewriteCommit(id: ObjectId): ObjectId | null {
+    return this.log ? this.log.rewriteCommit(id) : id;
   }
 
   /** The log walking the revisions; undefined when they name nothing to walk. */
