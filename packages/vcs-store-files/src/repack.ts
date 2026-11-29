@@ -801,14 +801,17 @@ export async function repackListed(
   };
   // pack.writeReverseIndex: a `.rev` beside each pack written (git 2.41+ default)
   const installOptions = { writeReverseIndex: settings.writeReverseIndex };
+  // generated_pack_install: a pack written under the name of one already there (a cruft or
+  // promisor pack of the same objects) loses the optional files this run did not write; the
+  // `.promisor` and `.bitmap` are written after this (installPack keeps or adds a `.rev`)
+  const dropUnwritten = (packId: string, bitmap = false) =>
+    removeUnwrittenPackFiles(files, packDir, `pack-${packId}`, {
+      rev: settings.writeReverseIndex !== false,
+      bitmap,
+    });
   const install = async (source: Parameters<typeof packs.install>[0]) => {
     const written = await packs.install(source, installOptions);
-    // generated_pack_install: a pack written under the name of one already there (a cruft or
-    // promisor pack of the same objects) loses the optional files this run did not write; the
-    // `.promisor` and `.bitmap` are written after this (installPack keeps or adds a `.rev`)
-    await removeUnwrittenPackFiles(files, packDir, `pack-${written.packId}`, {
-      rev: settings.writeReverseIndex !== false,
-    });
+    await dropUnwritten(written.packId);
     return written;
   };
   // the promisor pack first, with its (empty) `.promisor` file, as repack-promisor.c writes it
@@ -828,12 +831,17 @@ export async function repackListed(
     ...packOptions,
     ...(options.progress ? { progress: options.progress } : {}),
   });
-  const installed = await install(stream);
+  // the main pack's stale files go only once its bitmap is written: git's pack-objects dies
+  // on a bitmap it cannot write before repack installs anything, so a pack already there
+  // keeps its files then
+  const installed = await packs.install(stream, installOptions);
   // Install before remove: every reader finds each object in the new pack from now on
   await packs.refresh();
   let bitmapWritten: boolean;
   try {
     bitmapWritten = await installBitmap(options, packDir, installed.packId, ids, bitmaps);
+    // the bitmap just written is this run's
+    await dropUnwritten(installed.packId, bitmapWritten);
   } catch (e) {
     // pack-objects died before naming the pack: repack replaces nothing, and the new pack is
     // not left installed (unless it is one of the packs already there, which stays)
