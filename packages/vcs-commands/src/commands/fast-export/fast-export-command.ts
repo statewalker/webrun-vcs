@@ -37,6 +37,7 @@ import {
   treePathspec,
 } from "../pathspec.js";
 import { PlumbingCommand, PlumbingError } from "../plumbing-command.js";
+import { CommitFilters } from "../rev-filter/index.js";
 import { RevListCommand } from "../rev-list-command.js";
 import {
   type FastMarksFiles,
@@ -334,6 +335,27 @@ export class FastExportCommand extends PlumbingCommand {
     return this;
   }
 
+  /**
+   * What the command's standard input holds, read by a `--stdin` argument as git's
+   * setup_revisions reads it (revisions, `--not`, `--` then paths; see
+   * `RevListCommand.addStdin`). Without it `--stdin` reads nothing.
+   *
+   * @example
+   * ```typescript
+   * // printf 'main\n^v1\n' | git fast-export --stdin
+   * await git.fastExport().addArgument("--stdin").setStdin("main\n^v1\n").callOutput();
+   * ```
+   */
+  setStdin(input: string | Uint8Array): this {
+    this.checkCallable();
+    this.stdin = input;
+    return this;
+  }
+
+  private stdin?: string | Uint8Array;
+  /** A `--remove-empty` among the arguments (refused with paths) */
+  private removeEmpty?: string;
+
   /** `--progress=<n>`: a `progress <n> objects` line after every n objects. */
   setProgressEvery(every: number): this {
     this.checkCallable();
@@ -504,6 +526,8 @@ export class FastExportCommand extends PlumbingCommand {
     // the command line's entries (rev_cmdline_info), objects as named
     const parsed = await this.revList().setCommittish(false).resolve();
     const paths = [...this.paths, ...parsed.paths];
+    // remove_empty_trees prunes only a pathspec-limited history
+    if (paths.length > 0 && this.removeEmpty !== undefined) this.notSupported(this.removeEmpty);
     if (paths.length > 0) {
       const items = paths.map((p) => parsePathspecItem(p));
       // parse_pathspec: only exclusions match everything else
@@ -669,8 +693,10 @@ export class FastExportCommand extends PlumbingCommand {
   /**
    * The walk options setup_revisions reads among fast-export's arguments, before its own `--`
    * and `--end-of-options`: by position, how each changes the walk (a sort order returned).
-   * Ref options (`--all`, `--glob <pattern>`...) stay revisions. Any other option is one
-   * setup_revisions leaves in argv, or one the walk cannot take yet: fast-export's usage.
+   * Ref options (`--all`, `--glob <pattern>`...) stay revisions. An option setup_revisions
+   * takes that the walk cannot apply yet (`--reflog`, `--no-walk`, `--remove-empty` with
+   * paths, diff options...) is refused as not supported; any other option is one
+   * setup_revisions leaves in argv: fast-export's usage.
    * `--reverse` changes nothing: the walk is reversed after setup_revisions (`revs.reverse = 1`).
    */
   private walkOptions(
@@ -687,6 +713,10 @@ export class FastExportCommand extends PlumbingCommand {
       return Number.parseInt(value, 10);
     };
     const date = (value: string) => approxidateCareful(value).timestamp;
+    /** `--min-parents`/`--max-parents` as the options left them, and the last one's place */
+    const parents = { min: 0, max: -1, at: -1 };
+    let noWalk: string | undefined;
+    let removeEmpty: string | undefined;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i] as string;
       if (arg === "--" || arg === "--end-of-options") break;
@@ -715,9 +745,6 @@ export class FastExportCommand extends PlumbingCommand {
         case "--full-history":
           set(i, (cmd) => cmd.setFullHistory(true));
           continue;
-        case "--no-merges":
-          set(i, (cmd) => cmd.setNoMerges(true));
-          continue;
         case "--simplify-merges":
           set(i, (cmd) => cmd.setSimplifyMerges(true));
           continue;
@@ -732,6 +759,115 @@ export class FastExportCommand extends PlumbingCommand {
           i++;
           continue;
         }
+        case "--simplify-by-decoration":
+          set(i, (cmd) => cmd.setSimplifyByDecoration(true));
+          continue;
+        case "--dense":
+        case "--sparse":
+          set(i, (cmd) => cmd.setDense(arg === "--dense"));
+          continue;
+        case "--show-pulls":
+          set(i, (cmd) => cmd.setShowPulls(true));
+          continue;
+        case "--cherry-pick":
+          set(i, (cmd) => cmd.setCherryPick(true));
+          continue;
+        case "--cherry-mark":
+          set(i, (cmd) => cmd.setCherryMark(true));
+          continue;
+        case "--cherry":
+          set(i, (cmd) => cmd.setCherry(true));
+          continue;
+        case "--left-only":
+          set(i, (cmd) => cmd.setLeftOnly(true));
+          continue;
+        case "--right-only":
+          set(i, (cmd) => cmd.setRightOnly(true));
+          continue;
+        case "--all-match":
+          set(i, (cmd) => cmd.setAllMatch(true));
+          continue;
+        case "--invert-grep":
+          set(i, (cmd) => cmd.setInvertGrep(true));
+          continue;
+        case "-i":
+        case "--regexp-ignore-case":
+          set(i, (cmd) => cmd.setRegexpIgnoreCase(true));
+          continue;
+        case "--basic-regexp":
+          set(i, (cmd) => cmd.setPatternType("basic"));
+          continue;
+        case "-E":
+        case "--extended-regexp":
+          set(i, (cmd) => cmd.setPatternType("extended"));
+          continue;
+        case "-F":
+        case "--fixed-strings":
+          set(i, (cmd) => cmd.setPatternType("fixed"));
+          continue;
+        case "-P":
+        case "--perl-regexp":
+          set(i, (cmd) => cmd.setPatternType("perl"));
+          continue;
+        case "--stdin":
+          set(i, (cmd) => cmd.addStdin(this.stdinText()));
+          continue;
+        case "--remove-empty":
+          // remove_empty_trees: it only prunes a pathspec-limited history
+          removeEmpty = arg;
+          set(i, () => undefined);
+          continue;
+        case "--do-walk":
+          noWalk = undefined;
+          set(i, () => undefined);
+          continue;
+        case "--merges":
+        case "--no-merges":
+        case "--no-min-parents":
+        case "--no-max-parents":
+          if (arg === "--merges") parents.min = 2;
+          else if (arg === "--no-merges") parents.max = 1;
+          else if (arg === "--no-min-parents") parents.min = 0;
+          else parents.max = -1;
+          parents.at = i;
+          set(i, () => undefined);
+          continue;
+      }
+      const grep = /^--(author|committer|grep)(?:=(.*))?$/s.exec(arg);
+      const parentLimit = /^--(min|max)-parents=(.*)$/s.exec(arg);
+      if (grep) {
+        let value = grep[2];
+        if (value === undefined) {
+          // parse_long_opt: the pattern is the next argument
+          value = args[i + 1];
+          if (value === undefined) this.usage();
+          options.set(i + 1, () => undefined);
+        }
+        const pattern = value;
+        const kind = grep[1];
+        set(i, (cmd) =>
+          kind === "author"
+            ? cmd.addAuthor(pattern)
+            : kind === "committer"
+              ? cmd.addCommitter(pattern)
+              : cmd.addGrep(pattern),
+        );
+        if (grep[2] === undefined) i++;
+        continue;
+      }
+      if (parentLimit) {
+        // revision.c's atoi
+        const n = Number.parseInt(/^\s*[+-]?\d+/.exec(parentLimit[2] as string)?.[0] ?? "0", 10);
+        if (parentLimit[1] === "min") parents.min = n;
+        else parents.max = n;
+        parents.at = i;
+        set(i, () => undefined);
+        continue;
+      }
+      if (/^--no-walk(=.*)?$/s.test(arg)) {
+        noWalk = arg;
+        set(i, () => undefined);
+        continue;
       }
       const ancestry = /^--ancestry-path=(.*)$/s.exec(arg);
       const maxCount = /^(?:--max-count=|-n)(.*)$/s.exec(arg) ?? /^-(\d+)$/.exec(arg);
@@ -759,11 +895,38 @@ export class FastExportCommand extends PlumbingCommand {
         if (m[1] === "since" || m[1] === "after" || m[1] === "max-age") {
           set(at, (cmd) => cmd.setSince(t));
         } else set(at, (cmd) => cmd.setUntil(t));
+      } else if (isRevisionOption(arg)) {
+        this.notSupported(arg);
       } else {
         this.usage();
       }
     }
+    if (noWalk !== undefined) this.notSupported(noWalk);
+    this.removeEmpty = removeEmpty;
+    if (parents.at >= 0) {
+      const { min, max } = parents;
+      set(parents.at, (cmd) => cmd.addCommitFilter(CommitFilters.parents(min, max)));
+    }
     return options;
+  }
+
+  /**
+   * An option setup_revisions takes that this walk cannot apply yet: refused rather than
+   * ignored (it would change what git exports).
+   */
+  private notSupported(arg: string): never {
+    const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+    throw new PlumbingError(
+      `fatal: fast-export option '${name}' is not supported by webrun-vcs`,
+      128,
+    );
+  }
+
+  /** What `--stdin` reads: {@link setStdin}'s input, else nothing */
+  private stdinText(): string {
+    const input = this.stdin;
+    if (input === undefined) return "";
+    return typeof input === "string" ? input : decodeGitPath(input);
   }
 
   private marksFilesOrDie(): FastMarksFiles {
@@ -1534,4 +1697,60 @@ function reencodeToUtf8(message: string, encoding: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * revision.c's handle_revision_opt and handle_revision_pseudo_opt options, and diff.c's
+ * (diff_opt_parse), as git 2.56 names them: what setup_revisions takes, so an option of
+ * these fast-export does not map is refused as not supported rather than with git's usage.
+ */
+const REVISION_OPTIONS = new Set(
+  (
+    "abbrev abbrev-commit all all-match alternate-refs always ancestry-path author-date-order " +
+    "basic-regexp bisect boundary branches cherry cherry-mark cherry-pick children count " +
+    "date-order default dense do-walk encode-email-headers exclude-first-parent-only " +
+    "exclude-hidden exclude-promisor-objects exclude expand-tabs extended-regexp first-parent " +
+    "fixed-strings format full-diff full-history glob graph graph-indent graph-lane-limit " +
+    "ignore-missing in-commit-order indexed-objects invert-grep left-only left-right log-size " +
+    "max-count max-count-oldest max-parents maximal-only merge merges min-parents no-abbrev " +
+    "no-abbrev-commit no-commit-id no-encode-email-headers no-expand-tabs no-graph " +
+    "no-graph-indent no-kept-objects no-max-parents no-merges no-min-parents no-notes " +
+    "no-show-signature no-standard-notes no-walk not notes objects objects-edge " +
+    "objects-edge-aggressive oneline parents perl-regexp pretty reflog regexp-ignore-case " +
+    "relative-date remotes remove-empty reverse right-only root show-linear-break show-notes " +
+    "show-notes-by-default show-pulls show-signature simplify-by-decoration simplify-merges " +
+    "skip sparse standard-notes tags topo-order unpacked verify-objects walk-reflogs " +
+    "single-worktree filter no-filter after author before committer date encoding grep " +
+    "grep-reflog max-age min-age since since-as-filter until " +
+    // diff.c
+    "anchored binary break-rewrites check color color-moved color-moved-ws color-words " +
+    "compact-summary cumulative default-prefix diff-algorithm diff-filter dirstat " +
+    "dirstat-by-file dst-prefix exit-code ext-diff find-copies find-copies-harder find-object " +
+    "find-renames follow full-index function-context histogram ignore-all-space " +
+    "ignore-blank-lines ignore-cr-at-eol ignore-matching-lines ignore-space-at-eol " +
+    "ignore-space-change ignore-submodules indent-heuristic inter-hunk-context " +
+    "irreversible-delete ita-invisible-in-index ita-visible-in-index line-prefix max-depth " +
+    "minimal name-only name-status no-patch no-prefix no-renames numstat " +
+    "output-indicator-context output-indicator-new output-indicator-old patch patch-with-raw " +
+    "patch-with-stat patience pickaxe-all pickaxe-regex quiet raw relative rename-empty " +
+    "rotate-to shortstat skip-to src-prefix stat stat-count stat-graph-width stat-name-width " +
+    "stat-width submodule summary text textconv unified word-diff word-diff-regex " +
+    "ws-error-highlight output"
+  ).split(" "),
+);
+
+/** revision.c's one-letter options and diff.c's */
+const REVISION_SHORT_OPTIONS = "EFPginrtv" + "BCDGIMORSUWXablpsuwz";
+
+/** Whether setup_revisions takes `arg` (see {@link REVISION_OPTIONS}) */
+function isRevisionOption(arg: string): boolean {
+  if (arg.startsWith("--")) {
+    const eq = arg.indexOf("=");
+    let name = arg.slice(2, eq < 0 ? undefined : eq);
+    if (REVISION_OPTIONS.has(name)) return true;
+    // parse-options' negations of diff.c's options
+    if (name.startsWith("no-")) name = name.slice(3);
+    return REVISION_OPTIONS.has(name);
+  }
+  return arg.length >= 2 && arg[0] === "-" && REVISION_SHORT_OPTIONS.includes(arg[1] as string);
 }
