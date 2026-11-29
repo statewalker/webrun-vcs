@@ -5,7 +5,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { InflateError, TruncatedStreamError } from "@statewalker/vcs-utils/compression";
+import { TruncatedStreamError } from "@statewalker/vcs-utils/compression";
 import { BufferedByteReader } from "@statewalker/vcs-utils/streams";
 import * as pako from "pako";
 import { describe, expect, it } from "vitest";

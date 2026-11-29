@@ -73,6 +73,7 @@ import {
   type IndexOffsetSettings,
   type IndexVersion,
   indexOffsetExtensionsOf,
+  indexOffsetReadErrors,
   parseIndexFile,
   validateIndexEntryPaths,
 } from "./index-format.js";
@@ -178,7 +179,16 @@ export interface IndexSettings extends IndexOffsetSettings {
    * `remove_fsmonitor` on every index read with the monitor off); undefined keeps it.
    */
   fsmonitor?: boolean;
+  /**
+   * The death git's `do_write_index` gives a value it cannot parse (`index.threads`, then
+   * `index.recordOffsetTable` with threads, `index.recordEndOfIndexEntries`): thrown by a
+   * write before it writes anything, never by a read or `wantsRewrite`.
+   */
+  offsetConfigError?: Error;
 }
+
+/** What a read of an index file takes from the configuration (see `IndexFile.readErrors`). */
+export type IndexReadSettings = Pick<IndexOffsetSettings, "threads" | "onlineCpus">;
 
 /**
  * What an index file reads from the repository around it (see `Staging.setIndexHost`).
@@ -580,6 +590,20 @@ export class IndexFile {
   }
 
   /**
+   * What git prints reading the index file as it is on disk under `settings`
+   * (`indexOffsetReadErrors`: a garbled IEOT under `index.threads`); the file is read only
+   * when the settings could reach its IEOT (more than one thread). Empty without a file.
+   */
+  async readErrors(settings: IndexReadSettings): Promise<string[]> {
+    const threads = settings.threads ?? 1;
+    if (threads === 1 || threads < 0) return [];
+    if (threads === 0 && (settings.onlineCpus ?? 1) <= 1) return [];
+    await this.checkObjectFormat();
+    if ((await this.files.stats(this.path))?.kind !== "file") return [];
+    return indexOffsetReadErrors(await readFile(this.files, this.path), settings, this.format);
+  }
+
+  /**
    * Whether the configuration asks for the index file to be written again although no entry
    * changed: `core.splitIndex` splits an index read whole, or unsplits one read split (git
    * marks the index changed then: `SPLIT_INDEX_ORDERED`, `remove_split_index`). With
@@ -819,6 +843,7 @@ export class IndexFile {
     if (this.version === undefined && settings.versionWarning) {
       this.host?.warn?.(settings.versionWarning);
     }
+    if (settings.offsetConfigError) throw settings.offsetConfigError;
     const version = this.version ?? settings.version ?? INDEX_VERSION_2;
     const extensions = tweakUntrackedCache(given, settings, this.format);
     let split = this.split;
