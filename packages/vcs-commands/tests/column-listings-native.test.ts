@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { type Git, ListBranchMode } from "../src/index.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
-import { gitOut, gitRun, openRepo, putFile } from "./status-native-support.js";
+import { gitOut, gitRun, openRepo, putFile, testEnv } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
@@ -403,6 +403,98 @@ describeGit("column layouts of branch, tag and status, native twins", () => {
       git(dir, ["config", "column.status", "dense,x"]);
       try {
         expect((await twin(dir, ["status"], status())).status).toBe(128);
+      } finally {
+        git(dir, ["config", "--unset", "column.status"]);
+      }
+    });
+  });
+
+  // statewalker/webrun-vcs#612: git_commit_config calls git_status_config, git_clean_config
+  // reads column.ui/column.clean, both before anything is done
+  describe("commit and clean refuse a bad column.* value, as git", () => {
+    let dir = "";
+    beforeAll(() => {
+      dir = join(root, "column-deaths");
+      git(root, ["init", "-q", "-b", "main", dir]);
+      putFile(dir, "f", "f\n");
+      git(dir, ["add", "f"]);
+      git(dir, ["commit", "-qm", "base"]);
+      putFile(dir, "untracked.txt", "u\n");
+    });
+
+    /** `-c <key>=<value>`: git's GIT_CONFIG_COUNT for both. */
+    const dashC = (key: string, value: string) => {
+      const base = testEnv(root);
+      const n = Number(base.GIT_CONFIG_COUNT ?? "0");
+      return {
+        GIT_CONFIG_COUNT: String(n + 1),
+        [`GIT_CONFIG_KEY_${n}`]: key,
+        [`GIT_CONFIG_VALUE_${n}`]: value,
+      };
+    };
+    const head = () => git(dir, ["rev-parse", "HEAD"]).trim();
+    const commit = async (g: Git) => {
+      await g.commit().setAllowEmpty(true).setMessage("x").call();
+      return "";
+    };
+    const clean = (dryRun: boolean) => async (g: Git) => {
+      const result = await g.clean().setDryRun(dryRun).call();
+      return [...result.cleaned]
+        .map((p) => `${dryRun ? "Would remove" : "Removing"} ${p}\n`)
+        .join("");
+    };
+
+    /** Both die the same way, and neither commits nor removes anything. */
+    async function bothDie(args: string[], run: (g: Git) => Promise<string>, extra = {}) {
+      const before = head();
+      const native = gitRun(root, dir, args, extra);
+      const g = await openRepo(root, dir, extra);
+      const ours = await oursOutcome(() => run(g));
+      expect(ours, args.join(" ")).toEqual(native);
+      expect(native.status).toBe(128);
+      expect(head()).toBe(before);
+      expect(git(dir, ["ls-files", "-o", "--exclude-standard"])).toBe("untracked.txt\n");
+    }
+
+    it("commit with a bad column.status or column.ui", async () => {
+      for (const key of ["column.status", "column.ui"]) {
+        await bothDie(["commit", "-q", "--allow-empty", "-m", "x"], commit, dashC(key, "bogus"));
+        git(dir, ["config", key, "dense,bogus"]);
+        try {
+          await bothDie(["commit", "-q", "--allow-empty", "-m", "x"], commit);
+        } finally {
+          git(dir, ["config", "--unset", key]);
+        }
+      }
+      // column.clean is not commit's
+      git(dir, ["config", "column.clean", "bogus"]);
+      try {
+        const before = head();
+        const g = await openRepo(root, dir);
+        await commit(g);
+        expect(head()).not.toBe(before);
+        git(dir, ["reset", "-q", "--soft", before]);
+      } finally {
+        git(dir, ["config", "--unset", "column.clean"]);
+      }
+    });
+
+    it("clean -n and -f with a bad column.ui or column.clean", async () => {
+      for (const key of ["column.ui", "column.clean"]) {
+        await bothDie(["clean", "-n"], clean(true), dashC(key, "bogus"));
+        await bothDie(["clean", "-f"], clean(false), dashC(key, "bogus"));
+        git(dir, ["config", key, "row,bogus"]);
+        try {
+          await bothDie(["clean", "-n"], clean(true));
+          await bothDie(["clean", "-f"], clean(false));
+        } finally {
+          git(dir, ["config", "--unset", key]);
+        }
+      }
+      // column.status is not clean's
+      git(dir, ["config", "column.status", "bogus"]);
+      try {
+        await twin(dir, ["clean", "-n"], clean(true));
       } finally {
         git(dir, ["config", "--unset", "column.status"]);
       }

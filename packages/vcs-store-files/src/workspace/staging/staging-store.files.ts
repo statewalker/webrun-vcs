@@ -24,6 +24,7 @@ import {
   INDEX_VERSION_2,
   IndexFile,
   type IndexHost,
+  type IndexReadSettings,
   type IndexStatUpdate,
   type IndexVersion,
   keepMatchingEntries,
@@ -718,6 +719,10 @@ export class FileStagingStore implements Staging {
 
   wantsRewrite(options?: { untrackedCache?: boolean }): Promise<boolean> {
     return this.indexFile.wantsRewrite(options);
+  }
+
+  indexReadErrors(settings: IndexReadSettings): Promise<string[]> {
+    return this.indexFile.readErrors(settings);
   }
 
   hasUnwrittenChanges(): boolean {
