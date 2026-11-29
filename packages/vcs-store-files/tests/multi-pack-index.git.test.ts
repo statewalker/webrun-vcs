@@ -357,6 +357,72 @@ describe("midx write: byte-identical to native for the same packs", () => {
   });
 });
 
+describe("incremental midx bitmaps (t5334-incremental-multi-pack-index)", () => {
+  it.runIf(is25x)(
+    "--incremental --bitmap: each layer's bitmap byte-identical to native's, which --test-bitmap accepts",
+    async () => {
+      const dir = packedRepo(3);
+      const chainDir = join(packDir(dir), "multi-pack-index.d");
+      const snapshot = () =>
+        new Map(readdirSync(chainDir).map((f) => [f, readFileSync(join(chainDir, f))] as const));
+      const restore = (snap: Map<string, Buffer>) => {
+        rmSync(chainDir, { recursive: true, force: true });
+        mkdirSync(chainDir);
+        for (const [f, b] of snap) writeFileSync(join(chainDir, f), b);
+      };
+      const expectSame = (snap: Map<string, Buffer>) => {
+        const now = snapshot();
+        expect([...now.keys()].sort()).toEqual([...snap.keys()].sort());
+        for (const [f, b] of snap)
+          expect(Buffer.from(now.get(f) as Buffer).equals(b), f).toBe(true);
+      };
+      git(dir, ["multi-pack-index", "write", "--incremental", "--bitmap"]);
+      const step1 = snapshot();
+      expect([...step1.keys()].filter((f) => f.endsWith(".bitmap")).length).toBe(1);
+      // step 1 by ours, from no midx
+      rmSync(chainDir, { recursive: true, force: true });
+      const r1 = await multiPackIndexWrite({
+        files: files(dir),
+        compatibility,
+        incremental: true,
+        bitmap: true,
+      });
+      expect(r1.stderr).toEqual([]);
+      expectSame(step1);
+      restore(step1);
+      // the second layer: a side branch merged, a tag (commits of the layer get bitmaps, their
+      // walk reaches into the first layer)
+      git(dir, ["checkout", "-q", "-b", "side", "HEAD~1"]);
+      addCommit(dir, 10, false);
+      git(dir, ["checkout", "-q", "main"]);
+      git(dir, ["merge", "-q", "--no-edit", "side"], {
+        GIT_AUTHOR_DATE: "1700000100 +0000",
+        GIT_COMMITTER_DATE: "1700000100 +0000",
+      });
+      git(dir, ["tag", "-a", "-m", "release", "v1"], { GIT_COMMITTER_DATE: "1700000200 +0000" });
+      git(dir, ["repack", "-dq"]);
+      git(dir, ["multi-pack-index", "write", "--incremental", "--bitmap"]);
+      const step2 = snapshot();
+      expect([...step2.keys()].filter((f) => f.endsWith(".bitmap")).length).toBe(2);
+      expect(gitRun(dir, ["rev-list", "--test-bitmap", "HEAD"]).status).toBe(0);
+
+      // step 2 by ours, over native's first layer
+      restore(step1);
+      const r2 = await multiPackIndexWrite({
+        files: files(dir),
+        compatibility,
+        incremental: true,
+        bitmap: true,
+      });
+      expect(r2.stderr).toEqual([]);
+      expectSame(step2);
+      const test = gitRun(dir, ["rev-list", "--test-bitmap", "HEAD"]);
+      expect(test.status, test.err).toBe(0);
+      expect(test.err).toMatch(/OK!/);
+    },
+  );
+});
+
 /** every object's type and bytes as `git cat-file` gives them */
 function nativeContents(dir: string): Map<string, { type: string; bytes: Buffer }> {
   const out = new Map<string, { type: string; bytes: Buffer }>();

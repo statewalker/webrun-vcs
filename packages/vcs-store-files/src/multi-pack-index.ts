@@ -46,6 +46,7 @@ import {
   type MultiPackIndex,
   MultiPackIndexError,
   multiPackIndexBitmapPack,
+  multiPackIndexLayerBitmap,
   type ObjectId,
   objectsWithoutLazyFetch,
   openPack,
@@ -54,6 +55,7 @@ import {
   writePack,
   writePackBitmap,
 } from "@statewalker/vcs-core";
+import { parseGitBool } from "@statewalker/vcs-utils/encoding";
 import { atomicFilesOver } from "@statewalker/vcs-utils/files";
 import { type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import type { GitHostEnvironment } from "@statewalker/vcs-working-tree";
@@ -532,9 +534,13 @@ async function writeInternal(
     throw e;
   }
 
-  // the bitmap first (git commits the midx's lock only once its bitmap is written)
-  if (wantRevIndex && !incremental) {
-    const midx = parseMultiPackIndex(encoded.bytes, `${c.packDir}/${MIDX_FILE}`, undefined, {
+  // the bitmap first (git commits the midx's lock only once its bitmap is written); a layer's
+  // goes beside it in the chain directory, its bits after the base layers' objects
+  if (wantRevIndex) {
+    const path = incremental
+      ? `${c.packDir}/${MIDX_CHAIN_DIR}/multi-pack-index-${encoded.checksum}.midx`
+      : `${c.packDir}/${MIDX_FILE}`;
+    const midx = parseMultiPackIndex(encoded.bytes, path, incremental ? base : undefined, {
       objectFormat: c.objectFormat,
     });
     try {
@@ -585,6 +591,30 @@ async function writeInternal(
   }
   await clearMidxFilesAfterWrite(c, hashes, incremental);
   return done(0, encoded.checksum);
+}
+
+/**
+ * The bitmap options of `git multi-pack-index compact`: unlike `write`, which starts with the
+ * hash cache on, compact sets `pack.writeBitmapHashCache` and `pack.writeBitmapLookupTable` only
+ * from the config (git_multi_pack_index_write_config), so both are off unless set true.
+ */
+async function compactBitmapSettings(c: Ctx): Promise<Partial<BitmapSettings>> {
+  const config = await createWorkingCopyConfig(configFilesApiOf(c.files), c.gitDir, undefined, {
+    ...(c.environment ? { environment: c.environment } : {}),
+  });
+  const flag = (key: string) => {
+    let on = false;
+    for (const e of config.getAllWithOrigin(key)) {
+      const text = e.text;
+      // a valueless variable is true; git_config_bool dies on anything else unparsable
+      on = text === undefined ? true : (parseGitBool(text) ?? on);
+    }
+    return on;
+  };
+  return {
+    hashCache: flag("pack.writeBitmapHashCache"),
+    lookupTable: flag("pack.writeBitmapLookupTable"),
+  };
 }
 
 /**
@@ -648,14 +678,19 @@ async function writeMidxBitmap(
     wants.push(id);
     if (isPreferredBitmapTip(ref.name, settings.preferredTips, c.compatibility)) preferred.push(id);
   }
+  // an incremental layer (`midx.base`): its own commits are selected (bitmap_show_commit looks
+  // them up among the layer's entries), its bits come after the base layers' objects
+  const layer = midx.base ? multiPackIndexLayerBitmap(midx) : undefined;
   const listed: ListedObject[] = [];
   for await (const o of listObjects(objects, { wants })) {
     if (o.type !== "commit") break; // commits come first
-    if (midx.find(o.id) >= 0) listed.push({ id: o.id, type: "commit", nameHash: 0 });
+    if ((layer ? midx.findInLayer(o.id) : midx.find(o.id)) >= 0)
+      listed.push({ id: o.id, type: "commit", nameHash: 0 });
   }
   const pseudoMerges = await pseudoMergeInput(settings, refs, objects, c.compatibility);
   const bytes = await writePackBitmap({
-    pack: multiPackIndexBitmapPack(midx),
+    pack: layer ? layer.pack : multiPackIndexBitmapPack(midx),
+    ...(layer?.base ? { base: layer.base } : {}),
     ...(pseudoMerges ? { pseudoMerges } : {}),
     objects,
     listed,
@@ -666,7 +701,11 @@ async function writeMidxBitmap(
     nameTags: false,
     onlyListedCommits: true,
   });
-  const target = `${c.packDir}/multi-pack-index-${midx.checksum}.bitmap`;
+  const dir =
+    midx.base || midx.path.includes(`/${MIDX_CHAIN_DIR}/`)
+      ? `${c.packDir}/${MIDX_CHAIN_DIR}`
+      : c.packDir;
+  const target = `${dir}/multi-pack-index-${midx.checksum}.bitmap`;
   const tmp = `${c.packDir}/tmp_bitmap_${Math.random().toString(36).slice(2, 8)}`;
   await c.files.write(tmp, [bytes]);
   if (!(await c.files.move(tmp, target))) {
@@ -728,7 +767,7 @@ export interface MultiPackIndexCompactOptions extends MultiPackIndexOptions {
   writeChainFile?: boolean;
   /** `--base=<checksum>`: the layer the compacted one goes on (default `from`'s base; `none`) */
   base?: string;
-  /** `--bitmap`: `RIDX` and `BTMP`, each layer's preferred pack first (no layer bitmap yet) */
+  /** `--bitmap`: `RIDX` and `BTMP`, each layer's preferred pack first, and the layer's bitmap */
   bitmap?: boolean;
 }
 
@@ -746,7 +785,7 @@ export interface MultiPackIndexCompactOptions extends MultiPackIndexOptions {
  * await multiPackIndexCompact({ files, from: chain[0], to: chain[1], incremental: true });
  * ```
  *
- * Unlike git no bitmap is written for the new layer (incremental bitmaps are not supported).
+ * With `bitmap` the new layer's bitmap is written beside it, as git's.
  */
 export async function multiPackIndexCompact(
   options: MultiPackIndexCompactOptions,
@@ -902,7 +941,7 @@ async function compactInternal(
         objectFormat: c.objectFormat,
       });
       try {
-        await writeMidxBitmap(c, midx);
+        await writeMidxBitmap(c, midx, await compactBitmapSettings(c));
       } catch (e) {
         if (!(e instanceof BitmapClosureError)) throw e;
         c.stderr.push(`warning: ${e.message}`, "error: could not write multi-pack bitmap");
@@ -915,6 +954,20 @@ async function compactInternal(
   }
 
   const dir = `${c.packDir}/${MIDX_CHAIN_DIR}`;
+  // the layer's bitmap first, beside it, its bits after the base layers' objects
+  if (wantRevIndex) {
+    const layerPath = `${dir}/multi-pack-index-${encoded.checksum}.midx`;
+    const midx = parseMultiPackIndex(encoded.bytes, layerPath, base, {
+      objectFormat: c.objectFormat,
+    });
+    try {
+      await writeMidxBitmap(c, midx, await compactBitmapSettings(c));
+    } catch (e) {
+      if (!(e instanceof BitmapClosureError)) throw e;
+      c.stderr.push(`warning: ${e.message}`, "error: could not write multi-pack bitmap");
+      return done(failure(c));
+    }
+  }
   const tmp = joinPath(dir, `tmp_midx_${Math.random().toString(36).slice(2, 8)}`);
   await c.files.write(tmp, [encoded.bytes]);
   if (!(await c.files.move(tmp, joinPath(dir, `multi-pack-index-${encoded.checksum}.midx`)))) {

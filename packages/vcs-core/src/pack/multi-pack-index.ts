@@ -41,6 +41,7 @@ import { type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/ha
 import { bytesToHex, hexToBytes } from "@statewalker/vcs-utils/hash/utils";
 import type { ObjectId } from "../common/id/index.js";
 import type { BitmapPack } from "./pack-bitmap.js";
+import type { BitmapBase } from "./pack-bitmap-writer.js";
 
 export const MIDX_SIGNATURE = 0x4d494458; // "MIDX"
 const HEADER_SIZE = 12;
@@ -500,6 +501,89 @@ export function multiPackIndexBitmapPack(midx: MultiPackIndex): BitmapPack {
     idAt: (i) => midx.idAt(i),
     indexOf: (id) => midx.find(id),
   };
+}
+
+/**
+ * An incremental midx layer as the pack its bitmap describes, with the layers below it (git's
+ * write_midx_bitmap with `ctx->base_midx`): the layer's objects in its pseudo-pack order
+ * (`RIDX`, whose values are chain positions) after every object of the base layers, which sit at
+ * their own layers' pseudo-pack positions (midx_to_pack_pos). A layer without a base is
+ * `multiPackIndexBitmapPack`'s. Throws when a layer lacks its `RIDX`.
+ */
+export function multiPackIndexLayerBitmap(layer: MultiPackIndex): {
+  pack: BitmapPack;
+  base?: BitmapBase;
+} {
+  const missing = (m: MultiPackIndex) =>
+    new MultiPackIndexError(`could not load reverse index for MIDX ${m.checksum}`);
+  // the RIDX must be a permutation of the layer's chain positions (as checkBitmapChunks)
+  const checked = new Set<MultiPackIndex>();
+  const ridx = (m: MultiPackIndex) => {
+    const rev = m.revIndex;
+    if (!rev || rev.length !== m.numObjects) throw missing(m);
+    if (!checked.has(m)) {
+      const seen = new Uint8Array(m.numObjects);
+      for (let i = 0; i < rev.length; i++) {
+        const q = (rev[i] as number) - m.numObjectsInBase;
+        if (q < 0 || q >= m.numObjects || seen[q])
+          throw new MultiPackIndexError(
+            `multi-pack-index reverse index (RIDX) is corrupt; ignoring its bitmap`,
+          );
+        seen[q] = 1;
+      }
+      checked.add(m);
+    }
+    return rev;
+  };
+  const rev = ridx(layer);
+  const nb = layer.numObjectsInBase;
+  // this layer's pseudo-pack order as positions in the layer alone
+  const local = Uint32Array.from(rev, (q) => q - nb);
+  const pack: BitmapPack = {
+    packId: layer.checksum,
+    count: layer.numObjects,
+    objectFormat: layer.objectFormat,
+    packOrder: () => local,
+    idAt: (i) => layer.idAt(i + nb),
+    indexOf: (id) => {
+      const q = layer.findInLayer(id);
+      return q < 0 ? -1 : q - nb;
+    },
+  };
+  const first = layer.base;
+  if (!first) return { pack };
+  for (let m: MultiPackIndex | undefined = first; m; m = m.base) ridx(m);
+  const layerOf = (pos: number) => {
+    let m = first;
+    while (m.base && pos < m.numObjectsInBase) m = m.base;
+    return m;
+  };
+  // per layer, the pseudo-pack position of each of its objects (the RIDX inverted)
+  const inverses = new Map<MultiPackIndex, Uint32Array>();
+  const inverseOf = (m: MultiPackIndex) => {
+    let inv = inverses.get(m);
+    if (!inv) {
+      const r = m.revIndex as Uint32Array;
+      inv = new Uint32Array(r.length);
+      for (let i = 0; i < r.length; i++) inv[(r[i] as number) - m.numObjectsInBase] = i;
+      inverses.set(m, inv);
+    }
+    return inv;
+  };
+  const base: BitmapBase = {
+    objects: first.numObjects + first.numObjectsInBase,
+    position: (id) => {
+      const q = first.find(id);
+      if (q < 0) return -1;
+      const m = layerOf(q);
+      return (inverseOf(m)[q - m.numObjectsInBase] as number) + m.numObjectsInBase;
+    },
+    idAt: (pos) => {
+      const m = layerOf(pos);
+      return m.idAt((m.revIndex as Uint32Array)[pos - m.numObjectsInBase] as number);
+    },
+  };
+  return { pack, base };
 }
 
 /**
