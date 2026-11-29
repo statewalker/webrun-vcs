@@ -41,6 +41,7 @@ import { join } from "node:path";
 import type { BatchOptions, BatchResult, RefCommand } from "@statewalker/vcs-core";
 import { observeRefWrites } from "@statewalker/vcs-working-tree";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { verifyRefTargets } from "../src/index.js";
 import {
   git3,
   IDENT,
@@ -202,8 +203,8 @@ const BATCH_CASES: BatchCase[] = [
   },
   {
     methods: ["updateToMissingObject", "updateToMissingObjectRefsChangedEvents"],
-    // git refuses a ref naming a missing object; our stores write it
-    skip: "statewalker/webrun-vcs#625",
+    // git refuses a ref naming a missing object (ref_transaction_update), as commands do
+    // through verifyRefTargets (statewalker/webrun-vcs#625)
     setup: [{ name: "refs/heads/master", id: "A" }],
     commands: [
       ["A", "bad", "refs/heads/master"],
@@ -212,8 +213,8 @@ const BATCH_CASES: BatchCase[] = [
   },
   {
     methods: ["addMissingObject", "addMissingObjectRefsChangedEvents"],
-    // git refuses a ref naming a missing object; our stores write it
-    skip: "statewalker/webrun-vcs#625",
+    // git refuses a ref naming a missing object (ref_transaction_update), as commands do
+    // through verifyRefTargets (statewalker/webrun-vcs#625)
     setup: [{ name: "refs/heads/master", id: "A" }],
     commands: [
       ["A", "B", "refs/heads/master"],
@@ -504,8 +505,18 @@ async function runCase(
     old: old === "0" ? null : idOf(old),
     new: nu === "0" ? null : idOf(nu),
   });
+  // as a command writes refs: ref_transaction_update's checks first (verifyRefTargets), the
+  // transaction refused before any hook call
+  const objects = await twins.oursObjects();
   const ours: BatchResult[] = [];
-  for (const group of groups) ours.push(await refs.batch(group.map(command), options));
+  for (const group of groups) {
+    const refusal = await verifyRefTargets(objects, group.map(command));
+    ours.push(
+      refusal
+        ? ({ ok: false, rejected: [{ name: refusal.name, reason: refusal.reason }] } as never)
+        : await refs.batch(group.map(command), options),
+    );
+  }
   stop();
 
   // the outcome of each transaction

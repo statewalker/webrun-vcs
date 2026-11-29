@@ -1,0 +1,385 @@
+/**
+ * Index-only plumbing in a bare repository against native git: git reads and writes the
+ * index there (`$GIT_INDEX_FILE`, else `<git dir>/index`) for `ls-files -s`, `read-tree`
+ * without `-u`, `write-tree` and `update-index --cacheinfo`, while every command needing a
+ * working tree still dies `this operation must be run in a work tree`. Ours opens the bare
+ * repository through `openRepositoryFromEnvironment` (`Git.fromWorktreeAdmin`), whose admin
+ * carries a staging over that index. git's `t/` has no such scenarios beyond t6060's
+ * merge-index one (`merge-index-program-native.test.ts`); native git is the oracle.
+ */
+
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { GitApiError, WorktreeError } from "../src/index.js";
+import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
+import { openOursFromEnvironment } from "./repo-native-support.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
+
+const describeGit = nativeGitAvailable() && process.platform !== "win32" ? describe : describe.skip;
+
+let root: string;
+let counter = 0;
+
+interface Outcome {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+function run(
+  cwd: string,
+  args: string[],
+  extra: Record<string, string> = {},
+  input?: string,
+): Outcome {
+  const r = spawnSync("git", args, {
+    cwd,
+    env: { ...nativeGitEnv(root), ...extra },
+    encoding: "latin1",
+    ...(input !== undefined ? { input } : {}),
+  });
+  return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+/** Our run of one of git's commands, as a process outcome. */
+type Ours = (git: Awaited<ReturnType<typeof openOursFromEnvironment>>["git"]) => Promise<Outcome>;
+
+const died = (error: unknown): Outcome => {
+  if (!(error instanceof GitApiError)) throw error;
+  // (WorktreeError carries git's death without its `fatal: `)
+  const fatal = error instanceof WorktreeError ? "fatal: " : "";
+  return { status: error.exitCode, stdout: "", stderr: `${fatal}${error.message}\n` };
+};
+
+const lsFilesStage: Ours = async (git) => {
+  const r = await git.lsFiles().setStage(true).callOutput();
+  return { status: r.exitCode, stdout: Buffer.from(r.stdout).toString("latin1"), stderr: r.stderr };
+};
+
+const readTree =
+  (tree: string): Ours =>
+  async (git) => {
+    try {
+      const r = await git.readTree().addTree(tree).call();
+      return { status: 0, stdout: "", stderr: r.warnings.map((w) => `${w}\n`).join("") };
+    } catch (error) {
+      return died(error);
+    }
+  };
+
+const writeTree: Ours = async (git) => {
+  const r = await git.writeTree().call();
+  return { status: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+};
+
+const cacheInfo =
+  (mode: number, id: string, path: string): Ours =>
+  async (git) => {
+    try {
+      const r = await git.updateIndex().setAdd().addCacheInfo(mode, id, path).call();
+      return { status: r.exitCode, stdout: r.output, stderr: r.errors };
+    } catch (error) {
+      return died(error);
+    }
+  };
+
+/** A bare clone of a two-commit repository, in a fresh directory. */
+function fixture(): string {
+  const dir = join(root, `f${counter++}`);
+  mkdirSync(dir);
+  const sh = (script: string) =>
+    execFileSync("sh", ["-ec", script], { cwd: dir, env: nativeGitEnv(root), stdio: "pipe" });
+  sh(`git init -q -b main src
+cd src
+echo a >a
+mkdir d
+echo b >d/b
+git add .
+git commit -q -m one
+echo two >>a
+git commit -q -a -m two
+cd ..
+git clone -q --bare src bare.git
+`);
+  return dir;
+}
+
+/**
+ * The fixture copied twice: native git runs `steps` in one copy, ours in the other, each
+ * step's outcome and the index file's bytes (absent: undefined) compared after each.
+ */
+async function twins(
+  steps: { args: string[]; ours: Ours; input?: string }[],
+  indexFile: string | undefined,
+  setup?: (bare: string) => void,
+): Promise<Outcome[]> {
+  const fixtureDir = fixture();
+  const sides: Record<string, { outcomes: Outcome[]; indexes: (string | undefined)[] }> = {};
+  for (const side of ["native", "ours"] as const) {
+    const dir = `${fixtureDir}-${side}`;
+    execFileSync("cp", ["-a", fixtureDir, dir]);
+    const bare = join(dir, "bare.git");
+    setup?.(bare);
+    const vars: Record<string, string> =
+      indexFile === undefined ? {} : { GIT_INDEX_FILE: join(bare, indexFile) };
+    const index = join(bare, indexFile ?? "index");
+    const outcomes: Outcome[] = [];
+    const indexes: (string | undefined)[] = [];
+    for (const step of steps) {
+      if (side === "native") outcomes.push(run(bare, step.args, vars, step.input));
+      else {
+        const { git } = await openOursFromEnvironment(root, bare, vars);
+        outcomes.push(await step.ours(git));
+      }
+      indexes.push(existsSync(index) ? readFileSync(index).toString("hex") : undefined);
+    }
+    sides[side] = { outcomes, indexes };
+  }
+  steps.forEach((step, i) => {
+    const label = `${indexFile ?? "<git dir>/index"}: git ${step.args.join(" ")}`;
+    expect(sides.ours?.outcomes[i], label).toEqual(sides.native?.outcomes[i]);
+    expect(sides.ours?.indexes[i], label).toEqual(sides.native?.indexes[i]);
+  });
+  return sides.native?.outcomes ?? [];
+}
+
+describeGit("index-only plumbing in a bare repository against native git", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "bare-index-file-native-"));
+  });
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  for (const indexFile of ["my.index", undefined]) {
+    it(`ls-files -s, read-tree, write-tree, update-index --cacheinfo (${indexFile ?? "no GIT_INDEX_FILE"})`, async () => {
+      // the blob `a` holds in the first commit
+      const blob = "78981922613b2afb6025042ff6bd878ac1994e85";
+      const outcomes = await twins(
+        [
+          { args: ["ls-files", "-s"], ours: lsFilesStage },
+          { args: ["read-tree", "HEAD"], ours: readTree("HEAD") },
+          { args: ["ls-files", "-s"], ours: lsFilesStage },
+          { args: ["write-tree"], ours: writeTree },
+          { args: ["read-tree", "HEAD~1"], ours: readTree("HEAD~1") },
+          {
+            args: ["update-index", "--add", "--cacheinfo", `100644,${blob},x/new`],
+            ours: cacheInfo(0o100644, blob, "x/new"),
+          },
+          { args: ["ls-files", "-s"], ours: lsFilesStage },
+          { args: ["write-tree"], ours: writeTree },
+          { args: ["write-tree"], ours: writeTree },
+        ],
+        indexFile,
+      );
+      expect(outcomes[0]).toEqual({ status: 0, stdout: "", stderr: "" });
+      expect(outcomes[3]?.status).toBe(0);
+    });
+  }
+
+  it("write-tree of conflict stages and of a missing object dies as git", async () => {
+    const id = "78981922613b2afb6025042ff6bd878ac1994e85";
+    const missing = "1111111111111111111111111111111111111111";
+    const stages = `100644 ${id} 1\tb\n100644 ${id} 3\tb\n`;
+    const conflict: Ours = async (git) => {
+      const r = await git.updateIndex().setIndexInfo(stages).call();
+      return { status: r.exitCode, stdout: r.output, stderr: r.errors };
+    };
+    const outcomes = await twins(
+      [
+        { args: ["read-tree", "HEAD"], ours: readTree("HEAD") },
+        {
+          args: ["update-index", "--add", "--cacheinfo", `100644,${missing},c`],
+          ours: cacheInfo(0o100644, missing, "c"),
+        },
+        { args: ["write-tree"], ours: writeTree },
+      ],
+      "my.index",
+    );
+    expect(outcomes[2]?.stderr).toContain("error: invalid object 100644");
+    const unmerged = await twins(
+      [
+        { args: ["read-tree", "HEAD"], ours: readTree("HEAD") },
+        { args: ["update-index", "--index-info"], ours: conflict, input: stages },
+        { args: ["write-tree"], ours: writeTree },
+      ],
+      "my.index",
+    );
+    expect(unmerged[2]?.status).toBe(128);
+    // verify_cache names ten conflict stages, then `...`
+    const many = Array.from({ length: 12 }, (_, i) => `100644 ${id} 1\tm${i}\n`).join("");
+    const manyConflicts: Ours = async (git) => {
+      const r = await git.updateIndex().setIndexInfo(many).call();
+      return { status: r.exitCode, stdout: r.output, stderr: r.errors };
+    };
+    const tenAndMore = await twins(
+      [
+        { args: ["update-index", "--index-info"], ours: manyConflicts, input: many },
+        { args: ["write-tree"], ours: writeTree },
+      ],
+      "my.index",
+    );
+    expect(tenAndMore[1]?.stderr).toContain("\n...\n");
+  });
+
+  it("diff --cached, :path revisions and fsck see the index", async () => {
+    const blob = "78981922613b2afb6025042ff6bd878ac1994e85";
+    const outcomes = await twins(
+      [
+        { args: ["read-tree", "HEAD"], ours: readTree("HEAD") },
+        {
+          args: ["update-index", "--add", "--cacheinfo", `100644,${blob},onlyidx`],
+          ours: cacheInfo(0o100644, blob, "onlyidx"),
+        },
+        {
+          args: ["diff", "--cached", "--name-status", "HEAD"],
+          ours: async (git) => ({
+            status: 0,
+            stdout: await git.diff().setCached(true).callText("name-status"),
+            stderr: "",
+          }),
+        },
+        {
+          args: ["rev-parse", ":onlyidx"],
+          ours: async (git) => {
+            const r = await git.revParse().addArgument(":onlyidx").call();
+            return { status: 0, stdout: r.lines.map((l) => `${l}\n`).join(""), stderr: "" };
+          },
+        },
+        {
+          args: ["fsck"],
+          ours: async (git) => {
+            const r = await git.fsck().call();
+            return { status: r.exitCode, stdout: r.output, stderr: r.errorOutput };
+          },
+        },
+      ],
+      "my.index",
+    );
+    expect(outcomes[2]?.stdout).toBe("A\tonlyidx\n");
+    expect(outcomes[3]?.stdout).toBe(`${blob}\n`);
+  });
+
+  it("an unreadable index breaks only the commands that read it", async () => {
+    const outcomes = await twins(
+      [
+        {
+          args: ["rev-list", "--count", "HEAD"],
+          ours: async (git) => {
+            let count = 0;
+            for await (const _ of await git.log().call()) count++;
+            return { status: 0, stdout: `${count}\n`, stderr: "" };
+          },
+        },
+      ],
+      undefined,
+      (bare) => writeFileSync(join(bare, "index"), "garbage\n"),
+    );
+    expect(outcomes[0]).toEqual({ status: 0, stdout: "2\n", stderr: "" });
+    // a command reading it dies, natively and ours
+    const dir = fixture();
+    const bare = join(dir, "bare.git");
+    writeFileSync(join(bare, "index"), "garbage\n");
+    const native = run(bare, ["ls-files"]);
+    expect(native.status).toBe(128);
+    expect(native.stderr).toContain("index file smaller than expected");
+    const { git } = await openOursFromEnvironment(root, bare, {});
+    await expect(git.lsFiles().call()).rejects.toThrow(/index file too small/i);
+    // repaired (removed), the same instance reads it, as a new git process would
+    rmSync(join(bare, "index"));
+    expect(run(bare, ["ls-files"])).toEqual({ status: 0, stdout: "", stderr: "" });
+    const listed = await git.lsFiles().callOutput();
+    expect(listed.exitCode).toBe(0);
+  });
+
+  it("commands needing a working tree still die with git's line", async () => {
+    const refused =
+      (fn: Ours): Ours =>
+      async (git) => {
+        try {
+          return await fn(git);
+        } catch (error) {
+          return died(error);
+        }
+      };
+    await twins(
+      [
+        { args: ["read-tree", "HEAD"], ours: readTree("HEAD") },
+        {
+          args: ["read-tree", "-u", "-m", "HEAD"],
+          ours: refused(async (git) => {
+            await git.readTree().addTree("HEAD").setMerge(true).setUpdate(true).call();
+            return { status: 0, stdout: "", stderr: "" };
+          }),
+        },
+        {
+          args: ["status"],
+          ours: refused(async (git) => {
+            await git.status().call();
+            return { status: 0, stdout: "", stderr: "" };
+          }),
+        },
+        {
+          args: ["update-index", "--refresh"],
+          ours: refused(async (git) => {
+            const r = await git.updateIndex().refresh().call();
+            return { status: r.exitCode, stdout: r.output, stderr: r.errors };
+          }),
+        },
+        {
+          args: ["update-index", "--stdin"],
+          input: "",
+          ours: refused(async (git) => {
+            const r = await git.updateIndex().setStdin("").call();
+            return { status: r.exitCode, stdout: r.output, stderr: r.errors };
+          }),
+        },
+        {
+          args: ["commit", "-q", "-m", "x"],
+          ours: refused(async (git) => {
+            await git.commit().setMessage("x").call();
+            return { status: 0, stdout: "", stderr: "" };
+          }),
+        },
+        {
+          args: ["add", "a"],
+          ours: refused(async (git) => {
+            await git.add().addFilepattern("a").call();
+            return { status: 0, stdout: "", stderr: "" };
+          }),
+        },
+        {
+          args: ["mv", "a", "b"],
+          ours: refused(async (git) => {
+            await git.mv().addSource("a").setDestination("b").call();
+            return { status: 0, stdout: "", stderr: "" };
+          }),
+        },
+        {
+          args: ["restore", "--staged", "a"],
+          ours: refused(async (git) => {
+            await git.restore().setStaged(true).addPath("a").call();
+            return { status: 0, stdout: "", stderr: "" };
+          }),
+        },
+        {
+          args: ["stash"],
+          ours: refused(async (git) => {
+            await git.stashCreate().call();
+            return { status: 0, stdout: "", stderr: "" };
+          }),
+        },
+        {
+          args: ["checkout-index", "-a"],
+          ours: refused(async (git) => {
+            await git.checkoutIndex().setAll(true).call();
+            return { status: 0, stdout: "", stderr: "" };
+          }),
+        },
+      ],
+      "my.index",
+    );
+  });
+});
