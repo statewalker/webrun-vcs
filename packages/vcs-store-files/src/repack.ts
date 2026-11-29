@@ -847,14 +847,16 @@ export async function repackListed(
       maxPackSize: packSizeLimit,
     })) {
       const written = await install(chunksOf(part.chunks));
-      // write_pack_file: each later pack a second older than the one before
+      // write_pack_file: each later pack a second older than the one before (git dates its
+      // temporary file: a pack already there under that name keeps its own time)
       const pack = joinPath(packDir, `pack-${written.packId}.pack`);
+      const existed = new Set(before.map((p) => p.packId)).has(written.packId);
       if (lastMtime === undefined) {
-        const modified = (await files.stats(pack))?.lastModified;
-        if (modified !== undefined) lastMtime = Math.floor(modified / 1000);
+        const modified = existed ? undefined : (await files.stats(pack))?.lastModified;
+        lastMtime = Math.floor((modified ?? Date.now()) / 1000);
       } else {
         lastMtime--;
-        await files.touch?.(pack, lastMtime * 1000);
+        if (!existed) await files.touch?.(pack, lastMtime * 1000);
       }
       out.push(written);
     }

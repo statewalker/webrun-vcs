@@ -1583,7 +1583,7 @@ describeGit("repack twins", () => {
       expect(packSets(ours)).toEqual(packSets(native));
     });
 
-    it("t7700-repack: pack.packSizeLimit splits git repack -a -d, and a bitmap asked for is dropped with git's warning", async () => {
+    it("pack.packSizeLimit splits git repack -a -d, and a bitmap asked for is dropped with git's warning", async () => {
       const caseDir = newCase(root, "pack-size-limit-config");
       const r = initRepo(root, caseDir);
       r.commit("one", { "a.txt": "a\n" });
@@ -1603,7 +1603,7 @@ describeGit("repack twins", () => {
       expect(result.warnings).toContain(warning);
     });
 
-    it("t7700-repack: a --max-pack-size below 1 MiB is raised to it with git's warning", async () => {
+    it("a --max-pack-size below 1 MiB is raised to it with git's warning", async () => {
       const caseDir = newCase(root, "pack-size-limit-minimum");
       const r = initRepo(root, caseDir);
       writeFileSync(join(r.dir, "foo"), genrandom("foo", 700000));
