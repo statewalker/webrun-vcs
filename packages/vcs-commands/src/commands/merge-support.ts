@@ -54,12 +54,15 @@ import {
   writeTreeRestorePlan,
 } from "./tree-restore.js";
 import {
+  belowRefused,
   type CheckedEntry,
   entryNotUptodate,
   findInTheWay,
+  leadingFileOf,
   overwriteMessage,
   pruneEmptyParents,
   removeCaseVariants,
+  takeCleanSubdirectory,
 } from "./worktree-overwrite-checks.js";
 import { firstInvalidPath, worktreePathRules } from "./worktree-path-rules.js";
 
@@ -549,11 +552,24 @@ export async function updateIndexCacheTree(
   trees: CommandTrees,
   /** the repository's object format, the cache-tree's trees are hashed in */
   format: ObjectFormat,
+  /**
+   * An index no tree can hold (a file and a directory of one name) leaves the cache-tree as
+   * it is and gives verify_cache's lines here, as git's cache_tree_update fails and the
+   * command goes on (checkout); without it the update throws
+   */
+  onClash?: (lines: string[]) => void,
 ): Promise<void> {
   if (!staging.getCacheTree || !staging.setCacheTree) return;
   if (await staging.hasConflicts()) return;
   const previous = staging.getCacheTree();
   if (previous && cacheTreeFullyValid(previous)) return;
+  if (onClash) {
+    const lines = verifyCacheLines(await indexEntryList(staging));
+    if (lines.length > 0) {
+      onClash(lines);
+      return;
+    }
+  }
   const treeId = await staging.writeTree(trees);
   const cacheTree = await updateCacheTree(trees, treeId, previous, format);
   for (const entry of await indexEntryList(staging)) {
@@ -562,6 +578,27 @@ export async function updateIndexCacheTree(
     }
   }
   staging.setCacheTree(cacheTree);
+}
+
+/**
+ * What git's `verify_cache` prints for an index of stage-0 entries holding a path and a path
+ * below it: one "You have both" line per such neighbouring pair in index order, at most ten,
+ * then "...".
+ */
+export function verifyCacheLines(entries: readonly { path: string }[]): string[] {
+  const lines: string[] = [];
+  for (let i = 0; i + 1 < entries.length; i++) {
+    const name = (entries[i] as { path: string }).path;
+    const next = (entries[i + 1] as { path: string }).path;
+    if (next.length > name.length && next.startsWith(name) && next[name.length] === "/") {
+      if (lines.length === 10) {
+        lines.push("...");
+        break;
+      }
+      lines.push(`You have both ${name} and ${next}`);
+    }
+  }
+  return lines;
 }
 
 /** Every index entry in the index's order, at once where the staging can give them so. */
@@ -992,17 +1029,60 @@ async function switchTreesWith(
   const subs = options.submodules;
   /** Paths whose submodule checks replace the untracked-file checks (verify_absent_1) */
   const submodulePaths = new Set<string>();
+  /**
+   * Index entries git's verify_clean_subdirectory took out of the switch: the entries below a
+   * directory that a new file replaces or a deletion removes (no index entry at the
+   * directory's own path). Each is removed, and its own path merged as if the index lacked it.
+   */
+  const consumed = new Set<string>();
+  /** Directories deleted_entry's verify_absent checks for untracked files */
+  const absentDirs: string[] = [];
+  /** Paths whose merge failed: traverse_trees enters no subtree of theirs */
+  const refused = new Set<string>();
+  /** The paths each refusal list holds (a path is listed once) */
+  const listed = new Map<string[], Set<string>>();
+  const refuse = (list: string[], path: string, at = path) => {
+    let seen = listed.get(list);
+    if (!seen) {
+      seen = new Set(list);
+      listed.set(list, seen);
+    }
+    if (!seen.has(at)) {
+      seen.add(at);
+      list.push(at);
+    }
+    refused.add(path);
+  };
+  /**
+   * verify_absent of `path` (no index entry there) finding a directory: the clean index
+   * entries below it are taken out, a local change refuses `path`. Whether it passed.
+   */
+  const cleanSubdirectory = async (path: string) => {
+    const result = await takeCleanSubdirectory(
+      checked as Worktree,
+      path,
+      index,
+      consumed,
+      trust,
+      indexTime,
+    );
+    removes.push(...result.taken);
+    if (result.notUptodate === undefined) return true;
+    refuse(local, path, result.notUptodate);
+    return false;
+  };
   const paths = [...new Set([...head.keys(), ...target.keys()])].sort();
   for (const path of paths) {
+    if (belowRefused(path, refused)) continue;
     const h = head.get(path);
     const t = target.get(path);
-    const i = index.get(path);
+    const i = consumed.has(path) ? undefined : index.get(path);
     if (sameEntry(h, t) && !(options.initialCheckout && t && !i)) continue;
     if (i) {
       if (t && sameEntry(i, t)) continue;
       if (!sameEntry(i, h)) {
         // a staged change the switch would lose (reject_merge)
-        staged.push(path);
+        refuse(staged, path);
         continue;
       }
       if (subs && checked && !quiet(path) && i.mode === FileMode.GITLINK) {
@@ -1010,12 +1090,12 @@ async function switchTreesWith(
         if (!t && update && (await subs.isSubmodule(path, i)) && (await subs.exists(path))) {
           await subs.refuses(path, (h ?? i).objectId, null);
         }
-        const refused = await subs.notUptodate(path, i);
-        if (refused) {
-          local.push(path);
+        const notUptodate = await subs.notUptodate(path, i);
+        if (notUptodate) {
+          refuse(local, path);
           continue;
         }
-        if (refused === false) {
+        if (notUptodate === false) {
           if (t && t.mode !== FileMode.GITLINK) await subs.fileReplacesRefuses(path, i);
           if (t) await subs.mergedRefuses(path, i, t);
           (t ? updates : removes).push(path);
@@ -1023,7 +1103,7 @@ async function switchTreesWith(
         }
       }
       if (checked && !quiet(path) && (await entryNotUptodate(checked, path, i, trust, indexTime))) {
-        local.push(path);
+        refuse(local, path);
         continue;
       }
       if (subs && t && !quiet(path)) await subs.mergedRefuses(path, i, t);
@@ -1033,7 +1113,7 @@ async function switchTreesWith(
     if (t) {
       // a staged deletion of a path the target changes (none in an initial checkout)
       if (h && !options.initialCheckout) {
-        staged.push(path);
+        refuse(staged, path);
         continue;
       }
       if (subs && !quiet(path)) {
@@ -1042,11 +1122,39 @@ async function switchTreesWith(
         if (absent !== undefined) submodulePaths.add(path);
         if (!absent) await subs.mergedRefuses(path, undefined, t);
       }
+      // merged_entry's verify_absent: a directory here loses the index entries below it
+      if (worktree && !quiet(path) && t.mode !== FileMode.GITLINK) {
+        const there = await worktree.getEntry(path);
+        if (there?.isDirectory && !(await cleanSubdirectory(path))) continue;
+      }
       updates.push(path);
       continue;
     }
-    // a deletion already staged: an untracked file there would be removed
-    if (worktree && (await untrackedFileAt(worktree, path))) untrackedRemoved.push(path);
+    if (!worktree || quiet(path)) continue;
+    // a deletion already staged (deleted_entry's verify_absent)
+    const there = await worktree.getEntry(path);
+    if (there?.isDirectory) {
+      if (h?.mode !== FileMode.GITLINK && (await cleanSubdirectory(path))) absentDirs.push(path);
+      continue;
+    }
+    if (there) {
+      // an untracked file there would be removed (check_ok_to_remove: not a file the result
+      // removes, as one verify_clean_subdirectory took out)
+      if (!consumed.has(path) && (await untrackedFileAt(worktree, path))) {
+        refuse(untrackedRemoved, path);
+      }
+      continue;
+    }
+    // a file among its leading directories is removed too (check_leading_path, then
+    // check_ok_to_remove): only an ignored one, or one the switch deletes, may go
+    const leading = await leadingFileOf(worktree, path);
+    if (
+      leading !== undefined &&
+      !(index.has(leading) && (consumed.has(leading) || removes.includes(leading))) &&
+      !(await worktree.isIgnored(leading))
+    ) {
+      refuse(untrackedRemoved, path, leading);
+    }
   }
   // a dirty file the target deletes is reported as a local change only (git's
   // verify_clean_subdirectory counts tracked files under a replaced directory as such)
@@ -1055,7 +1163,8 @@ async function switchTreesWith(
   const writing = new Set(updates.filter((p) => !sparse || sparse.writes(p)));
   const found = worktree
     ? await findInTheWay(worktree, {
-        writes: [...writing].filter((p) => !submodulePaths.has(p)),
+        // deleted_entry's directories are checked as a file written there would check them
+        writes: [...[...writing].filter((p) => !submodulePaths.has(p)), ...absentDirs],
         removes: new Set(deleting),
         index,
         ...(await restoreCaseOptions(worktree, ignoreCase)),
