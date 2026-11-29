@@ -1015,7 +1015,7 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
    */
   unsetSection(section: string): void {
     const canonical = canonicalizeSection(section);
-    if (this.editsLinesOf([canonical])) {
+    if (this.editsLines()) {
       // git's remove_section: from each header naming the section to the next header,
       // every line goes (comments and blank lines too)
       let removing = false;
@@ -1057,7 +1057,7 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
     if (from === to) return;
     this.resolvedCache = undefined;
     const renamed = (key: string) => `${to}${key.slice(from.length)}`;
-    if (this.editsLinesOf([from, to])) {
+    if (this.editsLines()) {
       // git's rename_section: each header naming the section (as written, case and all)
       // is rewritten where it stands; a section already named `new` stays as it is, its
       // values and the renamed ones read in file order. A variable on the header line moves
@@ -1098,10 +1098,8 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
       this.reparseSections([from, to]);
       return;
     }
-    if (this.removedSections.delete(to)) {
-      // the lines of a removed section of the new name go now, before ours take its name
-      this.lines = this.lines.filter((line) => sectionOfLine(line) !== to);
-    }
+    // not loaded yet: the lines are read at the save, which replays these values on them
+    this.removedSections.delete(to);
     for (const key of [...this.values.keys()]) {
       if (sectionOfKey(key) !== from) continue;
       const values = this.values.get(key) ?? [];
@@ -1114,21 +1112,6 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
       if (this.dirtyKeys.delete(key) || existing.length > 0) this.dirtyKeys.add(newKey);
     }
     if (this.removedSections.delete(from)) this.removedSections.add(to);
-    this.lines = this.lines.map((line): ConfigLine => {
-      if (line.kind === "entry" && line.section === from) {
-        return { ...line, section: to, key: renamed(line.key) };
-      }
-      if (line.kind === "section" && line.section === from) {
-        if (line.inlineKey === undefined) {
-          return { kind: "section", section: to, text: formatSectionHeader(to) };
-        }
-        // a variable on the header line is re-emitted after the new header
-        const inlineKey = renamed(line.inlineKey);
-        this.dirtyKeys.add(inlineKey);
-        return { ...line, section: to, inlineKey, text: formatSectionHeader(to) };
-      }
-      return line;
-    });
   }
 
   /**
@@ -1152,7 +1135,7 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
     if (from === to || this.removedSections.has(from)) return;
     this.resolvedCache = undefined;
     const renamed = (key: string) => `${to}${key.slice(from.length)}`;
-    if (this.editsLinesOf([from, to])) {
+    if (this.editsLines()) {
       // git's copy_section: after each section whose header names `old` (as written), a
       // `[branch "new"]` header and a copy of the lines after the old header; a variable
       // written on the old header line is not copied
@@ -1177,70 +1160,67 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
       this.reparseSections([to]);
       return;
     }
-    const copied = new Map<string, unknown[]>();
-    const copyOf = (key: string, value: unknown) => {
-      const values = copied.get(key);
-      if (values) values.push(value);
-      else copied.set(key, [value]);
-    };
-    const out: ConfigLine[] = [];
-    let copy: ConfigLine[] | undefined;
-    for (const line of this.lines) {
-      if (line.kind === "section" && copy) {
-        out.push(...copy);
-        copy = undefined;
-      }
-      out.push(line);
-      if (line.kind === "section" && line.section === from) {
-        copy = [{ kind: "section", section: to, text: formatSectionHeader(to) }];
-        if (line.inlineKey !== undefined) {
-          const key = renamed(line.inlineKey);
-          copy.push({
-            kind: "entry",
-            section: to,
-            key,
-            value: line.inlineValue,
-            written: line.inlineWritten,
-            text: "",
-          });
-          copyOf(key, line.inlineValue);
-          this.dirtyKeys.add(key);
-        }
-      } else if (copy && line.kind === "entry") {
-        const key = renamed(line.key);
-        copy.push({ ...line, section: to, key });
-        copyOf(key, line.value);
-        if (this.dirtyKeys.has(line.key)) this.dirtyKeys.add(key);
-      } else if (copy) {
-        copy.push(line);
-      }
-    }
-    if (copy) out.push(...copy);
-    this.lines = out;
-    // the values: what the section had (also not saved yet), after what `new` had
+    // not loaded yet: the values given so far, after what `new` had
     for (const key of [...this.values.keys()]) {
       if (sectionOfKey(key) !== from) continue;
       const newKey = renamed(key);
-      const current = this.values.get(key) ?? [];
-      const fromFile = copied.get(newKey);
-      if (!fromFile || this.dirtyKeys.has(key)) this.dirtyKeys.add(newKey);
-      this.values.set(newKey, [...(this.values.get(newKey) ?? []), ...current]);
+      this.dirtyKeys.add(newKey);
+      this.values.set(newKey, [
+        ...(this.values.get(newKey) ?? []),
+        ...(this.values.get(key) ?? []),
+      ]);
       this.mirror(newKey);
     }
   }
 
   /**
-   * Whether a section operation on `sections` can work on the file's lines alone, as git's
-   * does on the file: the file is loaded and none of their values was changed or removed
-   * since (those are only in the values, and are handled by key).
+   * Whether a section operation can work on the file's lines, as git's does on the file: the
+   * file is loaded, the changes not saved yet put into its lines first (else it works on the
+   * values, which the save replays on the file).
    */
-  private editsLinesOf(sections: string[]): boolean {
+  private editsLines(): boolean {
     if (!this.loaded) return false;
-    for (const section of sections) {
-      if (this.removedSections.has(section)) return false;
-      for (const key of this.dirtyKeys) if (sectionOfKey(key) === section) return false;
-    }
+    if (this.dirtyKeys.size > 0 || this.removedSections.size > 0) this.applyPendingToLines();
     return true;
+  }
+
+  /**
+   * Put the changes not saved yet into the lines, as {@link save} writes them, so that a
+   * section operation then edits the file as git's does: git runs each `git config` on the
+   * file the previous one wrote (a set that splits `[a][b]` leaves `[b]` on a line of its
+   * own, which `--remove-section b` then finds; one written under `[a] [b]` leaves it where
+   * `--rename-section b` does not look). The values stay as they are (they are what the
+   * lines read); include directives keep what they read.
+   */
+  private applyPendingToLines(): void {
+    const parsed = parseConfigText(this.serializeGitConfig());
+    if (parsed.errorLine !== undefined) {
+      throw new ConfigParseError(originName(this.configPath), parsed.errorLine);
+    }
+    // an include line written again as it was keeps its entries (in order, per key and value)
+    const included: { key: string; value: unknown; entries: ConfigEntry[] }[] = [];
+    for (const [line, entries] of this.includedEntries) {
+      const key = keyOfLine(line);
+      if (key !== undefined) included.push({ key, value: valueOfLine(line), entries });
+    }
+    this.includedEntries = new Map();
+    for (const line of parsed.lines) {
+      const key = keyOfLine(line);
+      if (key === undefined || !isIncludeKey(key)) continue;
+      const value = valueOfLine(line);
+      const at = included.findIndex((entry) => entry.key === key && entry.value === value);
+      if (at < 0) continue;
+      this.includedEntries.set(line, included[at].entries);
+      included.splice(at, 1);
+    }
+    this.lines = parsed.lines;
+    this.trailingNewline = parsed.trailingNewline;
+    this.dirtyKeys.clear();
+    this.relocated.clear();
+    this.removedSections.clear();
+    this.plans = new Map();
+    this.givenAt = new Map();
+    this.resolvedCache = undefined;
   }
 
   /** The values of the keys of `sections`, read again from the lines (in file order). */
@@ -1588,12 +1568,36 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
       }
     }
     const insertionPoint = new Map<string, number>();
+    // A section whose last header is one of several on a line (`[a][b]`, `[a] [b] z = 1`)
+    // gets its new lines right after that header, the rest of the line after them, as git
+    // copies the file up to the header's end: the header's position among the line's
+    // headers. Only for a line written as it was read.
+    const splitAt = new Map<string, number>();
     this.lines.forEach((line, index) => {
       if (removed[index] || droppedLine(line)) return;
-      if (line.kind === "section")
-        insertionPoint.set(keptSection.get(index) ?? line.section, index);
-      else if (line.kind === "entry") insertionPoint.set(line.section, index);
+      if (line.kind === "section") {
+        const asRead =
+          !kept.has(index) &&
+          !keptSection.has(index) &&
+          !(line.inlineKey !== undefined && this.dirtyKeys.has(line.inlineKey));
+        if (asRead) {
+          line.priorSections?.forEach((prior, at) => {
+            insertionPoint.set(prior, index);
+            splitAt.set(prior, at);
+          });
+        }
+        const own = keptSection.get(index) ?? line.section;
+        insertionPoint.set(own, index);
+        splitAt.delete(own);
+      } else if (line.kind === "entry") {
+        insertionPoint.set(line.section, index);
+        splitAt.delete(line.section);
+      }
     });
+    const pendingLines = (section: string): string[] =>
+      (pendingBySection.get(section) ?? []).flatMap(({ key, values }) =>
+        values.map((value) => formatEntry(nameOf(key), value)),
+      );
 
     const out: string[] = [];
     const emittedKeys = new Set<string>();
@@ -1646,13 +1650,29 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
             rewroteLast = true;
           }
         } else {
-          out.push(text);
+          // splitAt keeps a section only while its insertion point is a header of this line
+          const splits = [...splitAt]
+            .filter(([s2]) => insertionPoint.get(s2) === index && pendingBySection.has(s2))
+            .sort((x, y) => x[1] - y[1]);
+          if (splits.length > 0) {
+            const ends = headerEnds(text);
+            let from = 0;
+            for (const [s2, at] of splits) {
+              out.push(text.slice(from, ends[at]));
+              out.push(...pendingLines(s2));
+              filledSections.add(s2);
+              from = ends[at] ?? text.length;
+            }
+            out.push(text.slice(from));
+          } else {
+            out.push(text);
+          }
           rewroteLast = keptSection.has(index);
         }
       }
 
       for (const [section2, at] of insertionPoint) {
-        if (at !== index || this.removedSections.has(section2)) continue;
+        if (at !== index || this.removedSections.has(section2) || splitAt.has(section2)) continue;
         const pending = pendingBySection.get(section2);
         if (!pending) continue;
         for (const { key, values } of pending) {
@@ -2549,6 +2569,38 @@ function headerSpans(text: string): { start: number; end: number }[] {
 function headerOnly(text: string): string {
   const spans = headerSpans(text);
   return text.slice(0, spans[spans.length - 1]?.end ?? text.length);
+}
+
+/**
+ * Where each section header at the start of `text` ends (after its `]`), for a line holding
+ * several (`[a] [b "x]"] z = 1`: after `[a]`, after `[b "x]"]`); a `]` or `"` inside a quoted
+ * subsection, escaped or not, ends nothing.
+ */
+function headerEnds(text: string): number[] {
+  const ends: number[] = [];
+  let i = 0;
+  for (;;) {
+    while (isConfigSpace(text[i])) i++;
+    if (text[i] !== "[") return ends;
+    let quoted = false;
+    for (i++; i < text.length; i++) {
+      const c = text[i];
+      if (quoted && c === "\\") i++;
+      else if (c === '"') quoted = !quoted;
+      else if (!quoted && c === "]") break;
+    }
+    if (i >= text.length) return ends;
+    ends.push(++i);
+  }
+}
+
+/** The value of the variable a line holds (an entry's, or one on a header line). */
+function valueOfLine(line: ConfigLine): unknown {
+  return line.kind === "entry"
+    ? line.value
+    : line.kind === "section"
+      ? line.inlineValue
+      : undefined;
 }
 
 function keyOfLine(line: ConfigLine): string | undefined {
