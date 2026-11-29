@@ -32,6 +32,7 @@ import {
 } from "@statewalker/vcs-core";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import { objectIdPattern } from "./object-names.js";
+import { removeUnwrittenPackFiles } from "./pack/generated-pack-install.js";
 import type { FileRawStorage } from "./storage/raw/file-raw-storage.js";
 
 /** A loose object file name. */
@@ -190,12 +191,14 @@ export async function writeCruftPacks(o: CruftPackInput): Promise<CruftPackResul
       writeReverseIndex: o.writeReverseIndex,
       mtimes,
     });
-    // generated_pack_install: a cruft pack written under a name already there loses the `.rev`
-    // it did not write
-    if (o.writeReverseIndex === false) {
-      const rev = joinPath(o.gitDir, "objects", "pack", `pack-${installed.packId}.rev`);
-      if ((await files.stats(rev))?.kind === "file") await files.remove(rev);
-    }
+    // generated_pack_install: a cruft pack written under a name already there loses the
+    // optional files it did not write (a `.promisor`, a `.bitmap`, a `.rev`)
+    await removeUnwrittenPackFiles(
+      files,
+      joinPath(o.gitDir, "objects", "pack"),
+      `pack-${installed.packId}`,
+      { rev: o.writeReverseIndex !== false, mtimes: true },
+    );
     if (maxSize !== undefined && group.length > 1) {
       const size = (
         await files.stats(joinPath(o.gitDir, "objects", "pack", `pack-${installed.packId}.pack`))
