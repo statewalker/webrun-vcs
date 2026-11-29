@@ -940,6 +940,14 @@ export interface SwitchTreesOptions {
   /** The conflicts to stage */
   conflicts?: Iterable<OrtConflict>;
   /**
+   * The index read as `repo_read_index_unmerged` leaves it (`index_state_unmerged_to_stage0`):
+   * each unmerged path a stage-0 `CE_CONFLICTED` marker, which twoway_merge replaces by the
+   * target's entry (its file written without an up-to-date check) or removes where the two
+   * trees agree on the path, and refuses (a staged change: reject_merge) where they differ.
+   * reset.c's `reset_working_tree` (`git history drop`).
+   */
+  unmergedToStage0?: boolean;
+  /**
    * The stored tree the switch leaves in the index (`target` whole, or the tree `target`
    * changes HEAD to): planned from (saves storing it again), and written as the index's
    * cache-tree, as unpack-trees does
@@ -1077,11 +1085,30 @@ async function switchTreesWith(
     refuse(local, path, result.notUptodate);
     return false;
   };
-  const paths = [...new Set([...head.keys(), ...target.keys()])].sort();
+  const conflicted = new Set<string>(options.unmergedToStage0 ? unmerged : []);
+  /** Conflicted paths taking the target's entry: their files need no verify_absent */
+  const markers = new Set<string>();
+  const paths = [...new Set([...head.keys(), ...target.keys(), ...conflicted])].sort();
   for (const path of paths) {
     if (belowRefused(path, refused)) continue;
     const h = head.get(path);
     const t = target.get(path);
+    if (conflicted.has(path) && !index.has(path)) {
+      // twoway_merge of a CE_CONFLICTED entry: merged_entry of the target's (or
+      // deleted_entry) when the trees agree, without verify_uptodate; else reject_merge
+      if (!sameEntry(h, t)) {
+        refuse(staged, path);
+        continue;
+      }
+      // verify_absent_if_directory: a directory there loses the index entries below it
+      if (worktree && !quiet(path)) {
+        const there = await worktree.getEntry(path);
+        if (there?.isDirectory && !(await cleanSubdirectory(path))) continue;
+      }
+      if (t) markers.add(path);
+      (t ? updates : removes).push(path);
+      continue;
+    }
     const i = consumed.has(path) ? undefined : index.get(path);
     if (sameEntry(h, t) && !(options.initialCheckout && t && !i)) continue;
     if (i) {
@@ -1170,7 +1197,10 @@ async function switchTreesWith(
   const found = worktree
     ? await findInTheWay(worktree, {
         // deleted_entry's directories are checked as a file written there would check them
-        writes: [...[...writing].filter((p) => !submodulePaths.has(p)), ...absentDirs],
+        writes: [
+          ...[...writing].filter((p) => !submodulePaths.has(p) && !markers.has(p)),
+          ...absentDirs,
+        ],
         removes: new Set(deleting),
         index,
         ...(await restoreCaseOptions(worktree, ignoreCase)),
