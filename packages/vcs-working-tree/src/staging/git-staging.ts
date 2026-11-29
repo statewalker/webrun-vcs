@@ -20,6 +20,7 @@ import {
   type IndexFilePending,
   type IndexHost,
   type IndexObjectFormat,
+  type IndexReadSettings,
   readIndexChecksum,
 } from "./index-file.js";
 import { INDEX_VERSION_2, type IndexVersion, reuseEntryEncoding } from "./index-format.js";
@@ -602,6 +603,10 @@ export class GitStaging implements Staging {
 
   wantsRewrite(options?: { untrackedCache?: boolean }): Promise<boolean> {
     return this.indexFile.wantsRewrite(options);
+  }
+
+  indexReadErrors(settings: IndexReadSettings): Promise<string[]> {
+    return this.indexFile.readErrors(settings);
   }
 
   hasUnwrittenChanges(): boolean {

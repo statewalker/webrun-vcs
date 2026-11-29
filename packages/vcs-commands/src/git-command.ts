@@ -76,7 +76,7 @@ import {
   resolveIdentDate,
   withoutCrud,
 } from "./commands/git-ident.js";
-import { indexHostOf, indexVersionConfigError } from "./commands/index-host.js";
+import { indexHostOf, indexReadErrorsOf, indexVersionConfigError } from "./commands/index-host.js";
 import { loadLegacyRemote } from "./commands/legacy-remotes.js";
 import { type Mailmap, readRepositoryMailmap } from "./commands/mailmap.js";
 import type { MergeBaseGraph } from "./commands/merge-bases.js";
@@ -1392,6 +1392,7 @@ export abstract class GitCommand<T> {
     fsmonitor = true,
   ): Promise<void> {
     const staging = this.staging;
+    this.indexReadErrorLines.push(...(await this.indexReadErrors()));
     if (await staging.isOutdated()) {
       if (staging.hasUnwrittenChanges?.() !== false) {
         if (!refuseUnwritten) return;
@@ -1404,6 +1405,25 @@ export abstract class GitCommand<T> {
     // the valid bits dropped on a failed answer) for every index read, not only by the
     // commands that use the bits; a missing index file is read without it
     if (fsmonitor && !(await isIndexUnborn(staging))) await this.fsmonitorRefresh(staging);
+  }
+
+  /**
+   * The `error:` lines the index reads of this command printed so far (see
+   * {@link readCurrentIndex}, {@link indexReadErrors}), in order: a command prints them on
+   * stderr before its own output.
+   */
+  protected readonly indexReadErrorLines: string[] = [];
+
+  /**
+   * What git prints as it reads the index file at the start of a command (do_read_index): a
+   * garbled IEOT under `index.threads` (`error: invalid IEOT version <n>`). Our staging
+   * keeps what it read, so the file is looked at again only when `index.threads` could
+   * reach its IEOT.
+   *
+   * @throws IndexConfigError for an `index.threads` git cannot parse, when an index file exists
+   */
+  protected indexReadErrors(): Promise<string[]> {
+    return indexReadErrorsOf(this._workingCopy, this.staging);
   }
 
   /**
