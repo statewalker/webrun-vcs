@@ -366,6 +366,7 @@ export class UpdateIndexCommand extends GitCommand<UpdateIndexResult> {
     const hadFsmonitor = !!this.staging.getFsmonitor?.();
     const fsm = await this.fsmonitorRefresh(this.staging);
     const run = new UpdateIndexRun(this.context(fsm?.state));
+    run.stderr.push(...this.indexReadErrorLines.splice(0));
     for (const warning of fsm?.warnings ?? []) run.stderr.push(`warning: ${warning}`);
     try {
       await this.inOneOperation(async () => {

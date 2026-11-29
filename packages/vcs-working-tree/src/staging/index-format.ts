@@ -300,6 +300,104 @@ export function indexOffsetExtensionsOf(
 }
 
 /**
+ * What git prints when it reads an index file under `index.threads` (read-cache.c
+ * `do_read_index`): with more than one thread (`true` is one per 10000 entries, at most the
+ * processors online), a valid EOIE (`read_eoie_extension`) takes one of them, and with more
+ * than one left the IEOT is read (`read_ieot_extension`), whose `error()` lines git prints
+ * before it goes on reading the entries without it: `error: invalid IEOT version <n>` (`%d`
+ * of the 32-bit word) and `error: invalid number of IEOT entries 0`. Empty when git prints
+ * nothing (fewer threads, no or a garbled EOIE, no IEOT, a valid one).
+ *
+ * @example
+ * ```typescript
+ * indexOffsetReadErrors(bytes, { threads: 3 }, SHA1_OBJECT_FORMAT);
+ * // ["error: invalid IEOT version -559038737"]
+ * ```
+ */
+export function indexOffsetReadErrors(
+  data: Uint8Array,
+  settings: Pick<IndexOffsetSettings, "threads" | "onlineCpus">,
+  format: ObjectFormat,
+): string[] {
+  if (data.length < 12) return [];
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let threads = settings.threads ?? 1;
+  if (threads === 0) {
+    threads = Math.trunc(view.getUint32(8) / THREAD_COST);
+    const cpus = settings.onlineCpus ?? 1;
+    if (threads > cpus) threads = cpus;
+  }
+  if (threads <= 1) return [];
+  const start = endOfEntriesOffset(data, view, format);
+  if (start === undefined) return [];
+  // the EOIE's thread loads the extensions
+  if (--threads <= 1) return [];
+  const raw = format.rawLength;
+  let at = start;
+  let ext: { at: number; size: number } | undefined;
+  while (at + 8 <= data.length - raw) {
+    const size = view.getUint32(at + 4);
+    if (signatureAt(data, at) === INDEX_ENTRY_OFFSET_TABLE_EXTENSION) {
+      ext = { at: at + 8, size };
+      break;
+    }
+    at += 8 + size;
+  }
+  if (!ext || ext.at + 4 > data.length) return [];
+  const version = view.getInt32(ext.at);
+  if (version !== 1) return [`error: invalid IEOT version ${version}`];
+  if (ext.size >= 4 && Math.trunc((ext.size - 4) / 8) === 0) {
+    return ["error: invalid number of IEOT entries 0"];
+  }
+  return [];
+}
+
+/** The four bytes at `at` as a signature. */
+function signatureAt(data: Uint8Array, at: number): string {
+  return String.fromCharCode(
+    data[at] as number,
+    data[at + 1] as number,
+    data[at + 2] as number,
+    data[at + 3] as number,
+  );
+}
+
+/**
+ * read-cache.c `read_eoie_extension`: where the extensions start, from an EOIE that is last,
+ * of the right size, pointing between the header and itself, whose hash of the extension
+ * headers matches and whose walk ends at it; undefined otherwise. Its size is SHA-1's in
+ * every repository (git's `EOIE_SIZE`), so a SHA-256 index's EOIE is never valid here.
+ */
+function endOfEntriesOffset(
+  data: Uint8Array,
+  view: DataView,
+  format: ObjectFormat,
+): number | undefined {
+  const raw = format.rawLength;
+  // read-cache.c's EOIE_SIZE is 4 + GIT_SHA1_RAWSZ whatever the hash: git's reader never
+  // takes the 36-byte EOIE its SHA-256 writer writes, so no IEOT is read there
+  const eoieSize = 4 + 20;
+  const withHeader = 8 + eoieSize;
+  if (data.length < 12 + withHeader + raw) return undefined;
+  const eoie = data.length - withHeader - raw;
+  if (signatureAt(data, eoie) !== END_OF_INDEX_ENTRIES_EXTENSION) return undefined;
+  if (view.getUint32(eoie + 4) !== eoieSize) return undefined;
+  const offset = view.getUint32(eoie + 8);
+  if (offset < 12 || offset >= eoie) return undefined;
+  const hasher = format.createUnsafeHasher();
+  let at = offset;
+  while (at < eoie) {
+    if (at + 8 > data.length) return undefined;
+    hasher.update(data.subarray(at, at + 8));
+    at += 8 + view.getUint32(at + 4);
+  }
+  const hash = hasher.digest();
+  const stored = data.subarray(eoie + 12, eoie + 12 + raw);
+  for (let i = 0; i < raw; i++) if (hash[i] !== stored[i]) return undefined;
+  return at === eoie ? offset : undefined;
+}
+
+/**
  * The extensions as written: IEOT first (`starts[i]`, the byte offset of entry `i`, at every
  * `blockEntries`-th entry, with the block's entry count), then `extensions`, then EOIE (the
  * offset where the entries end, then the hash of every other extension's 8-byte header),

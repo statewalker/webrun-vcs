@@ -4,7 +4,7 @@
  * native git is checked in vcs-commands/tests/index-offset-extensions-native.test.ts.
  */
 
-import { SHA256_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
+import { SHA1_OBJECT_FORMAT, SHA256_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import { describe, expect, it } from "vitest";
 import { carryIndexExtensions } from "../../src/staging/index-extensions.js";
 import {
@@ -14,6 +14,7 @@ import {
   INDEX_VERSION_4,
   type IndexOffsetExtensions,
   indexOffsetExtensionsOf,
+  indexOffsetReadErrors,
   parseIndexFile,
 } from "../../src/staging/index-format.js";
 import type { StagingEntry } from "../../src/staging/types.js";
@@ -139,5 +140,41 @@ describe("EOIE and IEOT in the encoders", () => {
     });
     const exts = await extensionsOf(bytes, true);
     expect(exts.map((e) => [e.signature, e.data.length])).toEqual([["EOIE", 36]]);
+  });
+});
+
+describe("indexOffsetReadErrors", () => {
+  /** An index of `n` entries with IEOT and EOIE, its IEOT version word set to `version`. */
+  async function garbled(n: number, version: number, sha256 = false): Promise<Uint8Array> {
+    const { bytes } = await encodeIndexFileBytes(
+      entries(n, sha256 ? 64 : 40),
+      INDEX_VERSION_2,
+      [],
+      {
+        ...(sha256 ? { objectFormat: SHA256_OBJECT_FORMAT } : {}),
+        offsetExtensions: { endOfEntries: true, blockEntries: 2 },
+      },
+    );
+    const out = bytes.slice();
+    const text = new TextDecoder("latin1").decode(out);
+    const at = text.lastIndexOf("IEOT");
+    new DataView(out.buffer).setInt32(at + 8, version);
+    return out;
+  }
+
+  it("reports read_ieot_extension's error once the EOIE leaves two threads", async () => {
+    const bytes = await garbled(6, 7);
+    expect(indexOffsetReadErrors(bytes, { threads: 3 }, SHA1_OBJECT_FORMAT)).toEqual([
+      "error: invalid IEOT version 7",
+    ]);
+    // two threads: one goes to the EOIE, the IEOT is never read; unset or 1: no threads
+    expect(indexOffsetReadErrors(bytes, { threads: 2 }, SHA1_OBJECT_FORMAT)).toEqual([]);
+    expect(indexOffsetReadErrors(bytes, {}, SHA1_OBJECT_FORMAT)).toEqual([]);
+    expect(indexOffsetReadErrors(bytes, { threads: -1 }, SHA1_OBJECT_FORMAT)).toEqual([]);
+  });
+
+  it("SHA-256: git's EOIE_SIZE is SHA-1's, so its 36-byte EOIE is never taken", async () => {
+    const bytes = await garbled(6, 7, true);
+    expect(indexOffsetReadErrors(bytes, { threads: 3 }, SHA256_OBJECT_FORMAT)).toEqual([]);
   });
 });
