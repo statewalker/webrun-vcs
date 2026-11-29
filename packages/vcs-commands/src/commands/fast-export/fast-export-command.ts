@@ -20,6 +20,7 @@
 
 import type { ObjectId, TreeEntry } from "@statewalker/vcs-core";
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { DEFAULT_RENAME_LIMIT } from "../../rename/index.js";
 import { ChangeType, type DiffEntry } from "../../results/diff-entry.js";
 import { quoteCStyleBody } from "../../results/quote-path.js";
 import { DiffCommand } from "../diff-command.js";
@@ -184,8 +185,10 @@ function applyRefspecs(specs: readonly ExportRefspec[], name: string): string | 
 export class FastExportCommand extends PlumbingCommand {
   private readonly revisions: string[] = [];
   private readonly paths: string[] = [];
-  private findRenames?: boolean | string;
-  private findCopies?: boolean | string;
+  /** diff_options' `detect_rename`: the last of `-M`/`-C` wins, as git parses them. */
+  private detectRename?: "rename" | "copy";
+  /** diff_options' `rename_score`, as the last `-M`/`-C` gave it (`true`: the default). */
+  private renameScore: true | string = true;
   private findCopiesHarder = false;
   private progressEvery = 0;
   private signedTags: SignMode = "abort";
@@ -257,7 +260,13 @@ export class FastExportCommand extends PlumbingCommand {
    */
   setFindRenames(value: boolean | string = true): this {
     this.checkCallable();
-    this.findRenames = value;
+    if (value === false) {
+      this.detectRename = undefined;
+      return this;
+    }
+    // diff_opt_find_renames: the score is reset, the mode is renames whatever came before
+    this.renameScore = value;
+    this.detectRename = "rename";
     return this;
   }
 
@@ -267,8 +276,14 @@ export class FastExportCommand extends PlumbingCommand {
    */
   setFindCopies(value: boolean | string = true): this {
     this.checkCallable();
-    if (this.findCopies !== undefined) this.findCopiesHarder = true;
-    this.findCopies = value;
+    if (value === false) {
+      this.detectRename = undefined;
+      return this;
+    }
+    // diff_opt_find_copies: a second -C while copies are on finds them harder
+    this.renameScore = value;
+    if (this.detectRename === "copy") this.findCopiesHarder = true;
+    else this.detectRename = "copy";
     return this;
   }
 
@@ -808,7 +823,9 @@ export class FastExportCommand extends PlumbingCommand {
    */
   private async detectRenames(pairs: readonly FilePair[]): Promise<FilePair[]> {
     const changed = pairs.filter((p) => p.status !== "=");
-    if (this.findRenames === undefined && this.findCopies === undefined) return changed;
+    // diff_setup_done: find_copies_harder turns copy detection on, whatever -M said after it
+    const detect = this.findCopiesHarder ? "copy" : this.detectRename;
+    if (detect === undefined) return changed;
     const queue: DiffEntry[] = changed.map((p) => {
       if (p.status === "A") {
         return {
@@ -841,11 +858,15 @@ export class FastExportCommand extends PlumbingCommand {
       if (p.status === "=")
         sources.set(p.path, { mode: p.oldMode as number, id: p.oldId as ObjectId });
     }
-    const diff = new DiffCommand(this.workingCopy).setOptions({
-      ...(this.findRenames !== undefined ? { findRenames: this.findRenames } : {}),
-      ...(this.findCopies !== undefined ? { findCopies: this.findCopies } : {}),
-      ...(this.findCopiesHarder ? { findCopiesHarder: true } : {}),
-    });
+    const diff = new DiffCommand(this.workingCopy)
+      .setOptions({
+        ...(detect === "rename"
+          ? { findRenames: this.renameScore }
+          : { findCopies: this.renameScore }),
+        ...(this.findCopiesHarder ? { findCopiesHarder: true } : {}),
+      })
+      // fast-export reads only git_default_config: never diff.renameLimit
+      .setRenameLimit(DEFAULT_RENAME_LIMIT);
     diff.setQueue(queue, {
       diffcore: true,
       ...(this.findCopiesHarder ? { copySources: async () => sources } : {}),

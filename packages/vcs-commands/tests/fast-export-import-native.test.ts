@@ -1150,4 +1150,33 @@ describeGit("git fast-export rename and copy detection against native git", () =
     await exportTwin(["-M", "main", "--", "e", "b.txt"], dir);
     await exportTwin(["-C", "-C", "main", "--", "moved", 'copy"quote.txt'], dir);
   });
+
+  it("takes the last of -M and -C as git's option parser does, and reads no diff.renameLimit", async () => {
+    const dir = emptyRepo("option-order");
+    const text = (n: number) =>
+      Array.from({ length: 20 }, (_, i) => `line ${i} of file ${n}`).join("\n") + "\n";
+    put(dir, "a1.txt", text(1));
+    put(dir, "a2.txt", text(2));
+    g(dir, "add", ".");
+    g(dir, "commit", "-q", "-m", "base");
+    put(dir, "a1.txt", `${text(1)}changed\n`);
+    put(dir, "c1.txt", `${text(1)}near copy\n`);
+    g(dir, "mv", "a2.txt", "b2.txt");
+    put(dir, "b2.txt", `${text(2)}edited\n`);
+    g(dir, "add", "-A");
+    g(dir, "commit", "-q", "-m", "modify, copy and rename");
+    for (const opts of [
+      ["-C", "-M"],
+      ["-C30", "-M"],
+      ["-M90%", "-C"],
+      ["-C", "-C", "-M"],
+      ["--find-copies-harder", "-M"],
+      ["--find-copies-harder"],
+    ]) {
+      await exportTwin([...opts, "main"], dir);
+    }
+    g(dir, "config", "diff.renameLimit", "1");
+    await exportTwin(["-M", "main"], dir);
+    await exportTwin(["-C", "main"], dir);
+  });
 });
