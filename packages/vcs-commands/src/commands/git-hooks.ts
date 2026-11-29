@@ -1086,6 +1086,37 @@ export class HookSession {
   }
 
   /**
+   * A credential helper as credential.c's `run_credential_helper` starts it: `command` (the
+   * helper and its operation, `git credential-store get`) through the shell (`use_shell`) in
+   * the directory git runs in, `stdin` written to it, its stdout kept (read only for `get`),
+   * its stderr git's. Undefined without a runner or a layout (no helper runs); an exit code of
+   * 127 when the runner fails to start it.
+   */
+  async runCredentialHelper(
+    command: string,
+    stdin: string,
+  ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array } | undefined> {
+    const runner = this.runner;
+    if (!runner) return undefined;
+    const layout = await this.host.layout();
+    if (!layout) return undefined;
+    const { invocation } = this.invocationOf(
+      layout,
+      "credential-helper",
+      { kind: "configured", name: "credential-helper", command },
+      { keepStdout: true, prefix: false, stdin },
+    );
+    let outcome: HookOutcome | undefined;
+    try {
+      outcome = await runner.run(invocation);
+    } catch {
+      outcome = undefined;
+    }
+    if (!outcome) return { exitCode: 127, stdout: new Uint8Array(0), stderr: new Uint8Array(0) };
+    return { exitCode: outcome.exitCode, stdout: outcome.stdout, stderr: outcome.stderr };
+  }
+
+  /**
    * Runs a program git starts from an argv without a shell (run-command.c with `use_shell =
    * 0`, as `pipe_command` runs `gpg.ssh.defaultKeyCommand`): `argv[0]` as `execvp` runs it
    * (a word with a `/` is a path from the directory git runs in, any other is looked up in
