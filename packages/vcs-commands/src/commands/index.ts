@@ -73,6 +73,7 @@ export * from "./ls-remote-command.js";
 export * from "./ls-tree-command.js";
 export * from "./mailmap.js";
 export * from "./maintenance-run-command.js";
+export * from "./maintenance-schedule-command.js";
 export * from "./merge-base-command.js";
 export * from "./merge-command.js";
 export {
