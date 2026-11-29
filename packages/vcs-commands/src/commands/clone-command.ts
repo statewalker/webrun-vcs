@@ -1292,6 +1292,10 @@ export class CloneCommand extends TransportCommand<CloneResult> {
       initialTransaction: true,
       // fetch-pack's args->cloning: a shallow source's shallow commits are recorded
       cloning: true,
+      // clone.c's wants_head: off with --single-branch --branch and with --revision
+      ...((singleBranch && this.branch !== undefined) || this.revision !== undefined
+        ? { cloneWithoutHead: true }
+        : {}),
       // clone.c sets TRANS_OPT_KEEP: the pack is kept whatever its size
       keepPack: true,
       // --filter (TRANS_OPT_LIST_OBJECTS_FILTER, TRANS_OPT_FROM_PROMISOR); not in a local clone

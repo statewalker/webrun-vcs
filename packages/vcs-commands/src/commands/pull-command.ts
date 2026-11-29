@@ -666,6 +666,7 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
       }
       const mergeResult = await new MergeCommand(this._workingCopy)
         .shareHooksOf(this)
+        .setCompatibility(this.compatibility ?? this.hooks.compatibility)
         .setVerifySignatures(this.verifySignatures)
         .callIntoVoid(mergeIds[0] as ObjectId);
       return {
@@ -804,7 +805,9 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
     }
 
     // run_merge: `git merge [<options>] FETCH_HEAD`
-    const mergeCommand = new MergeCommand(this._workingCopy).shareHooksOf(this);
+    const mergeCommand = new MergeCommand(this._workingCopy)
+      .shareHooksOf(this)
+      .setCompatibility(this.compatibility ?? this.hooks.compatibility);
     for (const id of mergeIds) mergeCommand.include(id);
     // git merges FETCH_HEAD: fmt-merge-msg describes the heads from its lines
     mergeCommand.setMergeNames(fetchHead);
@@ -995,6 +998,7 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
       `commit ${origHead}.`;
     const refused = await new MergeCommand(this._workingCopy)
       .shareHooksOf(this)
+      .setCompatibility(this.compatibility ?? this.hooks.compatibility)
       .callCheckoutFastForward(origHead, currHead);
     if (refused) {
       throw new GitApiError(
