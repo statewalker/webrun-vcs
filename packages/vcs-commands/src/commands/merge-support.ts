@@ -1039,8 +1039,18 @@ async function switchTreesWith(
   const absentDirs: string[] = [];
   /** Paths whose merge failed: traverse_trees enters no subtree of theirs */
   const refused = new Set<string>();
+  /** The paths each refusal list holds (a path is listed once) */
+  const listed = new Map<string[], Set<string>>();
   const refuse = (list: string[], path: string, at = path) => {
-    if (!list.includes(at)) list.push(at);
+    let seen = listed.get(list);
+    if (!seen) {
+      seen = new Set(list);
+      listed.set(list, seen);
+    }
+    if (!seen.has(at)) {
+      seen.add(at);
+      list.push(at);
+    }
     refused.add(path);
   };
   /**

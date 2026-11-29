@@ -1312,15 +1312,29 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     const absentDirs: string[] = [];
     /** Paths whose merge failed: git's traverse_trees enters no subtree of theirs */
     const refused = new Set<string>();
+    /** The paths each refusal list holds (a path is listed once) */
+    const listed = new Map<string[], Set<string>>();
     const refuse = (list: string[], path: string, at = path) => {
-      if (!list.includes(at)) list.push(at);
+      let seen = listed.get(list);
+      if (!seen) {
+        seen = new Set(list);
+        listed.set(list, seen);
+      }
+      if (!seen.has(at)) {
+        seen.add(at);
+        list.push(at);
+      }
       refused.add(path);
     };
+    /** `switched` as a set: a path verify_clean_subdirectory took out may come up again */
+    const changing = new Set<string>();
     const change = (path: string) => {
-      if (!switched.includes(path)) switched.push(path);
+      if (changing.has(path)) return;
+      changing.add(path);
+      switched.push(path);
     };
     /** Whether the switch so far removes the index entry at `path` (CE_REMOVE in its result) */
-    const removesPath = (path: string) => switched.includes(path) && !target.has(path);
+    const removesPath = (path: string) => changing.has(path) && !target.has(path);
     /** verify_absent's directory check of `path`; whether it passed */
     const cleanSubdirectory = async (wt: Worktree, path: string) => {
       const result = await takeCleanSubdirectory(wt, path, index, consumed, trust, indexTime);
