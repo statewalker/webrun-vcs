@@ -177,6 +177,117 @@ export function historySquashTwins(h: HistoryHarness, enabled: boolean, signing:
   );
 
   itSquash(
+    "applies the rev-list options setup_squash_revisions leaves to setup_revisions (statewalker/webrun-vcs#627)",
+    async () => {
+      const dir = linear();
+      const twoDate = h.ok(dir, "log", "-1", "--format=%ct", "two").trim();
+      for (const args of [
+        ["--first-parent", "start.."],
+        ["--no-merges", "start.."],
+        ["--merges", "start.."],
+        ["--max-count=2", "start.."],
+        ["--max-count", "2", "start.."],
+        ["-2", "start.."],
+        ["--skip=1", "start.."],
+        ["--skip", "2", "start.."],
+        ["--min-parents=1", "start.."],
+        ["--max-parents=0", "start.."],
+        ["--max-parents=1", "--no-max-parents", "start.."],
+        ["--merges", "--no-min-parents", "start.."],
+        ["--min-parents=x", "start.."],
+        ["--max-count=two", "start.."],
+        ["--since=2000-01-01", "start.."],
+        ["--since", `@${twoDate}`, "start.."],
+        ["--after=@0", "start.."],
+        ["--max-age", twoDate, "start.."],
+        ["--max-age=soon", "start.."],
+        ["--until=2000-01-01", "start.."],
+        ["--before", `@${twoDate}`, "start.."],
+        ["--min-age=0", "start.."],
+        ["--author=T", "start.."],
+        ["--author", "Two", "start.."],
+        ["--author=Nobody", "start.."],
+        ["-i", "--author=t", "start.."],
+        ["--regexp-ignore-case", "--author=THREE", "start.."],
+        ["--grep=t", "start.."],
+        ["--grep", "o", "--grep", "e", "--all-match", "start.."],
+        ["--invert-grep", "--grep=one", "start.."],
+        ["-E", "--grep=t(wo|hree)", "start.."],
+        ["-F", "--grep=t.", "start.."],
+        ["--basic-regexp", "--grep=thr*", "start.."],
+        ["--committer=Mitter", "start.."],
+        ["--committer", "nobody", "start.."],
+        ["--simplify-merges", "start.."],
+        ["--simplify-by-decoration", "start.."],
+        ["--dense", "start.."],
+        ["--sparse", "start.."],
+        ["--show-pulls", "start.."],
+        ["--do-walk", "start.."],
+        ["--cherry-pick", "start..."],
+        ["--left-only", "start..."],
+        ["--right-only", "start..."],
+        ["--max-count=2", "--date-order", "start.."],
+      ]) {
+        await squash(h.twins(dir), ["--no-edit", ...args]);
+      }
+    },
+  );
+
+  itSquash(
+    "refuses the rev-list options it cannot apply yet as not supported, keeping git's refusal of others",
+    async () => {
+      const dir = linear();
+      for (const [option, name] of [
+        ["--reflog", "--reflog"],
+        ["--no-walk", "--no-walk"],
+        ["--remove-empty", "--remove-empty"],
+        ["--objects", "--objects"],
+        ["-p", "-p"],
+        ["--stdin", "--stdin"],
+        ["--cherry", "--cherry"],
+        ["--relative=sub", "--relative"],
+      ]) {
+        const t = h.twins(dir);
+        // git master takes each of them
+        expect(h.git(t.native, ["history", "squash", "--no-edit", option, "start.."]).status).toBe(
+          0,
+        );
+        const r = await h.ours(t.ours, ["squash", "--no-edit", option, "start.."]);
+        expect(r).toEqual({
+          status: 128,
+          stdout: "",
+          stderr: `fatal: history squash option '${name}' is not supported by webrun-vcs\n`,
+        });
+      }
+      // what setup_revisions leaves in argv stays git's error
+      await squash(h.twins(dir), ["--no-edit", "--use-bitmap-index", "start.."]);
+      await squash(h.twins(dir), ["--no-edit", "--bogus", "start.."]);
+    },
+  );
+
+  itSquash("applies --first-parent and the parent limits over a merge", async () => {
+    const dir = linear();
+    h.ok(dir, "switch", "-q", "-c", "side", "one");
+    tc(dir, "side", { file: "side" });
+    h.ok(dir, "switch", "-q", "main");
+    h.tick();
+    h.ok(dir, "merge", "-q", "--no-edit", "side");
+    tc(dir, "after", { file: "after" });
+    for (const args of [
+      ["--first-parent", "start.."],
+      ["--first-parent", "two.."],
+      ["--no-merges", "start.."],
+      ["--merges", "start.."],
+      ["--min-parents=2", "start.."],
+      ["--max-parents=1", "start.."],
+      ["--first-parent", "--max-count=2", "start.."],
+      ["start.."],
+    ]) {
+      await squash(h.twins(dir), ["--no-edit", ...args]);
+    }
+  });
+
+  itSquash(
     't3455-history-squash.sh: "squashes an interior range and replays descendants verbatim"',
     async () => {
       const t = h.twins(linear());
