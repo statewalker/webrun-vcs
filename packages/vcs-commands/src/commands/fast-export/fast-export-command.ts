@@ -857,8 +857,12 @@ export class FastExportCommand extends PlumbingCommand {
         continue;
       }
       if (parentLimit) {
-        // revision.c's atoi
-        const n = Number.parseInt(/^\s*[+-]?\d+/.exec(parentLimit[2] as string)?.[0] ?? "0", 10);
+        // revision.c: atoi in 2.43, parse_count (git dies on what is no integer) in 2.5x
+        const text = parentLimit[2] as string;
+        if (this.compatibility !== "2.43" && !/^\s*[+-]?\d+$/.test(text)) {
+          throw new PlumbingError(`fatal: '${text}': not an integer`, 128);
+        }
+        const n = Number.parseInt(/^\s*[+-]?\d+/.exec(text)?.[0] ?? "0", 10);
         if (parentLimit[1] === "min") parents.min = n;
         else parents.max = n;
         parents.at = i;

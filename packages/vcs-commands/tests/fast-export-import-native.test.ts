@@ -491,6 +491,8 @@ describeGit("git fast-export against native git", () => {
       ["--merges", "--no-min-parents", "--all"],
       ["--no-merges", "--no-max-parents", "wer"],
       ["--min-parents=1", "--max-parents=1", "--all"],
+      ["--min-parents=x", "--all"],
+      ["--max-parents=1x", "wer"],
       ["--remove-empty", "main"],
       ["--do-walk", "main"],
       ["--no-walk", "--do-walk", "rein", "muss"],
