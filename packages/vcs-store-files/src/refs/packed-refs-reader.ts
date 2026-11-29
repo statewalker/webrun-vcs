@@ -31,6 +31,42 @@ import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { isBeyondSymlinkError } from "@statewalker/vcs-utils/files";
 
 /**
+ * A packed-refs file git refuses to read (packed-backend.c `verify_buffer_safe`): its last
+ * line has no newline. git dies `unterminated line in <path>: <line>` wherever it reads
+ * packed-refs (a listing, a lookup the loose refs do not answer, a transaction, pack-refs),
+ * the line cut to 75 characters and `...` when it has 80 or more. {@link message} names the
+ * file by the store's path; commands name it as git does (`.git/packed-refs`).
+ */
+export class PackedRefsUnterminatedLineError extends Error {
+  constructor(
+    /** The packed-refs file as the store's FilesApi names it */
+    readonly path: string,
+    /** The unterminated last line */
+    readonly line: string,
+  ) {
+    super(unterminatedLineMessage(path, line));
+    this.name = "PackedRefsUnterminatedLineError";
+  }
+}
+
+/** packed-backend.c `die_unterminated_line`'s message for `path` (without `fatal: `). */
+export function unterminatedLineMessage(path: string, line: string): string {
+  const shown = line.length < 80 ? line : `${line.slice(0, 75)}...`;
+  return `unterminated line in ${path}: ${shown}`;
+}
+
+/**
+ * Refuses packed-refs text whose last line has no newline, as git does before reading any
+ * of it (`verify_buffer_safe`); an empty file is no refs.
+ *
+ * @throws PackedRefsUnterminatedLineError
+ */
+export function assertPackedRefsTerminated(text: string, path: string): void {
+  if (text.length === 0 || text.endsWith("\n")) return;
+  throw new PackedRefsUnterminatedLineError(path, text.slice(text.lastIndexOf("\n") + 1));
+}
+
+/**
  * Parsed packed-refs result
  */
 export interface PackedRefs {
@@ -58,7 +94,9 @@ export async function readPackedRefs(
   if (options.strict) {
     // Only a missing file is no packed refs: a failed read or a bad line throws
     if ((await files.stats(packedRefsPath))?.kind !== "file") return { refs: [], peeled: false };
-    const parsed = parsePackedRefs(decodeGitPath(await readFile(files, packedRefsPath)));
+    const text = decodeGitPath(await readFile(files, packedRefsPath));
+    assertPackedRefsTerminated(text, packedRefsPath);
+    const parsed = parsePackedRefs(text);
     for (const r of parsed.refs) {
       if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(r.objectId ?? "") || !r.name) {
         throw new Error(`Invalid packed ref ${r.name || "(no name)"} in ${PACKED_REFS}`);
@@ -76,6 +114,7 @@ export async function readPackedRefs(
     return { refs: [], peeled: false };
   }
 
+  assertPackedRefsTerminated(content, packedRefsPath);
   return parsePackedRefs(content);
 }
 

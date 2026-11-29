@@ -34,6 +34,10 @@ import {
   overlayMethods,
 } from "@statewalker/vcs-core";
 import {
+  PackedRefsUnterminatedLineError,
+  unterminatedLineMessage,
+} from "@statewalker/vcs-store-files";
+import {
   type ObjectFormat,
   OrderedMap,
   type ProgressMonitor,
@@ -52,6 +56,7 @@ import {
   type WorkingCopy,
   type Worktree,
 } from "@statewalker/vcs-working-tree";
+import { vreportf } from "./commands/apply/apply-parse.js";
 import { attributesSourceResolver } from "./commands/attributes-source.js";
 import {
   checkAutoCommentChar,
@@ -81,6 +86,7 @@ import { loadLegacyRemote } from "./commands/legacy-remotes.js";
 import { type Mailmap, readRepositoryMailmap } from "./commands/mailmap.js";
 import type { MergeBaseGraph } from "./commands/merge-bases.js";
 import type { NotesContext } from "./commands/notes-support.js";
+import { commonGitFileDisplay } from "./commands/object-store/objects-directory.js";
 import { walkTreeDesc } from "./commands/plumbing-shared.js";
 import { postIndexChangeHookOf } from "./commands/post-index-change.js";
 import { createPromisorFetcher, promisorOf } from "./commands/promisor-remote.js";
@@ -377,6 +383,7 @@ export abstract class GitCommand<T> {
     const promisor = promisorOf(workingCopy);
     if (promisor && !promisor.fetcher) promisor.setFetcher(createPromisorFetcher(workingCopy));
     this.releaseHooksAfterCalls();
+    this.dieOnUnreadablePackedRefs();
     this.warnOfAutoCommentChar();
     this.holdFilterProcessesDuringCalls();
   }
@@ -445,6 +452,33 @@ export abstract class GitCommand<T> {
         } finally {
           leave();
         }
+      };
+    }
+  }
+
+  /**
+   * Each entry point turns the ref store's refusal of a packed-refs file whose last line has
+   * no newline into git's death (packed-backend.c `die_unterminated_line`, exit 128), the
+   * file named as git names it (`.git/packed-refs`, `./packed-refs` when bare, the common
+   * directory's absolute path from a linked worktree).
+   */
+  private dieOnUnreadablePackedRefs(): void {
+    const self = this as unknown as Record<string, unknown>;
+    for (const name of entryPointNames(Object.getPrototypeOf(this))) {
+      const method = self[name];
+      if (typeof method !== "function") continue;
+      self[name] = (...args: unknown[]) => {
+        const result = (method as (...a: unknown[]) => unknown).apply(this, args);
+        if (!result || typeof (result as Promise<unknown>).catch !== "function") return result;
+        return (result as Promise<unknown>).catch(async (error: unknown) => {
+          if (!(error instanceof PackedRefsUnterminatedLineError)) throw error;
+          const path = await commonGitFileDisplay(this.hooks, this._workingCopy, "packed-refs");
+          const message = vreportf("fatal: ", unterminatedLineMessage(path, error.line));
+          throw new GitApiError(message.slice(0, -1), {
+            cause: error,
+            exitCode: 128,
+          });
+        });
       };
     }
   }
