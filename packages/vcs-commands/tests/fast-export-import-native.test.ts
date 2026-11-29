@@ -875,3 +875,173 @@ checkpoint
     await importTwin(base, stream);
   });
 });
+
+/** test_commit: `<name>.t` (or `file`) holding `content`, committed as `name`, tagged `name`. */
+function testCommit(dir: string, name: string, file = `${name}.t`, content = name): void {
+  put(dir, file, `${content}\n`);
+  g(dir, "add", file);
+  g(dir, "commit", "-q", "-m", name);
+  g(dir, "tag", name);
+}
+
+/** Imports both streams natively into empty repositories: both must give the same history. */
+function roundTripTwin(ours: string, native: string, args: string[] = []): void {
+  const a = emptyRepo(`rt-${Math.random().toString(36).slice(2, 8)}`);
+  const b = emptyRepo(`rt-${Math.random().toString(36).slice(2, 8)}`);
+  const ra = gitIn(a, ["fast-import", "--quiet", ...args], Buffer.from(ours, "latin1"));
+  const rb = gitIn(b, ["fast-import", "--quiet", ...args], Buffer.from(native, "latin1"));
+  expect(ra.status).toBe(rb.status);
+  expect(repositoryState(a)).toEqual(repositoryState(b));
+}
+
+/** exportTwin, then our stream and native git's both fed to native fast-import. */
+async function exportRoundTrip(args: string[], dir: string, importArgs: string[] = []) {
+  const expected = await exportTwin(args, dir);
+  const ours = await oursExport(dir, args);
+  roundTripTwin(ours.stdout, expected.stdout, importArgs);
+  return expected;
+}
+
+describeGit("git fast-export path limiting against native git", () => {
+  let limit: string;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "fast-export-paths-native-"));
+    const version = gitOk(root, root, "--version");
+    compatibility = /git version 2\.(\d+)/.exec(version)?.[1] === "43" ? "2.43" : "2.56";
+    // t9350's 'setup for limiting exports by PATH'
+    limit = emptyRepo("limit-by-paths");
+    put(limit, "there", "hi\n");
+    g(limit, "add", "there");
+    g(limit, "commit", "-q", "-m", "First file");
+    put(limit, "bar", "foo\n");
+    g(limit, "add", "bar");
+    g(limit, "commit", "-q", "-m", "Second file");
+    g(limit, "tag", "-a", "-m", "msg", "mytag");
+    put(limit, "bar", "foo\nmorefoo\n");
+    g(limit, "add", "bar");
+    g(limit, "commit", "-q", "-m", "Change to second file");
+  });
+
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  it('t9350-fast-export.sh: "dropping tag of filtered out object"', async () => {
+    await exportRoundTrip(["--tag-of-filtered-object=drop", "mytag", "--", "there"], limit);
+  });
+
+  it('t9350-fast-export.sh: "rewriting tag of filtered out object"', async () => {
+    const { stdout } = await exportRoundTrip(
+      ["--tag-of-filtered-object=rewrite", "mytag", "--", "there"],
+      limit,
+    );
+    expect(stdout).toContain("tag mytag\nfrom :2\n");
+  });
+
+  it("aborts on a tag of a filtered out object by default", async () => {
+    const { status, stderr } = await exportTwin(["mytag", "--", "there"], limit);
+    expect(status).toBe(128);
+    expect(stderr).toContain("tags unexported object");
+  });
+
+  it('t9350-fast-export.sh: "rewrite tag predating pathspecs to nothing"', async () => {
+    const dir = emptyRepo("rewrite_tag_predating_pathspecs");
+    testCommit(dir, "initial");
+    g(dir, "tag", "-a", "-m", "Some old tag", "v0.0.0.0.0.0.1");
+    testCommit(dir, "bar");
+    const { stdout } = await exportRoundTrip(
+      ["--tag-of-filtered-object=rewrite", "--all", "--", "bar.t"],
+      dir,
+    );
+    expect(stdout).toContain(`from ${"0".repeat(40)}`);
+    await exportTwin(["--tag-of-filtered-object=drop", "--all", "--", "bar.t"], dir);
+  });
+
+  it('t9350-fast-export.sh: "path limiting with import-marks does not lose unmodified files", "path limiting works"', async () => {
+    // t9350's history up to 'import/export-marks': simple starts at marks~2 (main~1)
+    const dir = emptyRepo("simple");
+    put(dir, "file0", "break it\n");
+    put(dir, "file", "Wohlauf\n");
+    g(dir, "add", "file0", "file");
+    g(dir, "commit", "-q", "-m", "initial");
+    put(dir, "file", "die Luft\n");
+    put(dir, "file2", "geht frisch\n");
+    g(dir, "add", "file", "file2");
+    g(dir, "commit", "-q", "-m", "second");
+    put(dir, "file2", "und\n");
+    g(dir, "commit", "-q", "-m", "third", "file2");
+    g(dir, "checkout", "-q", "-b", "simple", "main~1");
+    await exportTwin(["--export-marks=marks", "simple", "--", "file"], dir);
+    gitIn(dir, ["fast-export", "--export-marks=marks", "simple", "--", "file"]);
+    put(dir, "file", "die Luft\nmore content\n");
+    g(dir, "commit", "-q", "-m", "next", "file");
+    const { stdout } = await exportTwin(
+      ["--import-marks=marks", "simple", "--", "file", "file0"],
+      dir,
+    );
+    expect(stdout).toContain("file0");
+    const limited = await exportRoundTrip(["simple", "--", "file"], dir);
+    const files = new Set(
+      limited.stdout
+        .split("\n")
+        .filter((l) => l.startsWith("M "))
+        .map((l) => l.slice(l.lastIndexOf(" ") + 1)),
+    );
+    expect([...files]).toEqual(["file"]);
+    // parse_options takes the first `--`: what follows must be a revision or an existing
+    // file (verify_filename), unless a second `--` comes
+    await exportTwin(["simple", "file"], dir);
+    await exportTwin(["simple", "--", "no-such-file"], dir);
+    await exportTwin(["simple", "--", "--", "no-such-file"], dir);
+    await exportTwin(["--", "simple", "file"], dir);
+    // no revision: nothing is exported (no default revision), whatever the paths
+    await exportTwin(["--", "file"], dir);
+    await exportTwin(["file"], dir);
+    // parse_options stops at `--end-of-options`: a `--` after it is setup_revisions'
+    await exportTwin(["--end-of-options", "simple", "--", "no-such-file"], dir);
+    await exportTwin(["--end-of-options", "simple", "--", "--", "file"], dir);
+  });
+
+  it('t9350-fast-export.sh: "avoid corrupt stream with non-existent mark"', async () => {
+    const dir = emptyRepo("avoid_non_existent_mark");
+    testCommit(dir, "important-path");
+    testCommit(dir, "ignored");
+    g(dir, "branch", "A");
+    g(dir, "branch", "B");
+    put(dir, "important-path.t", "important-path\nfoo\n");
+    g(dir, "add", "important-path.t");
+    testCommit(dir, "more", "changes.t", "changes");
+    await exportRoundTrip(["--all", "--", "important-path.t"], dir, ["--force"]);
+  });
+
+  it("limits merges, directories and wildcards, rewriting parents past filtered commits", async () => {
+    const dir = emptyRepo("merges");
+    testCommit(dir, "base", "d/a.t");
+    testCommit(dir, "other", "e/b.t");
+    g(dir, "checkout", "-q", "-b", "side");
+    testCommit(dir, "side1", "d/c.t");
+    testCommit(dir, "side2", "e/b.t", "side");
+    g(dir, "checkout", "-q", "main");
+    testCommit(dir, "main1", "d/a.t", "main");
+    testCommit(dir, "main2", "f.t");
+    g(dir, "merge", "-q", "--no-ff", "-m", "merge side", "side");
+    testCommit(dir, "after", "e/b.t", "after");
+    g(dir, "tag", "-a", "-m", "on other", "annotated", "other");
+    g(dir, "branch", "only-e", "other");
+    for (const paths of [["d"], ["e/b.t"], ["*.t"], ["d/a.t", "f.t"], [":(exclude)d"]]) {
+      await exportRoundTrip(["--tag-of-filtered-object=rewrite", "--all", "--", ...paths], dir);
+      await exportTwin(["--tag-of-filtered-object=drop", "main", "side", "--", ...paths], dir);
+    }
+    await exportTwin(["--tag-of-filtered-object=rewrite", "main~1..main", "--", "e"], dir);
+    await exportTwin(
+      [
+        "--reference-excluded-parents",
+        "--tag-of-filtered-object=rewrite",
+        "main~1..main",
+        "--",
+        "e",
+      ],
+      dir,
+    );
+    await exportTwin(["--full-tree", "main", "--", "e"], dir);
+  });
+});
