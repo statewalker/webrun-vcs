@@ -1622,7 +1622,8 @@ get-mark :2
     ]) {
       await fastImport(`option git ${option}\nblob\ndata 0\n`);
     }
-  });
+    // fifteen imports in twin repositories
+  }, 60_000);
 
   it('t9301-fast-import-notes.sh: "add notes to $num_commits commits in each of $num_notes_refs refs" (many branches: refs updated in fast-import\'s hash-table order, past --active-branches)', async () => {
     // 40 branches, each already ahead of what the stream writes: every update is refused,
