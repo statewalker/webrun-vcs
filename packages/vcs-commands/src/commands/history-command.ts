@@ -882,6 +882,22 @@ export class HistoryDropCommand extends HistoryCommandBase {
     checkOnly: boolean,
   ): Promise<string[] | undefined> {
     const delta = await treeDelta(this.trees, move.fromTree, move.toTree);
+    // the conflicted paths are compared with both trees' entries (twoway_merge's `same`),
+    // which a delta leaves out where the trees agree
+    const unmerged = new Set<string>();
+    for await (const entry of this.staging.entries()) {
+      if (entry.stage !== 0) unmerged.add(entry.path);
+    }
+    if (unmerged.size > 0) {
+      const fromTree = move.fromTree ? await flatTree(this.trees, move.fromTree) : new Map();
+      const toTree = move.toTree ? await flatTree(this.trees, move.toTree) : new Map();
+      for (const path of unmerged) {
+        const from = fromTree.get(path);
+        const to = toTree.get(path);
+        if (from) delta.from.set(path, from);
+        if (to) delta.to.set(path, to);
+      }
+    }
     const refused = await switchTrees(
       {
         workingCopy: this.workingCopy,
@@ -897,6 +913,8 @@ export class HistoryDropCommand extends HistoryCommandBase {
         operation: "drop",
         targetTree: move.toTree,
         checkOnly,
+        // repo_read_index_unmerged (the dry run's index_state_unmerged_to_stage0)
+        unmergedToStage0: true,
         // the dry run is unpack-trees without update: untracked files in the way are not
         // looked for, so git refuses them only in the real switch, after the refs moved
         ...(checkOnly ? { update: false } : {}),
