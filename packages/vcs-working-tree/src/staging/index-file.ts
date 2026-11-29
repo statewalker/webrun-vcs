@@ -69,7 +69,10 @@ import {
   INDEX_VERSION_2,
   type IndexEncoding,
   type IndexExtension,
+  type IndexOffsetExtensions,
+  type IndexOffsetSettings,
   type IndexVersion,
+  indexOffsetExtensionsOf,
   parseIndexFile,
   validateIndexEntryPaths,
 } from "./index-format.js";
@@ -102,7 +105,7 @@ import type { StagingEntry } from "./types.js";
  * What a write of the index follows from the repository's configuration, as git reads it
  * when it writes (`write_locked_index`, `convert_to_sparse`). Every field may be left out.
  */
-export interface IndexSettings {
+export interface IndexSettings extends IndexOffsetSettings {
   /**
    * `core.splitIndex`: true splits the index (a shared index is written), false writes it
    * whole again; undefined (unset) keeps it as it was read.
@@ -270,6 +273,18 @@ export class IndexChangedError extends Error {
 
 /** Size of the trailing SHA-1 checksum of an index file (a SHA-256 index's is 32 bytes). */
 const INDEX_CHECKSUM_SIZE = 20;
+
+/**
+ * The `offsetExtensions` option of an index write of `entryCount` entries under `settings`
+ * (git's `do_write_index` sizes the IEOT by the entries the file holds: a split index's own).
+ */
+function offsetExtensionsFor(
+  settings: IndexSettings,
+  entryCount: number,
+): { offsetExtensions?: IndexOffsetExtensions } {
+  const offsetExtensions = indexOffsetExtensionsOf(settings, entryCount);
+  return offsetExtensions ? { offsetExtensions } : {};
+}
 
 /** Prefix of the identity of an index whose trailer is null (see {@link indexFileIdentity}). */
 const NULL_TRAILER_IDENTITY = "skiphash:";
@@ -822,6 +837,7 @@ export class IndexFile {
       ...(this.encoding ? { source: this.encoding } : {}),
       ...(settings.skipHash ? { skipHash: true } : {}),
       objectFormat: this.format,
+      ...offsetExtensionsFor(settings, entries.length),
     });
     return { bytes, checksum, encoding, extensions, split: undefined, version };
   }
@@ -851,9 +867,11 @@ export class IndexFile {
       tooManyNotSharedEntries(entries.length, classification.added.length, maxPercent);
     let before: (() => Promise<void>) | undefined;
     if (newShared) {
+      // (write_shared_index: EOIE and IEOT are written there too, whatever else is stripped)
       const written = await encodeIndexFileBytes(entries, version, [], {
         ...(this.encoding ? { source: this.encoding } : {}),
         objectFormat: this.format,
+        ...offsetExtensionsFor(settings, entries.length),
       });
       const id = bytesToHex(written.checksum);
       const sortedEntries = written.encoding?.entries ?? entries.slice();
@@ -877,7 +895,11 @@ export class IndexFile {
       items,
       version,
       [{ signature: "link", data: link }, ...extensions, ...(fsmonitor ? [fsmonitor] : [])],
-      { ...(settings.skipHash ? { skipHash: true } : {}), objectFormat: this.format },
+      {
+        ...(settings.skipHash ? { skipHash: true } : {}),
+        objectFormat: this.format,
+        ...offsetExtensionsFor(settings, items.length),
+      },
     );
     const finalShared = shared;
     const finalClassification = classification;
@@ -1031,6 +1053,7 @@ export class IndexFile {
         sparseDirectories: true,
         ...(skipHash ? { skipHash: true } : {}),
         objectFormat: this.format,
+        ...offsetExtensionsFor(settings, sparseEntries.length),
       },
     );
     // in memory the index stays full, with the full index's cache-tree
