@@ -75,13 +75,14 @@ interface HostLog {
  * `MessagePort`, its stderr collected (git's child writes to git's stderr).
  */
 function extExec(cwd: string, log: HostLog) {
-  return async ({ argv, env }: ExtCommand): Promise<MessagePort> => {
+  return async ({ argv, env, cwd: given }: ExtCommand): Promise<MessagePort> => {
     log.calls.push(JSON.stringify({ argv, env }));
     const [program = "", ...args] = argv;
     // execvp of an empty name fails as of a missing program (Node refuses it outright)
     if (program === "") throw new Error("error: cannot run : No such file or directory");
+    // the directory git runs its helper in, else the host's own (`cwd` stands for it)
     const child = spawn(program, args, {
-      cwd,
+      cwd: given ?? cwd,
       env: { ...testEnv(root, nativeEnv()), ...env },
     });
     await new Promise<void>((resolve, reject) => {
@@ -184,7 +185,12 @@ describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
     expect(log.calls).toEqual([
       JSON.stringify({
         argv: ["sh", "-c", "git-upload-pack ."],
-        env: { GIT_EXT_SERVICE: "git-upload-pack", GIT_EXT_SERVICE_NOPREFIX: "upload-pack" },
+        // the new repository's git directory, as clone's get_helper exports it
+        env: {
+          GIT_DIR: `${oDst()}/.git`,
+          GIT_EXT_SERVICE: "git-upload-pack",
+          GIT_EXT_SERVICE_NOPREFIX: "upload-pack",
+        },
       }),
     ]);
     const nState = cloneStateOf(root, nDst());
@@ -259,7 +265,12 @@ describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
     expect(log.calls).toEqual([
       JSON.stringify({
         argv: ["git", "receive-pack", targets.o],
-        env: { GIT_EXT_SERVICE: "git-receive-pack", GIT_EXT_SERVICE_NOPREFIX: "receive-pack" },
+        // get_helper's GIT_DIR, relative to the worktree top the command runs in
+        env: {
+          GIT_DIR: ".git",
+          GIT_EXT_SERVICE: "git-receive-pack",
+          GIT_EXT_SERVICE_NOPREFIX: "receive-pack",
+        },
       }),
     ]);
     expect(pushOutputText(result).replaceAll(targets.o, "<t>")).toBe(
@@ -309,7 +320,11 @@ describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
         expect(log.calls).toEqual([
           JSON.stringify({
             argv: ["fake-daemon"],
-            env: { GIT_EXT_SERVICE: "git-upload-pack", GIT_EXT_SERVICE_NOPREFIX: "upload-pack" },
+            env: {
+              GIT_DIR: `${o}/.git`,
+              GIT_EXT_SERVICE: "git-upload-pack",
+              GIT_EXT_SERVICE_NOPREFIX: "upload-pack",
+            },
           }),
         ]);
         const nState = cloneStateOf(root, n);
@@ -486,6 +501,121 @@ describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
       );
       expect(error?.message).toBe("fatal: unable to find remote helper for 'ext'");
       expect(error?.exitCode).toBe(128);
+    });
+  });
+
+  /**
+   * statewalker/webrun-vcs#642: transport-helper's get_helper starts remote-ext with
+   * `GIT_DIR=<get_git_dir()>` in git's working directory (the worktree top after setup, where
+   * `git clone` ran for a clone), so the command sees both: a recorder prints them.
+   */
+  describe("GIT_DIR and the directory the command runs in", () => {
+    const RECORDER = `#!/bin/sh
+echo "GIT_DIR=\${GIT_DIR-<unset>} PWD=$(pwd -P)" >>"$REC_ENV_LOG"
+exec git "$@"
+`;
+    let other: string;
+    beforeAll(() => {
+      writeFileSync(join(src, "rec-env"), RECORDER);
+      chmodSync(join(src, "rec-env"), 0o755);
+      other = join(root, "other.git");
+      git(root, "clone", "-q", "--bare", src, other);
+    });
+
+    /** A repository with a `sub` directory, for each side. */
+    function repos(): { n: string; o: string } {
+      const k = counter++;
+      const dirs = { n: join(root, `env${k}-n`), o: join(root, `env${k}-o`) };
+      for (const d of Object.values(dirs)) {
+        git(root, "init", "-q", "-b", "main", d);
+        mkdirSync(join(d, "sub"));
+      }
+      return dirs;
+    }
+
+    const read = (p: string) => (existsSync(p) ? readFileSync(p, "latin1") : "");
+    /** A log line with each side's directory written as `<repo>` */
+    const normalized = (text: string, dir: string) => text.replaceAll(dir, "<repo>");
+
+    for (const where of ["top", "sub"] as const) {
+      it(`ls-remote from the worktree's ${where === "top" ? "top" : "subdirectory"}`, async () => {
+        const dirs = repos();
+        const logs = {
+          n: join(root, `env${counter}-n.log`),
+          o: join(root, `env${counter++}-o.log`),
+        };
+        const url = `ext::rec-env %s ${other}`;
+        const native = gitRun(
+          root,
+          where === "top" ? dirs.n : join(dirs.n, "sub"),
+          ["ls-remote", url],
+          nativeEnv({ REC_ENV_LOG: logs.n }),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const g = await ours(rel(dirs.o), { REC_ENV_LOG: logs.o });
+        const transports = createDefaultTransports({
+          extExec: (c) =>
+            extExec(join(dirs.o, "sub"), { calls: [], stderr: [] })({
+              ...c,
+              env: { ...c.env, REC_ENV_LOG: logs.o },
+            }),
+        });
+        const result = await g.lsRemote().setRemote(url).setTransports(transports).call();
+        expect(lsRemoteText(result)).toBe(native.stdout);
+        expect(read(logs.n)).toBe(`GIT_DIR=.git PWD=${dirs.n}\n`);
+        expect(normalized(read(logs.o), dirs.o)).toBe(normalized(read(logs.n), dirs.n));
+      });
+    }
+
+    it("fetch from a subdirectory: a relative path in the command is the worktree top's", async () => {
+      const dirs = repos();
+      // ../other.git from the top names <root>/other.git; from sub/ it would name nothing
+      for (const d of Object.values(dirs)) {
+        git(d, "remote", "add", "origin", "ext::git %s ../other.git");
+      }
+      const native = gitRun(root, join(dirs.n, "sub"), ["fetch", "origin"], nativeEnv());
+      expect(native.status, native.stderr).toBe(0);
+      const g = await ours(rel(dirs.o));
+      const result = await g
+        .fetch()
+        .setCompatibility(compatibility)
+        .setRemote("origin")
+        .setTransports(transportsFor(join(dirs.o, "sub"), { calls: [], stderr: [] }))
+        .call();
+      expect(fetchOutputText(result).replaceAll("Bad command\n", "")).toBe(
+        native.stderr.replaceAll("Bad command", ""),
+      );
+      expect(git(dirs.o, "for-each-ref")).toBe(git(dirs.n, "for-each-ref"));
+    });
+
+    it("clone from outside a repository: the new git directory, where clone ran", async () => {
+      const k = counter++;
+      const dirs = { n: join(root, `envclone${k}-n`), o: join(root, `envclone${k}-o`) };
+      const logs = { n: join(root, `envclone${k}-n.log`), o: join(root, `envclone${k}-o.log`) };
+      const url = `ext::rec-env %s ${other}`;
+      const native = gitRun(
+        root,
+        root,
+        ["clone", "-q", url, dirs.n],
+        nativeEnv({ REC_ENV_LOG: logs.n }),
+      );
+      expect(native.status, native.stderr).toBe(0);
+      // the host runs commands in its own directory (where our clone "ran"): <root>
+      const transports = createDefaultTransports({
+        extExec: (c) =>
+          extExec(root, { calls: [], stderr: [] })({
+            ...c,
+            env: { ...c.env, REC_ENV_LOG: logs.o },
+          }),
+      });
+      await ourClone(root, dirs.o, (c) => c.setURI(url).setTransports(transports), {
+        extraEnv: nativeEnv(),
+      });
+      expect(read(logs.n)).toBe(`GIT_DIR=${dirs.n}/.git PWD=${root}\n`);
+      expect(read(logs.o).replaceAll(dirs.o, "<dst>")).toBe(
+        read(logs.n).replaceAll(dirs.n, "<dst>"),
+      );
+      expect(cloneStateOf(root, dirs.o).refs).toBe(cloneStateOf(root, dirs.n).refs);
     });
   });
 });

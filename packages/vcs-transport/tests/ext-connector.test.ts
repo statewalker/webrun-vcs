@@ -110,4 +110,30 @@ describe("the ext connector over a MessagePort", () => {
         "fatal: Could not read from remote repository.",
     );
   });
+
+  it("hands the local repository's GIT_DIR and directory to exec (#642)", async () => {
+    const commands: ExtCommand[] = [];
+    const transports = createDefaultTransports({
+      extExec: async (command) => {
+        commands.push(command);
+        throw new Error("");
+      },
+    });
+    const url = parseGitUrl("ext::cmd");
+    const connector = transports.resolve(url);
+    for (const localRepository of [
+      { gitDir: ".git", cwd: "/w/repo" },
+      { gitDir: "/w/c/.git" },
+      {},
+    ]) {
+      await connector
+        ?.connect({ url, service: "git-upload-pack", protocolVersion: 0, localRepository })
+        .catch(() => undefined);
+    }
+    expect(commands.map((c) => [c.env.GIT_DIR, c.cwd])).toEqual([
+      [".git", "/w/repo"],
+      ["/w/c/.git", undefined],
+      [undefined, undefined],
+    ]);
+  });
 });

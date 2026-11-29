@@ -18,6 +18,7 @@ import {
   type HttpClientSettings,
   type HttpCredentialHelper,
   isGitUrl,
+  type LocalRepositoryContext,
   openReceivePack,
   openUploadPack,
   parseGitUrl,
@@ -351,6 +352,11 @@ export interface RemoteSessionOptions {
    * `remote.<name>.uploadpack` / `receivepack`); connectors that run one (ssh, git://) use it
    */
   program?: string;
+  /**
+   * The local repository as git's remote helpers see it (`GIT_DIR`, git's working
+   * directory: see `GitConnectRequest.localRepository`), asked when a session opens
+   */
+  localRepository?: () => Promise<LocalRepositoryContext | undefined>;
   signal?: AbortSignal;
   /** Dumb HTTP: whether an alternate of the scheme may be used ({@link httpSessionSettings}) */
   alternateAllowed?: (scheme: string) => boolean;
@@ -411,6 +417,7 @@ function connectRequest(
   remote: Extract<ResolvedRemote, { kind: "connector" }>,
   service: GitService,
   options: RemoteSessionOptions,
+  localRepository: LocalRepositoryContext | undefined,
 ): GitConnectRequest {
   return {
     url: remote.parsed,
@@ -418,6 +425,7 @@ function connectRequest(
     // git_connect: receive-pack has no v2, so a push asks for v0; connectors never see 2
     protocolVersion: protocolVersionFor(service, options.protocolVersion),
     ...(options.program !== undefined ? { program: options.program } : {}),
+    ...(localRepository ? { localRepository } : {}),
     ...(options.credentials ? { credentials: options.credentials } : {}),
     ...(options.headers ? { headers: options.headers } : {}),
     ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
@@ -459,7 +467,8 @@ export async function withRemoteSession<T>(
   options: RemoteSessionOptions,
   run: (session: GitSession, request: GitConnectRequest) => Promise<T>,
 ): Promise<T> {
-  const request = connectRequest(remote, service, options);
+  const local = await options.localRepository?.().catch(() => undefined);
+  const request = connectRequest(remote, service, options, local);
   let session: GitSession | undefined;
   try {
     session = closingOnce(await remote.connector.connect(request));

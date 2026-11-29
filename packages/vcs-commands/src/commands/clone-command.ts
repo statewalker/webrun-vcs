@@ -1331,6 +1331,12 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     const sessionOptions = {
       ...this.remoteSessionOptions(),
       ...(this.uploadPack !== undefined ? { program: this.uploadPack } : {}),
+      // a remote helper (ext::) runs where `git clone` ran (the host's own directory), told
+      // the new repository's git directory by its real path (clone's set_git_dir)
+      localRepository: async () => {
+        const gitDir = await this.hooks.hostGitDir();
+        return gitDir !== undefined ? { gitDir } : undefined;
+      },
     };
     // fetch_if_missing = 0 while the fetch runs: its walks read through the history's view
     // without lazy fetch (the facade above)

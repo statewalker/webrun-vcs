@@ -385,6 +385,8 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       // a local remote's upload-pack runs the protected uploadpack.packObjectsHook through
       // this host's runner, in the remote's git directory, with local_repo_env cleared
       localHooks: (remote) => remoteHookSession(this._workingCopy, remote, { localPush: true }),
+      // a remote helper (ext::) runs with GIT_DIR, in the worktree top (get_helper)
+      localRepository: () => this.hooks.helperRepository(),
       // GIT_NAMESPACE: what a local remote's upload-pack and receive-pack serve
       ...(() => {
         const namespace = hostEnvironmentOf(this._workingCopy)?.namespace;
