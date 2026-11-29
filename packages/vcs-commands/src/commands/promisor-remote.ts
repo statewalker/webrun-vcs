@@ -139,6 +139,12 @@ export interface PromisorFetcherOptions {
    * `credential.helper`): an answer for one host never goes to another
    */
   credentialHelper?: HttpCredentialHelper;
+  /**
+   * With no {@link credentialHelper}, whether the helper the configuration names
+   * (`credential.helper`) is asked, as git's child fetch reads it (default true); a served
+   * repository's lazy fetch passes false: its configuration is someone else's
+   */
+  configuredCredentialHelper?: boolean;
   /** git's `warning:` lines of the HTTP client (`rate limited, waiting ...`) */
   warningCallback?: (line: string) => void;
   /**
@@ -232,7 +238,9 @@ export function createPromisorFetcher(
       const { localLazyFetchOf, prepareRemote, protocolVersionOf, withRemoteUploadPack } =
         await import("./remote-transport.js");
       const { remoteHookSession } = await import("./local-transport.js");
-      const credentialHelper = options.credentialHelper ?? (await configuredHelper());
+      const credentialHelper =
+        options.credentialHelper ??
+        (options.configuredCredentialHelper === false ? undefined : await configuredHelper());
       const prepared = await prepareRemote(
         workingCopy,
         url,
@@ -262,7 +270,9 @@ export function createPromisorFetcher(
           // and its GIT_NO_LAZY_FETCH=0: a local promisor's upload-pack fetches what it lacks
           ...localLazyFetchOf(environment, {
             transports: options.transports ?? createDefaultTransports(),
-            ...(credentialHelper ? { credentialHelper } : {}),
+            // the local promisor's own fetch reads that repository's configuration: never
+            // this one's helpers, only one given in code
+            ...(options.credentialHelper ? { credentialHelper: options.credentialHelper } : {}),
             ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
             ...(options.warningCallback ? { warningCallback: options.warningCallback } : {}),
           }),

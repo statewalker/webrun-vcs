@@ -106,6 +106,8 @@ export async function uploadPackHistory(
     ? createPromisorFetcher(workingCopy, {
         ...(lazyFetch.transports ? { transports: lazyFetch.transports } : {}),
         ...(lazyFetch.credentialHelper ? { credentialHelper: lazyFetch.credentialHelper } : {}),
+        // the served repository's configuration is its owner's: no helper it names runs
+        configuredCredentialHelper: false,
         ...(lazyFetch.timeout !== undefined ? { timeout: lazyFetch.timeout } : {}),
         ...(lazyFetch.warningCallback ? { warningCallback: lazyFetch.warningCallback } : {}),
       })
