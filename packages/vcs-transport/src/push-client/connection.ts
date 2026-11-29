@@ -274,7 +274,7 @@ export async function openDuplexReceivePackConnection(
   const pkts = new PktStream(duplex, wait);
   let greeting: Awaited<ReturnType<typeof readServerGreeting>>;
   try {
-    greeting = await readServerGreeting(pkts, await pkts.read());
+    greeting = await readServerGreeting(pkts, await pkts.read(), true);
   } catch (error) {
     release();
     throw error;
