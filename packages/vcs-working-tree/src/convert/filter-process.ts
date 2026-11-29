@@ -157,6 +157,8 @@ interface FilterProcess {
   capabilities: number;
   /** The process's stderr not yet handed on: an unfinished line */
   stderr: string;
+  /** Decodes its stderr across chunks (a character split between two stays whole) */
+  stderrDecoder: TextDecoder;
   /** Where its stderr lines go */
   warn: (line: string) => void;
   /** The exchange in progress: one file at a time, as git's single thread talks to it */
@@ -225,6 +227,7 @@ export class FilterProcessPool {
    */
   private async finish(entry: FilterProcess, before: readonly string[] = []): Promise<void> {
     const outcome = await entry.process.wait().catch(() => undefined);
+    entry.stderr += entry.stderrDecoder.decode();
     if (entry.stderr) {
       entry.warn(entry.stderr);
       entry.stderr = "";
@@ -281,7 +284,7 @@ export class FilterProcessPool {
     const onStderr = (chunk: Uint8Array) => {
       const entry = holder.entry;
       if (!entry) return;
-      entry.stderr += decoder.decode(chunk, { stream: true });
+      entry.stderr += entry.stderrDecoder.decode(chunk, { stream: true });
       const lines = entry.stderr.split("\n");
       entry.stderr = lines.pop() ?? "";
       for (const line of lines) entry.warn(line);
@@ -301,6 +304,7 @@ export class FilterProcessPool {
       reader: new PacketReader(process.stdout),
       capabilities: 0,
       stderr: "",
+      stderrDecoder: new TextDecoder(),
       warn,
       queue: Promise.resolve(),
     };

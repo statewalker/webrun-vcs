@@ -1019,6 +1019,8 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
         sparse,
         undefined,
         new Set(fsmKept.keys()),
+        // reset_head's init_checkout_metadata: HEAD's commit, no ref
+        { treeish: headId },
       );
       // check_updates: the entries written carry the stat of their new files
       await recordWrittenStat(this.staging, worktree, written);
