@@ -1231,6 +1231,8 @@ export class HistorySquashCommand extends HistoryCommandBase {
     const unknown: string[] = [];
     /** `--min-parents`/`--max-parents` as the options leave them (revision.c keeps one pair) */
     let parents: { min: number; max: number } | undefined;
+    /** the last count given: git's get_revision takes a negative one for no limit */
+    let maxCount: number | undefined;
     // RevListCommand reads its ref-option list apart from its mixed list, so with `--not` or
     // a ref option every revision goes to the ordered one (setup_revisions reads one argv)
     const ordered = this.args.some((arg) => WALK_REF_OPTIONS.test(arg));
@@ -1271,9 +1273,9 @@ export class HistorySquashCommand extends HistoryCommandBase {
       } else if (countOption !== undefined) {
         const n = parseCount(countOption);
         if (arg.startsWith("--skip")) revs.setSkip(n);
-        else revs.setMaxCount(n);
-      } else if (/^-\d/.test(arg)) revs.setMaxCount(parseCount(arg.slice(1)));
-      else if (arg.startsWith("-n") && arg.length > 2) revs.setMaxCount(parseCount(arg.slice(2)));
+        else maxCount = n;
+      } else if (/^-\d/.test(arg)) maxCount = parseCount(arg.slice(1));
+      else if (arg.startsWith("-n") && arg.length > 2) maxCount = parseCount(arg.slice(2));
       else if (age !== undefined) {
         const value = longValue(age) as string;
         const t = age.endsWith("-age") ? parseAge(value) : approxidateCareful(value).timestamp;
@@ -1311,6 +1313,7 @@ export class HistorySquashCommand extends HistoryCommandBase {
       }
     }
     if (parents) revs.addCommitFilter(CommitFilters.parents(parents.min, parents.max));
+    if (maxCount !== undefined && maxCount >= 0) revs.setMaxCount(maxCount);
     let resolved: Awaited<ReturnType<RevListCommand["resolve"]>>;
     try {
       resolved = await revs.resolve();

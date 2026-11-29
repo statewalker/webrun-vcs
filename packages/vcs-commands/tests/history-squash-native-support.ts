@@ -188,6 +188,8 @@ export function historySquashTwins(h: HistoryHarness, enabled: boolean, signing:
         ["--max-count=2", "start.."],
         ["--max-count", "2", "start.."],
         ["-2", "start.."],
+        ["--max-count=-1", "start.."],
+        ["--max-count=1", "--max-count=-1", "start.."],
         ["--skip=1", "start.."],
         ["--skip", "2", "start.."],
         ["--min-parents=1", "start.."],
