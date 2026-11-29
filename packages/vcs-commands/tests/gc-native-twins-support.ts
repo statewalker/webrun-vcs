@@ -620,3 +620,22 @@ export function holds(s: GcSnapshot, id: string): string | undefined {
   for (const p of s.packs) if (p.ids.some((x) => x === id || x.startsWith(`${id}@`))) return p.kind;
   return undefined;
 }
+
+/**
+ * `test-tool genrandom <seed> <size>`'s role: `size` bytes no zlib compresses, the same for a
+ * seed (not git's bytes: twins write the file once and copy it).
+ */
+export function genrandom(seed: string, size: number): Buffer {
+  const out = Buffer.alloc(size);
+  let x = 2166136261;
+  for (const c of seed) x = Math.imul(x ^ c.charCodeAt(0), 16777619) >>> 0;
+  for (let i = 0; i < size; i++) {
+    x ^= x << 13;
+    x >>>= 0;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    x >>>= 0;
+    out[i] = x & 255;
+  }
+  return out;
+}
