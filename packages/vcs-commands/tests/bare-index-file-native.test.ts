@@ -9,7 +9,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -115,6 +115,7 @@ git clone -q --bare src bare.git
 async function twins(
   steps: { args: string[]; ours: Ours; input?: string }[],
   indexFile: string | undefined,
+  setup?: (bare: string) => void,
 ): Promise<Outcome[]> {
   const fixtureDir = fixture();
   const sides: Record<string, { outcomes: Outcome[]; indexes: (string | undefined)[] }> = {};
@@ -122,6 +123,7 @@ async function twins(
     const dir = `${fixtureDir}-${side}`;
     execFileSync("cp", ["-a", fixtureDir, dir]);
     const bare = join(dir, "bare.git");
+    setup?.(bare);
     const vars: Record<string, string> =
       indexFile === undefined ? {} : { GIT_INDEX_FILE: join(bare, indexFile) };
     const index = join(bare, indexFile ?? "index");
@@ -206,6 +208,45 @@ describeGit("index-only plumbing in a bare repository against native git", () =>
       "my.index",
     );
     expect(unmerged[2]?.status).toBe(128);
+    // verify_cache names ten conflict stages, then `...`
+    const many = Array.from({ length: 12 }, (_, i) => `100644 ${id} 1\tm${i}\n`).join("");
+    const manyConflicts: Ours = async (git) => {
+      const r = await git.updateIndex().setIndexInfo(many).call();
+      return { status: r.exitCode, stdout: r.output, stderr: r.errors };
+    };
+    const tenAndMore = await twins(
+      [
+        { args: ["update-index", "--index-info"], ours: manyConflicts, input: many },
+        { args: ["write-tree"], ours: writeTree },
+      ],
+      "my.index",
+    );
+    expect(tenAndMore[1]?.stderr).toContain("\n...\n");
+  });
+
+  it("an unreadable index breaks only the commands that read it", async () => {
+    const outcomes = await twins(
+      [
+        {
+          args: ["rev-list", "--count", "HEAD"],
+          ours: async (git) => {
+            let count = 0;
+            for await (const _ of await git.log().call()) count++;
+            return { status: 0, stdout: `${count}\n`, stderr: "" };
+          },
+        },
+      ],
+      undefined,
+      (bare) => writeFileSync(join(bare, "index"), "garbage\n"),
+    );
+    expect(outcomes[0]).toEqual({ status: 0, stdout: "2\n", stderr: "" });
+    // a command reading it dies, natively and ours
+    const dir = fixture();
+    const bare = join(dir, "bare.git");
+    writeFileSync(join(bare, "index"), "garbage\n");
+    expect(run(bare, ["ls-files"]).status).toBe(128);
+    const { git } = await openOursFromEnvironment(root, bare, {});
+    await expect(git.lsFiles().call()).rejects.toThrow();
   });
 
   it("commands needing a working tree still die with git's line", async () => {
@@ -239,6 +280,14 @@ describeGit("index-only plumbing in a bare repository against native git", () =>
           args: ["update-index", "--refresh"],
           ours: refused(async (git) => {
             const r = await git.updateIndex().refresh().call();
+            return { status: r.exitCode, stdout: r.output, stderr: r.errors };
+          }),
+        },
+        {
+          args: ["update-index", "--stdin"],
+          input: "",
+          ours: refused(async (git) => {
+            const r = await git.updateIndex().setStdin("").call();
             return { status: r.exitCode, stdout: r.output, stderr: r.errors };
           }),
         },

@@ -45,19 +45,20 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
         .map((l) => `${l}\n`)
         .join(""),
     });
-    // verify_cache: every conflict stage named
+    // verify_cache: the first ten conflict stages named, then `...`
     const unmerged = entries
       .filter((e) => e.stage !== 0)
       .map((e) => `${e.path}: unmerged (${e.objectId})`);
+    if (unmerged.length > 10) unmerged.splice(10, unmerged.length - 10, "...");
     if (unmerged.length > 0) return die(unmerged);
-    if (!this.missingOk) {
-      const objects = this.workingCopy.history.objects;
-      for (const e of entries) {
-        if (e.intentToAdd || e.mode === FileMode.GITLINK) continue;
-        if (objects && !(await objects.has(e.objectId))) {
-          const mode = e.mode.toString(8).padStart(6, "0");
-          return die([`error: invalid object ${mode} ${e.objectId} for '${e.path}'`]);
-        }
+    // update_one: a null id is invalid even under --missing-ok
+    const objects = this.missingOk ? undefined : this.workingCopy.history.objects;
+    const nullId = this.objectFormat.nullId;
+    for (const e of entries) {
+      if (e.intentToAdd || e.mode === FileMode.GITLINK) continue;
+      if (e.objectId === nullId || (objects && !(await objects.has(e.objectId)))) {
+        const mode = e.mode.toString(8).padStart(6, "0");
+        return die([`error: invalid object ${mode} ${e.objectId} for '${e.path}'`]);
       }
     }
     const treeId = await writeIndexAsTree(this.staging, this.trees, this.objectFormat);

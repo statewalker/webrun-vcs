@@ -55,6 +55,8 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
   };
   // a bare repository's directory (`repositoryPlaceOf`): not a `worktree`, which commands
   // test for to tell a bare repository
+  const staging = admin.staging;
+  let read: Promise<void> | undefined;
   const base = {
     history: admin.history,
     config: admin.config,
@@ -62,7 +64,17 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
     ...(admin.bareRepository ? { bareRepository: admin.bareRepository } : {}),
     // the index ($GIT_INDEX_FILE) for index-only plumbing (`GitCommand.resolveStaging`); no
     // `checkout`, which commands test for to tell a bare repository
-    ...(admin.staging ? { staging: admin.staging } : {}),
+    // `readStaging` reads it once, when a command first reads the index
+    // (`GitCommand.readCurrentIndex`), so commands that never use it never parse the file
+    ...(staging
+      ? {
+          staging,
+          readStaging: (): Promise<void> => {
+            read ??= staging.read();
+            return read;
+          },
+        }
+      : {}),
   };
   return new Proxy(base, {
     get(target, key, receiver) {

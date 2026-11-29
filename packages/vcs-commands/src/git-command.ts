@@ -1391,6 +1391,9 @@ export abstract class GitCommand<T> {
     /** false: the command asks the monitor itself (it needs what the read found first) */
     fsmonitor = true,
   ): Promise<void> {
+    // a bare repository's index (`worktreeAdminWorkingCopy`) is read when first used
+    const wc = this._workingCopy as { readStaging?: () => Promise<void> };
+    if ("readStaging" in wc && typeof wc.readStaging === "function") await wc.readStaging();
     const staging = this.staging;
     if (await staging.isOutdated()) {
       if (staging.hasUnwrittenChanges?.() !== false) {

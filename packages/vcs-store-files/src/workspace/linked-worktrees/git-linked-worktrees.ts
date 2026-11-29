@@ -1136,7 +1136,7 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       gitDir: this.commonDir,
       objectFormat: objectFormatOf(this.history.objects),
     });
-    await staging.read();
+    // read by the first command that uses it (worktreeAdminWorkingCopy's `readStaging`)
     return { history: this.history, config, worktrees: this, bareRepository, staging };
   }
 

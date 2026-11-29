@@ -376,6 +376,8 @@ export class UpdateIndexCommand extends GitCommand<UpdateIndexResult> {
           const badlyQuoted = (): never => {
             throw new Death("line is badly quoted");
           };
+          // cmd_update_index's setup_work_tree before reading stdin, even empty stdin
+          run.setupWorkTree();
           for (const path of inputPaths(this.stdinPaths, this.nulTerminated, badlyQuoted)) {
             await run.updateOne(path);
           }
@@ -709,7 +711,7 @@ class UpdateIndexRun {
   // update_one and its helpers
 
   /** git's `setup_work_tree`, before a path is read or the index refreshed. */
-  private setupWorkTree(): void {
+  setupWorkTree(): void {
     if (this.ctx.bare) throw new Death("this operation must be run in a work tree");
   }
 
