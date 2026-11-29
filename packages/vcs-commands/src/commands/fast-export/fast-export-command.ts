@@ -717,6 +717,8 @@ export class FastExportCommand extends PlumbingCommand {
     /** `--min-parents`/`--max-parents` as the options left them, and the last one's place */
     const parents = { min: 0, max: -1, at: -1 };
     let noWalk: string | undefined;
+    /** the last count given: get_revision takes a negative one for no limit */
+    let lastCount: { at: number; n: number } | undefined;
     let removeEmpty: string | undefined;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i] as string;
@@ -754,8 +756,8 @@ export class FastExportCommand extends PlumbingCommand {
           continue;
         case "-n":
         case "--max-count": {
-          const n = count(args[i + 1]);
-          set(i, (cmd) => cmd.setMaxCount(n));
+          lastCount = { at: i, n: count(args[i + 1]) };
+          set(i, () => undefined);
           options.set(i + 1, () => undefined);
           i++;
           continue;
@@ -882,8 +884,8 @@ export class FastExportCommand extends PlumbingCommand {
         const c = ancestry[1] as string;
         set(i, (cmd) => cmd.addAncestryPath(c));
       } else if (maxCount) {
-        const n = count(maxCount[1]);
-        set(i, (cmd) => cmd.setMaxCount(n));
+        lastCount = { at: i, n: count(maxCount[1]) };
+        set(i, () => undefined);
       } else if (skip) {
         const n = count(skip[1]);
         set(i, (cmd) => cmd.setSkip(n));
@@ -905,6 +907,10 @@ export class FastExportCommand extends PlumbingCommand {
       } else {
         this.usage();
       }
+    }
+    if (lastCount !== undefined && lastCount.n >= 0) {
+      const n = lastCount.n;
+      set(lastCount.at, (cmd) => cmd.setMaxCount(n));
     }
     if (noWalk !== undefined) this.notSupported(noWalk);
     this.removeEmpty = removeEmpty;
