@@ -27,7 +27,7 @@ import {
   RefStorage,
   readFile,
 } from "@statewalker/vcs-core";
-import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { isBeyondSymlinkError } from "@statewalker/vcs-utils/files";
 
 /**
@@ -51,7 +51,9 @@ export class PackedRefsUnterminatedLineError extends Error {
 
 /** packed-backend.c `die_unterminated_line`'s message for `path` (without `fatal: `). */
 export function unterminatedLineMessage(path: string, line: string): string {
-  const shown = line.length < 80 ? line : `${line.slice(0, 75)}...`;
+  // (git counts bytes: a cut inside a UTF-8 sequence keeps its bytes as escapes)
+  const bytes = encodeGitPath(line);
+  const shown = bytes.length < 80 ? line : `${decodeGitPath(bytes.subarray(0, 75))}...`;
   return `unterminated line in ${path}: ${shown}`;
 }
 

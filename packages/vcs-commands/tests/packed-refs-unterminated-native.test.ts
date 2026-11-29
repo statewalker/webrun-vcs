@@ -17,6 +17,7 @@ import {
   openGitLinkedWorktrees,
   PackedRefsUnterminatedLineError,
 } from "@statewalker/vcs-store-files";
+import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node";
 import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -34,7 +35,8 @@ afterEach(() => removeTempDir(root), CLEANUP_TIMEOUT);
 const env = () => nativeGitEnv(root);
 
 function git(cwd: string, args: string[]) {
-  const r = spawnSync("git", args, { cwd, env: env(), encoding: "utf8" });
+  // (latin1: stderr compared byte for byte, a line cut inside a UTF-8 sequence included)
+  const r = spawnSync("git", args, { cwd, env: env(), encoding: "latin1" });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
@@ -69,7 +71,8 @@ async function outcome(run: () => Promise<unknown>): Promise<{ status: number; s
     return { status: 0, stderr: "" };
   } catch (error) {
     const e = error as { exitCode?: number; message: string };
-    return { status: e.exitCode ?? -1, stderr: `${e.message}\n` };
+    const bytes = encodeGitPath(`${e.message}\n`);
+    return { status: e.exitCode ?? -1, stderr: String.fromCharCode(...bytes) };
   }
 }
 
@@ -100,6 +103,8 @@ describe("packed-refs with an unterminated last line (packed-backend.c verify_bu
     ["the header alone", () => "# pack-refs with: peeled fully-peeled sorted "],
     ["a line of 80 characters or more (cut)", (id) => `${id} refs/tags/${"n".repeat(40)}`],
     ["a carriage return last", (id) => `${id} refs/tags/x\r`],
+    ["80 bytes but fewer characters (cut by bytes)", (id) => `${id} refs/tags/${"é".repeat(15)}`],
+    ["a cut inside a UTF-8 sequence", (id) => `${id} refs/tags/a${"é".repeat(15)}`],
   ];
   for (const [label, content] of contents) {
     it(`commands die as git does: ${label}`, async () => {
