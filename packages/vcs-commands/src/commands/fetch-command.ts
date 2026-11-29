@@ -1181,6 +1181,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     const sessionOptions = {
       ...this.remoteSessionOptions(),
       ...(uploadPack !== undefined ? { program: uploadPack } : {}),
+      // transport-helper's warnings while connecting (an ext:: remote given a program)
+      onWarning: (line: string) => messages.push(line),
     };
     // git's fetch runs with fetch_if_missing = 0: its walks read through the history's view
     // without lazy fetch (the facade above), never a store-wide switch
@@ -1497,6 +1499,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     const sessionOptions = {
       ...this.remoteSessionOptions(),
       ...(uploadPack !== undefined ? { program: uploadPack } : {}),
+      // transport-helper's warnings while connecting (an ext:: remote given a program)
+      onWarning: (line: string) => messages.push(line),
     };
     const history = this._workingCopy.history;
     const sessionId = clientSessionIdOf(this.workingCopy);

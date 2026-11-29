@@ -1331,6 +1331,8 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     const sessionOptions = {
       ...this.remoteSessionOptions(),
       ...(this.uploadPack !== undefined ? { program: this.uploadPack } : {}),
+      // transport-helper's warnings while connecting (an ext:: remote given a program)
+      onWarning: (line: string) => messages.push(`${line}\n`),
     };
     // fetch_if_missing = 0 while the fetch runs: its walks read through the history's view
     // without lazy fetch (the facade above)

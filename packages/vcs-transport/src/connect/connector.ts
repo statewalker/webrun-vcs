@@ -33,6 +33,11 @@ export interface GitConnectRequest {
    * in its request line. Default: the service's name.
    */
   program?: string;
+  /**
+   * Receives the `warning:` lines git prints while it connects (transport-helper's "setting
+   * remote service path not supported by protocol" for an `ext::` remote given a `program`)
+   */
+  onWarning?: (line: string) => void;
   /** Extra parameters for the server (git-daemon's `key=value` after the host) */
   extraParams?: Readonly<Record<string, string>>;
   /** Credentials, for transports that use them */

@@ -53,6 +53,14 @@ export interface ExtConnectorOptions {
   exec(command: ExtCommand): Promise<ByteStream>;
 }
 
+/**
+ * transport-helper's warning when `--upload-pack`/`--receive-pack` (or
+ * `remote.<name>.uploadpack`/`receivepack`) names a program: remote-ext has no `option`
+ * capability, so the service's own name runs.
+ */
+export const SERVICE_PATH_WARNING =
+  "warning: setting remote service path not supported by protocol";
+
 /** The lines git adds when the helper's stream ends before the remote spoke. */
 const COULD_NOT_READ =
   "fatal: Could not read from remote repository.\n\n" +
@@ -147,7 +155,8 @@ export function extGitRequest(
  * `ext::<command>` remotes: each session runs the expanded command through `exec` (with
  * `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`), writes `%G`'s request line, and lets the
  * remote speak first. git asks the helper for the service's name, never the program
- * `--upload-pack` names, and sends no `GIT_PROTOCOL`, so the session is protocol v0 unless the
+ * `--upload-pack` names (a program other than the service's name is told to
+ * `request.onWarning` as {@link SERVICE_PATH_WARNING}), and sends no `GIT_PROTOCOL`, so the session is protocol v0 unless the
  * command's peer offers more. `protocol.ext.allow` (default `never`) is checked before any
  * connector is asked.
  *
@@ -167,6 +176,11 @@ export function createExtConnector(options: ExtConnectorOptions): GitTransportCo
         invocation = parseExtCommand(command, service);
       } catch (error) {
         throw new TransportError(`${(error as Error).message}\n${COULD_NOT_READ}`);
+      }
+      // transport-helper's process_connect_service: a program other than the service's own
+      // name is asked of the helper as `option servpath`, which remote-ext does not take
+      if (request.program !== undefined && request.program !== service) {
+        request.onWarning?.(SERVICE_PATH_WARNING);
       }
       const env = {
         GIT_EXT_SERVICE: service,

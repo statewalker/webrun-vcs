@@ -351,6 +351,8 @@ export interface RemoteSessionOptions {
    * `remote.<name>.uploadpack` / `receivepack`); connectors that run one (ssh, git://) use it
    */
   program?: string;
+  /** Receives git's `warning:` lines while connecting (see `GitConnectRequest.onWarning`) */
+  onWarning?: (line: string) => void;
   signal?: AbortSignal;
   /** Dumb HTTP: whether an alternate of the scheme may be used ({@link httpSessionSettings}) */
   alternateAllowed?: (scheme: string) => boolean;
@@ -418,6 +420,7 @@ function connectRequest(
     // git_connect: receive-pack has no v2, so a push asks for v0; connectors never see 2
     protocolVersion: protocolVersionFor(service, options.protocolVersion),
     ...(options.program !== undefined ? { program: options.program } : {}),
+    ...(options.onWarning ? { onWarning: options.onWarning } : {}),
     ...(options.credentials ? { credentials: options.credentials } : {}),
     ...(options.headers ? { headers: options.headers } : {}),
     ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
