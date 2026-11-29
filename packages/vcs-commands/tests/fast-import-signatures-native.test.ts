@@ -57,14 +57,14 @@ function tagWithoutSignature(raw: string): string {
 async function importTwin(
   format: TwinFormat,
   stream: string,
-  args: { commits?: string; tags?: string },
+  args: { commits?: string | string[]; tags?: string },
   extra: Record<string, string> = {},
 ) {
   const dirs = f.twins(format, (dir) => {
     for (const [k, v] of Object.entries(extra)) f.gitOk(dir, "config", k, v);
   });
   const argv = [
-    ...(args.commits ? [`--signed-commits=${args.commits}`] : []),
+    ...[args.commits ?? []].flat().map((mode) => `--signed-commits=${mode}`),
     ...(args.tags ? [`--signed-tags=${args.tags}`] : []),
   ];
   const r = execFileSyncStatus(dirs.native, ["fast-import", "--quiet", ...argv], stream);
@@ -73,7 +73,7 @@ async function importTwin(
     .fastImport()
     .setInput(new Uint8Array(Buffer.from(stream, "latin1")))
     .setMarksFiles(marksFilesOf(createNodeFilesApi({ rootDir: dirs.ours })));
-  if (args.commits) cmd.setSignedCommits(args.commits as FastImportSignMode);
+  for (const mode of [args.commits ?? []].flat()) cmd.setSignedCommits(mode as FastImportSignMode);
   if (args.tags) cmd.setSignedTags(args.tags as FastImportSignMode);
   const out = await cmd.callOutput();
   expect(out.stderr).toBe(r.stderr);
@@ -113,6 +113,13 @@ function execFileSyncStatus(cwd: string, args: string[], input: string) {
     .filter((l) => !l.startsWith("fast-import: dumping crash report"))
     .join("\n");
   return { status: r.status ?? 1, stderr };
+}
+
+/** The stream with the commit message `old` (a whole `data` block) replaced by `msg` */
+function withMessage(stream: string, old: string, msg: string): string {
+  const block = `data ${old.length}\n${old}`;
+  expect(stream).toContain(block);
+  return stream.replace(block, `data ${msg.length}\n${msg}`);
 }
 
 /** `git fast-export --signed-commits=verbatim --signed-tags=verbatim <revs>` of the source */
@@ -226,6 +233,60 @@ describeIfModes("git fast-import verifying signature modes (t9305, t9306)", () =
     await importTwin("ssh", modified, { commits: `sign-if-invalid=${key}` }, bad);
   });
 
+  it('t9305-fast-import-signatures.sh: "sign invalid commit with explicit keyid" (a later bare sign-if-invalid keeps the key: parse_sign_mode)', async () => {
+    const modified = exportOf("ssh-signing").replace("SSH signed commit", "SSH forged commit");
+    const bad = { "user.signingKey": "not-a-real-key-id" };
+    const key = f.formatConfig("ssh")["user.signingKey"] as string;
+    const r = await importTwin(
+      "ssh",
+      modified,
+      { commits: [`sign-if-invalid=${key}`, "sign-if-invalid"] },
+      bad,
+    );
+    expect(r.status).toBe(0);
+  });
+
+  it('t9305-fast-import-signatures.sh: "handle signature invalidated by message change with --signed-commits=$mode" (subjects as find_commit_subject finds them: C isspace, a blank last line without newline)', async () => {
+    const stream = exportOf("ssh-signing");
+    for (const msg of [
+      "SSH forged commit\n\n\xa0\nreal subject\n",
+      "SSH forged commit\n\n\v\nreal subject\n",
+      "SSH forged commit\n\n \t",
+      "SSH forged commit\n\n\n  \t",
+    ]) {
+      const r = await importTwin("ssh", withMessage(stream, "SSH signed commit\n", msg), {
+        commits: "strip-if-invalid",
+      });
+      expect(r.stderr).toContain("stripping invalid signature for commit");
+    }
+  });
+
+  it("sign-if-invalid refuses a commit signed only in the other hash's header (statewalker/webrun-vcs#645)", async () => {
+    // native git 2.56.1 crashes here (strbuf_addstr of a NULL payload): no twin; ours dies
+    // rather than sign an empty payload
+    const stream = exportOf("ssh-signing");
+    expect(stream).toMatch(/^gpgsig sha1 ssh$/m);
+    const sha256Only = stream.replace(/^gpgsig sha1 ssh$/m, "gpgsig sha256 ssh");
+    const dirs = f.twins("ssh", () => {});
+    const g = await f.ours(dirs.ours);
+    const out = await g
+      .fastImport()
+      .setInput(new Uint8Array(Buffer.from(sha256Only, "latin1")))
+      .setExportMarks("marks")
+      .setMarksFiles(marksFilesOf(createNodeFilesApi({ rootDir: dirs.ours })))
+      .setSignedCommits("sign-if-invalid")
+      .callOutput();
+    expect(out.exitCode).toBe(128);
+    expect(out.stderr).toBe(
+      "warning: replacing invalid signature for commit\n  allegedly by unknown\n" +
+        "fatal: cannot sign commit 'SSH signed commit': its only signature is in the " +
+        "gpgsig-sha256 header\n",
+    );
+    expect(f.gitOk(dirs.ours, "for-each-ref")).toBe("");
+    // the marks are exported as on any death
+    expect(readFileSync(join(dirs.ours, "marks"), "latin1")).toMatch(/^:1 [0-9a-f]{40}\n/);
+  });
+
   it('t9306-fast-import-signed-tags.sh: "sign invalid tag with explicit keyid"', async () => {
     const modified = exportOf("ssh-signed").replace("SSH signed tag", "SSH forged tag");
     const bad = { "user.signingKey": "not-a-real-key-id" };
@@ -291,6 +352,56 @@ describe.skipIf(!nativeGitAvailable())("git fast-import --signed-* options acros
         expect(out.stderr, options.join(" ")).toBe(expected);
         expect(out.exitCode, options.join(" ")).toBe(native.status);
         expect(marks(), options.join(" ")).toBe(nativeMarks);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('t9305-fast-import-signatures.sh: "import commit with no signature with --signed-commits=$mode" (options apply in argv order: --relative-marks around --export-marks, git 2.43 dying at the first --signed-*)', async () => {
+    const root = mkdtempSync(join(tmpdir(), "fast-import-signed-order-"));
+    try {
+      const compatibility = nativeMinor === 43 ? "2.43" : "2.56";
+      const stream = "blob\nmark :1\ndata 2\nx\n";
+      for (const options of [
+        ["--relative-marks", "--export-marks=marks", "--signed-commits=strip"],
+        ["--export-marks=marks", "--relative-marks", "--signed-commits=strip"],
+        ["--export-marks=marks", "--signed-commits=strip", "--relative-marks"],
+        ["--relative-marks", "--export-marks=marks", "--no-relative-marks"],
+      ]) {
+        const dir = mkdtempSync(join(root, "t-"));
+        execFileSync("git", ["init", "-q", dir]);
+        const paths = [join(dir, "marks"), join(dir, ".git/info/fast-import/marks")];
+        const marks = () =>
+          paths.map((p) => (existsSync(p) ? readFileSync(p, "latin1") : undefined));
+        const native = spawnSync("git", ["fast-import", "--quiet", ...options], {
+          cwd: dir,
+          input: stream,
+          encoding: "latin1",
+          env: nativeGitEnv(root),
+        });
+        const nativeMarks = marks();
+        for (const p of paths) rmSync(p, { force: true });
+        const git = await openOurs(dir);
+        const cmd = git
+          .fastImport()
+          .setInput(stream)
+          .setCompatibility(compatibility)
+          .setMarksFiles(marksFilesOf(createNodeFilesApi({ rootDir: dir })));
+        for (const o of options) {
+          if (o === "--relative-marks") cmd.setRelativeMarks(true);
+          else if (o === "--no-relative-marks") cmd.setRelativeMarks(false);
+          else if (o.startsWith("--export-marks=")) cmd.setExportMarks(o.slice(15));
+          else cmd.setSignedCommits(o.slice(o.indexOf("=") + 1) as FastImportSignMode);
+        }
+        const out = await cmd.callOutput();
+        const expected = (native.stderr ?? "")
+          .split("\n")
+          .filter((l) => !l.startsWith("fast-import: dumping crash report"))
+          .join("\n");
+        expect(out.stderr, options.join(" ")).toBe(expected);
+        expect(out.exitCode, options.join(" ")).toBe(native.status);
+        expect(marks(), options.join(" ")).toEqual(nativeMarks);
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
