@@ -640,7 +640,9 @@ async function fetchPackV2(
       section = await pkts.readLine();
       if (section === undefined) throw new TransportError("The fetch response ends early");
     }
-    // the pack's sections: shallow-info, wanted-refs, packfile-uris, packfile
+    // the pack's sections: shallow-info, wanted-refs, packfile-uris, packfile. shallow-info and
+    // wanted-refs are taken in either order: released upload-pack writes wanted-refs first
+    // (which released fetch-pack refuses), git master and ours shallow-info first (#571)
     const shallowUpdate: ServerShallowUpdate = { shallow: [], unshallow: [] };
     while (section !== "packfile") {
       if (section === undefined) throw new TransportError("The fetch response has no packfile");
