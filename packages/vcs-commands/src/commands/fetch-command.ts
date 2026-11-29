@@ -72,6 +72,7 @@ import {
   promisorRemoteReplyOf,
   resetPromisorAcceptance,
 } from "./promisor-remote-reply.js";
+import { verifyRefTarget } from "./ref-target-verification.js";
 import { withRemoteUploadPack } from "./remote-transport.js";
 import { clientSessionIdOf } from "./session-id.js";
 import {
@@ -1070,6 +1071,19 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       gzipRequests: this.gzipRequests,
       repository: createRepositoryFacade({ history: historyWithoutLazyFetch(history) }),
       refStore: createTransportRefStore(history.refs),
+      // ref_transaction_update's checks of each new value (git 2.43: while preparing)
+      verifyRefTarget: async (ref: string, oid: string) => {
+        // (git's fetch runs with fetch_if_missing = 0: parse_object fetches nothing)
+        const objects = historyWithoutLazyFetch(history).objects;
+        if (!objects) return undefined;
+        const refusal = await verifyRefTarget(
+          objects,
+          { name: ref, new: oid as ObjectId },
+          { compatibility },
+        );
+        return refusal?.message;
+      },
+      verifyRefTargetAt: compatibility === "2.43" ? "prepare" : "queue",
       refspecs,
       opportunisticRefspecs: opportunistic.length > 0 ? opportunistic : undefined,
       // fetch.c do_fetch: a branch a worktree has checked out is not fetched into (the
@@ -1241,6 +1255,12 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     trackingUpdates.push(...result.refUpdates.map(toTrackingRefUpdate));
     // a failed --atomic transaction: git's error after the ref lines
     if (result.refTransactionError !== undefined) errors.push(result.refTransactionError);
+    // git 2.43 refused a new value while preparing the --atomic transaction: do_fetch returns
+    // ref_transaction_commit's TRANSACTION_GENERIC_ERROR (-2), exit status 254
+    const atomicTargetRefused =
+      compatibility === "2.43" &&
+      result.refTransactionError !== undefined &&
+      result.refUpdates.some((u) => u.targetError !== undefined);
 
     const marked = await markedOf(result);
     // store_updated_refs: a ref rejected for the shallow commits it needs is skipped, with
@@ -1262,7 +1282,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     // FETCH_HEAD stays as truncated. A failed --atomic transaction (the ref store refused it)
     // jumps to the cleanup as well, past set_head; without --atomic the fetch goes on
     const atomicFailed = this.atomic && result.refUpdates.some((u) => u.status === "rejected");
-    const refused = refusedUpdate(result) || atomicFailed;
+    // (git 2.5x's refusal of a new value, when queued, ends the fetch as a refused update)
+    const refused = refusedUpdate(result, compatibility !== "2.43") || atomicFailed;
     // git 2.43's do_fetch: an --atomic fetch that refused an update aborts its transaction
     // and prints the abort's (empty) error, `error: `
     if (this.atomic && refusedUpdate(result) && compatibility === "2.43") errors.push("");
@@ -1274,11 +1295,17 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     if (this.setUpstream && !refused) {
       await this.setUpstreamOf(result, useConfig ? mergeRefs : [], messages);
     }
-    const display = await this.displayLines(remoteUrl, trackingUpdates, result, entries, {
-      verbose: this.verbose,
-      porcelain: this.porcelain,
-      compact: !this.porcelain && store.value("fetch.output") === "compact",
-    });
+    const { display, refErrors } = await this.displayLines(
+      remoteUrl,
+      trackingUpdates,
+      result,
+      entries,
+      {
+        verbose: this.verbose,
+        porcelain: this.porcelain,
+        compact: !this.porcelain && store.value("fetch.output") === "compact",
+      },
+    );
 
     if (followHead && !refused) {
       // git: "way too many cases where this can go wrong ... fail silently"
@@ -1325,6 +1352,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       isEmpty: result.isEmpty,
       messages,
       display,
+      ...(refErrors.length > 0 ? { refErrors } : {}),
+      ...(atomicTargetRefused ? { exitCode: 254 } : {}),
       ...(errors.length > 0 ? { errors } : {}),
       ...submodules,
     };
@@ -1797,7 +1826,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     result: FetchClientResult,
     entries: readonly { remoteRef: string; notForMerge: boolean }[],
     format: { verbose: boolean; porcelain: boolean; compact: boolean },
-  ): Promise<string[]> {
+  ): Promise<{ display: string[]; refErrors: { line: string; at: number }[] }> {
     const { verbose, porcelain, compact } = format;
     const fetchedLocal = new Set(result.fetched.map((f) => f.localRef).filter((l) => l));
     const backfilled = new Set(result.backfilledTags);
@@ -1842,10 +1871,20 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     const toMerge = new Set(entries.filter((e) => !e.notForMerge).map((e) => e.remoteRef));
     const byLocal = new Map(result.refUpdates.map((u) => [u.localRef, u]));
     const taken = new Set<string>();
+    // the refusals of new values (ref_transaction_update): git 2.5x prints them as it queues
+    // the updates, before every line; 2.43 as it writes each ref, right before its line
+    const compatibility = this.compatibility ?? this.hooks.compatibility;
+    const refErrors: { line: string; shown: number }[] = [];
     const lineOf = (u: FetchRefUpdate | undefined) => {
       if (!u || taken.has(u.localRef)) return;
       taken.add(u.localRef);
       const entry = fetchUpdateDisplay(u, verbose);
+      if (u.targetError !== undefined && !u.aborted) {
+        refErrors.push({
+          line: `error: ${u.targetError}`,
+          shown: compatibility === "2.43" && entry ? shown.length : -1,
+        });
+      }
       if (entry) shown.push(entry);
     };
     for (const merge of [true, false]) {
@@ -1871,7 +1910,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       }
     }
     for (const u of result.refUpdates) if (!fetchedLocal.has(u.localRef)) lineOf(u);
-    if (this.dryRun && !refusedUpdate(result)) {
+    if (this.dryRun && !refusedUpdate(result, compatibility !== "2.43")) {
       // a dry run queues no update, so git's backfill_tags finds the tags of the ref map
       // (whose objects are here now) still missing and stores them again: their lines come
       // twice, the backfill's in name order with those found in the fetched history
@@ -1885,13 +1924,23 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     // git 2.5x (do_fetch): a ref update refused (non-fast-forward, a tag it would clobber)
     // jumps to the cleanup before transport_summary_width is computed, so every line is
     // printed with a summary width of 0 (2.43 printed them as they come, padded)
-    if (porcelain) return [...lines, ...shown.map(porcelainLine)];
-    const compatibility = this.compatibility ?? this.hooks.compatibility;
+    // each refusal's place: before the display line (index) it comes before
+    const placed = (base: number) =>
+      refErrors.map((e) => ({
+        line: e.line,
+        at: e.shown < 0 ? 0 : e.shown === 0 && lines.length === 0 ? 0 : base + e.shown,
+      }));
+    if (porcelain) {
+      return { display: [...lines, ...shown.map(porcelainLine)], refErrors: placed(lines.length) };
+    }
     const summaryWidth =
-      refusedUpdate(result) && compatibility !== "2.43" ? 0 : result.summaryWidth;
+      refusedUpdate(result, compatibility !== "2.43") && compatibility !== "2.43"
+        ? 0
+        : result.summaryWidth;
     const main = formatFetchDisplay(shown, { url, summaryWidth, refcolWidth, compact });
     // the URL line once, before whichever line comes first
-    return lines.length > 0 ? [...lines, ...main.slice(1)] : main;
+    const display = lines.length > 0 ? [...lines, ...main.slice(1)] : main;
+    return { display, refErrors: placed(lines.length > 0 ? lines.length : 1) };
   }
 
   /**
@@ -2326,8 +2375,12 @@ function refNameMatches(ref: string, fullName: string): boolean {
  * a tag it would clobber), not by the ref store: git 2.5x's do_fetch then goes to its
  * cleanup.
  */
-function refusedUpdate(result: FetchClientResult): boolean {
-  return result.refUpdates.some((u) => u.status === "rejected" && u.storeError === undefined);
+function refusedUpdate(result: FetchClientResult, queuedChecks = false): boolean {
+  return result.refUpdates.some(
+    (u) =>
+      u.status === "rejected" &&
+      (u.storeError === undefined || (queuedChecks && u.targetError !== undefined)),
+  );
 }
 
 /**
@@ -2345,8 +2398,13 @@ function porcelainLine(entry: FetchDisplayEntry): string {
  * `-q`), its messages, its errors, then its submodules' lines.
  */
 export function fetchOutputText(result: FetchResult, quiet = false): string {
+  const display = quiet ? [] : [...(result.display ?? [])];
+  // refusals of new values, each before the display line it precedes (all first when quiet)
+  for (const e of [...(result.refErrors ?? [])].reverse()) {
+    display.splice(Math.min(quiet ? 0 : e.at, display.length), 0, e.line);
+  }
   const lines = [
-    ...(quiet ? [] : (result.display ?? [])),
+    ...display,
     ...result.messages,
     ...(result.errors ?? []).map((e) => `error: ${e}`),
   ];
