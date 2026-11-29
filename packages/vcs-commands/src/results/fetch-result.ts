@@ -87,7 +87,11 @@ export interface FetchResult {
    * per line, in its object set's order: sort to compare)
    */
   negotiatedCommits?: ObjectId[];
-  /** `--negotiate-only` that could not negotiate (protocol v0, no `wait-for-done`): 255, git's */
+  /**
+   * git's exit status where it is neither 0 nor 1: `--negotiate-only` that could not negotiate
+   * (protocol v0, no `wait-for-done`), 255; git 2.43's `--atomic` transaction failing on a
+   * refused new value, 254
+   */
   exitCode?: number;
   /**
    * The ref lines git prints on stderr (`From <url>`, ` * [new branch]  main -> origin/main`,
@@ -99,6 +103,15 @@ export interface FetchResult {
    * `<flag> <old-id> <new-id> <local-ref>` lines without the `From` line.
    */
   display?: string[];
+  /**
+   * The refusals of new values git reports as `error: ` lines among the ref lines
+   * (`trying to write non-commit object <id> to branch '<ref>'`, `trying to write ref
+   * '<ref>' with nonexistent object <id>`; under git 2.43 `cannot update ref '<ref>': `
+   * first), each printed before the {@link display} line at index `at` (2.5x: all first; 2.43:
+   * right before the refused ref's line); with `-q` they are printed all the same. A refused
+   * ref's own line reads `! ... (unable to update local ref)`.
+   */
+  refErrors?: { line: string; at: number }[];
   /**
    * What failed without stopping the fetch (a refused prune), where git reports an error
    * and exits 1; absent when nothing failed

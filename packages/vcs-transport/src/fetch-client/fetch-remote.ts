@@ -216,6 +216,19 @@ export interface FetchClientOptions {
    */
   writeFirst?: (result: FetchClientResult) => Promise<ReadonlySet<string>> | ReadonlySet<string>;
   /**
+   * What git checks of a ref update's new value (refs.c `ref_transaction_update`: the object
+   * exists, a branch names a commit): git's message (without `error: `) for a value it
+   * refuses, else undefined. The caller words it for its git version.
+   */
+  verifyRefTarget?: (localRef: string, oid: string) => Promise<string | undefined>;
+  /**
+   * When {@link verifyRefTarget} refuses: `queue` (git 2.5x: when the update is queued, so a
+   * refused update ends the fetch before its tag backfill, as a rejected one does), or
+   * `prepare` (git 2.43: when its transaction is prepared, the fetch going on: one ref's own
+   * transaction, or the whole `--atomic` one). Default `queue`.
+   */
+  verifyRefTargetAt?: "queue" | "prepare";
+  /**
    * Commit the ref transaction even when it holds no update, so the reference-transaction
    * hook hears an empty one (`preparing`, `prepared`, `committed`): git 2.5x's do_fetch
    * always commits its transaction, a dry run's and one whose every update was refused
@@ -1075,9 +1088,12 @@ export async function fetchFromConnection(
     const refused =
       backfill.length > 0 &&
       (
-        await planRefUpdates([...planned, ...followed, ...opportunistic], repository, refStore, {
-          force: options.force,
-        })
+        await refuseRefTargets(
+          await planRefUpdates([...planned, ...followed, ...opportunistic], repository, refStore, {
+            force: options.force,
+          }),
+          options,
+        )
       ).some((u) => u.status === "rejected");
     if (refused || backfill.length === 0) {
       // nothing to backfill, or a refusal: the tags found in the fetched history are left
@@ -1122,14 +1138,12 @@ export async function fetchFromConnection(
   const lengths = await abbrevLengthsOf(repository, abbrevIds, options.abbrev ?? -1);
   result.abbrevLengths = lengths;
   result.summaryWidth = transportSummaryWidth(widthIds, lengths);
-  result.refUpdates = await planRefUpdates(
-    [...planned, ...followed, ...opportunistic],
-    repository,
-    refStore,
-    {
+  result.refUpdates = await refuseRefTargets(
+    await planRefUpdates([...planned, ...followed, ...opportunistic], repository, refStore, {
       force: options.force,
       lengths,
-    },
+    }),
+    options,
   );
   // fetch.c do_fetch: a ref update refused (update_local_ref: a non-fast-forward, a tag it
   // would clobber) ends the fetch before backfill_tags: the tags found in the fetched
@@ -1217,6 +1231,9 @@ export async function fetchFromConnection(
       ...(options.batchNonAtomic ? { batchNonAtomic: true } : {}),
       ...(writeFirst && writeFirst.size > 0 ? { writeFirst } : {}),
       ...(options.emptyTransaction ? { emptyTransaction: true } : {}),
+      ...(options.verifyRefTarget && options.verifyRefTargetAt === "prepare"
+        ? { verifyTarget: options.verifyRefTarget }
+        : {}),
       deletes,
       message: options.reflogMessage,
       reflogAction: options.reflogAction,
@@ -1245,6 +1262,31 @@ export async function fetchFromConnection(
     await refStore.batch?.([], { emptyTransaction: true });
   }
   return result;
+}
+
+/**
+ * The updates git refuses when queueing them (`ref_transaction_update`, git 2.5x): each
+ * becomes `rejected` as the ref store's refusal of an accepted update reads (`!`, `unable to
+ * update local ref`), its message in `targetError`. Updates git does not write (rejected, up
+ * to date) are not checked.
+ */
+async function refuseRefTargets(
+  updates: FetchRefUpdate[],
+  options: Pick<FetchClientOptions, "verifyRefTarget" | "verifyRefTargetAt">,
+): Promise<FetchRefUpdate[]> {
+  const verify = options.verifyRefTarget;
+  if (!verify || options.verifyRefTargetAt === "prepare") return updates;
+  for (const u of updates) {
+    if (u.status === "rejected" || u.status === "up-to-date") continue;
+    const error = await verify(u.localRef, u.newOid);
+    if (error === undefined) continue;
+    u.accepted = u.status;
+    u.status = "rejected";
+    u.reason = "unable to update local ref";
+    u.storeError = error;
+    u.targetError = error;
+  }
+  return updates;
 }
 
 const FETCH_RESULT = Symbol.for("@statewalker/vcs-transport:fetch-result");
