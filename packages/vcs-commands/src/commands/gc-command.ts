@@ -7,6 +7,7 @@ import { GitApiError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import { hostEnvironmentOf } from "./git-ident.js";
+import { repackMidxSettingsDeath } from "./repack-command.js";
 import { WorktreePruneCommand } from "./worktree-prune-command.js";
 
 /**
@@ -388,6 +389,16 @@ export class GarbageCollectCommand extends GitCommand<GCCommandResult> {
       packRefsStep: packRefs,
       beforeObjects: pruneWorktrees,
       afterObjects: pruneWorktrees,
+      // gc's `git repack` dies on the repack.midx* values it refuses (2.55+), and gc after it
+      // (odb_optimize's error, then `die(NULL)`)
+      beforeRepack: async () => {
+        const death = repackMidxSettingsDeath(
+          RemoteConfigStore.from(this.workingCopy),
+          this.hooks.compatibility,
+        );
+        if (death)
+          throw new GitApiError(`${death}\nerror: failed to run (null)`, { exitCode: 128 });
+      },
       ...(this._prune === false ? { prune: false } : {}),
       ...(pruneExpireMs !== undefined ? { pruneExpireMs } : {}),
       ...(this._cruft !== undefined ? { cruftPacks: this._cruft } : {}),

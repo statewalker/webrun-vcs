@@ -206,6 +206,10 @@ function fakeServer(options: {
   ackOnce?: boolean;
   /** The pack section's packets (default: an empty pack on band 1, then a flush) */
   packSection?: Uint8Array[];
+  /** The sections before `packfile` of the final answer (instead of `shallowInfo`'s) */
+  sections?: Uint8Array[];
+  /** The v2 `fetch=` capability's value (default `shallow`) */
+  fetchFeatures?: string;
 }): { connection: UploadPackConnection; rounds: Round[] } {
   const rounds: Round[] = [];
   const acked = new Set<string>();
@@ -215,7 +219,7 @@ function fakeServer(options: {
     options.version === 2
       ? new Map([
           ["agent", "fake/1"],
-          ["fetch", "shallow"],
+          ["fetch", options.fetchFeatures ?? "shallow"],
         ])
       : new Map(
           [
@@ -254,9 +258,11 @@ function fakeServer(options: {
       const ready = options.ready?.(rounds.length) ?? false;
       if (options.version === 2) {
         if (done) {
-          const shallow = options.shallowInfo
-            ? [pkt("shallow-info"), ...options.shallowInfo.map((l) => pkt(l)), DELIM]
-            : [];
+          const shallow =
+            options.sections ??
+            (options.shallowInfo
+              ? [pkt("shallow-info"), ...options.shallowInfo.map((l) => pkt(l)), DELIM]
+              : []);
           return respond([...shallow, pkt("packfile"), ...pack]);
         }
         const acks = common.length ? common.map((c) => pkt(`ACK ${c}`)) : [pkt("NAK")];
@@ -544,4 +550,44 @@ describe("fetchPack: a failure after the import leaves no quarantine", () => {
     );
     expect(discarded).toEqual([1]);
   });
+});
+
+/**
+ * statewalker/webrun-vcs#571: released upload-pack (2.43, 2.56) writes `wanted-refs` before
+ * `shallow-info`, which released fetch-pack refuses; git master and our server write
+ * `shallow-info` first. Our client takes either order.
+ */
+describe("fetchPack: the shallow-info and wanted-refs sections in either order", () => {
+  const wanted = oid("wanted");
+  const shallowInfo = [pkt("shallow-info"), pkt(`shallow ${oid("edge")}`), DELIM];
+  const wantedRefs = [pkt("wanted-refs"), pkt(`${wanted} refs/heads/main`), DELIM];
+  for (const [name, sections] of [
+    ["shallow-info first (git master, ours)", [...shallowInfo, ...wantedRefs]],
+    ["wanted-refs first (released upload-pack)", [...wantedRefs, ...shallowInfo]],
+  ] as const) {
+    it(name, async () => {
+      const { connection } = fakeServer({
+        version: 2,
+        stateless: true,
+        has: new Set(),
+        fetchFeatures: "shallow ref-in-want",
+        sections: [...sections],
+      });
+      const updates: unknown[] = [];
+      const result = await fetchPack(
+        connection,
+        new Graph(),
+        request([], {
+          depth: 1,
+          deepenRelative: true,
+          wantRefs: [{ name: "refs/heads/main", oid: wanted }],
+          onShallowUpdate: (update) => {
+            updates.push(update);
+          },
+        }),
+      );
+      expect(updates).toEqual([{ shallow: [oid("edge")], unshallow: [] }]);
+      expect(result.wantedRefs).toEqual(new Map([["refs/heads/main", wanted]]));
+    });
+  }
 });
