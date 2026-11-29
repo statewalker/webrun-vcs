@@ -118,11 +118,11 @@ function stderrLines(text: string): string {
     .join("\n");
 }
 
-async function oursExport(dir: string, args: string[]) {
+async function oursExport(dir: string, args: string[], marksDir = dir) {
   const git = await openOurs(dir);
   const cmd = exportArgs(git.fastExport(), args)
     .setCompatibility(compatibility)
-    .setMarksFiles(marksFiles(dir));
+    .setMarksFiles(marksFiles(marksDir));
   const out = await cmd.callOutput();
   return {
     status: out.exitCode,
@@ -147,7 +147,10 @@ async function exportTwin(args: string[], dir = repo) {
       : undefined;
   expect(actual.stdout).toBe(expected.stdout);
   expect(actual.status).toBe(expected.status);
-  expect(actual.stderr).toBe(expected.stderr);
+  // a usage error: git's usage line, not its option list
+  if (expected.status === 129) {
+    expect(actual.stderr.split("\n")[0]).toBe(expected.stderr.split("\n")[0]);
+  } else expect(actual.stderr).toBe(expected.stderr);
   expect(ourMarks).toBe(nativeMarks);
   return expected;
 }
@@ -1180,3 +1183,175 @@ describeGit("git fast-export rename and copy detection against native git", () =
     await exportTwin(["-C", "main"], dir);
   });
 });
+
+describeGit(
+  "git fast-export rev-list options and t9350's remaining cases against native git",
+  () => {
+    beforeAll(() => {
+      root = mkdtempSync(join(tmpdir(), "fast-export-revs-native-"));
+      const version = gitOk(root, root, "--version");
+      compatibility = /git version 2\.(\d+)/.exec(version)?.[1] === "43" ? "2.43" : "2.56";
+    });
+
+    afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+    /** t9350's history up to 'rein' */
+    function t9350History(name: string): string {
+      const dir = emptyRepo(name);
+      put(dir, "file0", "break it\n");
+      put(dir, "file", "Wohlauf\n");
+      g(dir, "add", "file0", "file");
+      g(dir, "commit", "-q", "-m", "initial");
+      put(dir, "file", "die Luft\n");
+      put(dir, "file2", "geht frisch\n");
+      g(dir, "add", "file", "file2");
+      g(dir, "commit", "-q", "-m", "second");
+      put(dir, "file2", "und\n");
+      g(dir, "commit", "-q", "-m", "third", "file2");
+      g(dir, "tag", "rein");
+      return dir;
+    }
+
+    it('t9350-fast-export.sh: "fast-export --first-parent outputs all revisions output by revision walk"', async () => {
+      const dir = emptyRepo("first-parent");
+      testCommit(dir, "A");
+      g(dir, "checkout", "-q", "-b", "topic1");
+      testCommit(dir, "B");
+      g(dir, "checkout", "-q", "main");
+      g(dir, "merge", "-q", "--no-ff", "--no-edit", "topic1");
+      g(dir, "checkout", "-q", "-b", "topic2");
+      testCommit(dir, "C");
+      g(dir, "checkout", "-q", "main");
+      g(dir, "merge", "-q", "--no-ff", "--no-edit", "topic2");
+      testCommit(dir, "D");
+      const plain = await exportRoundTrip(["main", "--", "--first-parent"], dir);
+      const reversed = await exportTwin(["main", "--", "--first-parent", "--reverse"], dir);
+      expect(reversed.stdout).toBe(plain.stdout);
+      await exportTwin(["--first-parent", "main"], dir);
+      await exportTwin(["--reference-excluded-parents", "main", "--", "--first-parent"], dir);
+      await exportTwin(["main", "--", "--first-parent", "--", "A.t"], dir);
+      await exportTwin(["--all", "--", "--no-merges"], dir);
+      await exportTwin(["main", "--", "--full-history", "--", "B.t"], dir);
+    });
+
+    it('t9350-fast-export.sh: "merge commit gets exported with --import-marks"', async () => {
+      const dir = emptyRepo("merging");
+      testCommit(dir, "initial");
+      g(dir, "checkout", "-q", "-b", "topic");
+      testCommit(dir, "on-topic");
+      g(dir, "checkout", "-q", "main");
+      testCommit(dir, "on-main");
+      g(dir, "merge", "-q", "--no-ff", "-m", "Yeah", "topic");
+      put(dir, "marks", `:1 ${gitOk(root, dir, "rev-parse", "HEAD^^").trim()}\n`);
+      const { stdout } = await exportTwin(["--import-marks=marks", "main"], dir);
+      expect(stdout).toContain("Yeah");
+      await exportTwin(["--import-marks=marks", "--export-marks=marks-out", "main"], dir);
+    });
+
+    it('t9350-fast-export.sh: "test bidirectionality"', async () => {
+      const base = t9350History("bidi");
+      const nativeDir = join(root, "bidi-native");
+      const oursDir = join(root, "bidi-ours");
+      execFileSync("cp", ["-a", base, nativeDir]);
+      execFileSync("cp", ["-a", base, oursDir]);
+      const fileText = (dir: string, f: string) =>
+        existsSync(join(dir, f)) ? readFileSync(join(dir, f), "latin1") : undefined;
+      const there = [
+        "--export-marks=marks-cur",
+        "--import-marks-if-exists=marks-cur",
+        "--branches",
+      ];
+      const back = ["--export-marks=marks-new", "--import-marks-if-exists=marks-new", "--branches"];
+      for (let round = 0; round < 2; round++) {
+        const native = gitIn(nativeDir, ["fast-export", ...there]);
+        const ours = await oursExport(oursDir, there);
+        expect(ours.stdout).toBe(native.stdout);
+        expect(ours.status).toBe(native.status);
+        expect(fileText(oursDir, "marks-cur")).toBe(fileText(nativeDir, "marks-cur"));
+        for (const [dir, stream] of [
+          [nativeDir, native.stdout],
+          [oursDir, ours.stdout],
+        ] as const) {
+          if (!existsSync(join(dir, "marks-test"))) gitOk(root, dir, "init", "-q", "marks-test");
+          const imported = gitIn(
+            dir,
+            [
+              "--git-dir=marks-test/.git",
+              "fast-import",
+              "--quiet",
+              "--export-marks=marks-new",
+              "--import-marks-if-exists=marks-new",
+            ],
+            Buffer.from(stream, "latin1"),
+          );
+          expect(imported.status).toBe(0);
+        }
+        tick++;
+        for (const dir of [nativeDir, oursDir]) {
+          const test = join(dir, "marks-test");
+          gitIn(test, ["reset", "-q", "--hard"]);
+          put(test, "file", `Wohlauf ${round}\n`);
+          gitIn(test, ["commit", "-q", "-a", "-m", `back in time ${round}`]);
+        }
+        const nativeBack = gitIn(nativeDir, ["--git-dir=marks-test/.git", "fast-export", ...back]);
+        const oursBack = await oursExport(join(oursDir, "marks-test"), back, oursDir);
+        expect(oursBack.stdout).toBe(nativeBack.stdout);
+        expect(fileText(oursDir, "marks-new")).toBe(fileText(nativeDir, "marks-new"));
+        for (const [dir, stream] of [
+          [nativeDir, nativeBack.stdout],
+          [oursDir, oursBack.stdout],
+        ] as const) {
+          const imported = gitIn(
+            dir,
+            [
+              "fast-import",
+              "--quiet",
+              "--export-marks=marks-cur",
+              "--import-marks-if-exists=marks-cur",
+            ],
+            Buffer.from(stream, "latin1"),
+          );
+          expect(imported.status).toBe(0);
+        }
+        expect(repositoryState(oursDir)).toEqual(repositoryState(nativeDir));
+        expect(fileText(oursDir, "marks-cur")).toBe(fileText(nativeDir, "marks-cur"));
+      }
+    });
+
+    it('t9350-fast-export.sh: "setup submodule", "submodule fast-export | fast-import"', async () => {
+      const dir = t9350History("with-sub");
+      const sub = join(dir, "sub");
+      gitOk(root, dir, "init", "-q", "-b", "main", "sub");
+      put(sub, "file", "test file\n");
+      g(sub, "add", "file");
+      g(sub, "commit", "-q", "-m", "sub_initial");
+      g(dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub");
+      g(dir, "commit", "-q", "-m", "initial");
+      put(sub, "file", "test file\nmore data\n");
+      g(sub, "add", "file");
+      g(sub, "commit", "-q", "-m", "sub_second");
+      g(dir, "add", "sub");
+      g(dir, "commit", "-q", "-m", "second");
+      const { stdout } = await exportRoundTrip(["--signed-tags=strip", "--all"], dir);
+      expect(stdout).toMatch(/^M 160000 [0-9a-f]{40} sub$/m);
+      await exportTwin(["-C", "-C", "--no-data", "--all"], dir);
+      await exportTwin(["--full-tree", "main~1..main"], dir);
+    });
+
+    it('t9350-fast-export.sh: "fast-export handles --end-of-options"', async () => {
+      const dir = t9350History("dashes");
+      g(dir, "update-ref", "refs/heads/nodash", "HEAD");
+      g(dir, "update-ref", "refs/heads/--dashes", "HEAD");
+      const expect1 = await exportTwin(["--end-of-options", "nodash"], dir);
+      const actual = await exportTwin(["--end-of-options", "--dashes"], dir);
+      // git 2.43's parse_options drops `--end-of-options`: `--dashes` is then an unknown option
+      if (compatibility === "2.43") expect(actual.status).toBe(129);
+      else expect(actual.stdout.replaceAll("--dashes", "nodash")).toBe(expect1.stdout);
+      await exportTwin(["--end-of-options", "--first-parent"], dir);
+      await exportTwin(["--end-of-options", "nodash", "--", "file"], dir);
+      // an option setup_revisions does not know: fast-export's usage
+      await exportTwin(["--dashes"], dir);
+      await exportTwin(["main", "--", "--no-such-option"], dir);
+    });
+  },
+);

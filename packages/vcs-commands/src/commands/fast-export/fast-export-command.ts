@@ -449,6 +449,7 @@ export class FastExportCommand extends PlumbingCommand {
   }
 
   protected async run(): Promise<number> {
+    this.checkOptions();
     const quote = configValue(this.workingCopy, "core.quotePath");
     this.quotePathFully = quote === undefined ? true : !/^(false|no|off|0)$/i.test(quote);
 
@@ -591,7 +592,10 @@ export class FastExportCommand extends PlumbingCommand {
     const cmd = new RevListCommand(this.workingCopy);
     const args = this.setupArguments();
     if (this.paths.length > 0 && !args.includes("--")) args.push("--");
-    for (const a of [...args, ...this.paths]) cmd.addArgument(a);
+    for (const a of [...args, ...this.paths]) {
+      if (this.revisionOption(cmd, a, args)) continue;
+      cmd.addArgument(a);
+    }
     return cmd;
   }
 
@@ -606,6 +610,63 @@ export class FastExportCommand extends PlumbingCommand {
     const stop = args.findIndex((a) => a === "--" || a === "--end-of-options");
     if (stop >= 0 && (args[stop] === "--" || this.compatibility === "2.43")) args.splice(stop, 1);
     return args;
+  }
+
+  /**
+   * setup_revisions leaves an option it does not know in argv, and fast-export then prints
+   * its usage (exit 129): every option before setup's `--` and `--end-of-options` must be a
+   * revision option ({@link revisionOption}) or a ref option (`--all`, `--branches`...).
+   */
+  private checkOptions(): void {
+    const args = this.setupArguments();
+    for (const arg of args) {
+      if (arg === "--" || arg === "--end-of-options") break;
+      if (!arg.startsWith("-")) continue;
+      if (/^--(all|not|branches|tags|remotes)(=.*)?$|^--(glob|exclude)=/s.test(arg)) continue;
+      if (REVISION_OPTIONS.has(arg)) continue;
+      throw new PlumbingError(
+        this.compatibility === "2.43"
+          ? "usage: git fast-export [<rev-list-opts>]"
+          : "usage: git fast-export [<options>] [<revision-range>] [[--] <path>...]",
+        129,
+      );
+    }
+  }
+
+  /**
+   * The walk options setup_revisions reads among fast-export's arguments (before its own
+   * `--` and `--end-of-options`); true when `arg` was one. `--reverse` changes nothing: the
+   * walk is reversed after setup_revisions (`revs.reverse = 1`).
+   */
+  private revisionOption(cmd: RevListCommand, arg: string, args: readonly string[]): boolean {
+    const at = args.indexOf(arg);
+    const stop = (name: string) => {
+      const i = args.indexOf(name);
+      return i >= 0 && i < at;
+    };
+    if (at < 0 || stop("--") || stop("--end-of-options")) return false;
+    switch (arg) {
+      case "--first-parent":
+        cmd.setFirstParent(true);
+        return true;
+      case "--reverse":
+      case "--topo-order":
+        return true;
+      case "--full-history":
+        cmd.setFullHistory(true);
+        return true;
+      case "--no-merges":
+        cmd.setNoMerges(true);
+        return true;
+      case "--simplify-merges":
+        cmd.setSimplifyMerges(true);
+        return true;
+      case "--ancestry-path":
+        cmd.setAncestryPath(true);
+        return true;
+      default:
+        return false;
+    }
   }
 
   private marksFilesOrDie(): FastMarksFiles {
@@ -1174,6 +1235,17 @@ export class FastExportCommand extends PlumbingCommand {
     await this.out(text);
   }
 }
+
+/** The walk options fast-export passes on to its walk (see `FastExportCommand.revisionOption`) */
+const REVISION_OPTIONS = new Set([
+  "--first-parent",
+  "--reverse",
+  "--topo-order",
+  "--full-history",
+  "--no-merges",
+  "--simplify-merges",
+  "--ancestry-path",
+]);
 
 /** A name as the stream's bytes (a binary string). */
 function bin(name: string): string {
