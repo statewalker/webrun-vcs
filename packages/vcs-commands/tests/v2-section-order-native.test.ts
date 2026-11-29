@@ -12,9 +12,12 @@
  * `want-ref` (`uploadpack.allowRefInWant`), two commits land upstream, then it runs
  * `fetch --deepen=1`: against our git:// server it succeeds with `shallow-info` before
  * `wanted-refs` in `GIT_TRACE_PACKET`; against its own upload-pack the order is the version's.
+ * Our client deepens against each native upload-pack too: the server's `GIT_TRACE_PACKET`
+ * shows it answered `wanted-refs` (so `want-ref` was sent) in one of the two orders, and the
+ * fetch succeeds.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -243,19 +246,16 @@ describeGit("v2 fetch: shallow-info before wanted-refs (statewalker/webrun-vcs#5
       advance(repo);
       serverTrace = join(root, `trace-${counter++}`);
       await (await open()).fetch().setDeepen(1).setTransports(transports).call();
-      // the answer carried wanted-refs (our want-ref was used), in the server version's order
+      // the answer carried wanted-refs (our want-ref was used), in one of the two orders git
+      // writes (released: wanted-refs first; master: shallow-info first), which our client reads
       const answered = readFileSync(serverTrace, "latin1")
         .split("\n")
         .map((l) => / upload-pack> (shallow-info|wanted-refs|packfile)$/.exec(l)?.[1])
         .filter((l): l is string => l !== undefined);
-      const master = execFileSync(client.bin, ["--version"], { env: daemonEnv, encoding: "utf8" })
-        .trim()
-        .endsWith(".GIT");
-      expect(answered).toEqual(
-        master
-          ? ["shallow-info", "wanted-refs", "packfile"]
-          : ["wanted-refs", "shallow-info", "packfile"],
-      );
+      expect([
+        ["wanted-refs", "shallow-info", "packfile"],
+        ["shallow-info", "wanted-refs", "packfile"],
+      ]).toContainEqual(answered);
       expect(git(dir, "rev-parse", "refs/remotes/origin/main")).toBe(
         git(repo, "rev-parse", "main"),
       );
