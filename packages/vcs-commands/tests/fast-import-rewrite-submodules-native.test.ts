@@ -203,8 +203,29 @@ describeGit("git fast-import --rewrite-submodules-from/-to against native git", 
 
   it('t9300-fast-import.sh: "Y: rewrite-submodules-to feature forbidden by default", "Y: rewrite-submodules-from feature forbidden by default"', async () => {
     const t = twins({ "Y-marks": Y_MARKS });
-    await importTwin(t.native, t.ours, "feature rewrite-submodules-to=sub:sub2-marks\n");
-    await importTwin(t.native, t.ours, "feature rewrite-submodules-from=sub:Y-marks\n");
+    for (const feature of [
+      "rewrite-submodules-to=sub:sub2-marks",
+      "rewrite-submodules-from=sub:Y-marks",
+    ]) {
+      if (compatibility !== "2.43") {
+        await importTwin(t.native, t.ours, `feature ${feature}\n`);
+        continue;
+      }
+      // git 2.43 read these files from a stream without --allow-unsafe-features; ours refuses
+      // under 2.43 compatibility too (a deliberate divergence)
+      const git = await openOurs(t.ours);
+      const out = await git
+        .fastImport()
+        .setInput(`feature ${feature}\n`)
+        .setCompatibility(compatibility)
+        .setMarksFiles(marksFilesOf(createNodeFilesApi({ rootDir: t.ours })))
+        .callOutput();
+      const name = feature.slice(0, feature.indexOf("="));
+      expect(out.stderr).toBe(
+        `fatal: feature '${name}' forbidden in input without --allow-unsafe-features\n`,
+      );
+      expect(out.exitCode).toBe(128);
+    }
   });
 
   /** t9300's main1: sub2 imported with its marks exported, then the superproject */

@@ -519,11 +519,13 @@ export class FastImportCommand extends PlumbingCommand {
       this.checkUnsafe(feature);
       this.exportMarksFile = { path: exportMarks, relative: this.relativeMarks };
     } else if (rewriteTo !== undefined) {
-      // git 2.43 let a stream name these files without --allow-unsafe-features
-      if (this.compatibility !== "2.43") this.checkUnsafe("rewrite-submodules-to");
+      // git 2.43 let a stream name these files without --allow-unsafe-features; ours refuses
+      // under 2.43 compatibility too (a deliberate divergence: a stream never reads a file
+      // the caller did not allow)
+      this.checkUnsafe("rewrite-submodules-to");
       await this.optionRewriteSubmodules(rewriteTo, this.subMarksTo);
     } else if (rewriteFrom !== undefined) {
-      if (this.compatibility !== "2.43") this.checkUnsafe("rewrite-submodules-from");
+      this.checkUnsafe("rewrite-submodules-from");
       await this.optionRewriteSubmodules(rewriteFrom, this.subMarksFrom);
     } else if (feature === "relative-marks") this.relativeMarks = true;
     else if (feature === "no-relative-marks") this.relativeMarks = false;
