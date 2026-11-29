@@ -242,8 +242,9 @@ export async function createGitFilesBackend(
   const objectsDir = options.objectsDir?.replace(/(.)\/+$/, "$1") ?? joinPath(gitDir, "objects");
   const packDir = joinPath(objectsDir, "pack");
 
-  // git's check_repository_format: a version or extension we cannot honour (a compatibility
-  // object format, an unknown v1 extension) is refused before anything is read or written.
+  // git's check_repository_format: a version or extension we cannot honour (an unknown v1
+  // extension, an `extensions.objectStorage` payload) is refused before anything is read or
+  // written; `extensions.compatObjectFormat` opens (its writes go through `compat/`).
   // Like git's read_repository_format it reads the config file alone, without includes.
   const format = await readRepositoryFormat(linked, gitDir);
   // `$GIT_OBJECT_STORAGE_FORMAT` overrides `extensions.objectStorage` (git master): only a
