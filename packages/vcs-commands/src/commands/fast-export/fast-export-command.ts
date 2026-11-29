@@ -226,7 +226,9 @@ export class FastExportCommand extends PlumbingCommand {
 
   /**
    * An argument as git's `setup_revisions` reads it: a revision (`main`, `^v1`, `a..b`,
-   * `--all`, ...), `--`, or a path (after `--`, or a file that names no revision).
+   * `--all`, ...), `--`, or a path. As in git, the first `--` is fast-export's own (its
+   * option parser drops it), so paths after it must exist in the worktree (or look like a
+   * pathspec) as any argument that names no revision; only a second `--` takes them as given.
    */
   addArgument(arg: string): this {
     this.checkCallable();
@@ -234,7 +236,7 @@ export class FastExportCommand extends PlumbingCommand {
     return this;
   }
 
-  /** A pathspec element limiting the export (as an argument after `--`). */
+  /** A pathspec element limiting the export, taken as given (git's `-- -- <path>`). */
   addPath(path: string): this {
     this.checkCallable();
     this.paths.push(path);
@@ -528,9 +530,13 @@ export class FastExportCommand extends PlumbingCommand {
 
   private revList(): RevListCommand {
     const cmd = new RevListCommand(this.workingCopy);
-    for (const r of this.revisions) cmd.addArgument(r);
-    if (this.paths.length > 0 && !this.revisions.includes("--")) cmd.addArgument("--");
-    for (const p of this.paths) cmd.addArgument(p);
+    // fast-export's parse_options takes the first `--` itself: setup_revisions reads what
+    // follows it as more arguments (paths must then exist, unless a second `--` comes)
+    const args = [...this.revisions];
+    const dashdash = args.indexOf("--");
+    if (dashdash >= 0) args.splice(dashdash, 1);
+    if (this.paths.length > 0 && !args.includes("--")) args.push("--");
+    for (const a of [...args, ...this.paths]) cmd.addArgument(a);
     return cmd;
   }
 

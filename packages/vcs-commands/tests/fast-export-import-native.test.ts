@@ -987,8 +987,12 @@ describeGit("git fast-export path limiting against native git", () => {
         .map((l) => l.slice(l.lastIndexOf(" ") + 1)),
     );
     expect([...files]).toEqual(["file"]);
-    // a path with no revision before `--`: the path is read as a file (verify_filename)
+    // parse_options takes the first `--`: what follows must be a revision or an existing
+    // file (verify_filename), unless a second `--` comes
     await exportTwin(["simple", "file"], dir);
+    await exportTwin(["simple", "--", "no-such-file"], dir);
+    await exportTwin(["simple", "--", "--", "no-such-file"], dir);
+    await exportTwin(["--", "simple", "file"], dir);
   });
 
   it('t9350-fast-export.sh: "avoid corrupt stream with non-existent mark"', async () => {
