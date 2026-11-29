@@ -18,6 +18,7 @@ import {
 } from "@statewalker/vcs-utils-node/files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GitApiError } from "../src/errors/index.js";
+import { objectDiskInfoOf } from "../src/commands/index.js";
 import { Git } from "../src/index.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
 import { nativeGit3Env } from "./native-git3.js";
@@ -222,6 +223,25 @@ describeGit("%(objectsize:disk) and %(deltabase) against native git", () => {
             );
           });
         }
+
+        it("sees a pack written after it was built (a lazy fetch's), as git rereads its packs", async () => {
+          const ours = await openOurs(git, dir);
+          const info = await objectDiskInfoOf(ours.workingCopy);
+          const blob = ok(git, dir, ["hash-object", "-w", "--stdin"], `late ${hash}\n`).trim();
+          ok(git, dir, ["pack-objects", "-q", ".git/objects/pack/pack"], `${blob}\n`);
+          ok(git, dir, ["prune-packed"]);
+          expect(existsSync(join(dir, ".git/objects", blob.slice(0, 2), blob.slice(2)))).toBe(
+            false,
+          );
+          const native = ok(
+            git,
+            dir,
+            ["cat-file", "--batch-check=%(objectsize:disk) %(deltabase)"],
+            `${blob}\n`,
+          );
+          expect(native).not.toMatch(/missing/);
+          expect(`${await info.diskSize(blob)} ${await info.deltaBase(blob)}\n`).toBe(native);
+        });
 
         for (const format of CAT_FORMATS) {
           it(`cat-file --batch-check='${format}'`, async () => {
