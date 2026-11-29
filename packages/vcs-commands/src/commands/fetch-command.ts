@@ -1108,6 +1108,14 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       ...(compatibility !== "2.43" ? { batchNonAtomic: true } : {}),
       // add_merge_config's refs: marked on the configured refspecs' entries
       ...(mergeRefs.length > 0 ? { mergeRefspecs: mergeRefs } : {}),
+      // git 2.43's one transaction per ref, in store_updated_refs' two passes: the refs for
+      // merge first (statewalker/webrun-vcs#574)
+      writeFirst: async (result) =>
+        new Set(
+          (await markedOf(result)).flatMap((e) =>
+            !e.notForMerge && !e.shallowRejected && e.localRef !== undefined ? [e.localRef] : [],
+          ),
+        ),
       // do_fetch commits its transaction even with no update: 2.5x always, 2.43 with --atomic
       ...(compatibility !== "2.43" || this.atomic ? { emptyTransaction: true } : {}),
       dryRun: this.dryRun,

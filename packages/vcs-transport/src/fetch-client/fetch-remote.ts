@@ -209,6 +209,13 @@ export interface FetchClientOptions {
    */
   batchNonAtomic?: boolean;
   /**
+   * The local refs written first when each ref gets its own transaction (no `atomic`, no
+   * `batchNonAtomic`): git 2.43's store_updated_refs writes the refs for merge (FETCH_HEAD's
+   * lines without not-for-merge) in a first pass, the rest in a second, each pass in ref-map
+   * order. Asked once the ref updates are planned.
+   */
+  writeFirst?: (result: FetchClientResult) => Promise<ReadonlySet<string>> | ReadonlySet<string>;
+  /**
    * Commit the ref transaction even when it holds no update, so the reference-transaction
    * hook hears an empty one (`preparing`, `prepared`, `committed`): git 2.5x's do_fetch
    * always commits its transaction, a dry run's and one whose every update was refused
@@ -1251,9 +1258,14 @@ export async function fetchFromConnection(
     if (lines) throw new FetchCheckError("refs", lines, options.cloning ? 128 : 1);
   }
   if (!options.dryRun) {
+    const writeFirst =
+      options.writeFirst && !options.atomic && !options.batchNonAtomic
+        ? await options.writeFirst(result)
+        : undefined;
     const failure = await applyRefUpdates(result.refUpdates, refStore, {
       atomic: options.atomic,
       ...(options.batchNonAtomic ? { batchNonAtomic: true } : {}),
+      ...(writeFirst && writeFirst.size > 0 ? { writeFirst } : {}),
       ...(options.emptyTransaction ? { emptyTransaction: true } : {}),
       deletes,
       message: options.reflogMessage,
