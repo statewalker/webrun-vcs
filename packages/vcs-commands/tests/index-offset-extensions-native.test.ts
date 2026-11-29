@@ -294,6 +294,8 @@ describeGit("EOIE and IEOT index extensions against native git", () => {
         "core.sparseCheckout": "true",
         "core.sparseCheckoutCone": "true",
         "index.sparse": "true",
+        // (2.5x hints when a command expands the sparse index; 2.43 has no such advice)
+        "advice.sparseIndexExpanded": "false",
       },
       (d) => {
         manyFiles(d, 14, "in/");
