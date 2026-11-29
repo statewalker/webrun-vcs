@@ -1,5 +1,48 @@
 # @statewalker/vcs-store-files
 
+## 0.14.0
+
+### Minor Changes
+
+- 2ad185f: The long-running filter protocol (`filter.<driver>.process`): with no host driver for the filter, git's content filter starts the configured command through the host's hook runner (`HookRunner.start`, stdin and stdout piped) and talks to it in pkt-lines as convert.c and sub-process.c do: the `git-filter-client`/`version=2` handshake, the `clean`/`smudge`/`delay` capabilities, then per file `command=`, `pathname=`, `ref=`/`treeish=`/`blob=`, the content in 65516-byte packets, and the status handling (`success`, `error`, `abort`, an empty second status list; any other failure stops the process with `error: external filter '<cmd>' failed` and starts it again for the next file). `process` wins over `clean`/`smudge`, and `filter.<driver>.required` dies as git does. A command keeps the process for its whole run (`WorktreeContentFilter.holdProcesses`, held by every `GitCommand` entry point) and shuts it down at its end (stdin closed, its exit awaited), so a filter sees one handshake per command. Checkouts now pass git's checkout metadata to the smudge (`WorktreeWriteOptions.metadata`): the blob of every file written, and the ref and commit of `checkout <branch>`, `checkout <tree-ish> -- <paths>`, `restore --source`, `reset --hard`, fast-forward merges, `pull` into an unborn branch and rebase's checkouts. New exports: `FilterProcessPool`, `FilterProcessDiedError`, `FilterDriverError.warnings` (the lines `git add` printed before a required filter's death). Delayed checkout (`can-delay`) is not implemented yet.
+- d331e47: `git repack --write-midx=incremental` (git 2.55+): `RepackCommand.setWriteMidx("incremental")` rebuilds the incremental multi-pack-index chain as repack-midx.c does (a new layer appended without `--geometric`; with it, only the tip layer's packs take part in the progression once the layer has `repack.midxNewLayerThreshold` packs, and layers are compacted by `repack.midxSplitFactor`), keeps the packs the chain names under `-a -d`, and never clears the chain when removing packs. Bad `repack.midxSplitFactor`/`repack.midxNewLayerThreshold` values and unknown `--write-midx` values die with git's lines. `RepackCommand.setCompatibility("2.57")` follows git master, whose new layer also takes the packs its bitmap needs. New in vcs-store-files: `multiPackIndexCompact` (`git multi-pack-index compact`), `writeIncrementalMidx`, and `multiPackIndexWrite`'s `base`/`writeChainFile` (`--base`, `--no-write-chain-file`); vcs-core's `encodeMultiPackIndex` takes `compact`. A repack with `--write-midx` and nothing new to pack still writes its midx, as git does.
+
+### Patch Changes
+
+- dd50ecc: `git check-ignore` takes `:/` elements as written, as git does: no `.`/`..` normalisation and no "outside repository" death, the ignore walk going through the raw components (`sub/../.gitignore:1:x	:/sub/../x`, `oops in prep_exclude` for an empty one) and never reading a file outside the worktree. New: `Worktree.ignoreMatch(path, asDirectory, { asWritten, hostTop })`, `IgnoreManager.matchingPatternAsWritten`, `rawPathSteps` and `PrepExcludeError` (statewalker/webrun-vcs#534).
+- cae7a48: `GitWorkingCopyConfig.save()` writes `git config`'s bytes in more edit cases: a section whose header line carries its only variable (`[a] x = 1`) goes when that variable is unset, a line holding several headers (`[a][b]`) keeps the headers whose sections stay, new lines go after the section's last variable (not after a trailing comment), `add` appends a value of an existing key at its section's end, and the new `editValues` edits a key's values in place as git's value-pattern edits do. `git remote set-url` (replace, `--add`, `--delete`) now writes the same configuration bytes as git. Values read the same as before; no stored format changes.
+- a5a278f: `git fetch --atomic` with a refused update (a non-fast-forward without `+`, a tag it would clobber) now aborts its transaction as git does: the reference-transaction hook hears `aborted` with the updates queued so far (the pruned refs, then the accepted updates; none in a dry run), in git 2.43 and 2.5x alike. `BatchOptions.abortTransaction` asks a ref store for such an aborted transaction (files, reftable and linked-worktree stores), and a linked worktree's store now tells an empty transaction to its hook too (statewalker/webrun-vcs#500). Every store answers such a batch without writing (`abortedBatch` for stores with no hook of their own: memory, KV, SQL).
+- 1c69bdd: `repack --geometric` lists the rolled-up packs' objects in git's `--stdin-packs` order: packs by base name, then by mtime in whole seconds, newest first (read_packs_list_from_stdin), so packs of one second keep their names' order and the delta search breaks its ties as git does.
+- 89366e2: Ref stores follow native git where the twins of JGit's `RefDirectoryTest` and `BatchRefUpdateTest` found them apart:
+  
+  - A batch refused while git would be preparing its transaction (an old value that does not match, a directory/file conflict, a held lock) tells the reference-transaction hook `preparing` with the updates as asked, as git 2.5x's `update-ref --stdin` does before it dies; the files store then also tells `aborted` for the nested packed-refs transaction of the deletions queued before the refused update. `refusedInPrepare(rejected)` (vcs-core) says which refusals these are.
+  - `createReflog` (git's `REF_FORCE_CREATE_REFLOG`) also creates HEAD's log when HEAD names the updated branch, as `split_head_update` keeps the flag; `reflogInChain` is deprecated (always true).
+  - The files store reads a loose ref as git's `parse_loose_ref_contents`: an object id at the start of the file followed by the end or whitespace (`zoo<id>` and `<id>012345 junk` are broken refs, no longer read as refs), names `check_refname_format` refuses (`refs/heads/x.lock`) name no ref, and at most five refs are read along a chain of symbolic refs (git's `SYMREF_MAXDEPTH`).
+- 70d389e: The Node FilesApi's `write` gives the replacement an existing file's `mode & 0o7777` before writing it, as git chmods its lock before the write (so an unprivileged process loses setuid as the kernel clears it, exactly as native git does), and `PosixFilesApi.chmod` takes `{ highBitsFrom }`: a regular file keeps only the high bits that file already carries, so `git config` edits keep a 02640 `.git/config` at 02640 as git's lock does, while a plain `chmod` still never raises them (statewalker/webrun-vcs#273). Worktree writes (checkout, `reset --hard`) still never carry those bits onto new content: `FileWorktree` removes such a file first, as git's `checkout_entry` creates it afresh.
+- 9b9c962: A pack installed under a name that already exists now gets a `.rev` when reverse indexes are written and it has none. This matches git's index-pack, which keeps an existing `.rev` and adds a missing one (`installPack`). When `pack.writeReverseIndex` is false, `repack` and cruft packs remove such a pack's existing `.rev`, as git's `generated_pack_install` does. Before, a pack first written without a `.rev` never got one (statewalker/webrun-vcs#505).
+- 15e5d21: Correct two module doc comments: push certificates sign (`push --signed`), and SHA-256 repositories are read and written throughout, the commit-graph, multi-pack-index, bitmaps, reftable tables and transports included.
+- Updated dependencies [f728b38]
+- Updated dependencies [4540502]
+- Updated dependencies [dd50ecc]
+- Updated dependencies [18c3cd9]
+- Updated dependencies [bc2f3e3]
+- Updated dependencies [94ae591]
+- Updated dependencies [a5a278f]
+- Updated dependencies [2ad185f]
+- Updated dependencies [1c69bdd]
+- Updated dependencies [069d7a4]
+- Updated dependencies [9425ab7]
+- Updated dependencies [89366e2]
+- Updated dependencies [70d389e]
+- Updated dependencies [971454b]
+- Updated dependencies [c15ea53]
+- Updated dependencies [d331e47]
+- Updated dependencies [9b9c962]
+- Updated dependencies [51cb7c8]
+  - @statewalker/vcs-utils@0.12.0
+  - @statewalker/vcs-working-tree@0.14.0
+  - @statewalker/vcs-core@0.14.0
+
 ## 0.13.0
 
 ### Minor Changes

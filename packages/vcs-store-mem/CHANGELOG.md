@@ -1,5 +1,39 @@
 # @statewalker/vcs-store-mem
 
+## 0.14.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-utils crosses a breaking line
+  - @statewalker/vcs-working-tree crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [f728b38]
+- Updated dependencies [4540502]
+- Updated dependencies [dd50ecc]
+- Updated dependencies [18c3cd9]
+- Updated dependencies [bc2f3e3]
+- Updated dependencies [94ae591]
+- Updated dependencies [a5a278f]
+- Updated dependencies [2ad185f]
+- Updated dependencies [1c69bdd]
+- Updated dependencies [069d7a4]
+- Updated dependencies [9425ab7]
+- Updated dependencies [89366e2]
+- Updated dependencies [70d389e]
+- Updated dependencies [971454b]
+- Updated dependencies [c15ea53]
+- Updated dependencies [d331e47]
+- Updated dependencies [9b9c962]
+- Updated dependencies [51cb7c8]
+  - @statewalker/vcs-utils@0.12.0
+  - @statewalker/vcs-working-tree@0.14.0
+  - @statewalker/vcs-core@0.14.0
+
 ## 0.13.0
 
 ### Minor Changes
