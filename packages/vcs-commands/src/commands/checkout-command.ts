@@ -270,6 +270,15 @@ type SwitchPlan =
   | { kind: "stay"; targetId: ObjectId; logName: string };
 
 /**
+ * The revision a switch was given as git's `setup_branch_path` reads it (`@` for HEAD, `-`
+ * for `@{-1}`): the start point of a branch created, else the name checked out.
+ */
+function switchArgument(plan: SwitchPlan, name: string | undefined): string | undefined {
+  const arg = plan.kind === "create" ? plan.startName : name;
+  return arg === "@" ? "HEAD" : arg === "-" ? "@{-1}" : arg;
+}
+
+/**
  * Command to checkout branches, commits, or paths.
  *
  * Based on JGit's CheckoutCommand. Supports both branch checkout
@@ -1121,6 +1130,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
       worktree: this.worktreeAccess,
       abbreviate: (id: ObjectId) => this.abbreviateObjectId(id),
       resolveTree: (rev: string) => this.resolveSourceTree(rev),
+      checkoutRefOf: (rev: string, id: ObjectId) => this.checkoutRefOf(rev, id),
     };
   }
 
@@ -1675,6 +1685,10 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
           ...(this.force && !this.protectUntracked ? { discardUntracked: true } : {}),
           attributes: { direction: "checkout", index: attributesIndexOf(result) },
           progress,
+          // merge_working_tree's init_checkout_metadata: the name given and its commit
+          ...(targetId
+            ? { metadata: await this.checkoutRefOf(switchArgument(switchTo, this.name), targetId) }
+            : {}),
         });
         updated.push(...only.entries.map((e) => e.path));
         for (const e of [...only.entries, ...only.gitlinks]) written.add(e.path);

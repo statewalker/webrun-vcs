@@ -5,6 +5,7 @@
 import type { ObjectId } from "@statewalker/vcs-core";
 import { createSha1 } from "@statewalker/vcs-utils/hash/hasher";
 import { computeObjectIdFromStream } from "@statewalker/vcs-utils/pack";
+import type { CheckoutMetadata } from "../convert/filter-driver.js";
 import {
   type ContentAttributesContext,
   type ContentConversionOptions,
@@ -42,7 +43,7 @@ export async function hashCleanedContent(
 /**
  * The content to write for `path` once `filter` smudged it (as it was when no conversion
  * applies), its attributes read as `context` says (default: the worktree's, then the
- * index's).
+ * index's); `metadata` is git's checkout metadata, for a long-running filter process.
  */
 export async function smudgeContent(
   filter: WorktreeContentFilter | undefined,
@@ -50,11 +51,12 @@ export async function smudgeContent(
   content: AsyncIterable<Uint8Array> | Iterable<Uint8Array> | Uint8Array,
   mode: number | undefined,
   context?: ContentAttributesContext,
+  metadata?: CheckoutMetadata,
 ): Promise<AsyncIterable<Uint8Array> | Iterable<Uint8Array> | Uint8Array> {
   if (!filter || !isConvertedMode(mode)) return content;
   const conversion = await filter.checkout(path, context);
   if (!conversion) return content;
-  return conversion.apply(await collectChunks(content));
+  return conversion.apply(await collectChunks(content), metadata ? { metadata } : undefined);
 }
 
 /**

@@ -303,6 +303,7 @@ export class RestoreCommand extends GitCommand<CheckoutResult> {
               const id = await this.resolveRevision(rev === "-" ? "@{-1}" : rev);
               return { id, tree: await this.revisionResolver().peelToType(id, "tree") };
             },
+            checkoutRefOf: (rev: string, id: ObjectId) => this.checkoutRefOf(rev, id),
           },
           {
             command: "restore",

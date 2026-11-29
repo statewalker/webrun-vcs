@@ -2038,6 +2038,14 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     );
   }
 
+  /** The full name of the branch HEAD names (`refs/heads/<name>`), none when detached. */
+  private async headBranchRef(): Promise<string | undefined> {
+    const head = await this.refsStore.get("HEAD").catch(() => undefined);
+    return head && "target" in head && head.target.startsWith("refs/heads/")
+      ? head.target
+      : undefined;
+  }
+
   /** The branch the local HEAD names (`init.defaultBranch` of the new repository), if any. */
   private async localHeadBranch(): Promise<string | undefined> {
     const head = await this.refsStore.get("HEAD");
@@ -2090,6 +2098,11 @@ export class CloneCommand extends TransportCommand<CloneResult> {
         pathRules: worktreePathRules(this.workingCopy, worktree),
         ...(sparse ? { writes: (path: string) => sparse.writes(path) } : {}),
         ...(this.progress ? { progress: this.progress } : {}),
+        // clone's checkout(): HEAD's branch (none when detached) and its commit
+        metadata: {
+          ...(await this.headBranchRef().then((ref) => (ref ? { ref } : {}))),
+          treeish: commitId,
+        },
       },
       commit.tree,
       CLONE,

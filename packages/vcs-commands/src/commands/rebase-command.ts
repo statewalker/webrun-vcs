@@ -1549,6 +1549,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
         action: "checkout",
         operation: "rebase",
         targetTree: ontoTreeId,
+        // reset_head of onto, detached (no ref): the commit for the filter process
+        metadata: { treeish: onto },
       });
       if (refused) {
         await unstash();
@@ -1748,6 +1750,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
         action: "checkout",
         operation: "rebase",
         targetTree: ontoTreeId,
+        // reset_head of onto, detached (no ref): the commit for the filter process
+        metadata: { treeish: onto },
       });
       if (!refused) {
         await state.setRef("ORIG_HEAD", origHead);
@@ -1801,6 +1805,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       action: "checkout",
       operation: "rebase",
       targetTree: startTreeId,
+      // checkout_onto: the commit for a long-running filter process
+      metadata: { treeish: start },
     });
     if (refused) {
       await state.remove(DIR);
@@ -3879,6 +3885,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       action: "checkout",
       operation: "rebase",
       targetTree: ontoTreeId,
+      // reset_head of onto, detached (no ref): the commit for the filter process
+      metadata: { treeish: onto },
     });
     if (refused) {
       await unstash();
@@ -5335,6 +5343,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       action: "checkout",
       operation: "rebase",
       targetTree: targetTreeId,
+      // reset_head with the branch: its full name and commit for the filter process
+      metadata: { ...(headName.startsWith("refs/") ? { ref: headName } : {}), treeish: origHead },
     });
     if (refused) {
       return {

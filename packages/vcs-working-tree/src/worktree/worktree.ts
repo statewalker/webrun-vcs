@@ -17,6 +17,7 @@
 
 import type { History, ObjectId } from "@statewalker/vcs-core";
 import type { FilesApi } from "@statewalker/vcs-utils/files";
+import type { CheckoutMetadata } from "../convert/filter-driver.js";
 import type { GitHostEnvironment } from "../convert/host-environment.js";
 import type { IgnoreMatch, IgnoreMatchOptions } from "../ignore/index.js";
 import type { LinkedWorktrees } from "../linked-worktrees/index.js";
@@ -144,6 +145,13 @@ export interface WorktreeWriteOptions {
    * `.gitattributes`, then the current index's (git's `checkout -- <path>`).
    */
   attributes?: ContentAttributesContext;
+  /**
+   * git's checkout metadata of the file written (`struct checkout_metadata`: the ref and
+   * tree-ish checked out, the blob), which the smudge hands to a long-running filter process
+   * (`ref=`, `treeish=`, `blob=`). Every checkout of an index entry gives at least the blob
+   * (entry.c's `checkout_entry`).
+   */
+  metadata?: CheckoutMetadata;
 }
 
 /**

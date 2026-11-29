@@ -41,6 +41,7 @@ import {
 } from "./pathspec.js";
 import { PathspecAttributes } from "./pathspec-attributes.js";
 import { recursesIntoSubmodules, SubmoduleUnpack } from "./submodule-unpack.js";
+import type { CheckoutRef } from "./tree-restore.js";
 import {
   pruneEmptyParents,
   removeDirectoryIfEmpty,
@@ -68,6 +69,12 @@ export interface CheckoutPathsOptions {
   reportUnmatched?: boolean;
   /** The tree checked out of (`opts->source_tree`); none: the index */
   sourceTree?: ObjectId;
+  /**
+   * git's checkout metadata of the source (`checkout_paths`' `init_checkout_metadata`: the
+   * ref the tree-ish names and its commit), handed with each file's blob to a long-running
+   * filter process
+   */
+  sourceMetadata?: CheckoutRef;
   /** Update the index (`checkout_index`) */
   checkoutIndex: boolean;
   /** Update the worktree (`checkout_worktree`) */
@@ -157,6 +164,8 @@ export interface PathCheckoutRequest {
 export async function runPathCheckout(
   ctx: CheckoutPathsContext & {
     resolveTree(rev: string): Promise<{ id: ObjectId; tree: ObjectId | undefined }>;
+    /** git's checkout metadata of the source `rev` at `id` (see `GitCommand.checkoutRefOf`) */
+    checkoutRefOf?(rev: string, id: ObjectId): Promise<CheckoutRef>;
   },
   req: PathCheckoutRequest,
 ): Promise<CheckoutPathsOutcome> {
@@ -199,6 +208,7 @@ export async function runPathCheckout(
   }
   // the source tree, resolved before checkout_paths runs
   let sourceTree: ObjectId | undefined;
+  let sourceMetadata: CheckoutRef | undefined;
   if (from !== undefined) {
     let resolved: { id: ObjectId; tree: ObjectId | undefined };
     try {
@@ -218,6 +228,7 @@ export async function runPathCheckout(
       throw new RefNotFoundError(from, `fatal: unable to read tree (${resolved.id})`);
     }
     sourceTree = resolved.tree;
+    sourceMetadata = await ctx.checkoutRefOf?.(from === "@" ? "HEAD" : from, resolved.id);
   }
   if (ignoreUnmerged && req.merge) {
     throw fail(
@@ -262,6 +273,7 @@ export async function runPathCheckout(
     originals,
     reportUnmatched: !req.allPaths,
     ...(sourceTree ? { sourceTree } : {}),
+    ...(sourceMetadata ? { sourceMetadata } : {}),
     checkoutIndex,
     checkoutWorktree,
     overlay: req.overlay ?? !isRestore,
@@ -668,6 +680,7 @@ async function checkoutWorktree(
         createParents: true,
         replaceInTheWay: true,
         discardUntracked: true,
+        metadata: { ...o.sourceMetadata, blob: objectId },
       });
       return true;
     };
