@@ -19,6 +19,7 @@ import {
   type WritePackOptions,
   type WrittenPackEntry,
   writePack,
+  writePackSplit,
 } from "../../src/pack/index.js";
 import { blob, commit, memObjects, tree } from "./history-builder.js";
 import { chunks, collect, extend, oidOf, pack } from "./pack-builder.js";
@@ -542,5 +543,123 @@ describe("writePack: stored entries copied in one piece (PackedEntry.data)", () 
         bytesToHex(await collect((e as { raw(): AsyncIterable<Uint8Array> }).raw())),
       );
     }
+  });
+});
+
+describe("writePackSplit (pack-objects --max-pack-size)", () => {
+  /** Bytes zlib cannot shrink, from a seed. */
+  function noise(seed: number, size: number): Uint8Array {
+    const out = new Uint8Array(size);
+    let x = seed >>> 0 || 1;
+    for (let i = 0; i < size; i++) {
+      x ^= x << 13;
+      x >>>= 0;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      x >>>= 0;
+      out[i] = x & 255;
+    }
+    return out;
+  }
+
+  /** One incompressible base and twelve variants of it, which the delta search pairs up. */
+  async function variants() {
+    const objects = memObjects();
+    const base = noise(7, 800);
+    const ids: string[] = [await blob(objects, base)];
+    for (let i = 1; i <= 12; i++) {
+      const data = new Uint8Array(base.length + 20);
+      data.set(base);
+      data.set(enc.encode(`variant ${String(i).padStart(10, "0")}\n`), base.length);
+      ids.push(await blob(objects, data));
+    }
+    return { objects, ids };
+  }
+
+  async function split(
+    objects: GitObjects,
+    ids: string[],
+    options: WritePackOptions,
+    limit: number,
+  ) {
+    const parts = [];
+    for await (const part of writePackSplit(objects, ids, { ...options, maxPackSize: limit }))
+      parts.push(part);
+    return parts;
+  }
+
+  /** Every part installs on its own (no base outside it) and holds its objects byte for byte. */
+  async function checkParts(
+    objects: GitObjects,
+    ids: string[],
+    parts: Awaited<ReturnType<typeof split>>,
+    limit: number,
+  ) {
+    const seen: string[] = [];
+    for (const part of parts) {
+      const bytes = await collect(part.chunks);
+      // a part with more than one entry stays below the limit, trailer included
+      if (part.count > 1) expect(bytes.length).toBeLessThan(limit);
+      expect(new DataView(bytes.buffer, bytes.byteOffset).getUint32(8)).toBe(part.count);
+      const files = createInMemoryFilesApi();
+      const installed = await installPack(files, "/p", chunks(bytes, 333));
+      expect(installed.count).toBe(part.count);
+      const set = await openPackSet(files, "/p");
+      for (const e of part.entries) {
+        const got = await set.get(e.id);
+        const want = await objects.get(e.id);
+        expect(await collect((got as GitObject).content)).toEqual(
+          await collect((want as GitObject).content),
+        );
+        seen.push(e.id);
+      }
+    }
+    expect([...seen].sort()).toEqual([...ids].sort());
+  }
+
+  it("splits at the limit; a delta on a base of an earlier pack is written whole, later deltas are OFS within their own pack", async () => {
+    const { objects, ids } = await variants();
+    const limit = 1000;
+    const parts = await split(objects, ids, { deltaSearch: true }, limit);
+    expect(parts.length).toBeGreaterThan(1);
+    await checkParts(objects, ids, parts, limit);
+    // every later part starts with a whole object (its deltas' base went to an earlier pack)
+    for (const part of parts.slice(1)) expect(part.entries[0]?.kind).toBeLessThanOrEqual(4);
+    // and some later part holds OFS deltas on that object
+    expect(parts.slice(1).some((p) => p.entries.some((e) => e.kind === 6))).toBe(true);
+  });
+
+  it("with ofsDelta off, deltas inside a later pack are REF deltas on its own objects", async () => {
+    const { objects, ids } = await variants();
+    const limit = 1000;
+    const parts = await split(objects, ids, { deltaSearch: true, ofsDelta: false }, limit);
+    await checkParts(objects, ids, parts, limit);
+    const later = parts.slice(1).flatMap((p) => p.entries);
+    expect(later.some((e) => e.kind === 7)).toBe(true);
+    expect(later.some((e) => e.kind === 6)).toBe(false);
+  });
+
+  it("reused deltas whose base lands in an earlier pack are written whole", async () => {
+    const { objects, ids } = await variants();
+    // a pack of deltas to reuse from
+    const files = createInMemoryFilesApi();
+    const whole = await collect(writePack(objects, ids, { deltaSearch: true }));
+    await installPack(files, "/src", chunks(whole, 1000));
+    const packs: PackSet = await openPackSet(files, "/src");
+    const limit = 1000;
+    const parts = await split(objects, ids, { packs }, limit);
+    expect(parts.length).toBeGreaterThan(1);
+    await checkParts(objects, ids, parts, limit);
+    for (const part of parts.slice(1)) expect(part.entries[0]?.kind).toBeLessThanOrEqual(4);
+    expect(parts.flatMap((p) => p.entries).some((e) => e.reused && e.kind === 6)).toBe(true);
+  });
+
+  it("an object larger than the limit gets a pack of its own", async () => {
+    const objects = memObjects();
+    const big = await blob(objects, noise(3, 5000));
+    const small = await blob(objects, "small\n");
+    const parts = await split(objects, [small, big], {}, 1000);
+    await checkParts(objects, [small, big], parts, 1000);
+    expect(parts.map((p) => p.count)).toEqual([1, 1]);
   });
 });
