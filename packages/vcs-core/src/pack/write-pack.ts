@@ -238,6 +238,128 @@ export async function* writePack(
   ids: readonly PackObjectRef[],
   options: WritePackOptions = {},
 ): AsyncGenerator<Uint8Array> {
+  const { format, ofsDelta, compress, search, onEntry, order, writeOrder } = await planPack(
+    objects,
+    ids,
+    options,
+  );
+
+  // Output goes through one buffer, hashed and yielded when full (or at a streamed object):
+  // entries are mostly small, and a chunk (and a hash update) per header costs more than they do.
+  const hasher = format.createUnsafeHasher();
+  let offset = 0;
+  let crc: CRC32 | undefined;
+  let buf = new Uint8Array(OUT_CHUNK);
+  let used = 0;
+  const emit = (chunk: Uint8Array) => {
+    crc?.update(chunk);
+    offset += chunk.length;
+    if (chunk.length > buf.length - used) {
+      if (used > 0) full.push(take());
+      if (chunk.length >= buf.length) {
+        hasher.update(chunk);
+        full.push(chunk);
+        return;
+      }
+    }
+    buf.set(chunk, used);
+    used += chunk.length;
+  };
+  const full: Uint8Array[] = [];
+  /** The buffered bytes, hashed; a new buffer takes their place. */
+  const take = (): Uint8Array => {
+    const out = buf.subarray(0, used);
+    hasher.update(out);
+    buf = new Uint8Array(OUT_CHUNK);
+    used = 0;
+    return out;
+  };
+
+  const head = new Uint8Array(12);
+  head.set([0x50, 0x41, 0x43, 0x4b, 0, 0, 0, 2]);
+  new DataView(head.buffer).setUint32(8, order.length);
+  emit(head);
+
+  const writing = startProgress(options.progress, "Writing objects", order.length);
+  for (const p of writeOrder) {
+    const start = offset;
+    crc = onEntry ? new CRC32() : undefined;
+    let kind: PackedEntryKind;
+    let baseId: ObjectId | undefined;
+    let reused = false;
+    if (p.reuse && (p.reuse.kind <= 4 || p.reuse.baseId)) {
+      reused = true;
+      if (p.reuse.kind <= 4) {
+        kind = p.reuse.kind;
+        emit(entryHeader(kind, p.reuse.size));
+      } else {
+        baseId = p.reuse.baseId as ObjectId;
+        kind = deltaKind(p.reuseBase, ofsDelta);
+        emit(deltaHeader(kind, p.reuse.size, start, p.reuseBase, baseId));
+      }
+      const data = p.reuse.data?.();
+      if (data) {
+        // a view into the pack's cached windows: copied before it leaves as a chunk of its own
+        const bytes = data instanceof Uint8Array ? data : await data;
+        emit(bytes.length >= OUT_CHUNK ? bytes.slice() : bytes);
+      } else {
+        for await (const c of p.reuse.raw()) {
+          emit(c);
+          while (full.length) yield full.shift() as Uint8Array;
+        }
+      }
+    } else if (p.deltaBase) {
+      const d = p.delta ?? (await recomputeDelta(objects, p, coderOf(search || {})));
+      p.delta = undefined;
+      baseId = p.deltaBase.id;
+      kind = deltaKind(p.deltaBase.have ? undefined : p.deltaBase, ofsDelta);
+      emit(deltaHeader(kind, d.length, start, p.deltaBase.have ? undefined : p.deltaBase, baseId));
+      for await (const c of compress(once(d))) emit(c);
+    } else {
+      const o = await objects.get(p.id);
+      if (!o) throw new MissingObjectError(`object ${p.id} is missing`);
+      kind = TYPE_CODE[o.type];
+      emit(entryHeader(kind, o.size));
+      for await (const c of compress(sized(o, p.id))) {
+        emit(c);
+        while (full.length) yield full.shift() as Uint8Array;
+      }
+    }
+    p.offset = start;
+    onEntry?.({
+      id: p.id,
+      offset: start,
+      crc32: crc ? crc.getValue() : 0,
+      kind,
+      ...(baseId ? { baseId } : {}),
+      reused,
+    });
+    crc = undefined;
+    writing.tick();
+    while (full.length) yield full.shift() as Uint8Array;
+  }
+  writing.stop();
+  if (used > 0) yield take();
+  yield hasher.digest();
+}
+
+/** What writing needs from the plan: settings, the objects in order and the order they are written in. */
+interface PackPlan {
+  format: ObjectFormat;
+  ofsDelta: boolean;
+  compress: (s: AsyncIterable<Uint8Array>) => AsyncIterable<Uint8Array>;
+  search: DeltaSearchOptions | undefined;
+  onEntry: WritePackOptions["onEntry"];
+  order: Planned[];
+  writeOrder: Planned[];
+}
+
+/** pack-objects up to write_pack_file: the objects, what is reused, the delta search, the write order. */
+async function planPack(
+  objects: PackObjectSource,
+  ids: readonly PackObjectRef[],
+  options: WritePackOptions,
+): Promise<PackPlan> {
   const format = options.objectFormat ?? objectFormatOf(objects as GitObjects);
   const reuseObjects = options.reuseObjects ?? true;
   const reuseDeltas = options.reuseDeltas ?? true;
@@ -358,104 +480,144 @@ export async function* writePack(
     }
     while (chain.length) writeOrder.push(chain.pop() as Planned);
   }
+  return { format, ofsDelta, compress, search, onEntry, order, writeOrder };
+}
 
-  // Output goes through one buffer, hashed and yielded when full (or at a streamed object):
-  // entries are mostly small, and a chunk (and a hash update) per header costs more than they do.
-  const hasher = format.createUnsafeHasher();
-  let offset = 0;
-  let crc: CRC32 | undefined;
-  let buf = new Uint8Array(OUT_CHUNK);
-  let used = 0;
-  const emit = (chunk: Uint8Array) => {
-    crc?.update(chunk);
-    offset += chunk.length;
-    if (chunk.length > buf.length - used) {
-      if (used > 0) full.push(take());
-      if (chunk.length >= buf.length) {
-        hasher.update(chunk);
-        full.push(chunk);
-        return;
-      }
-    }
-    buf.set(chunk, used);
-    used += chunk.length;
-  };
-  const full: Uint8Array[] = [];
-  /** The buffered bytes, hashed; a new buffer takes their place. */
-  const take = (): Uint8Array => {
-    const out = buf.subarray(0, used);
-    hasher.update(out);
-    buf = new Uint8Array(OUT_CHUNK);
-    used = 0;
-    return out;
-  };
+/** One pack of a split (`writePackSplit`): its bytes, whole, and what it holds. */
+export interface WrittenPackPart {
+  /** The pack, header (with this part's count) to trailer */
+  chunks: Uint8Array[];
+  /** Objects in this pack */
+  count: number;
+  /** Its entries, offsets within this pack */
+  entries: WrittenPackEntry[];
+}
 
-  const head = new Uint8Array(12);
-  head.set([0x50, 0x41, 0x43, 0x4b, 0, 0, 0, 2]);
-  new DataView(head.buffer).setUint32(8, order.length);
-  emit(head);
+/** git's smallest `--max-pack-size` (pack-objects: "minimum pack size limit is 1 MiB"). */
+export const MIN_PACK_SIZE_LIMIT = 1024 * 1024;
 
+/**
+ * `git pack-objects --max-pack-size=<n>` (write_pack_file, write_one, write_object): the
+ * objects `writePack` would write, in its order, over as many packs as the limit asks. An entry
+ * that would bring its pack to the limit (with the trailer) starts the next pack, unless it is
+ * the pack's first; a delta whose base went to an earlier pack is written whole (git's
+ * `usable_delta`), and a blob over `bigFileThreshold` is measured by its size, as git assumes it
+ * does not compress. Each pack is held whole until its header's count is known (git fixes the
+ * header up in its temporary file), so a part holds at most the limit, or one larger object.
+ * `onEntry` is not called: each part lists its entries.
+ *
+ * @example
+ * ```typescript
+ * for await (const part of writePackSplit(objects, listed, { maxPackSize: 1 << 20 })) {
+ *   await packs.install(part.chunks);
+ * }
+ * ```
+ */
+export async function* writePackSplit(
+  objects: PackObjectSource,
+  ids: readonly PackObjectRef[],
+  options: WritePackOptions & { maxPackSize: number },
+): AsyncGenerator<WrittenPackPart> {
+  const limit = options.maxPackSize;
+  const { format, ofsDelta, compress, search, order, writeOrder } = await planPack(
+    objects,
+    ids,
+    options,
+  );
+  const bigFileThreshold = options.bigFileThreshold ?? DEFAULT_BIG_FILE_THRESHOLD;
+  const hashSize = format.rawLength;
+  /** the part each object went to */
+  const partOf = new Map<Planned, number>();
   const writing = startProgress(options.progress, "Writing objects", order.length);
-  for (const p of writeOrder) {
-    const start = offset;
-    crc = onEntry ? new CRC32() : undefined;
-    let kind: PackedEntryKind;
-    let baseId: ObjectId | undefined;
-    let reused = false;
-    if (p.reuse && (p.reuse.kind <= 4 || p.reuse.baseId)) {
-      reused = true;
-      if (p.reuse.kind <= 4) {
-        kind = p.reuse.kind;
-        emit(entryHeader(kind, p.reuse.size));
-      } else {
-        baseId = p.reuse.baseId as ObjectId;
-        kind = deltaKind(p.reuseBase, ofsDelta);
-        emit(deltaHeader(kind, p.reuse.size, start, p.reuseBase, baseId));
-      }
-      const data = p.reuse.data?.();
-      if (data) {
-        // a view into the pack's cached windows: copied before it leaves as a chunk of its own
-        const bytes = data instanceof Uint8Array ? data : await data;
-        emit(bytes.length >= OUT_CHUNK ? bytes.slice() : bytes);
-      } else {
-        for await (const c of p.reuse.raw()) {
-          emit(c);
-          while (full.length) yield full.shift() as Uint8Array;
+  let i = 0;
+  let part = 0;
+  while (i < writeOrder.length) {
+    const chunks: Uint8Array[] = [new Uint8Array(12)];
+    const entries: WrittenPackEntry[] = [];
+    let offset = 12;
+    for (; i < writeOrder.length; i++) {
+      const p = writeOrder[i] as Planned;
+      if (partOf.has(p)) continue;
+      const reusedDelta = !!p.reuse && p.reuse.kind > 4;
+      const base = reusedDelta ? p.reuseBase : p.deltaBase?.have ? undefined : p.deltaBase;
+      // usable_delta: the base is in this pack (one in an earlier pack, a have or a base not
+      // written yet could end up elsewhere)
+      const usable = base !== undefined && partOf.get(base) === part;
+      const entry: Uint8Array[] = [];
+      let kind: PackedEntryKind;
+      let baseId: ObjectId | undefined;
+      let reused = false;
+      let fits = (len: number) => entries.length === 0 || offset + len + hashSize < limit;
+      if (p.reuse && (p.reuse.kind <= 4 || (usable && p.reuse.baseId))) {
+        reused = true;
+        const data = p.reuse.data?.();
+        let bytes: Uint8Array[];
+        if (data) bytes = [(data instanceof Uint8Array ? data : await data).slice()];
+        else {
+          bytes = [];
+          for await (const c of p.reuse.raw()) bytes.push(c.slice());
         }
+        if (p.reuse.kind <= 4) {
+          kind = p.reuse.kind;
+          entry.push(entryHeader(kind, p.reuse.size).slice());
+        } else {
+          baseId = p.reuse.baseId as ObjectId;
+          kind = deltaKind(base, ofsDelta);
+          entry.push(deltaHeader(kind, p.reuse.size, offset, base, baseId).slice());
+        }
+        entry.push(...bytes);
+      } else if (usable && p.deltaBase) {
+        const d = p.delta ?? (await recomputeDelta(objects, p, coderOf(search || {})));
+        baseId = p.deltaBase.id;
+        kind = deltaKind(p.deltaBase, ofsDelta);
+        entry.push(deltaHeader(kind, d.length, offset, p.deltaBase, baseId).slice());
+        for await (const c of compress(once(d))) entry.push(c.slice());
+      } else {
+        const o = await objects.get(p.id);
+        if (!o) throw new MissingObjectError(`object ${p.id} is missing`);
+        kind = TYPE_CODE[o.type];
+        const head = entryHeader(kind, o.size).slice();
+        if (o.type === "blob" && o.size > bigFileThreshold) {
+          // the large blob case: git assumes it does not compress well
+          if (!fits(head.length + o.size)) {
+            await o.content[Symbol.asyncIterator]().return?.();
+            break;
+          }
+          fits = () => true;
+        }
+        entry.push(head);
+        for await (const c of compress(sized(o, p.id))) entry.push(c.slice());
       }
-    } else if (p.deltaBase) {
-      const d = p.delta ?? (await recomputeDelta(objects, p, coderOf(search || {})));
+      let len = 0;
+      for (const c of entry) len += c.length;
+      if (!fits(len)) break;
       p.delta = undefined;
-      baseId = p.deltaBase.id;
-      kind = deltaKind(p.deltaBase.have ? undefined : p.deltaBase, ofsDelta);
-      emit(deltaHeader(kind, d.length, start, p.deltaBase.have ? undefined : p.deltaBase, baseId));
-      for await (const c of compress(once(d))) emit(c);
-    } else {
-      const o = await objects.get(p.id);
-      if (!o) throw new MissingObjectError(`object ${p.id} is missing`);
-      kind = TYPE_CODE[o.type];
-      emit(entryHeader(kind, o.size));
-      for await (const c of compress(sized(o, p.id))) {
-        emit(c);
-        while (full.length) yield full.shift() as Uint8Array;
-      }
+      const crc = new CRC32();
+      for (const c of entry) crc.update(c);
+      chunks.push(...entry);
+      entries.push({
+        id: p.id,
+        offset,
+        crc32: crc.getValue(),
+        kind,
+        ...(baseId ? { baseId } : {}),
+        reused,
+      });
+      p.offset = offset;
+      partOf.set(p, part);
+      offset += len;
+      writing.tick();
     }
-    p.offset = start;
-    onEntry?.({
-      id: p.id,
-      offset: start,
-      crc32: crc ? crc.getValue() : 0,
-      kind,
-      ...(baseId ? { baseId } : {}),
-      reused,
-    });
-    crc = undefined;
-    writing.tick();
-    while (full.length) yield full.shift() as Uint8Array;
+    const head = chunks[0] as Uint8Array;
+    head.set([0x50, 0x41, 0x43, 0x4b, 0, 0, 0, 2]);
+    new DataView(head.buffer).setUint32(8, entries.length);
+    const hasher = format.createUnsafeHasher();
+    for (const c of chunks) hasher.update(c);
+    chunks.push(hasher.digest());
+    yield { chunks, count: entries.length, entries };
+    part++;
   }
   writing.stop();
-  if (used > 0) yield take();
-  yield hasher.digest();
 }
 
 /** OFS when the base is written in this pack and OFS deltas are on; REF otherwise. */
