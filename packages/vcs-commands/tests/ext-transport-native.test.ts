@@ -553,8 +553,12 @@ describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
         const result = await command.call();
         // the tag backfill starts a second remote-ext helper that git disconnects before any
         // `connect`: remote-ext's "Bad command" on its stderr, with or without a program (a
-        // helper ours never starts)
-        const theirs = native.stderr.split("\n").filter((l) => l && l !== "Bad command");
+        // helper ours never starts); it has no newline of its own, so it may run into the next
+        // line git writes ("Bad commandFrom ext::...")
+        const theirs = native.stderr
+          .replaceAll("Bad command", "")
+          .split("\n")
+          .filter(Boolean);
         // git's first line, before the ref lines
         expect(theirs[0]).toBe(WARNING);
         expect(result.messages[0]).toBe(WARNING);
