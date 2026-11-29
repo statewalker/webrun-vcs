@@ -15,6 +15,10 @@ export interface BatchObjectData {
   mode?: number;
   /** `%(rest)`: the input line after the object name and its whitespace */
   rest?: string;
+  /** `%(objectsize:disk)`: its pack entry's or loose file's size */
+  diskSize?: number;
+  /** `%(deltabase)`: its pack entry's delta base, else the null id */
+  deltaBase?: string;
 }
 
 type Part =
@@ -38,12 +42,8 @@ export interface BatchFormat {
   needsSize: boolean;
   /** `%(rest)`: input lines are split at their first whitespace */
   splitOnWhitespace: boolean;
-  /**
-   * An atom the stores cannot answer (`objectsize:disk`, `deltabase`), kept by a parse with
-   * `deferUnsupported`: refused only when a local object needs it (`remote-object-info`
-   * expands it to nothing, as git)
-   */
-  unsupported?: string;
+  /** `%(objectsize:disk)` or `%(deltabase)`: the object's pack entry or loose file is asked */
+  needsDisk: boolean;
 }
 
 /** The default format, `%(objectname) %(objecttype) %(objectsize)`. */
@@ -52,20 +52,15 @@ export const DEFAULT_BATCH_FORMAT = "%(objectname) %(objecttype) %(objectsize)";
 /**
  * Parses `format` as git's mark_query pass reads it: an atom git does not know dies there
  * (2.43 `unknown format element: <atom>`, 2.5x `bad cat-file format: %(<atom>)`).
- * `%(objectsize:disk)` and `%(deltabase)` are refused: the stores do not report on-disk sizes
- * or delta bases, and printing a made-up value would lie.
  */
-export function parseBatchFormat(
-  format: string,
-  compatibility: "2.43" | "2.56",
-  options: { deferUnsupported?: boolean } = {},
-): BatchFormat {
+export function parseBatchFormat(format: string, compatibility: "2.43" | "2.56"): BatchFormat {
   const parts: Part[] = [];
   const result: BatchFormat = {
     parts,
     needsType: false,
     needsSize: false,
     splitOnWhitespace: false,
+    needsDisk: false,
   };
   let literal = "";
   let at = 0;
@@ -114,8 +109,7 @@ export function parseBatchFormat(
         break;
       case "objectsize:disk":
       case "deltabase":
-        if (!options.deferUnsupported) throw unsupportedAtom(atom);
-        result.unsupported ??= atom;
+        result.needsDisk = true;
         break;
       default:
         throw unknownAtom(atom, compatibility);
@@ -129,9 +123,9 @@ export function parseBatchFormat(
   return result;
 }
 
-/** The refusal of an atom the stores cannot answer (see {@link BatchFormat.unsupported}). */
+/** The refusal of an on-disk atom where the store keeps no pack or loose file. */
 export function unsupportedAtom(atom: string): PlumbingError {
-  return new PlumbingError(`fatal: cat-file: %(${atom}) is not supported`);
+  return new PlumbingError(`fatal: cat-file: %(${atom}) is not supported by this store`);
 }
 
 function unknownAtom(atom: string, compatibility: "2.43" | "2.56"): PlumbingError {
@@ -185,8 +179,13 @@ export function expandBatchFormat(
         if (data.mode !== undefined) out += data.mode.toString(8).padStart(6, "0");
         break;
       case "objectsize:disk":
+        if (data.diskSize === undefined) throw unsupportedAtom(part.atom);
+        out += String(data.diskSize);
+        break;
       case "deltabase":
-        throw unsupportedAtom(part.atom);
+        if (data.deltaBase === undefined) throw unsupportedAtom(part.atom);
+        out += data.deltaBase;
+        break;
     }
   }
   return out;
