@@ -190,18 +190,11 @@ git read-tree -i -m base ten two
   }
 
   it('t6060-merge-index.sh: "merge-one-file fails without a work tree"', async () => {
-    // a deliberate divergence: our bare working copy reads no index, so merge-index refuses
-    // before running merge-one-file (git reads $GIT_INDEX_FILE and merge-one-file's
-    // cd_to_toplevel fails); both die with exit 128, the index untouched
-    const r = await bareTwins(false, false);
+    // merge-index reads the bare repository's $GIT_INDEX_FILE and runs merge-one-file, which
+    // fails in cd_to_toplevel; both die with exit 128, the index untouched
+    const r = await bareTwins(false);
     expect(r.native?.status).toBe(128);
     expect(r.native?.stderr).toContain("fatal: merge program failed\n");
-    expect(r.ours).toEqual({
-      status: 128,
-      stdout: "",
-      stderr: "fatal: this operation must be run in a work tree\n",
-    });
-    expect(r["ours-index"]).toEqual(r["native-index"]);
   });
 
   it('t6060-merge-index.sh: "merge-one-file respects GIT_WORK_TREE"', async () => {

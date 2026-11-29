@@ -279,8 +279,13 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
     }
     if (merge && treeIds.length === 0) fatal("you must specify at least one tree to merge");
 
-    // the worktree checked (none with -i) and updated (-u)
-    const checked = this.indexOnly ? undefined : this.worktreeAccess;
+    // the worktree checked (none with -i) and updated (-u): a merge without -i needs one
+    // (setup_work_tree: a bare repository dies), a plain read none
+    const checked = this.indexOnly
+      ? undefined
+      : merge
+        ? this.worktreeAccess
+        : this.optionalWorktree;
     const sequencerCtx = {
       workingCopy: this.workingCopy,
       worktree: checked,

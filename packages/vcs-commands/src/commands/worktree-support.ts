@@ -44,8 +44,9 @@ export function useRelativePaths(
  * A working copy for the `git worktree` commands from a {@link WorktreeAdmin}: the admin's
  * working copy when it has one, else (a bare repository) its history, configuration and
  * worktrees (and `bareRepository`, the repository's directory: see {@link repositoryPlaceOf}),
- * with every part of a working tree (index, files, stash, HEAD helpers) refused as git refuses
- * them there: `this operation must be run in a work tree`.
+ * and its index (`WorktreeAdmin.staging`, as `staging`: no `checkout`) for git's index-only
+ * plumbing, with every other part of a working tree (files, stash, the checkout) refused as
+ * git refuses them there: `this operation must be run in a work tree`.
  */
 export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
   if ("checkout" in admin) return admin as WorkingCopy;
@@ -54,11 +55,28 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
   };
   // a bare repository's directory (`repositoryPlaceOf`): not a `worktree`, which commands
   // test for to tell a bare repository
+  const staging = admin.staging;
+  let readError = admin.stagingReadError;
   const base = {
     history: admin.history,
     config: admin.config,
     worktrees: admin.worktrees,
     ...(admin.bareRepository ? { bareRepository: admin.bareRepository } : {}),
+    // the index ($GIT_INDEX_FILE) for index-only plumbing (`GitCommand.resolveStaging`); no
+    // `checkout`, which commands test for to tell a bare repository
+    // `readStaging` (`GitCommand.readCurrentIndex`): an index file that could not be read on
+    // open is read again there, so only commands reading the index refuse with its error
+    // (and one repaired since reads)
+    ...(staging
+      ? {
+          staging,
+          readStaging: async (): Promise<void> => {
+            if (readError === undefined) return;
+            await staging.read();
+            readError = undefined;
+          },
+        }
+      : {}),
   };
   return new Proxy(base, {
     get(target, key, receiver) {

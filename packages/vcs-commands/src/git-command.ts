@@ -1425,6 +1425,9 @@ export abstract class GitCommand<T> {
     /** false: the command asks the monitor itself (it needs what the read found first) */
     fsmonitor = true,
   ): Promise<void> {
+    // a bare repository's index (`worktreeAdminWorkingCopy`) is read when first used
+    const wc = this._workingCopy as { readStaging?: () => Promise<void> };
+    if ("readStaging" in wc && typeof wc.readStaging === "function") await wc.readStaging();
     const staging = this.staging;
     this.indexReadErrorLines.push(...(await this.indexReadErrors()));
     if (await staging.isOutdated()) {
@@ -1494,7 +1497,8 @@ export abstract class GitCommand<T> {
    * second is never taken as clean.
    */
   private installRacyCheck(staging: Staging): void {
-    const worktree = this._workingCopy.worktree;
+    // a bare repository's working copy (its index alone) refuses its worktree: none
+    const worktree = this.optionalWorktree;
     if (!worktree || typeof staging.setRacyCheck !== "function") return;
     const trust = worktreeModeTrust(this._workingCopy, worktree);
     staging.setRacyCheck(async (entry, indexTime) => {
@@ -1512,6 +1516,11 @@ export abstract class GitCommand<T> {
   }
 
   protected resolveStaging(): Staging {
+    // a bare repository's working copy (`worktreeAdminWorkingCopy`): its index alone, no
+    // checkout (asking for one refuses: this operation must be run in a work tree)
+    if (!("checkout" in this._workingCopy) && "staging" in this._workingCopy) {
+      return (this._workingCopy as unknown as { staging: Staging }).staging;
+    }
     // Try new architecture first (checkout.staging)
     if (this._workingCopy.checkout?.staging) {
       return this._workingCopy.checkout.staging as unknown as Staging;
@@ -1530,6 +1539,15 @@ export abstract class GitCommand<T> {
    */
   protected get worktreeAccess(): Worktree | undefined {
     return this._workingCopy.worktree;
+  }
+
+  /**
+   * The worktree when there is one, undefined for a bare repository's working copy (which
+   * refuses it: {@link worktreeAccess} throws `this operation must be run in a work tree`),
+   * for what git does with or without a work tree (index-only plumbing).
+   */
+  protected get optionalWorktree(): Worktree | undefined {
+    return "worktree" in this._workingCopy ? this._workingCopy.worktree : undefined;
   }
 
   /**
