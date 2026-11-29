@@ -514,6 +514,9 @@ describeGit("git fast-export against native git", () => {
       [["-p", "main"], "-p"],
       [["--relative=sub", "main"], "--relative"],
       [["--no-renames", "main"], "--no-renames"],
+      [["-m", "main"], "-m"],
+      [["--cc", "main"], "--cc"],
+      [["--diff-merges=off", "main"], "--diff-merges"],
     ] as const) {
       // native git takes each of them
       expect(gitIn(repo, ["fast-export", ...args]).status).toBe(0);
@@ -528,6 +531,9 @@ describeGit("git fast-export against native git", () => {
     for (const args of [
       ["--use-bitmap-index", "main"],
       ["--bogus", "main"],
+      ["--no-tags", "main"],
+      ["--no-reflog", "main"],
+      ["--no-topo-order", "main"],
     ])
       await exportTwin(args);
   });
