@@ -83,6 +83,8 @@ function exportArgs(cmd: FastExportCommand, args: string[]): FastExportCommand {
     else if (opt === "--mark-tags") cmd.setMarkTags(true);
     else if (opt === "--progress") cmd.setProgressEvery(Number(value));
     else if (opt === "--find-copies-harder") cmd.setFindCopiesHarder(true);
+    else if (opt === "--anonymize") cmd.setAnonymize(true);
+    else if (opt === "--anonymize-map") cmd.addAnonymizeMap(value);
     else if (/^-M/.test(arg)) cmd.setFindRenames(arg.slice(2) || true);
     else if (/^-C/.test(arg)) cmd.setFindCopies(arg.slice(2) || true);
     else cmd.addArgument(arg);
@@ -1388,3 +1390,152 @@ describeGit(
     });
   },
 );
+
+describeGit("git fast-export --anonymize against native git", () => {
+  let dir: string;
+  let stream: string;
+  let anonDir: string;
+
+  beforeAll(async () => {
+    root = mkdtempSync(join(tmpdir(), "fast-export-anon-native-"));
+    const version = gitOk(root, root, "--version");
+    compatibility = /git version 2\.(\d+)/.exec(version)?.[1] === "43" ? "2.43" : "2.56";
+    // t9351's 'setup simple repo'
+    dir = emptyRepo("simple");
+    testCommit(dir, "base");
+    testCommit(dir, "foo");
+    testCommit(dir, "retain-me");
+    g(dir, "checkout", "-q", "-b", "other", "HEAD^");
+    execFileSync("mkdir", ["-p", join(dir, "subdir")]);
+    testCommit(dir, "subdir/bar");
+    testCommit(dir, "subdir/xyzzy");
+    const fake = "a".padEnd(40, "0");
+    g(dir, "update-index", "--add", "--cacheinfo", `160000,${fake},link1`);
+    g(dir, "update-index", "--add", "--cacheinfo", `160000,${fake},link2`);
+    g(dir, "commit", "-q", "-m", "add gitlink");
+    g(dir, "tag", "-m", "annotated tag", "mytag");
+    g(dir, "tag", "-m", "annotated tag with long message", "longtag");
+  });
+
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  it('t9351-fast-export-anonymize.sh: "setup simple repo", "export anonymized stream"', async () => {
+    const { stdout } = await exportTwin(
+      [
+        "--anonymize",
+        "--all",
+        "--anonymize-map=retain-me",
+        "--anonymize-map=xyzzy:should-not-appear",
+        "--anonymize-map=xyzzy:custom-name",
+        "--anonymize-map=other",
+      ],
+      dir,
+    );
+    stream = stdout;
+  });
+
+  it('t9351-fast-export-anonymize.sh: "stream omits path names", "stream contains user-specified names", "stream omits gitlink oids", "stream retains other as refname", "stream omits other refnames", "stream omits identities", "stream omits tag message"', () => {
+    for (const word of ["base", "foo", "subdir", "bar", "xyzzy", "should-not-appear"]) {
+      expect(stream).not.toContain(word);
+    }
+    expect(stream).toContain("retain-me");
+    expect(stream).toContain("custom-name");
+    expect(stream).not.toContain("a000000000000000000");
+    expect(stream).toContain("other");
+    for (const word of ["main", "mytag", "longtag", "annotated tag"]) {
+      expect(stream).not.toContain(word);
+    }
+    for (const word of ["C O Mitter", "committer@example.com", "A U Thor", "author@example.com"]) {
+      expect(stream).not.toContain(word);
+    }
+  });
+
+  it('t9351-fast-export-anonymize.sh: "import stream to new repository", "result has two branches", "repo has original shape and timestamps", "root tree has original shape", "paths in subdir ended up in one tree", "identical gitlinks got identical oid", "all tags point to branch tip", "idents are shared"', () => {
+    anonDir = emptyRepo("new");
+    const imported = gitIn(anonDir, ["fast-import", "--quiet"], Buffer.from(stream, "latin1"));
+    expect(imported.status).toBe(0);
+    const branches = gitIn(anonDir, ["for-each-ref", "--format=%(refname)", "refs/heads"])
+      .stdout.trim()
+      .split("\n");
+    expect(branches).toHaveLength(2);
+    const other = "refs/heads/other";
+    const main = branches.find((b) => b !== other) as string;
+    const shape = (cwd: string, range: string) =>
+      gitIn(cwd, ["log", "--format=%m %ct", "--left-right", "--boundary", range]).stdout;
+    expect(shape(anonDir, `${main}...${other}`)).toBe(shape(dir, "main...other"));
+    const types = (cwd: string, tree: string) =>
+      gitIn(cwd, ["ls-tree", tree])
+        .stdout.trim()
+        .split("\n")
+        .map((l) => l.split(" ")[1])
+        .sort();
+    expect(types(anonDir, other)).toEqual(types(dir, "HEAD"));
+    const root = gitIn(anonDir, ["ls-tree", other]).stdout;
+    const subtree = (/tree [0-9a-f]+\t(.*)/.exec(root) as RegExpExecArray)[1];
+    expect(types(anonDir, `${other}:${subtree}`)).toEqual(types(dir, "other:subdir"));
+    const commits = new Set(
+      root
+        .split("\n")
+        .filter((l) => l.includes(" commit "))
+        .map((l) => l.split(/\s+/)[2]),
+    );
+    expect(commits.size).toBe(1);
+    const tip = gitIn(anonDir, ["rev-parse", other]).stdout.trim();
+    const peeled = new Set(
+      gitIn(anonDir, ["for-each-ref", "--format=%(*objectname)"])
+        .stdout.split("\n")
+        .filter(Boolean),
+    );
+    expect([...peeled]).toEqual([tip]);
+    const authors = gitIn(anonDir, ["log", "--all", "--format=%an <%ae>"]).stdout;
+    const committers = gitIn(anonDir, ["log", "--all", "--format=%cn <%ce>"]).stdout;
+    expect(new Set(authors.trim().split("\n")).size).toBe(1);
+    expect(new Set(committers.trim().split("\n")).size).toBe(1);
+    expect(authors).not.toBe(committers);
+  });
+
+  it("anonymizes tags, merges, symlinks, gitlinks, renames, paths and ids as git does", async () => {
+    const rich = emptyRepo("rich");
+    testCommit(rich, "one", "d/one.t");
+    execFileSync("ln", ["-s", "d/one.t", join(rich, "link")]);
+    g(rich, "add", "link");
+    g(rich, "commit", "-q", "-m", "symlink");
+    g(rich, "checkout", "-q", "-b", "topic");
+    testCommit(rich, "two", "d/two.t");
+    g(rich, "checkout", "-q", "main");
+    g(rich, "mv", "d/one.t", "d/renamed.t");
+    g(rich, "commit", "-q", "-m", "rename\n\nwith a body naming 1234567");
+    g(rich, "merge", "-q", "--no-ff", "-m", "merge topic", "topic");
+    g(rich, "update-index", "--add", "--cacheinfo", `160000,${"b".repeat(40)},sub/mod`);
+    g(rich, "commit", "-q", "-m", "gitlink");
+    g(rich, "tag", "-a", "-m", "release\n\nnotes", "v1.0", "HEAD~1");
+    g(rich, "tag", "-a", "-m", "release\n\nnotes", "v1.0-again", "HEAD");
+    g(rich, "branch", "remotes-like", "topic");
+    g(rich, "update-ref", "refs/remotes/origin/main", "main");
+    g(rich, "update-ref", "refs/custom/x", "topic");
+    put(rich, "caf\u00e9 file.t", "x\n");
+    g(rich, "add", "-A");
+    g(rich, "-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "-m", "latin1");
+    for (const extra of [
+      [],
+      ["-M"],
+      ["--no-data"],
+      ["--mark-tags"],
+      ["--anonymize-map=d:dir", "--anonymize-map=main"],
+      ["--fake-missing-tagger", "--use-done-feature", "--progress=3"],
+    ]) {
+      await exportRoundTrip(["--anonymize", "--all", ...extra], rich);
+    }
+    await exportTwin(["--anonymize", "--reference-excluded-parents", "main~2..main"], rich);
+    await exportTwin(
+      ["--anonymize", "--tag-of-filtered-object=rewrite", "--all", "--", "d/two.t"],
+      rich,
+    );
+  });
+
+  it("refuses bad --anonymize-map options as git does", async () => {
+    await exportTwin(["--anonymize-map=x", "main"], dir);
+    await exportTwin(["--anonymize", "--anonymize-map=:x", "main"], dir);
+    await exportTwin(["--anonymize", "--anonymize-map=x:", "main"], dir);
+  });
+});
