@@ -888,7 +888,9 @@ export class StatusCommand extends GitCommand<Status> {
   }
 
   private async compute(worktree: Worktree | undefined): Promise<Status> {
-    // git's repo_read_index: skip-worktree entries present in the worktree are checked out
+    // git's repo_read_index: index.threads read (a bad value dies), a garbled IEOT reported
+    const readErrors = await this.indexReadErrors();
+    // ... and skip-worktree entries present in the worktree are checked out
     await this.clearPresentSkipWorktree();
     const head = new Map<string, StatusSide>();
     // directories where HEAD and the index agree (by the cache-tree): their entries are HEAD's
@@ -1125,7 +1127,10 @@ export class StatusCommand extends GitCommand<Status> {
     }
 
     const renamed = new Map<string, string>();
-    const warnings: string[] = (fsm?.warnings ?? []).map((w) => `warning: ${w}`);
+    const warnings: string[] = [
+      ...readErrors,
+      ...(fsm?.warnings ?? []).map((w) => `warning: ${w}`),
+    ];
     warnings.push(...submoduleWarnings);
     const renameMode = this.renameMode();
     if (renameMode) await this.pairRenames(files, renamed, worktree, warnings, renameMode);
