@@ -17,7 +17,7 @@
  * | `UNTR` (untracked cache) | rewritten by `IndexFile`: the directory of each path added or removed invalidated (`untracked_cache_invalidate_path`) |
  * | `FSMN` (fsmonitor) | rewritten by `IndexFile` (`fsmonitor.ts`): the token kept, each entry dirty unless held valid exactly as it is; dropped under `core.fsmonitor` off and for a sparse index |
  * | `REUC` (resolve-undo) | always, every record (dropped only when it cannot be parsed) |
- * | `EOIE`, `IEOT` (offsets into the file) | never carried: each write computes them afresh when `index.recordEndOfIndexEntries`, `index.recordOffsetTable` or `index.threads` ask (`indexOffsetExtensionsOf`, `IndexSettings`), IEOT first and EOIE last; a garbled one read is ignored |
+ * | `EOIE`, `IEOT` (offsets into the file) | never carried: each write computes them afresh when `index.recordEndOfIndexEntries`, `index.recordOffsetTable` or `index.threads` ask (`indexOffsetExtensionsOf`, `IndexSettings`), IEOT first and EOIE last; a garbled one read is ignored (after git's `error:` line, `indexOffsetReadErrors`) |
  * | `link` (split index) | read: merged with `sharedindex.<id>` (`split-index.ts`); written again while the index stays split (`core.splitIndex`, `splitIndex.*`), dropped when it is unsplit |
  * | `sdir` (sparse index) | read: every sparse directory expanded from its tree (`sparse-index.ts`); written again when `index.sparse`, cone mode and the entries allow it |
  * | any other uppercase signature | never: an optional extension we do not know is dropped |

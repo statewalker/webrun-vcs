@@ -56,6 +56,7 @@ export * from "./history-command.js";
 export * from "./hook-command.js";
 export * from "./http-config.js";
 export {
+  IndexConfigError,
   IndexVersionConfigError,
   indexFormatDefault,
   indexVersionConfigError,
