@@ -14,6 +14,7 @@
 import {
   compareRefNames,
   type FilesApi,
+  PACKED_REFS,
   PACKED_REFS_HEADER,
   PACKED_REFS_PEELED,
   type Ref,
@@ -25,7 +26,7 @@ import {
   type FilesRefBatchOptions,
   type FilesRefOps,
 } from "./files-ref-batch.js";
-import { parsePackedRefs } from "./packed-refs-reader.js";
+import { assertPackedRefsTerminated, parsePackedRefs } from "./packed-refs-reader.js";
 
 /** Lock options of the packed-refs writers. */
 export interface PackedRefsWriteOptions extends FilesRefBatchOptions {
@@ -40,8 +41,11 @@ const opsFor = (files: FilesApi, gitDir: string, options: PackedRefsWriteOptions
   createFilesRefOps(options.atomicFiles ?? atomicFilesOver(files, gitDir), options);
 
 /** The refs and peeled flag of packed-refs text (empty if absent). */
-const parse = (text: string | undefined) =>
-  text === undefined ? { refs: [] as Ref[], peeled: false } : parsePackedRefs(text);
+const parse = (text: string | undefined) => {
+  if (text === undefined) return { refs: [] as Ref[], peeled: false };
+  assertPackedRefsTerminated(text, PACKED_REFS);
+  return parsePackedRefs(text);
+};
 
 /**
  * Write packed-refs file, under `packed-refs.lock`
