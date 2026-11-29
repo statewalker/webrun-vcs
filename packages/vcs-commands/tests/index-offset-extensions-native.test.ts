@@ -26,8 +26,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
+import { GitApiError } from "../src/index.js";
 import { gitOk, openOurs, put } from "./merge-native-helpers.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
@@ -90,13 +92,19 @@ type Step =
   | { kind: "add"; paths: string[] }
   | { kind: "update-index"; args: string[]; input?: string };
 
-async function ours(dir: string, s: Step): Promise<number> {
+/** Our run of a step: its exit status and what it printed on stderr. */
+async function ours(dir: string, s: Step): Promise<{ status: number; stderr: string }> {
   const git = await openOurs(dir);
   if (s.kind === "add") {
     const cmd = git.add();
     for (const p of s.paths) cmd.addFilepattern(p);
-    await cmd.call();
-    return 0;
+    try {
+      const { warnings } = await cmd.call();
+      return { status: 0, stderr: warnings.map((w) => `${w}\n`).join("") };
+    } catch (error) {
+      if (!(error instanceof GitApiError)) throw error;
+      return { status: error.exitCode, stderr: `${error.message}\n` };
+    }
   }
   const cmd = git.updateIndex();
   for (const arg of s.args) {
@@ -106,7 +114,13 @@ async function ours(dir: string, s: Step): Promise<number> {
     else if (arg === "--fsmonitor") cmd.setFsmonitor(true);
     else cmd.addPath(arg);
   }
-  return (await cmd.call()).exitCode;
+  try {
+    const { exitCode, errors } = await cmd.call();
+    return { status: exitCode, stderr: errors };
+  } catch (error) {
+    if (!(error instanceof GitApiError)) throw error;
+    return { status: error.exitCode, stderr: `${error.message}\n` };
+  }
 }
 
 /** One step: native git, the index files put back, ours; then both compared. */
@@ -118,7 +132,6 @@ async function step(dir: string, s: Step): Promise<Record<string, string>> {
     s.kind === "add"
       ? run(dir, ["add", ...s.paths])
       : run(dir, ["update-index", ...s.args], s.input);
-  expect(native.stderr, label).toBe(allowedStderr(native.stderr));
   const expected = indexFiles(dir);
   const fsckArgs = ["fsck", "--no-dangling", "--connectivity-only", "--cache"];
   const nativeFsck = run(dir, fsckArgs).status;
@@ -130,8 +143,10 @@ async function step(dir: string, s: Step): Promise<Record<string, string>> {
     if (time) utimesSync(index, time, time);
   };
   restore();
-  expect(await ours(dir, s), label).toBe(native.status);
+  expect(await ours(dir, s), label).toEqual({ status: native.status, stderr: native.stderr });
   expect(indexFiles(dir), label).toEqual(expected);
+  // a death (a value git cannot parse): nothing written, nothing more to read
+  if (native.status !== 0) return expected;
   // native git reads ours (a sparse index: native fsck reports the root tree it left
   // uncomputed missing in its own index, where ours stored it)
   if (nativeFsck === 0) expect(run(dir, fsckArgs), label).toMatchObject({ status: 0 });
@@ -139,14 +154,6 @@ async function step(dir: string, s: Step): Promise<Record<string, string>> {
   expect(debug.status, label).toBe(0);
   expect(debug.stderr, label).toBe("");
   return expected;
-}
-
-/**
- * The stderr a native step may print: none, but for git's line on reading a garbled IEOT
- * under `index.threads` (read_ieot_extension's `error()`), which ours does not print.
- */
-function allowedStderr(stderr: string): string {
-  return /^error: invalid IEOT version -?\d+\n$/.test(stderr) ? stderr : "";
 }
 
 /** The extension signatures of an index file, in order (SHA-1 or `rawLength`-byte trailer). */
@@ -348,8 +355,10 @@ describeGit("EOIE and IEOT index extensions against native git", () => {
         .copy(bytes, bytes.length - 20);
       writeFileSync(index, bytes);
       expect(run(dir, ["ls-files", "--debug"]).status).toBe(0);
-      const listed = (await (await openOurs(dir)).lsFiles().callOutput()).stdout;
-      expect(new TextDecoder().decode(listed)).toBe(run(dir, ["ls-files"]).stdout);
+      const listed = await (await openOurs(dir)).lsFiles().callOutput();
+      const native = run(dir, ["ls-files"]);
+      expect(new TextDecoder().decode(listed.stdout)).toBe(native.stdout);
+      expect(listed.stderr).toBe(native.stderr);
       put(dir, "late.txt", "late\n");
       await step(dir, { kind: "add", paths: ["late.txt"] });
     }
@@ -377,5 +386,192 @@ describeGit("EOIE and IEOT index extensions against native git", () => {
     put(dir, "sha.txt", "sha\n");
     const after = await step(dir, { kind: "add", paths: ["sha.txt"] });
     expect(extensionsOf(Buffer.from(after.index as string, "hex"), 32)).toEqual(["IEOT", "EOIE"]);
+  });
+});
+
+/**
+ * `dir`'s index with its IEOT garbled as read-cache.c's `read_ieot_extension` refuses it:
+ * `version` writes another version word, `empty` leaves the version alone and no entries
+ * (an extension of 4 bytes); the EOIE's hash of the headers and the trailer are made again,
+ * so the EOIE stays valid and git goes on to the IEOT.
+ */
+function garbleIeot(dir: string, how: "version" | "empty"): void {
+  const index = join(dir, ".git", "index");
+  const bytes = readFileSync(index);
+  const at = bytes.lastIndexOf(Buffer.from("IEOT", "latin1"));
+  expect(at).toBeGreaterThan(0);
+  const size = bytes.readUInt32BE(at + 4);
+  const ext =
+    how === "version"
+      ? Buffer.concat([
+          bytes.subarray(at, at + 8),
+          Buffer.from([0, 0, 0, 7]),
+          bytes.subarray(at + 12, at + 8 + size),
+        ])
+      : Buffer.concat([Buffer.from("IEOT", "latin1"), Buffer.from([0, 0, 0, 4, 0, 0, 0, 1])]);
+  let out = Buffer.concat([
+    bytes.subarray(0, at),
+    ext,
+    bytes.subarray(at + 8 + size, bytes.length - 20),
+  ]);
+  const eoie = out.lastIndexOf(Buffer.from("EOIE", "latin1"));
+  const start = out.readUInt32BE(eoie + 8);
+  const hash = createHash("sha1");
+  for (let p = start; p < eoie; p += 8 + out.readUInt32BE(p + 4))
+    hash.update(out.subarray(p, p + 8));
+  hash.digest().copy(out, eoie + 12);
+  out = Buffer.concat([out, createHash("sha1").update(out).digest()]);
+  writeFileSync(index, out);
+}
+
+describeGit("index reads and writes against git's IEOT errors and config deaths", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "index-offsets-errors-native-"));
+  });
+
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  beforeEach(() => {
+    label = expect.getState().currentTestName ?? "";
+  });
+
+  /** A repository whose index native git wrote with IEOT and EOIE, `config` set after. */
+  function threaded(config: Record<string, string> = {}): string {
+    const dir = fixture({ "index.threads": "3" }, (d) => {
+      manyFiles(d, 12);
+      gitOk(root, d, "add", ".");
+    });
+    gitOk(root, dir, "config", "--unset", "index.threads");
+    for (const [key, value] of Object.entries(config)) gitOk(root, dir, "config", key, value);
+    return dir;
+  }
+
+  async function oursStatus(
+    dir: string,
+  ): Promise<{ status: number; stdout: string; stderr: string }> {
+    try {
+      const out = await (await openOurs(dir)).status().callText({ format: "porcelain" });
+      return { status: 0, stdout: out.text, stderr: out.warnings.map((w) => `${w}\n`).join("") };
+    } catch (error) {
+      if (!(error instanceof GitApiError)) throw error;
+      return { status: error.exitCode, stdout: "", stderr: `${error.message}\n` };
+    }
+  }
+
+  async function oursLsFiles(
+    dir: string,
+  ): Promise<{ status: number; stdout: string; stderr: string }> {
+    const out = await (await openOurs(dir)).lsFiles().callOutput();
+    return {
+      status: out.exitCode,
+      stdout: new TextDecoder().decode(out.stdout),
+      stderr: out.stderr,
+    };
+  }
+
+  it("a garbled IEOT version or no IEOT entries under index.threads (status, ls-files)", async () => {
+    for (const how of ["version", "empty"] as const) {
+      // 3 threads: one for the EOIE, two left, so the IEOT is read; 2 and true (few entries) never
+      for (const threads of ["3", "2", "true", "-1"]) {
+        label = `${how} index.threads=${threads}`;
+        const dir = threaded({ "index.threads": threads });
+        garbleIeot(dir, how);
+        const before = readFileSync(join(dir, ".git", "index"));
+        const nativeStatus = run(dir, ["status", "--porcelain"]);
+        if (threads === "3") expect(nativeStatus.stderr, label).toMatch(/^error: invalid /);
+        writeFileSync(join(dir, ".git", "index"), before);
+        expect(await oursStatus(dir), label).toEqual(nativeStatus);
+        writeFileSync(join(dir, ".git", "index"), before);
+        const nativeLs = run(dir, ["ls-files"]);
+        expect(await oursLsFiles(dir), label).toEqual(nativeLs);
+      }
+    }
+  });
+
+  it("an index.threads git cannot parse dies on every index read and write", async () => {
+    const dir = threaded({ "index.threads": "bogus" });
+    const index = join(dir, ".git", "index");
+    const before = readFileSync(index);
+    const nativeStatus = run(dir, ["status", "--porcelain"]);
+    expect(nativeStatus.status).toBe(128);
+    expect(await oursStatus(dir)).toEqual(nativeStatus);
+    expect(await oursLsFiles(dir)).toEqual(run(dir, ["ls-files"]));
+    put(dir, "new.txt", "new\n");
+    await step(dir, { kind: "add", paths: ["new.txt"] });
+    await step(dir, { kind: "update-index", args: ["--add", "new.txt"] });
+    expect(readFileSync(index).equals(before)).toBe(true);
+    // no index file: nothing read, the write dies
+    rmSync(index);
+    const nativeLs = run(dir, ["ls-files"]);
+    expect(nativeLs.status).toBe(0);
+    expect(await oursLsFiles(dir)).toEqual(nativeLs);
+    await step(dir, { kind: "add", paths: ["new.txt"] });
+    expect(existsSync(index)).toBe(false);
+  });
+
+  it("from the command line (-c): git's line names no file", async () => {
+    const dir = threaded();
+    const cl = (key: string, value: string) => ({
+      ...nativeGitEnv(root),
+      GIT_CONFIG_COUNT: "3",
+      GIT_CONFIG_KEY_2: key,
+      GIT_CONFIG_VALUE_2: value,
+    });
+    const index = join(dir, ".git", "index");
+    const before = readFileSync(index);
+    put(dir, "new.txt", "new\n");
+    for (const [key, value, args] of <[string, string, string[]][]>[
+      ["index.threads", "bogus", ["ls-files"]],
+      ["index.threads", "bogus", ["add", "new.txt"]],
+      ["index.recordOffsetTable", "bogus", ["ls-files"]],
+      ["index.recordOffsetTable", "bogus", ["add", "new.txt"]],
+      ["index.recordEndOfIndexEntries", "bogus", ["add", "new.txt"]],
+    ]) {
+      label = `-c ${key}=${value} ${args[0]}`;
+      writeFileSync(index, before);
+      const env = cl(key, value);
+      const native = spawnSync("git", args, { cwd: dir, env, encoding: "utf8" });
+      const theirs = readFileSync(index);
+      writeFileSync(index, before);
+      const git = await openOurs(dir, createNodeGitHostEnvironment({ env }));
+      let got: { status: number; stderr: string };
+      if (args[0] === "ls-files") {
+        const out = await git.lsFiles().callOutput();
+        got = { status: out.exitCode, stderr: out.stderr };
+      } else {
+        try {
+          const { warnings } = await git.add().addFilepattern("new.txt").call();
+          got = { status: 0, stderr: warnings.map((w) => `${w}\n`).join("") };
+        } catch (error) {
+          if (!(error instanceof GitApiError)) throw error;
+          got = { status: error.exitCode, stderr: `${error.message}\n` };
+        }
+      }
+      expect(got, label).toEqual({ status: native.status, stderr: native.stderr });
+      if (native.status !== 0) expect(readFileSync(index).equals(theirs), label).toBe(true);
+    }
+  });
+
+  it("index.recordOffsetTable and index.recordEndOfIndexEntries git cannot parse die on a write", async () => {
+    for (const config of <Record<string, string>[]>[
+      { "index.recordOffsetTable": "bogus" },
+      { "index.recordOffsetTable": "bogus", "index.threads": "2" },
+      { "index.recordOffsetTable": "bogus", "index.threads": "false" },
+      { "index.recordEndOfIndexEntries": "bogus" },
+      {
+        "index.recordEndOfIndexEntries": "bogus",
+        "index.recordOffsetTable": "bogus",
+        "index.threads": "4",
+      },
+      { "index.recordEndOfIndexEntries": "bogus", "index.threads": "bogus" },
+    ]) {
+      label = JSON.stringify(config);
+      const dir = threaded(config);
+      // a read alone (ls-files) never dies on them
+      expect(await oursLsFiles(dir), label).toEqual(run(dir, ["ls-files"]));
+      put(dir, "new.txt", "new\n");
+      await step(dir, { kind: "add", paths: ["new.txt"] });
+      await step(dir, { kind: "update-index", args: ["--add", "new.txt"] });
+    }
   });
 });

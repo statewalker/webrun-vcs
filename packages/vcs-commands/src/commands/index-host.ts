@@ -18,6 +18,7 @@ import {
   type IndexHost,
   type IndexSettings,
   type IndexVersion,
+  isIndexUnborn,
   parseSharedRepository,
   type Staging,
   untrackedCacheIdent,
@@ -183,14 +184,121 @@ export function markReaddedEntries(staging: object, paths: Iterable<string>): vo
   readdedPaths.set(staging, set);
 }
 
-/** The file the last `index.version` was read from (undefined: the command line, or unknown). */
-function versionOrigin(config: RemoteConfigStore): string | undefined {
+/** The file the last value of `key` was read from (undefined: the command line, or unknown). */
+function configOrigin(config: RemoteConfigStore, key: string): string | undefined {
   try {
-    const last = config.valuesWithOrigin("index.version").at(-1);
+    const last = config.valuesWithOrigin(key).at(-1);
     return last?.scope === "command" ? undefined : last?.file;
   } catch {
     return undefined;
   }
+}
+
+/** The file the last `index.version` was read from (undefined: the command line, or unknown). */
+function versionOrigin(config: RemoteConfigStore): string | undefined {
+  return configOrigin(config, "index.version");
+}
+
+/**
+ * A value git's index reads or writes die on: `index.threads` that is neither a boolean nor
+ * a number (`git_config_get_index_threads`: `bad numeric config value`, on every read of an
+ * index file and every write), `index.recordOffsetTable` or `index.recordEndOfIndexEntries`
+ * that is no boolean (`record_ieot`, `record_eoie`: `bad boolean config value`, on a write).
+ */
+export class IndexConfigError extends InvalidConfigError {
+  /** git's stderr */
+  readonly lines: string[];
+  constructor(key: string, line: string) {
+    super(key, line);
+    this.name = "IndexConfigError";
+    this.lines = [line];
+  }
+}
+
+/**
+ * `index.threads` as git's `git_config_get_index_threads` reads it (`git_config_bool_or_int`:
+ * a boolean first, true is 0 and false is 1, then an integer), undefined when unset.
+ *
+ * @throws IndexConfigError for a value that is neither (git dies)
+ */
+function indexThreadsOf(
+  value: (key: string) => string | undefined,
+  origin?: (key: string) => string | undefined,
+): number | undefined {
+  const threads = value("index.threads");
+  if (threads === undefined) return undefined;
+  const lower = threads.toLowerCase();
+  if (lower === "" || lower === "false" || lower === "no" || lower === "off") return 1;
+  if (lower === "true" || lower === "yes" || lower === "on") return 0;
+  const n = parseGitInt(threads);
+  if (n !== undefined) return n;
+  const file = origin?.("index.threads");
+  const where = file ? ` in file ${file}` : "";
+  throw new IndexConfigError(
+    "index.threads",
+    `fatal: bad numeric config value '${threads}' for 'index.threads'${where}: invalid unit`,
+  );
+}
+
+/** A boolean git's `git_config_get_bool` reads: undefined when unset, an error when no boolean. */
+function indexBoolOf(
+  value: (key: string) => string | undefined,
+  key: string,
+): boolean | IndexConfigError | undefined {
+  const text = value(key);
+  if (text === undefined) return undefined;
+  const v = parseGitBool(text);
+  if (v !== undefined) return v;
+  return new IndexConfigError(
+    key,
+    `fatal: bad boolean config value '${text}' for '${key.toLowerCase()}'`,
+  );
+}
+
+/**
+ * `index.threads` as git's `do_read_index` reads it for every index file it reads, with the
+ * processors online for `true` (see `Staging.indexReadErrors`).
+ *
+ * @throws IndexConfigError for a value git cannot parse (it dies)
+ */
+export function indexReadSettingsOf(
+  value: (key: string) => string | undefined,
+  origin?: (key: string) => string | undefined,
+): { threads?: number; onlineCpus?: number } {
+  const threads = indexThreadsOf(value, origin);
+  if (threads === undefined) return {};
+  return threads === 0 ? { threads, onlineCpus: onlineCpus() } : { threads };
+}
+
+/**
+ * What git prints when a command reads the index file of `staging` (do_read_index): its
+ * `error: invalid IEOT version <n>` for a garbled IEOT under `index.threads`. Nothing is read
+ * without an index file, nor (but the configuration) when `index.threads` keeps one thread.
+ *
+ * ```typescript
+ * await indexReadErrorsOf(workingCopy, staging); // ["error: invalid IEOT version 7"]
+ * ```
+ *
+ * @throws IndexConfigError for an `index.threads` git cannot parse (it dies reading the file)
+ */
+export async function indexReadErrorsOf(
+  workingCopy: WorkingCopy,
+  staging: Staging,
+): Promise<string[]> {
+  if (!workingCopy.config || !staging.indexReadErrors) return [];
+  const config = RemoteConfigStore.from(workingCopy);
+  let settings: ReturnType<typeof indexReadSettingsOf>;
+  try {
+    settings = indexReadSettingsOf(
+      (key) => configValueOf(config, key),
+      (key) => configOrigin(config, key),
+    );
+  } catch (error) {
+    // git reads the setting once the index file is open: no file, no death
+    if (error instanceof IndexConfigError && (await isIndexUnborn(staging))) return [];
+    throw error;
+  }
+  return staging.indexReadErrors(settings);
 }
 
 /**
@@ -198,7 +306,9 @@ function versionOrigin(config: RemoteConfigStore): string | undefined {
  * `do_write_index` reads them: two booleans and git's `git_config_get_index_threads` (a
  * boolean or an integer: true is 0, threads by the entries and processors; false is 1, none),
  * with the processors online (`online_cpus`, `navigator.hardwareConcurrency`). A value git
- * cannot parse (it dies) is left unset.
+ * cannot parse is `offsetConfigError`, the death of the write, in git's order: `index.threads`,
+ * then `index.recordOffsetTable` (asked only with threads other than 1), then
+ * `index.recordEndOfIndexEntries`.
  *
  * @example
  * ```typescript
@@ -206,29 +316,35 @@ function versionOrigin(config: RemoteConfigStore): string | undefined {
  * // { threads: 0, onlineCpus: 8 }
  * ```
  */
-export function indexOffsetSettingsOf(value: (key: string) => string | undefined): {
+export function indexOffsetSettingsOf(
+  value: (key: string) => string | undefined,
+  origin?: (key: string) => string | undefined,
+): {
   recordEndOfIndexEntries?: boolean;
   recordOffsetTable?: boolean;
   threads?: number;
   onlineCpus?: number;
+  offsetConfigError?: IndexConfigError;
 } {
   const out: ReturnType<typeof indexOffsetSettingsOf> = {};
-  const eoie = parseGitBool(value("index.recordEndOfIndexEntries"));
-  if (eoie !== undefined) out.recordEndOfIndexEntries = eoie;
-  const ieot = parseGitBool(value("index.recordOffsetTable"));
-  if (ieot !== undefined) out.recordOffsetTable = ieot;
-  const threads = value("index.threads");
-  if (threads !== undefined) {
-    // git_config_bool_or_int: git_parse_maybe_bool_text first, then an int
-    const lower = threads.toLowerCase();
-    if (lower === "" || lower === "false" || lower === "no" || lower === "off") out.threads = 1;
-    else if (lower === "true" || lower === "yes" || lower === "on") out.threads = 0;
-    else {
-      const n = parseGitInt(threads);
-      if (n !== undefined) out.threads = n;
-    }
-    if (out.threads === 0) out.onlineCpus = onlineCpus();
+  try {
+    Object.assign(out, indexReadSettingsOf(value, origin));
+  } catch (error) {
+    if (!(error instanceof IndexConfigError)) throw error;
+    out.offsetConfigError = error;
+    return out;
   }
+  const ieot = indexBoolOf(value, "index.recordOffsetTable");
+  if (ieot instanceof IndexConfigError) {
+    // record_ieot is asked only when nr_threads != 1
+    if (out.threads !== undefined && out.threads !== 1) {
+      out.offsetConfigError = ieot;
+      return out;
+    }
+  } else if (ieot !== undefined) out.recordOffsetTable = ieot;
+  const eoie = indexBoolOf(value, "index.recordEndOfIndexEntries");
+  if (eoie instanceof IndexConfigError) out.offsetConfigError = eoie;
+  else if (eoie !== undefined) out.recordEndOfIndexEntries = eoie;
   return out;
 }
 
@@ -264,7 +380,10 @@ export async function indexSettingsOf(
   // do_write_index's EOIE and IEOT (record_eoie, record_ieot, git_config_get_index_threads)
   Object.assign(
     settings,
-    indexOffsetSettingsOf((key) => configValueOf(config, key)),
+    indexOffsetSettingsOf(
+      (key) => configValueOf(config, key),
+      (key) => configOrigin(config, key),
+    ),
   );
   // tweak_fsmonitor's remove_fsmonitor: with the monitor off, no FSMN is written
   if (fsmonitorModeOf(configValueOf(config, "core.fsmonitor")).kind === "disabled") {

@@ -741,6 +741,8 @@ export class AddCommand extends GitCommand<AddResult> {
     // replaced is read again (git reads the index at its start), unless this instance holds
     // unwritten edits (refused)
     await this.readCurrentIndex();
+    // the index read's error lines (a garbled IEOT), printed first
+    this.hint.push(...this.indexReadErrorLines.splice(0));
     if (this.patch) return this.callPatch();
     if (this.interactive) return this.callInteractive();
     if (this.edit) return this.callEdit();
@@ -753,7 +755,7 @@ export class AddCommand extends GitCommand<AddResult> {
       (key, fallback) => configBool(this.workingCopy, key, fallback),
     );
     if (read.expanded && this.compatibility !== "2.43") {
-      if (this.advice("sparseIndexExpanded")) this.hint = [...SPARSE_INDEX_EXPANDED_HINT];
+      if (this.advice("sparseIndexExpanded")) this.hint.push(...SPARSE_INDEX_EXPANDED_HINT);
     }
     this.collapsed = read.sparseDirs ?? [];
 
