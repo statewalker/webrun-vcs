@@ -89,7 +89,11 @@ const S_IFGITLINK = 0o160000;
 const BRANCH_TABLE_SIZE = 1039;
 const MAX_DEPTH = (1 << 13) - 1;
 
-/** A tree entry being built (fast-import.c's tree_entry): `id` undefined while dirty. */
+/**
+ * A tree entry being built (fast-import.c's tree_entry): `id` undefined while dirty. A
+ * removed entry stays in its tree's map as a tombstone (`mode` 0, git's `versions[1].mode`)
+ * until the tree is stored, so a later set of its name revives it at its place.
+ */
 interface Node {
   mode: number;
   id: ObjectId | undefined;
@@ -218,12 +222,6 @@ export class FastImportCommand extends PlumbingCommand {
   private readonly marks = new Map<number, MarkedObject>();
   /** `core.ignorecase`: tree paths match ignoring ASCII case */
   private ignoreCase = false;
-  /**
-   * Under `core.ignorecase`, the names of entries removed from a tree since it was last stored,
-   * by folded name: git leaves a removed entry in place (mode 0) until `store_tree`, so a later
-   * set of another spelling in the same tree reuses it and keeps the stored name.
-   */
-  private removedNames = new WeakMap<Map<string, Node>, Map<string, string>>();
   /** `rewrite-submodules-from`/`-to`: each submodule's marks, by name */
   private readonly subMarksFrom = new Map<string, Map<number, ObjectId>>();
   private readonly subMarksTo = new Map<string, Map<number, ObjectId>>();
@@ -1065,7 +1063,7 @@ export class FastImportCommand extends PlumbingCommand {
       return false;
     }
     e = { mode: S_IFDIR, id: undefined, entries: new Map() };
-    entries.set(this.ignoreCase ? this.revivedName(entries, name) : name, e);
+    entries.set(name, e);
     if (slash < 0) {
       e.mode = mode;
       e.id = id;
@@ -1078,7 +1076,11 @@ export class FastImportCommand extends PlumbingCommand {
     return true;
   }
 
-  /** tree_content_remove: the removed entry, or true when only something changed */
+  /**
+   * tree_content_remove: the removed entry (a tombstone's own copy, of mode 0, when the name
+   * was already removed), or true when only something changed. The entry stays as a
+   * tombstone until the tree is stored.
+   */
   private async treeRemove(
     root: Node,
     path: string,
@@ -1093,45 +1095,27 @@ export class FastImportCommand extends PlumbingCommand {
     }
     const slash = path.indexOf("/");
     const name = slash < 0 ? path : path.slice(0, slash);
-    const [key, e] = this.findEntry(entries, name) ?? [name, undefined];
+    const e = this.findEntry(entries, name)?.[1];
     if (!e || (name === "" && slash >= 0)) return undefined;
     if (slash >= 0 && !isDir(e.mode)) return true;
     if (slash < 0 || !isDir(e.mode)) {
-      this.removeEntry(entries, key);
+      const leaf: Node = { mode: e.mode, id: e.id };
+      if (e.entries) leaf.entries = e.entries;
+      killEntry(e);
       root.id = undefined;
-      return e;
+      return leaf;
     }
     const removed = await this.treeRemove(e, path.slice(slash + 1), false);
     if (removed === undefined) return undefined;
-    if ((e.entries?.size ?? 0) > 0) {
-      root.id = undefined;
-      return removed;
+    for (const child of e.entries?.values() ?? []) {
+      if (child.mode) {
+        root.id = undefined;
+        return removed;
+      }
     }
-    this.removeEntry(entries, key);
+    killEntry(e);
     root.id = undefined;
     return removed;
-  }
-
-  private removeEntry(entries: Map<string, Node>, key: string): void {
-    entries.delete(key);
-    if (!this.ignoreCase) return;
-    let names = this.removedNames.get(entries);
-    if (!names) {
-      names = new Map();
-      this.removedNames.set(entries, names);
-    }
-    const folded = asciiLower(key);
-    if (!names.has(folded)) names.set(folded, key);
-  }
-
-  /** The name a new entry takes: that of an entry of its spelling removed before the store. */
-  private revivedName(entries: Map<string, Node>, name: string): string {
-    const names = this.removedNames.get(entries);
-    const folded = asciiLower(name);
-    const stored = names?.get(folded);
-    if (stored === undefined) return name;
-    names?.delete(folded);
-    return stored;
   }
 
   /** tree_content_get */
@@ -1156,17 +1140,21 @@ export class FastImportCommand extends PlumbingCommand {
   private async storeTree(node: Node): Promise<ObjectId> {
     if (node.id !== undefined) return node.id;
     const entries = await this.loadTree(node);
-    this.removedNames.delete(entries);
     for (const e of entries.values())
       if (isDir(e.mode) && e.id === undefined) await this.storeTree(e);
-    const sorted = [...entries.entries()].sort(([a, x], [b, y]) =>
-      compareBinary(isDir(x.mode) ? `${a}/` : a, isDir(y.mode) ? `${b}/` : b),
-    );
+    // mktree sorts the entries in place; store_tree then drops the tombstones
+    const sorted = [...entries.entries()]
+      .filter(([, e]) => e.mode)
+      .sort(([a, x], [b, y]) =>
+        compareBinary(isDir(x.mode) ? `${a}/` : a, isDir(y.mode) ? `${b}/` : b),
+      );
     let data = "";
     for (const [name, e] of sorted) {
       data += `${e.mode.toString(8)} ${name}\0${hexToBinary(e.id as string)}`;
     }
     node.id = await this.storeObject("tree", data, 0);
+    entries.clear();
+    for (const [name, e] of sorted) entries.set(name, e);
     return node.id;
   }
 
@@ -1362,10 +1350,23 @@ export class FastImportCommand extends PlumbingCommand {
   ): Promise<bigint> {
     const hexsz = this.objectFormat.hexLength;
     let count = 0n;
-    // entries in tree order, those added on the way (moved notes) visited too
-    for (const [name, e] of await this.loadTree(root)) {
+    // entries by index, as git's loop: those added on the way (moved notes) are visited, a
+    // tombstone revived by a move is not; when the tree is replaced (killed, or revived as a
+    // new tree) the loop goes on at the next index of what `root` holds then
+    let entries = await this.loadTree(root);
+    let iterator = entries.entries();
+    for (let i = 0; ; i++) {
+      if (root.entries !== entries) {
+        if (!root.entries) break;
+        entries = root.entries;
+        iterator = entries.entries();
+        for (let skip = 0; skip < i; skip++) iterator.next();
+      }
+      const next = iterator.next();
+      if (next.done) break;
+      const [name, e] = next.value;
       const hex = hexPrefix + name;
-      if (hex.length > hexsz || name.length % 2) continue;
+      if (!e.mode || hex.length > hexsz || name.length % 2) continue;
       const path = fullPath ? `${fullPath}/${name}` : name;
       if (hex.length === hexsz && /^[0-9a-fA-F]+$/.test(hex)) {
         if (fanout === 0xff) {
@@ -2008,6 +2009,13 @@ export class FastImportCommand extends PlumbingCommand {
       await this.refsStore.set(name, t.id, this.reflogLine("fast-import"));
     }
   }
+}
+
+/** A tree entry turned into a tombstone (tree_content_remove's del_entry). */
+function killEntry(e: Node): void {
+  e.mode = 0;
+  e.id = undefined;
+  delete e.entries;
 }
 
 function isDir(mode: number): boolean {
