@@ -450,6 +450,7 @@ export class LsFilesCommand extends PlumbingCommand {
       );
 
     await this.readCurrentIndex(false);
+    for (const line of this.indexReadErrorLines.splice(0)) this.warn(line);
     // `-f`: the monitor asked as git asks it on reading the index (tweak_fsmonitor)
     const fsm = this.fsmonitorBit ? await this.fsmonitorRefresh(this.staging) : undefined;
     // prune_index: only the entries under the pathspec's common leading directory

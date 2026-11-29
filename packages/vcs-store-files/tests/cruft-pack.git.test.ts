@@ -19,10 +19,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parsePackMtimes } from "@statewalker/vcs-core";
+import { encodePackMtimes, parsePackMtimes } from "@statewalker/vcs-core";
 import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 import { afterAll, describe, expect, it } from "vitest";
-import { createGitFilesBackend, gc } from "../src/index.js";
+import { createGitFilesBackend, gc, repack } from "../src/index.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const DAY = 24 * 3600;
@@ -282,5 +282,162 @@ describe("gc writes cruft packs (t5329, t6500)", () => {
         1024 * 1024,
       );
     git(ours, ["fsck", "--no-progress"]);
+  });
+});
+
+describe("a repack writing a pack of a name already there (repack.c generated_pack_install)", () => {
+  const packDirOf = (dir: string) => join(dir, ".git/objects/pack");
+  const packFilesOf = (dir: string) => readdirSync(packDirOf(dir)).sort();
+  const packNameOf = (dir: string) =>
+    (packFilesOf(dir).find((f) => f.endsWith(".pack")) as string).replace(/\.pack$/, "");
+  const ourRepack = async (dir: string, extra: { writeBitmaps?: boolean } = {}) =>
+    repack({
+      ...(await createGitFilesBackend({ files: createNodeFilesApi({ rootDir: dir }) })),
+      ...extra,
+    });
+  /** The pack's object count, from the `.idx` header's fan-out table. */
+  const countOf = (dir: string, name: string) =>
+    readFileSync(join(packDirOf(dir), `${name}.idx`)).readUInt32BE(8 + 255 * 4);
+
+  /**
+   * Three commits, copied for our twin; each twin packs them with its own `repack -a -d` (our
+   * pack bytes are not git's), `mark` changes the pack's files, then `repack -a -d` runs
+   * `rounds` times in each twin: both end with the same files, `<name>` for the first pack.
+   */
+  async function twins(
+    mark: (dir: string, name: string, ours: boolean) => void | Promise<void>,
+    { config = [], rounds = 1 }: { config?: string[]; rounds?: number } = {},
+  ) {
+    const native = join(tmp(), "repo");
+    git(join(native, ".."), ["init", "-q", "--initial-branch=main", "repo"]);
+    for (let c = 0; c < 3; c++) {
+      writeFileSync(join(native, "file.txt"), `${"content ".repeat(50)}${c}\n`);
+      git(native, ["add", "-A"]);
+      git(native, ["commit", "-q", "-m", `commit ${c}`]);
+    }
+    const ours = join(tmp(), "repo");
+    execFileSync("cp", ["-a", `${native}/.`, ours]);
+    git(native, ["repack", "-adq"]);
+    await ourRepack(ours);
+    const names = new Map<string, string>();
+    for (const dir of [native, ours]) {
+      names.set(dir, packNameOf(dir));
+      await mark(dir, packNameOf(dir), dir === ours);
+      for (const kv of config) {
+        const [key, value] = kv.split("=");
+        git(dir, ["config", key as string, value as string]);
+      }
+    }
+    const seen = (dir: string) =>
+      packFilesOf(dir).map((f) =>
+        f.replace(names.get(dir) as string, "<name>").replace(/^pack-[0-9a-f]{40}/, "<new>"),
+      );
+    // our pack bytes are not git's, so whether a pack takes an earlier name is checked in each
+    // twin (`steps`, `ourSteps`), the file sets across twins
+    const anyName = (files: string[]) => files.map((f) => f.replace(/^<(name|new)>/, "<pack>"));
+    const before = seen(native);
+    expect(seen(ours)).toEqual(before);
+    const steps: string[][] = [];
+    const ourSteps: string[][] = [];
+    for (let r = 0; r < rounds; r++) {
+      git(native, ["repack", "-adq"]);
+      await ourRepack(ours);
+      steps.push(seen(native));
+      ourSteps.push(seen(ours));
+      expect(anyName(ourSteps[r] as string[])).toEqual(anyName(steps[r] as string[]));
+      git(ours, ["fsck", "--strict", "--no-progress"]);
+    }
+    return { before, steps, ourSteps, native, ours };
+  }
+
+  it("a cruft pack's stale .mtimes is unlinked: the pack is no cruft pack any more", async () => {
+    const { before, steps, ourSteps } = await twins((dir, pack) => {
+      const mtimes = encodePackMtimes(
+        new Array(countOf(dir, pack)).fill(1700000000),
+        pack.slice("pack-".length),
+      );
+      writeFileSync(join(packDirOf(dir), `${pack}.mtimes`), mtimes);
+    });
+    expect(before).toEqual(["<name>.idx", "<name>.mtimes", "<name>.pack", "<name>.rev"]);
+    // the same objects in the same order: the new pack takes the cruft pack's name and loses
+    // its .mtimes
+    expect(steps).toEqual([["<name>.idx", "<name>.pack", "<name>.rev"]]);
+    expect(ourSteps).toEqual(steps);
+  });
+
+  it("a promisor pack: its objects go into a promisor pack, which the next repack writes under its own name, .promisor kept", async () => {
+    const { steps, ourSteps, native, ours } = await twins(
+      (dir, pack) => writeFileSync(join(packDirOf(dir), `${pack}.promisor`), ""),
+      { rounds: 2, config: ["remote.origin.url=../nowhere", "remote.origin.promisor=true"] },
+    );
+    // repack_promisor_objects (-a): a new promisor pack, then the same pack again, named as the
+    // one already there, its .promisor written anew
+    const files = (name: string) => [".idx", ".pack", ".promisor", ".rev"].map((e) => name + e);
+    expect(steps).toEqual([files("<new>"), files("<new>")]);
+    // ours writes its promisor pack in its old pack's order, so it takes that name at once
+    expect(ourSteps).toEqual([files("<name>"), files("<name>")]);
+    for (const dir of [native, ours]) {
+      const [promisor] = packFilesOf(dir).filter((f) => f.endsWith(".promisor"));
+      expect(readFileSync(join(packDirOf(dir), promisor as string)).length).toBe(0);
+    }
+  });
+
+  it("a stale .bitmap is unlinked when no bitmap is written, a stale .rev under pack.writeReverseIndex=false", async () => {
+    const { before, steps, ourSteps } = await twins(
+      async (dir, _pack, ours) => {
+        if (ours) await ourRepack(dir, { writeBitmaps: true });
+        else git(dir, ["-c", "repack.writeBitmaps=true", "repack", "-adq"]);
+      },
+      { config: ["pack.writeReverseIndex=false"] },
+    );
+    expect(before).toEqual(["<name>.bitmap", "<name>.idx", "<name>.pack", "<name>.rev"]);
+    expect(steps).toEqual([["<name>.idx", "<name>.pack"]]);
+    expect(ourSteps).toEqual(steps);
+  });
+
+  it("--cruft writing the cruft pack already there keeps its .mtimes and drops a stale .rev", async () => {
+    const native = join(tmp(), "repo");
+    git(join(native, ".."), ["init", "-q", "--initial-branch=main", "repo"]);
+    writeFileSync(join(native, "kept.txt"), "kept\n");
+    git(native, ["add", "-A"]);
+    git(native, ["commit", "-q", "-m", "kept"]);
+    git(native, ["checkout", "-q", "-b", "side"]);
+    for (let c = 0; c < 3; c++) {
+      writeFileSync(join(native, "file.txt"), `${"content ".repeat(50)}${c}\n`);
+      git(native, ["add", "-A"]);
+      git(native, ["commit", "-q", "-m", `side ${c}`]);
+    }
+    git(native, ["checkout", "-q", "main"]);
+    git(native, ["branch", "-qD", "side"]);
+    git(native, ["reflog", "expire", "--all", "--expire=all"]);
+    const ours = join(tmp(), "repo");
+    execFileSync("cp", ["-a", `${native}/.`, ours]);
+    const cruftRepack = async (dir: string, ours: boolean) => {
+      if (!ours) git(dir, ["repack", "-adq", "--cruft"]);
+      else
+        await repack({
+          ...(await createGitFilesBackend({ files: createNodeFilesApi({ rootDir: dir }) })),
+          cruft: true,
+        });
+    };
+    const seen: Record<string, string[][]> = { native: [], ours: [] };
+    for (const [key, dir] of [
+      ["native", native],
+      ["ours", ours],
+    ] as const) {
+      await cruftRepack(dir, key === "ours");
+      const first = packFilesOf(dir);
+      git(dir, ["config", "pack.writeReverseIndex", "false"]);
+      await cruftRepack(dir, key === "ours");
+      // each twin rewrites its own two packs under their names
+      const second = packFilesOf(dir);
+      expect(second).toEqual(first.filter((f) => !f.endsWith(".rev")));
+      seen[key] = [first, second].map((files) =>
+        files.map((f) => f.replace(/^pack-[0-9a-f]{40}/, "<pack>")).sort(),
+      );
+      git(dir, ["fsck", "--strict", "--no-progress"]);
+    }
+    expect(seen.ours).toEqual(seen.native);
+    expect(seen.native?.[1]?.filter((f) => f.endsWith(".mtimes"))).toHaveLength(1);
   });
 });
