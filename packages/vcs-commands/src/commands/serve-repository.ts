@@ -164,7 +164,7 @@ export async function servedRepositoryOf(
   const plain = historyWithoutLazyFetch(remote.history);
   // upload-pack: a view of its own refusing absent promisor objects as git's under its
   // GIT_NO_LAZY_FETCH, or fetching them when the operator opted in (`lazyFetch`)
-  // decided once, when upload-pack is first served (never for receive-pack), and a view of
+  // decided when upload-pack is first served (never for receive-pack), and a view of
   // its own per upload-pack connection, as git's upload-pack is a process per connection
   const repository = facadeOf(plain);
   let views: Promise<(() => History) | undefined> | undefined;
