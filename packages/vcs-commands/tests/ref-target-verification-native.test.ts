@@ -168,6 +168,11 @@ describe("fetch refuses a non-commit for a branch (ref_transaction_update)", () 
     ["an annotated tag and a branch", ["refs/tags/v1:refs/heads/x", "master:refs/heads/m"], []],
     ["a tree", ["refs/tags/tt:refs/heads/y"], []],
     ["a tree to a remote-tracking ref (no branch)", ["refs/tags/tt:refs/remotes/o/y"], []],
+    [
+      "--dry-run (nothing queued, nothing checked)",
+      ["refs/tags/v1:refs/heads/x", "master:refs/heads/m"],
+      ["--dry-run"],
+    ],
     ["--atomic", ["refs/tags/v1:refs/heads/x2", "master:refs/heads/m2"], ["--atomic"]],
   ];
   for (const [label, refspecs, flags] of cases) {
@@ -175,7 +180,11 @@ describe("fetch refuses a non-commit for a branch (ref_transaction_update)", () 
       const { n, o } = setup(refspecs.some((r) => r.startsWith("refs/tags/tt")));
       const native = gitRun(root, n, ["fetch", ...flags, "../src", ...refspecs]);
       const ours = await ourFetch(o, refspecs, (f) =>
-        flags.includes("--atomic") ? f.setAtomic(true) : f,
+        flags.includes("--atomic")
+          ? f.setAtomic(true)
+          : flags.includes("--dry-run")
+            ? f.setDryRun(true)
+            : f,
       );
       expect(ours).toEqual({ status: native.status, stderr: native.stderr });
       expect(refs(o)).toBe(refs(n));

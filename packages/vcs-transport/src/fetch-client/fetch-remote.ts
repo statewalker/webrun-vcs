@@ -1268,14 +1268,15 @@ export async function fetchFromConnection(
  * The updates git refuses when queueing them (`ref_transaction_update`, git 2.5x): each
  * becomes `rejected` as the ref store's refusal of an accepted update reads (`!`, `unable to
  * update local ref`), its message in `targetError`. Updates git does not write (rejected, up
- * to date) are not checked.
+ * to date) are not checked, nor anything in a dry run.
  */
 async function refuseRefTargets(
   updates: FetchRefUpdate[],
-  options: Pick<FetchClientOptions, "verifyRefTarget" | "verifyRefTargetAt">,
+  options: Pick<FetchClientOptions, "verifyRefTarget" | "verifyRefTargetAt" | "dryRun">,
 ): Promise<FetchRefUpdate[]> {
   const verify = options.verifyRefTarget;
-  if (!verify || options.verifyRefTargetAt === "prepare") return updates;
+  // (a dry run queues nothing: s_update_ref returns before ref_transaction_update)
+  if (!verify || options.verifyRefTargetAt === "prepare" || options.dryRun) return updates;
   for (const u of updates) {
     if (u.status === "rejected" || u.status === "up-to-date") continue;
     const error = await verify(u.localRef, u.newOid);
