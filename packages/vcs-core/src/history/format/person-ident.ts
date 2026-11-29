@@ -18,8 +18,13 @@ import type { PersonIdent } from "../../common/person/person-ident.js";
  *
  * @param ident Person identity
  * @returns Formatted string
+ * @throws Error for an ident read from a malformed line ({@link PersonIdent.malformed}):
+ *   writers never store one
  */
 export function formatPersonIdent(ident: PersonIdent): string {
+  if (ident.malformed) {
+    throw new Error(`Invalid person ident (malformed ${ident.malformed}): ${ident.name}`);
+  }
   // Git timestamps are always integers (seconds since epoch).
   // Floor to prevent float timestamps from causing hash mismatches
   // during pack import round-trips (parseInt in parsePersonIdent truncates).
@@ -27,64 +32,102 @@ export function formatPersonIdent(ident: PersonIdent): string {
   return `${ident.name} <${ident.email}> ${ts} ${ident.tzOffset}`;
 }
 
+/** C's isspace in the "C" locale */
+function isSpace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13);
+}
+
+function isDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
 /**
- * Parse a Git person identity string
+ * Parse a Git person identity string as git's readers do (ident.c `split_ident_line`):
+ *
+ * ```ts
+ * parsePersonIdent("A U Thor <a@example.com> 1112911993 -0700");
+ * // { name: "A U Thor", email: "a@example.com", timestamp: 1112911993, tzOffset: "-0700" }
+ * parsePersonIdent("A U Thor <a@example.com>");
+ * // { name: "A U Thor", email: "a@example.com", timestamp: 0, tzOffset: "+0000", malformed: "date" }
+ * ```
+ *
+ * The name runs up to the first `<` (trailing blanks dropped), the email up to the first `>`
+ * after it, the date and zone follow the last `>` of the line. A line without `<` or `>` reads
+ * as `malformed: "ident"`, one without a number then a `+`/`-` zone after its last `>` as
+ * `malformed: "date"` (git's "person only"): git walks and prints such objects, so reading
+ * never refuses one; writing it back does ({@link formatPersonIdent}).
  *
  * @param str String in format "Name <email> timestamp timezone"
  * @returns Parsed PersonIdent
- * @throws Error if format is invalid
  */
 export function parsePersonIdent(str: string): PersonIdent {
-  // Find the email brackets
+  const len = str.length;
+  const mailBegin = str.indexOf("<") + 1;
+  const mailEnd = mailBegin > 0 ? str.indexOf(">", mailBegin) : -1;
+  if (mailEnd < 0) {
+    return { name: "", email: "", timestamp: 0, tzOffset: "+0000", malformed: "ident" };
+  }
+  let nameEnd = mailBegin - 1;
+  while (nameEnd > 0 && isSpace(str.charCodeAt(nameEnd - 1))) nameEnd--;
+  const name = str.slice(0, nameEnd);
+  const email = str.slice(mailBegin, mailEnd);
+  // the date and zone follow the line's last '>' (an extra '>' in the email is skipped)
+  let cp = str.lastIndexOf(">") + 1;
+  while (cp < len && isSpace(str.charCodeAt(cp))) cp++;
+  const dateBegin = cp;
+  while (cp < len && isDigit(str.charCodeAt(cp))) cp++;
+  const dateEnd = cp;
+  while (cp < len && isSpace(str.charCodeAt(cp))) cp++;
+  const sign = str[cp];
+  const tzBegin = cp + 1;
+  cp = tzBegin;
+  while (cp < len && isDigit(str.charCodeAt(cp))) cp++;
+  if (dateEnd === dateBegin || (sign !== "+" && sign !== "-") || cp === tzBegin) {
+    return { name, email, timestamp: 0, tzOffset: "+0000", malformed: "date" };
+  }
+  const timestamp = Number(str.slice(dateBegin, dateEnd));
+  return { name, email, timestamp, tzOffset: `${sign}${zoneDigits(str.slice(tzBegin, cp))}` };
+}
+
+/**
+ * Parse a reflog line's ident strictly (`Name <email> timestamp ±hhmm`), as git's reflog
+ * readers (refs/files-backend.c `show_one_reflog_ent`) take a line that fails to read so
+ * for corrupt; objects are read with {@link parsePersonIdent}.
+ *
+ * @throws Error if the format is invalid
+ */
+export function parseStrictPersonIdent(str: string): PersonIdent {
   const emailStart = str.lastIndexOf("<");
   const emailEnd = str.indexOf(">", emailStart);
-
   if (emailStart === -1 || emailEnd === -1) {
     throw new Error(`Invalid person ident format (no email): ${str}`);
   }
-
-  // Name is everything before the email, trimmed
   const name = str.substring(0, emailStart).trim();
-
-  // Email is between < and >
   const email = str.substring(emailStart + 1, emailEnd);
-
-  // After > comes " timestamp timezone"
   const rest = str.substring(emailEnd + 1).trim();
-  // the first two words of `rest.split(" ")`
   const space = rest.indexOf(" ");
-
   if (space < 0) {
     throw new Error(`Invalid person ident format (missing timestamp/timezone): ${str}`);
   }
-
   const first = rest.substring(0, space);
   const timestamp = parseInt(first, 10);
   if (Number.isNaN(timestamp)) {
     throw new Error(`Invalid timestamp in person ident: ${first}`);
   }
-
   const next = rest.indexOf(" ", space + 1);
   const tzOffset = next < 0 ? rest.substring(space + 1) : rest.substring(space + 1, next);
-  if (!isValidTimezone(tzOffset)) {
+  if (!/^[+-]\d{4}$/.test(tzOffset)) {
     throw new Error(`Invalid timezone in person ident: ${tzOffset}`);
   }
-
   return { name, email, timestamp, tzOffset };
 }
 
 /**
- * Validate timezone offset format
- *
- * Valid formats: +HHMM, -HHMM, +0000
+ * The zone's digits as four, as git reads them (`strtol`: `+700` is seven hours, `+7` seven
+ * minutes); longer ones are kept as they are.
  */
-function isValidTimezone(tz: string): boolean {
-  if (tz.length !== 5) return false;
-  if (tz[0] !== "+" && tz[0] !== "-") return false;
-  for (let i = 1; i < 5; i++) {
-    if (tz[i] < "0" || tz[i] > "9") return false;
-  }
-  return true;
+function zoneDigits(digits: string): string {
+  return digits.length >= 4 ? digits : digits.padStart(4, "0");
 }
 
 /**

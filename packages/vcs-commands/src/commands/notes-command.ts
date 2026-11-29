@@ -504,15 +504,13 @@ abstract class NotesMessageCommand<T> extends NotesSubcommand<T> {
         // git dies on a bad log.date before it gets here
       }
     }
-    try {
-      const who = parsePersonIdent(ident);
-      return (
-        `Tagger: ${who.name} <${who.email}>\n` +
-        `Date:   ${showDate(who.timestamp, who.tzOffset, mode)}\n`
-      );
-    } catch {
-      return `Tagger: ${ident}\n`;
-    }
+    // pp_user_info prints nothing for a line split_ident_line cannot split
+    const who = parsePersonIdent(ident);
+    if (who.malformed === "ident") return "";
+    return (
+      `Tagger: ${who.name} <${who.email}>\n` +
+      `Date:   ${showDate(who.timestamp, who.tzOffset, mode)}\n`
+    );
   }
 
   protected async writeNote(text: string): Promise<ObjectId> {
