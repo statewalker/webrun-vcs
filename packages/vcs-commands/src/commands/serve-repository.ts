@@ -169,7 +169,13 @@ export async function servedRepositoryOf(
   const repository = facadeOf(plain);
   let views: Promise<(() => History) | undefined> | undefined;
   const openUploadPackRepository = async () => {
-    views ??= uploadPackViews(remote, options.lazyFetch, hooks?.hostEnvironment);
+    // a failed decision is not kept: the next connection decides again
+    views ??= uploadPackViews(remote, options.lazyFetch, hooks?.hostEnvironment).catch(
+      (error: unknown) => {
+        views = undefined;
+        throw error;
+      },
+    );
     const view = await views;
     return view ? facadeOf(view()) : repository;
   };
