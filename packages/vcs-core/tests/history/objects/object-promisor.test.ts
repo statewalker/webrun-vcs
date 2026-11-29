@@ -198,3 +198,23 @@ describe("lazy fetch of absent objects", () => {
     expect(await promisor.localLinkObjects([base, absent])).toEqual([]);
   });
 });
+
+describe("historyWithPromisorFetcher (statewalker/webrun-vcs#609)", () => {
+  it("the view's objects carry the store's compat, set after the view was made", async () => {
+    const { createHistoryFromComponents, historyWithPromisorFetcher } = await import(
+      "../../../src/history/create-history.js"
+    );
+    const { objects } = await setup();
+    const history = createHistoryFromComponents({ objects, refs: { type: "memory" } });
+    const view = historyWithPromisorFetcher(history, {
+      hasPromisorRemote: () => true,
+      async fetch(ids) {
+        return ids;
+      },
+    });
+    expect(view?.objects?.compat).toBeUndefined();
+    const compat = { marker: true } as unknown as NonNullable<GitObjects["compat"]>;
+    objects.compat = compat;
+    expect(view?.objects?.compat).toBe(compat);
+  });
+});

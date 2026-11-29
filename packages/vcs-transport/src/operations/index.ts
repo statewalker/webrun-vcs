@@ -50,6 +50,7 @@ export {
   daemonAvoidsAlias,
   isUnsafeServicePath,
   layerServeSettings,
+  repositoryForService,
   resolveServeSettings,
   serveGitConnection,
   serveGitService,

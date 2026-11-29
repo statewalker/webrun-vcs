@@ -392,8 +392,16 @@ export function historyWithPromisorFetcher(
   const promisor = stored?.promisor;
   if (!stored || !promisor) return undefined;
   const direct = stored.withoutLazyFetch ?? stored;
+  const objects = withLazyFetch(direct, promisorWithFetcher(promisor, fetcher, direct));
+  // the store's compatibility view (`extensions.compatObjectFormat`) is set on its own lazy
+  // objects, after the stores are built: the view reads it from there on each access
+  Object.defineProperty(objects, "compat", {
+    configurable: true,
+    enumerable: true,
+    get: () => stored.compat,
+  });
   return createHistoryFromComponents({
-    objects: withLazyFetch(direct, promisorWithFetcher(promisor, fetcher, direct)),
+    objects,
     refs: history.refs,
     ...(history.packs ? { packs: history.packs } : {}),
     ...(history.commitGraph ? { commitGraph: history.commitGraph } : {}),

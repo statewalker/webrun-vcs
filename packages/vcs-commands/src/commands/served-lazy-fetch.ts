@@ -82,7 +82,27 @@ export async function uploadPackHistory(
   lazyFetch: ServedLazyFetchOptions | undefined,
   environment: GitHostEnvironment | undefined,
 ): Promise<History> {
-  const plain = historyWithoutLazyFetch(remote.history);
+  const views = await uploadPackViews(remote, lazyFetch, environment);
+  return views ? views() : historyWithoutLazyFetch(remote.history);
+}
+
+/**
+ * What {@link uploadPackHistory} decides once per served repository: undefined when upload-pack
+ * reads the history's view without lazy fetch, else a function making a new view per
+ * upload-pack connection (git's upload-pack is one process per connection: its warning is
+ * printed once per connection, and nothing it collects outlives it).
+ *
+ * @example
+ * ```ts
+ * const views = await uploadPackViews(opened, undefined, environment);
+ * const history = views ? views() : historyWithoutLazyFetch(opened.history);
+ * ```
+ */
+export async function uploadPackViews(
+  remote: OpenedRepository,
+  lazyFetch: ServedLazyFetchOptions | undefined,
+  environment: GitHostEnvironment | undefined,
+): Promise<(() => History) | undefined> {
   const promisor = (() => {
     try {
       return remote.history.objects?.promisor;
@@ -90,28 +110,31 @@ export async function uploadPackHistory(
       return undefined;
     }
   })();
-  if (!promisor || !remote.worktrees) return plain;
+  if (!promisor || !remote.worktrees) return undefined;
   // not a partial clone: nothing to refuse (git's refusal dies only for promisor objects)
-  if (!lazyFetch && (await promisor.promisorPacks().catch(() => [])).length === 0) return plain;
-  let view: History | undefined;
-  const workingCopy = await servedWorkingCopy(
-    remote,
-    () => view ?? plain,
-    lazyFetch?.environment ?? environment,
-  ).catch(() => undefined);
-  if (!workingCopy || !hasPromisorRemote(RemoteConfigStore.from(workingCopy))) return plain;
-  // never the operator's or a client's static credentials: the promisor URL is the served
-  // repository's configuration
-  const fetcher = lazyFetch
-    ? createPromisorFetcher(workingCopy, {
-        ...(lazyFetch.transports ? { transports: lazyFetch.transports } : {}),
-        ...(lazyFetch.credentialHelper ? { credentialHelper: lazyFetch.credentialHelper } : {}),
-        ...(lazyFetch.timeout !== undefined ? { timeout: lazyFetch.timeout } : {}),
-        ...(lazyFetch.warningCallback ? { warningCallback: lazyFetch.warningCallback } : {}),
-      })
-    : refusingFetcher(() => view?.objects?.promisor?.warnings);
-  view = historyWithPromisorFetcher(remote.history, fetcher);
-  return view ?? plain;
+  if (!lazyFetch && (await promisor.promisorPacks().catch(() => [])).length === 0) {
+    return undefined;
+  }
+  const base = await servedAdminWorkingCopy(remote, lazyFetch?.environment ?? environment).catch(
+    () => undefined,
+  );
+  if (!base || !hasPromisorRemote(RemoteConfigStore.from(base))) return undefined;
+  return () => {
+    let view: History | undefined;
+    const workingCopy = withHistory(base, () => view ?? historyWithoutLazyFetch(remote.history));
+    // never the operator's or a client's static credentials: the promisor URL is the served
+    // repository's configuration
+    const fetcher = lazyFetch
+      ? createPromisorFetcher(workingCopy, {
+          ...(lazyFetch.transports ? { transports: lazyFetch.transports } : {}),
+          ...(lazyFetch.credentialHelper ? { credentialHelper: lazyFetch.credentialHelper } : {}),
+          ...(lazyFetch.timeout !== undefined ? { timeout: lazyFetch.timeout } : {}),
+          ...(lazyFetch.warningCallback ? { warningCallback: lazyFetch.warningCallback } : {}),
+        })
+      : refusingFetcher(() => view?.objects?.promisor?.warnings);
+    view = historyWithPromisorFetcher(remote.history, fetcher);
+    return view ?? historyWithoutLazyFetch(remote.history);
+  };
 }
 
 /**
@@ -121,12 +144,16 @@ export async function uploadPackHistory(
  * promisor_remote_get_direct dies for a promisor object.
  */
 function refusingFetcher(warnings: () => string[] | undefined): PromisorFetcher {
+  let warned = false;
   return {
     hasPromisorRemote: () => true,
     invalidate: () => {},
     fetchIfMissing: () => true,
     async fetch(ids: readonly ObjectId[]) {
-      warnings()?.push(LAZY_FETCH_DISABLED_WARNING);
+      if (!warned) {
+        warned = true;
+        warnings()?.push(LAZY_FETCH_DISABLED_WARNING);
+      }
       return ids;
     },
   };
@@ -134,31 +161,35 @@ function refusingFetcher(warnings: () => string[] | undefined): PromisorFetcher 
 
 /**
  * The served repository as a working copy the promisor fetcher reads (its configuration,
- * remotes, local paths), over the history `history` gives (upload-pack's view: the fetch's
- * warnings go to its promisor, its objects to the store) and in `environment`.
+ * remotes, local paths) in `environment`; {@link withHistory} gives each view its history.
  */
-async function servedWorkingCopy(
+async function servedAdminWorkingCopy(
   remote: OpenedRepository,
-  history: () => History,
   environment: GitHostEnvironment | undefined,
 ): Promise<WorkingCopy | undefined> {
   const worktrees = remote.worktrees;
   if (!worktrees) return undefined;
   const base = worktreeAdminWorkingCopy(await worktrees.openAdmin());
-  const own = <O extends object>(target: O, key: string | symbol): unknown => {
-    const value = Reflect.get(target, key, target);
-    return typeof value === "function" ? value.bind(target) : value;
-  };
-  const config = environment
-    ? new Proxy(base.config, {
-        get: (target, key) => (key === "environment" ? environment : own(target, key)),
-      })
-    : base.config;
-  return new Proxy(base, {
-    get: (target, key) => {
-      if (key === "history") return history();
-      if (key === "config") return config;
-      return own(target, key);
-    },
+  if (!environment) return base;
+  const config = new Proxy(base.config, {
+    get: (target, key) => (key === "environment" ? environment : own(target, key)),
   });
+  return new Proxy(base, {
+    get: (target, key) => (key === "config" ? config : own(target, key)),
+  });
+}
+
+/**
+ * `base` over the history `history` gives (upload-pack's view: the fetch's warnings go to its
+ * promisor, its objects to the store).
+ */
+function withHistory(base: WorkingCopy, history: () => History): WorkingCopy {
+  return new Proxy(base, {
+    get: (target, key) => (key === "history" ? history() : own(target, key)),
+  });
+}
+
+function own<O extends object>(target: O, key: string | symbol): unknown {
+  const value = Reflect.get(target, key, target);
+  return typeof value === "function" ? value.bind(target) : value;
 }
