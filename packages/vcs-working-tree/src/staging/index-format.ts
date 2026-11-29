@@ -229,6 +229,131 @@ export interface IndexExtension {
   data: Uint8Array;
 }
 
+/** The end of index entries extension's signature (read-cache.c `CACHE_EXT_ENDOFINDEXENTRIES`). */
+export const END_OF_INDEX_ENTRIES_EXTENSION = "EOIE";
+/** The index entry offset table's signature (read-cache.c `CACHE_EXT_INDEXENTRYOFFSETTABLE`). */
+export const INDEX_ENTRY_OFFSET_TABLE_EXTENSION = "IEOT";
+/** Entries per thread git aims at when `index.threads` is true (read-cache.c `THREAD_COST`). */
+const THREAD_COST = 10000;
+
+/**
+ * The configuration behind the offset extensions, as git reads it when it writes an index
+ * (read-cache.c `record_eoie`, `record_ieot`, `git_config_get_index_threads`).
+ */
+export interface IndexOffsetSettings {
+  /** `index.recordEndOfIndexEntries`; undefined (unset): follows `index.threads` */
+  recordEndOfIndexEntries?: boolean;
+  /** `index.recordOffsetTable`; undefined (unset): follows `index.threads` */
+  recordOffsetTable?: boolean;
+  /** `index.threads` as git reads it: true is 0, false is 1, a number itself; undefined unset */
+  threads?: number;
+  /** The processors online (git's `online_cpus`), for `index.threads=true` (default 1) */
+  onlineCpus?: number;
+}
+
+/** Which offset extensions a write records (see {@link indexOffsetExtensionsOf}). */
+export interface IndexOffsetExtensions {
+  /** EOIE: where the entries end and a hash of the other extensions' headers, written last */
+  endOfEntries: boolean;
+  /** IEOT: the entries per block (git's `ieot_entries`), written first; 0 for no table */
+  blockEntries: number;
+}
+
+/**
+ * The offset extensions git's `do_write_index` writes for an index of `entryCount` entries:
+ * EOIE when `index.recordEndOfIndexEntries` says so, else when `index.threads` is set to
+ * anything but 1; IEOT only when `index.threads` is set to anything but 1 and
+ * `index.recordOffsetTable` (else that same rule) allows it, and only for two blocks or more
+ * (`index.threads=true`: one per 10000 entries, at most one less than the processors; a number:
+ * that many, at most one per entry, a negative one per entry). Undefined when neither is
+ * written.
+ *
+ * @example
+ * ```typescript
+ * indexOffsetExtensionsOf({ threads: 2 }, 10); // { endOfEntries: true, blockEntries: 5 }
+ * ```
+ */
+export function indexOffsetExtensionsOf(
+  settings: IndexOffsetSettings,
+  entryCount: number,
+): IndexOffsetExtensions | undefined {
+  const threaded = settings.threads !== undefined && settings.threads !== 1;
+  const endOfEntries = settings.recordEndOfIndexEntries ?? threaded;
+  const recordTable = settings.recordOffsetTable ?? threaded;
+  const threads = settings.threads ?? 1;
+  let blockEntries = 0;
+  if (threads !== 1 && recordTable) {
+    let blocks: number;
+    if (threads === 0) {
+      blocks = Math.trunc(entryCount / THREAD_COST);
+      const cpus = settings.onlineCpus ?? 1;
+      if (blocks > cpus - 1) blocks = cpus - 1;
+    } else {
+      blocks = threads;
+      // (git compares the int with the unsigned `cache_nr`: a negative count is past it too)
+      if (blocks < 0 || blocks > entryCount) blocks = entryCount;
+    }
+    if (blocks > 1) blockEntries = Math.ceil(entryCount / blocks);
+  }
+  if (!endOfEntries && blockEntries === 0) return undefined;
+  return { endOfEntries, blockEntries };
+}
+
+/**
+ * The extensions as written: IEOT first (`starts[i]`, the byte offset of entry `i`, at every
+ * `blockEntries`-th entry, with the block's entry count), then `extensions`, then EOIE (the
+ * offset where the entries end, then the hash of every other extension's 8-byte header),
+ * as `do_write_index` lays them out. A given EOIE or IEOT (carried from a read) is left out.
+ */
+function withOffsetExtensions(
+  extensions: readonly IndexExtension[],
+  tables: IndexOffsetExtensions | undefined,
+  starts: ArrayLike<number>,
+  count: number,
+  entriesEnd: number,
+  layout: IndexLayout,
+): readonly IndexExtension[] {
+  if (!tables) return extensions;
+  const out: IndexExtension[] = [];
+  const block = tables.blockEntries;
+  if (block > 0 && count > 0) {
+    const blocks = Math.ceil(count / block);
+    const data = new Uint8Array(4 + 8 * blocks);
+    const view = new DataView(data.buffer);
+    view.setUint32(0, 1); // IEOT_VERSION
+    for (let k = 0; k < blocks; k++) {
+      const first = k * block;
+      view.setUint32(4 + 8 * k, starts[first] as number);
+      view.setUint32(8 + 8 * k, Math.min(block, count - first));
+    }
+    out.push({ signature: INDEX_ENTRY_OFFSET_TABLE_EXTENSION, data });
+  }
+  for (const ext of extensions) {
+    if (
+      ext.signature !== END_OF_INDEX_ENTRIES_EXTENSION &&
+      ext.signature !== INDEX_ENTRY_OFFSET_TABLE_EXTENSION
+    ) {
+      out.push(ext);
+    }
+  }
+  if (tables.endOfEntries) {
+    // (not an object id: the hash git's write_index_ext_header feeds, the same bytes)
+    const hasher = layout.format.createUnsafeHasher();
+    const head = new Uint8Array(8);
+    const headView = new DataView(head.buffer);
+    for (const ext of out) {
+      for (let i = 0; i < 4; i++) head[i] = ext.signature.charCodeAt(i);
+      headView.setUint32(4, ext.data.length);
+      hasher.update(head);
+    }
+    const data = new Uint8Array(4 + layout.rawLength);
+    new DataView(data.buffer).setUint32(0, entriesEnd);
+    data.set(hasher.digest(), 4);
+    out.push({ signature: END_OF_INDEX_ENTRIES_EXTENSION, data });
+  }
+  return out;
+}
+
 /**
  * Parse Git index file format.
  *
@@ -660,6 +785,8 @@ export async function encodeIndexFileBytes(
     skipHash?: boolean;
     /** The repository's object format (default SHA-1) */
     objectFormat?: ObjectFormat;
+    /** The EOIE and IEOT extensions to write (see `indexOffsetExtensionsOf`) */
+    offsetExtensions?: IndexOffsetExtensions;
   } = {},
 ): Promise<{ bytes: Uint8Array; checksum: Uint8Array; encoding?: IndexEncoding }> {
   const layout = layoutOf(options.objectFormat);
@@ -674,7 +801,9 @@ export async function encodeIndexFileBytes(
     sparse,
   );
   if (written === INDEX_VERSION_4) {
-    const bytes = concatBytes([...encodeSorted(sortedEntries, written, extensions, layout)]);
+    const bytes = concatBytes([
+      ...encodeSorted(sortedEntries, written, extensions, layout, options.offsetExtensions),
+    ]);
     if (options.skipHash) bytes.fill(0, bytes.length - CHECKSUM_SIZE);
     return { bytes, checksum: bytes.subarray(bytes.length - CHECKSUM_SIZE) };
   }
@@ -692,6 +821,7 @@ export async function encodeIndexFileBytes(
     source,
     offsets,
     sparse,
+    options.offsetExtensions,
   );
   // (a null trailer: `out` is zeroed past `size`)
   if (!options.skipHash) out.set(await layout.format.digest(out.subarray(0, size)), size);
@@ -729,6 +859,8 @@ function encodeFlat(
   offsets?: Int32Array,
   /** sparse directory entries (mode 040000, a trailing slash) allowed */
   sparseDirectories = false,
+  /** the offset extensions to add (IEOT before `extensions`, EOIE after) */
+  tables?: IndexOffsetExtensions,
 ): { out: Uint8Array; size: number } {
   const count = sortedEntries.length;
   // the path's bytes for a path that is not ASCII (undefined: ASCII, written as it is)
@@ -742,8 +874,11 @@ function encodeFlat(
   const sourceCount = sourceOffsets ? Math.min(sourceEntries.length, sourceOffsets.length - 1) : 0;
   let j = 0;
   let size = HEADER_SIZE;
+  // where each entry starts, for an IEOT
+  const starts = tables && tables.blockEntries > 0 ? new Int32Array(count) : undefined;
   for (let i = 0; i < count; i++) {
     const entry = sortedEntries[i] as StagingEntry;
+    if (starts) starts[i] = size;
     if (fromSource && sourceOffsets) {
       // the source's entries before this one are gone; one at its path was replaced
       let found = false;
@@ -793,7 +928,8 @@ function encodeFlat(
     const infoLen = hasExtendedFlags(entry) ? layout.infoLenExtended : layout.infoLen;
     size += (infoLen + pathLength + 8) & ~7;
   }
-  for (const ext of extensions) size += 8 + ext.data.length;
+  const allExtensions = withOffsetExtensions(extensions, tables, starts ?? [], count, size, layout);
+  for (const ext of allExtensions) size += 8 + ext.data.length;
 
   const out = new Uint8Array(size + spare);
   const view = new DataView(out.buffer);
@@ -873,7 +1009,7 @@ function encodeFlat(
   }
   flushRun();
   if (offsets) offsets[count] = at;
-  for (const ext of extensions) {
+  for (const ext of allExtensions) {
     for (let i = 0; i < 4; i++) out[at + i] = ext.signature.charCodeAt(i);
     view.setUint32(at + 4, ext.data.length);
     out.set(ext.data, at + 8);
@@ -987,6 +1123,7 @@ function* encodeSorted(
   version: IndexVersion,
   extensions: readonly IndexExtension[],
   layout: IndexLayout,
+  tables?: IndexOffsetExtensions,
 ): Generator<Uint8Array> {
   const hasher = layout.format.createUnsafeHasher();
 
@@ -1007,14 +1144,30 @@ function* encodeSorted(
   };
 
   let previousPath = "";
-  for (const entry of sortedEntries) {
-    const entryBytes = serializeEntry(entry, previousPath, layout);
+  const block = tables?.blockEntries ?? 0;
+  const starts = block > 0 ? new Int32Array(sortedEntries.length) : undefined;
+  let total = HEADER_SIZE;
+  for (let i = 0; i < sortedEntries.length; i++) {
+    const entry = sortedEntries[i] as StagingEntry;
+    if (starts) starts[i] = total;
+    // an IEOT block starts its names afresh (do_write_index zeroes previous_name's first byte)
+    const restart = block > 0 && i > 0 && i % block === 0;
+    const entryBytes = serializeEntry(entry, previousPath, layout, restart);
     pending.push(entryBytes);
     pendingLength += entryBytes.length;
+    total += entryBytes.length;
     previousPath = entry.path;
     if (pendingLength >= INDEX_CHUNK_SIZE) yield take();
   }
-  for (const ext of extensions) {
+  const allExtensions = withOffsetExtensions(
+    extensions,
+    tables,
+    starts ?? [],
+    sortedEntries.length,
+    total,
+    layout,
+  );
+  for (const ext of allExtensions) {
     const head = new Uint8Array(8);
     for (let i = 0; i < 4; i++) head[i] = ext.signature.charCodeAt(i);
     new DataView(head.buffer).setUint32(4, ext.data.length);
@@ -1113,10 +1266,12 @@ function serializeEntry(
   entry: StagingEntry,
   previousPath: string,
   layout: IndexLayout,
+  /** nothing shared with the previous name: all of it removed (an IEOT block's first entry) */
+  restart = false,
 ): Uint8Array {
   const pathBytes = encodeGitPath(entry.path);
   // only an entry with an extended flag carries the word ("reduce extended entries")
-  return serializeEntryV4(entry, pathBytes, previousPath, hasExtendedFlags(entry), layout);
+  return serializeEntryV4(entry, pathBytes, previousPath, hasExtendedFlags(entry), layout, restart);
 }
 
 /**
@@ -1128,11 +1283,12 @@ function serializeEntryV4(
   previousPath: string,
   hasExtended: boolean,
   layout: IndexLayout,
+  restart = false,
 ): Uint8Array {
   // Find common prefix
   let commonLen = 0;
   const prevBytes = encodeGitPath(previousPath);
-  const minLen = Math.min(pathBytes.length, prevBytes.length);
+  const minLen = restart ? 0 : Math.min(pathBytes.length, prevBytes.length);
 
   while (commonLen < minLen && pathBytes[commonLen] === prevBytes[commonLen]) {
     commonLen++;
@@ -1438,7 +1594,12 @@ export async function encodeIndexInOrder(
   items: readonly OrderedIndexItem[],
   version: IndexVersion,
   extensions: readonly IndexExtension[],
-  options: { skipHash?: boolean; objectFormat?: ObjectFormat } = {},
+  options: {
+    skipHash?: boolean;
+    objectFormat?: ObjectFormat;
+    /** The EOIE and IEOT extensions to write (see `indexOffsetExtensionsOf`) */
+    offsetExtensions?: IndexOffsetExtensions;
+  } = {},
 ): Promise<{ bytes: Uint8Array; checksum: Uint8Array }> {
   const layout = layoutOf(options.objectFormat);
   const written = writtenVersion(
@@ -1453,14 +1614,26 @@ export async function encodeIndexInOrder(
   headerView.setUint32(8, items.length);
   parts.push(header);
   let previous: Uint8Array = new Uint8Array(0);
-  for (const { entry, path } of items) {
+  const block = options.offsetExtensions?.blockEntries ?? 0;
+  const starts = block > 0 ? new Int32Array(items.length) : undefined;
+  let total = HEADER_SIZE;
+  for (let n = 0; n < items.length; n++) {
+    const { entry, path } = items[n] as OrderedIndexItem;
+    if (starts) starts[n] = total;
+    // an IEOT block starts its names afresh (do_write_index zeroes previous_name's first byte)
+    const restart = block > 0 && n > 0 && n % block === 0;
     const id = objectIdToBytes(entry.objectId, layout.rawLength);
     const name = encodeGitPath(path);
     const hasExtended = hasExtendedFlags(entry);
     const infoLen = hasExtended ? layout.infoLenExtended : layout.infoLen;
     if (written === INDEX_VERSION_4) {
       let common = 0;
-      while (common < name.length && common < previous.length && name[common] === previous[common])
+      while (
+        !restart &&
+        common < name.length &&
+        common < previous.length &&
+        name[common] === previous[common]
+      )
         common++;
       const varint = encodeVarint(previous.length - common);
       const out = new Uint8Array(infoLen + varint.length + name.length - common + 1);
@@ -1469,6 +1642,7 @@ export async function encodeIndexInOrder(
       out.set(varint, infoLen);
       out.set(name.subarray(common), infoLen + varint.length);
       parts.push(out);
+      total += out.length;
       previous = name;
     } else {
       const out = new Uint8Array((infoLen + name.length + 8) & ~7);
@@ -1476,9 +1650,18 @@ export async function encodeIndexInOrder(
       out.set(id, P_OBJECTID);
       out.set(name, infoLen);
       parts.push(out);
+      total += out.length;
     }
   }
-  for (const ext of extensions) {
+  const allExtensions = withOffsetExtensions(
+    extensions,
+    options.offsetExtensions,
+    starts ?? [],
+    items.length,
+    total,
+    layout,
+  );
+  for (const ext of allExtensions) {
     const head = new Uint8Array(8);
     for (let i = 0; i < 4; i++) head[i] = ext.signature.charCodeAt(i);
     new DataView(head.buffer).setUint32(4, ext.data.length);
