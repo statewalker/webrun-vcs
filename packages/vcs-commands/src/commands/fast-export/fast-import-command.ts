@@ -16,7 +16,10 @@ import { isSymbolicRef, isValidRefName, isValidWorktreePath } from "@statewalker
 import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { cUnquote } from "../apply/latin1.js";
 import { localTimezoneOffset, parseGitDate } from "../git-date.js";
+import { committerIdentOf } from "../git-ident.js";
 import { PlumbingCommand, PlumbingError } from "../plumbing-command.js";
+import { checkSignature, verifyCommitBytes } from "../signature-check.js";
+import { SigningFailedError, signPayload } from "../signing.js";
 import {
   type FastMarksFiles,
   isSignMode,
@@ -27,6 +30,52 @@ import {
   signatureStartOf,
   writableSink,
 } from "./fast-stream-support.js";
+
+/**
+ * fast-import's `--signed-commits`/`--signed-tags` modes (gpg-interface.c's
+ * `parse_sign_mode`): those of {@link SignMode}, and the verifying ones of git 2.53+
+ * (`strip-if-invalid`) and 2.54+ (`sign-if-invalid[=<keyid>]`, `abort-if-invalid`).
+ */
+export type FastImportSignMode =
+  | SignMode
+  | "strip-if-invalid"
+  | "sign-if-invalid"
+  | `sign-if-invalid=${string}`
+  | "abort-if-invalid";
+
+type ImportSignMode = Exclude<FastImportSignMode, `sign-if-invalid=${string}`>;
+
+/** parse_sign_mode: the mode and the key of `sign-if-invalid=<keyid>`; undefined if unknown. */
+function parseImportSignMode(value: string): { mode: ImportSignMode; keyid?: string } | undefined {
+  if (value.startsWith("sign-if-invalid=")) {
+    return { mode: "sign-if-invalid", keyid: value.slice("sign-if-invalid=".length) };
+  }
+  if (isSignMode(value)) return { mode: value };
+  if (["strip-if-invalid", "sign-if-invalid", "abort-if-invalid"].includes(value)) {
+    return { mode: value as ImportSignMode };
+  }
+  return undefined;
+}
+
+function isIfInvalid(mode: ImportSignMode): boolean {
+  return mode === "strip-if-invalid" || mode === "sign-if-invalid" || mode === "abort-if-invalid";
+}
+
+/** find_commit_subject over a message alone: the first line after its first blank line. */
+function subjectOfMessage(msg: string): string {
+  const at = msg.indexOf("\n\n");
+  if (at < 0) return "";
+  let p = at + 2;
+  // skip_blank_lines
+  for (;;) {
+    const nl = msg.indexOf("\n", p);
+    const line = nl < 0 ? msg.slice(p) : msg.slice(p, nl);
+    if (nl < 0 || line.trim() !== "") break;
+    p = nl + 1;
+  }
+  const eol = msg.indexOf("\n", p);
+  return eol < 0 ? msg.slice(p) : msg.slice(p, eol);
+}
 
 /** `--date-format=<fmt>` */
 export type FastImportDateFormat = "raw" | "raw-permissive" | "rfc2822" | "now";
@@ -81,8 +130,15 @@ function hcStr(name: string): number {
   return r;
 }
 
-/** Thrown to end the run where git dies (its message, without `fatal: `). */
-class FastImportDeath extends Error {}
+/** Thrown to end the run where git dies (its message, without `fatal: `; or whole lines). */
+class FastImportDeath extends Error {
+  constructor(
+    message: string,
+    readonly lines?: string,
+  ) {
+    super(message);
+  }
+}
 
 /**
  * Writes the objects and refs a fast-import stream describes (`git fast-import`).
@@ -108,8 +164,14 @@ class FastImportDeath extends Error {}
  * Not supported: the statistics report (`--stats`; ours prints none, as `--quiet`), the crash report file, and pack
  * options (`--max-pack-size`, `--depth`, `--big-file-threshold`, accepted and ignored).
  *
+ * Signature modes ({@link setSignedCommits}, {@link setSignedTags}) include git 2.53+'s
+ * verifying ones: each signature is checked through the host's verifier
+ * (`GitHostEnvironment.verifier`, as `verify-commit`/`verify-tag`); a bad one is stripped
+ * (`strip-if-invalid`), replaced through the host's signer (`sign-if-invalid[=<keyid>]`), or
+ * ends the import (`abort-if-invalid`).
+ *
  * Version differences (`setCompatibility("2.43")`): no `gpgsig` commands and no signature
- * modes, and git's capitalised death messages.
+ * modes (`--signed-*` is `unknown option`), and git's capitalised death messages.
  */
 export class FastImportCommand extends PlumbingCommand {
   private input: Uint8Array = new Uint8Array(0);
@@ -124,8 +186,10 @@ export class FastImportCommand extends PlumbingCommand {
   private cliExportMarks?: string;
   private cliRelativeMarks?: boolean;
   private allowUnsafe = false;
-  private cliSignedTags?: SignMode;
-  private cliSignedCommits?: SignMode;
+  /** The `--signed-*` options as given, in order (git 2.43 dies on the first) */
+  private readonly cliSignedOptions: string[] = [];
+  private cliSignedTags?: { mode: ImportSignMode; keyid?: string };
+  private cliSignedCommits?: { mode: ImportSignMode; keyid?: string };
   private readonly cliRewriteSubmodules: { from: boolean; spec: string }[] = [];
 
   // effective settings
@@ -136,8 +200,10 @@ export class FastImportCommand extends PlumbingCommand {
   private importMarksFromStream = false;
   private exportMarksFile?: { path: string; relative: boolean };
   private relativeMarks = false;
-  private signedTags: SignMode = "verbatim";
-  private signedCommits: SignMode = "verbatim";
+  private signedTags: ImportSignMode = "verbatim";
+  private signedCommits: ImportSignMode = "verbatim";
+  private signedTagKeyid?: string;
+  private signedCommitKeyid?: string;
 
   // the stream
   private pos = 0;
@@ -295,17 +361,28 @@ export class FastImportCommand extends PlumbingCommand {
     return this;
   }
 
-  /** `--signed-tags=<mode>` (git 2.50+, default `verbatim`). */
-  setSignedTags(mode: SignMode): this {
+  /**
+   * `--signed-tags=<mode>` (git 2.50+, default `verbatim`). The verifying modes check each
+   * tag's signature through the host's verifier: a bad one is stripped, replaced through the
+   * host's signer (the configured key, or `sign-if-invalid=<keyid>`'s), or ends the import.
+   */
+  setSignedTags(mode: FastImportSignMode): this {
     this.checkCallable();
-    this.cliSignedTags = mode;
+    this.cliSignedTags = parseImportSignMode(mode);
+    this.cliSignedOptions.push(`--signed-tags=${mode}`);
     return this;
   }
 
-  /** `--signed-commits=<mode>` (git 2.50+, default `verbatim`). */
-  setSignedCommits(mode: SignMode): this {
+  /**
+   * `--signed-commits=<mode>` (git 2.50+, default `verbatim`). The verifying modes check each
+   * commit's signature as `verify-commit` does: a bad one (or a commit with signatures of
+   * another hash only) is stripped with git's warning, replaced through the host's signer,
+   * or ends the import.
+   */
+  setSignedCommits(mode: FastImportSignMode): this {
     this.checkCallable();
-    this.cliSignedCommits = mode;
+    this.cliSignedCommits = parseImportSignMode(mode);
+    this.cliSignedOptions.push(`--signed-commits=${mode}`);
     return this;
   }
 
@@ -361,7 +438,7 @@ export class FastImportCommand extends PlumbingCommand {
       if (!(e instanceof FastImportDeath)) throw e;
       // die_nicely: the objects stay, the marks are dumped, no ref moves
       await this.dumpMarks().catch(() => undefined);
-      throw new PlumbingError(`fatal: ${e.message}`);
+      throw new PlumbingError(e.lines ?? `fatal: ${e.message}`);
     }
     await this.dumpBranches();
     await this.dumpTags();
@@ -465,12 +542,34 @@ export class FastImportCommand extends PlumbingCommand {
 
   /** parse_argv: the command line's options win over the stream's features. */
   private async parseArgv(): Promise<void> {
+    if (this.cliExportMarks !== undefined) {
+      this.exportMarksFile = { path: this.cliExportMarks, relative: this.relativeMarks };
+    }
+    for (const option of this.cliSignedOptions) {
+      // git 2.43 has no --signed-commits or --signed-tags
+      if (this.compatibility === "2.43") {
+        this.die(`unknown option ${option}`, `unknown option ${option}`);
+      }
+      const at = option.indexOf("=");
+      const value = option.slice(at + 1);
+      if (!parseImportSignMode(value)) {
+        // usagef: no crash report, no marks
+        const which = option.slice(2, at);
+        throw new PlumbingError(`usage: unknown --${which} mode '${value}'`, 129);
+      }
+    }
     if (this.cliForce !== undefined) this.force = this.cliForce;
     if (this.cliDone !== undefined) this.requireDone = this.cliDone;
     if (this.cliDateFormat !== undefined) this.dateFormat = this.cliDateFormat;
     if (this.cliRelativeMarks !== undefined) this.relativeMarks = this.cliRelativeMarks;
-    if (this.cliSignedTags !== undefined) this.signedTags = this.cliSignedTags;
-    if (this.cliSignedCommits !== undefined) this.signedCommits = this.cliSignedCommits;
+    if (this.cliSignedTags !== undefined) {
+      this.signedTags = this.cliSignedTags.mode;
+      this.signedTagKeyid = this.cliSignedTags.keyid;
+    }
+    if (this.cliSignedCommits !== undefined) {
+      this.signedCommits = this.cliSignedCommits.mode;
+      this.signedCommitKeyid = this.cliSignedCommits.keyid;
+    }
     if (this.cliImportMarks) {
       if (this.importMarksFile && !this.importMarksFromStream) await this.readMarks();
       this.importMarksFile = {
@@ -571,9 +670,17 @@ export class FastImportCommand extends PlumbingCommand {
         : undefined;
     if (mode && this.compatibility !== "2.43") {
       const value = option.slice(option.indexOf("=") + 1);
-      if (!isSignMode(value)) this.die(`unknown --signed-${mode} mode '${value}'`);
-      if (mode === "commits") this.signedCommits = value;
-      else this.signedTags = value;
+      const parsed = parseImportSignMode(value);
+      // usagef: no crash report, no marks
+      if (!parsed) throw new PlumbingError(`usage: unknown --signed-${mode} mode '${value}'`, 129);
+      const { mode: m, keyid } = parsed as { mode: ImportSignMode; keyid?: string };
+      if (mode === "commits") {
+        this.signedCommits = m;
+        this.signedCommitKeyid = keyid;
+      } else {
+        this.signedTags = m;
+        this.signedTagKeyid = keyid;
+      }
       return;
     }
     this.die(
@@ -1420,14 +1527,23 @@ export class FastImportCommand extends PlumbingCommand {
     for (const m of merges) data += `parent ${m}\n`;
     data += `author ${author ?? committer}\ncommitter ${committer}\n`;
     if (encoding !== undefined) data += `encoding ${encoding}\n`;
-    for (const [header, sig] of [
-      ["gpgsig", signatures.sha1],
-      ["gpgsig-sha256", signatures.sha256],
-    ] as const) {
-      if (sig === undefined) continue;
-      data += `${header} ${sig.split("\n").join("\n ")}\n`;
-    }
-    data += `\n${msg}`;
+    const finalized = (header: string, sigs: typeof signatures) => {
+      let out = header;
+      for (const [name, sig] of [
+        ["gpgsig", sigs.sha1],
+        ["gpgsig-sha256", sigs.sha256],
+      ] as const) {
+        if (sig === undefined) continue;
+        out += `${name} ${sig.split("\n").join("\n ")}\n`;
+      }
+      return `${out}\n${msg}`;
+    };
+    if (
+      isIfInvalid(this.signedCommits) &&
+      (signatures.sha1 !== undefined || signatures.sha256 !== undefined)
+    ) {
+      data = await this.handleSignatureIfInvalid(data, finalized(data, signatures), msg);
+    } else data = finalized(data, signatures);
     b.oid = await this.storeObject("commit", data, mark);
     b.delete = false;
   }
@@ -1494,6 +1610,11 @@ export class FastImportCommand extends PlumbingCommand {
           case "strip":
             msg = msg.slice(0, sigAt);
             break;
+          case "strip-if-invalid":
+          case "sign-if-invalid":
+          case "abort-if-invalid":
+            msg = await this.handleTagSignatureIfInvalid(data, msg, sigAt);
+            break;
           default:
             this.die("encountered signed tag; use --signed-tags=<mode> to handle it");
         }
@@ -1501,6 +1622,102 @@ export class FastImportCommand extends PlumbingCommand {
     }
     data += `\n${msg}`;
     entry.id = await this.storeObject("tag", data, mark);
+  }
+
+  /** The lines a check printed (git's check_signature errors) go to stderr. */
+  private printCheckMessages(messages: readonly string[]): void {
+    for (const line of messages) this.warn(line);
+  }
+
+  /** sign_buffer with `keyid` (else the configured key); git's death with `failure`. */
+  private async signOrDie(payload: Uint8Array, keyid: string | undefined, failure: string) {
+    const cwd = await this.hostWorkingDir().catch(() => undefined);
+    try {
+      return latin1(
+        await signPayload(this.workingCopy, keyid ?? "", payload, {
+          committer: committerIdentOf(this.workingCopy),
+          ...(cwd !== undefined ? { cwd } : {}),
+          tail: [`fatal: ${failure}`],
+        }),
+      );
+    } catch (e) {
+      if (e instanceof SigningFailedError) throw new FastImportDeath(failure, e.message);
+      throw e;
+    }
+  }
+
+  /**
+   * handle_signature_if_invalid: the commit with its signatures checked as
+   * `verify_commit_buffer` checks it; kept when good, else stripped (with git's warning),
+   * re-signed, or the import ends. Gives the commit's bytes (as a binary string).
+   */
+  private async handleSignatureIfInvalid(
+    header: string,
+    signed: string,
+    msg: string,
+  ): Promise<string> {
+    const cwd = await this.hostWorkingDir().catch(() => undefined);
+    const check = await verifyCommitBytes(this.workingCopy, latin1Bytes(signed), {
+      objectFormat: this.objectFormat,
+      ...(cwd !== undefined ? { cwd } : {}),
+    });
+    this.printCheckMessages(check.messages);
+    if (!check.failed) return signed;
+    const mode = this.signedCommits;
+    if (mode === "abort-if-invalid") this.die("aborting due to invalid signature");
+    const signer = check.signer ?? "unknown";
+    const subject = subjectOfMessage(msg);
+    const verb = mode === "strip-if-invalid" ? "stripping" : "replacing";
+    const what =
+      subject.length > 100
+        ? ` '${subject.slice(0, 100)}...'`
+        : subject.length > 0
+          ? ` '${subject}'`
+          : "";
+    this.warn(`warning: ${verb} invalid signature for commit${what}\n  allegedly by ${signer}`);
+    let out = header;
+    if (mode === "sign-if-invalid") {
+      if (this.workingCopy.history?.objects?.compat) {
+        this.die("signing commits in interoperability mode is unsupported");
+      }
+      const signature = await this.signOrDie(
+        check.payload ?? new Uint8Array(0),
+        this.signedCommitKeyid,
+        "failed to sign commit object",
+      );
+      // add_header_signature: every line with its newline, after a space
+      const lines = signature.split("\n");
+      if (lines[lines.length - 1] === "") lines.pop();
+      const ends = signature.endsWith("\n") ? "\n" : "";
+      out += `${this.objectFormat.signatureHeader} ${lines.join("\n ")}${ends}`;
+    }
+    return `${out}\n${msg}`;
+  }
+
+  /**
+   * handle_tag_signature_if_invalid: the signature ending a tag's message checked over the
+   * tag before it; kept when good, else dropped, replaced, or the import ends. Gives the
+   * message.
+   */
+  private async handleTagSignatureIfInvalid(
+    header: string,
+    msg: string,
+    sigAt: number,
+  ): Promise<string> {
+    const payload = latin1Bytes(`${header}\n${msg.slice(0, sigAt)}`);
+    const cwd = await this.hostWorkingDir().catch(() => undefined);
+    const check = await checkSignature(this.workingCopy, payload, latin1Bytes(msg.slice(sigAt)), {
+      payloadType: "tag",
+      ...(cwd !== undefined ? { cwd } : {}),
+    });
+    this.printCheckMessages(check.messages);
+    if (!check.failed) return msg;
+    if (this.signedTags === "abort-if-invalid") this.die("aborting due to invalid signature");
+    const stripped = msg.slice(0, sigAt);
+    if (this.signedTags !== "sign-if-invalid") return stripped;
+    return (
+      stripped + (await this.signOrDie(payload, this.signedTagKeyid, "failed to sign tag object"))
+    );
   }
 
   private async parseResetBranch(arg: string): Promise<void> {
