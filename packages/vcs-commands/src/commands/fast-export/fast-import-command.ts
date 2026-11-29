@@ -1116,7 +1116,10 @@ export class FastImportCommand extends PlumbingCommand {
     entries.delete(key);
     if (!this.ignoreCase) return;
     let names = this.removedNames.get(entries);
-    if (!names) this.removedNames.set(entries, (names = new Map()));
+    if (!names) {
+      names = new Map();
+      this.removedNames.set(entries, names);
+    }
     const folded = asciiLower(key);
     if (!names.has(folded)) names.set(folded, key);
   }
