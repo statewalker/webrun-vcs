@@ -674,4 +674,13 @@ function twinCases(): void {
     t.commit("second");
     await repackTwins(caseDir, ["--write-midx=incremental"], (c) => c.setWriteMidx("incremental"));
   });
+
+  it("dies on the first unparsable repack.midx* value in config order, whichever key it is", async () => {
+    const { caseDir, t } = scenario("bad-values-order");
+    t.commit("base");
+    await dieTwins(caseDir, ["-d"], (c) => c.setDeleteRedundant(true), [
+      "repack.midxNewLayerThreshold=x",
+      "repack.midxSplitFactor=y",
+    ]);
+  });
 }

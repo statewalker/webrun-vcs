@@ -357,7 +357,7 @@ describe("midx write: byte-identical to native for the same packs", () => {
   });
 });
 
-describe("incremental midx bitmaps (t5334-incremental-multi-pack-index)", () => {
+describe("incremental midx bitmaps (layer bitmaps after the base layers' objects)", () => {
   it.runIf(is25x)(
     "--incremental --bitmap: each layer's bitmap byte-identical to native's, which --test-bitmap accepts",
     async () => {

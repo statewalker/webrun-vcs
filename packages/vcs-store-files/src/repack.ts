@@ -1061,8 +1061,10 @@ export async function repackListed(
             () => undefined,
           )
         )?.midx;
-        // nothing written and no midx before: the packs may refer to once-cruft objects
-        if (newPacks.size === 0 && !existingMidx) mustContainCruft = true;
+        // nothing written and no midx before: the packs may refer to once-cruft objects (git's
+        // `!names.nr`, checked after the main pack-objects run, before the cruft and filtered
+        // packs are written)
+        if (!mainPack && !promisorPack && !existingMidx) mustContainCruft = true;
         // midx_has_unknown_packs: git looks the midx's `.pack` names up among the base names of
         // the packs that stay, so none matches: any pack an existing midx names is unknown
         const unknownPacks = !!existingMidx && existingMidx.packNames.length > 0;

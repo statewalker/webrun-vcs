@@ -547,6 +547,11 @@ async function writeInternal(
       const write = options.writeBitmap ?? ((m) => writeMidxBitmap(c, m, options.bitmapSettings));
       await write(midx);
     } catch (e) {
+      // a base layer git refuses (a RIDX that is no permutation): its lines, not a throw
+      if (e instanceof MultiPackIndexError && !e.fatal) {
+        c.stderr.push(...e.lines);
+        return done(failure(c));
+      }
       if (!(e instanceof BitmapClosureError)) throw e;
       c.stderr.push(`warning: ${e.message}`, "error: could not write multi-pack bitmap");
       return done(failure(c));
@@ -943,6 +948,11 @@ async function compactInternal(
       try {
         await writeMidxBitmap(c, midx, await compactBitmapSettings(c));
       } catch (e) {
+        // a base layer git refuses (a RIDX that is no permutation): its lines, not a throw
+        if (e instanceof MultiPackIndexError && !e.fatal) {
+          c.stderr.push(...e.lines);
+          return done(failure(c));
+        }
         if (!(e instanceof BitmapClosureError)) throw e;
         c.stderr.push(`warning: ${e.message}`, "error: could not write multi-pack bitmap");
         return done(failure(c));
@@ -963,6 +973,11 @@ async function compactInternal(
     try {
       await writeMidxBitmap(c, midx, await compactBitmapSettings(c));
     } catch (e) {
+      // a base layer git refuses (a RIDX that is no permutation): its lines, not a throw
+      if (e instanceof MultiPackIndexError && !e.fatal) {
+        c.stderr.push(...e.lines);
+        return done(failure(c));
+      }
       if (!(e instanceof BitmapClosureError)) throw e;
       c.stderr.push(`warning: ${e.message}`, "error: could not write multi-pack bitmap");
       return done(failure(c));

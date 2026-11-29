@@ -517,7 +517,7 @@ describeMidxSettings("gc twins: repack's repack.midx* settings (2.55+'s repack_c
     ["repack.midxNewLayerThreshold", "0"],
     ["repack.midxSplitFactor", "abc"],
   ] as const) {
-    it(`t7705-repack-incremental-midx: gc with ${key}=${value}`, async () => {
+    it(`gc dies as its repack child does on ${key}=${value}`, async () => {
       const caseDir = newCase(root, `${key}-${value}`);
       const r = initRepo(root, caseDir);
       r.commit("one", { "a.txt": "a\n" });

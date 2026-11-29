@@ -47,6 +47,22 @@ function repackConfigInt(config: RemoteConfigStore, key: string, fallback: numbe
 }
 
 /**
+ * repack_config's git_config_int death on the first unparsable `repack.midxSplitFactor` or
+ * `repack.midxNewLayerThreshold` value, both keys in config order; undefined when all parse.
+ */
+function midxSettingsParseDeath(config: RemoteConfigStore): string | undefined {
+  const keys = ["repack.midxSplitFactor", "repack.midxNewLayerThreshold"];
+  for (const e of config.entriesWithOriginFor(keys) ?? []) {
+    const n = e.text === undefined ? undefined : parseGitInt(e.text);
+    if (n === undefined) {
+      const where = e.file !== undefined ? ` in file ${e.file}` : "";
+      return `fatal: bad numeric config value '${e.text ?? ""}' for '${e.key}'${where}: invalid unit`;
+    }
+  }
+  return undefined;
+}
+
+/**
  * The deaths of git 2.55+'s repack on `repack.midxSplitFactor` and
  * `repack.midxNewLayerThreshold`, whatever the mode (repack_config, then cmd_repack's checks):
  * the `fatal:` line of the first refused value, or undefined. 2.43 reads neither.
@@ -57,6 +73,8 @@ export function repackMidxSettingsDeath(
 ): string | undefined {
   if (compatibility === "2.43") return undefined;
   try {
+    const parse = midxSettingsParseDeath(config);
+    if (parse) return parse;
     const splitFactor = repackConfigInt(config, "repack.midxSplitFactor", 2);
     const threshold = repackConfigInt(config, "repack.midxNewLayerThreshold", 8);
     if (splitFactor < 2) return `fatal: invalid value for --midx-split-factor: ${splitFactor}`;
@@ -371,7 +389,12 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
     this.setCallable(false);
     const compatibility = this._compatibility ?? this.hooks.compatibility;
     const legacy = compatibility === "2.43";
-    // repack_config (before the options): git_config_int dies on a value that is no number
+    // repack_config (before the options): git_config_int dies on a value that is no number,
+    // the first of either key in config order
+    if (!legacy) {
+      const parse = midxSettingsParseDeath(RemoteConfigStore.from(this.workingCopy));
+      if (parse) throw new GitApiError(parse);
+    }
     const midxSplitFactor = legacy ? 2 : this.configInt("repack.midxSplitFactor", 2);
     const midxNewLayerThreshold = legacy ? 8 : this.configInt("repack.midxNewLayerThreshold", 8);
     // option_parse_write_midx (2.43: a boolean option, which takes no value)
