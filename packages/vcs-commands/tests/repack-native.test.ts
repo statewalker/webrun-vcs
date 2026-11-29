@@ -31,6 +31,7 @@ import {
   type GcSnapshot,
   gcEnv,
   gcSnapshot,
+  genrandom,
   initRepo,
   NativeRepo,
   newCase,
@@ -1514,6 +1515,153 @@ describeGit("repack twins", () => {
       // with the attribute applied (2.43) the delta choices are git's; without it, the .bin
       // blobs may be deltas, and ours may pair the other blobs differently
       if (!nativeIs25x) expect(ours).toEqual(native);
+    });
+  });
+
+  describe("pack size limit (--max-pack-size, pack.packSizeLimit)", () => {
+    /** Every pack of a twin's pack directory as its sorted ids, in a stable order. */
+    const packSets = (s: GcSnapshot) => s.packs.map((p) => p.ids).sort(compareIdLists);
+
+    it('t7703-repack-geometric: "--geometric with pack.packSizeLimit"', async () => {
+      const caseDir = newCase(root, "geometric-pack-size-limit");
+      const r = initRepo(root, caseDir);
+      writeFileSync(join(r.dir, "foo"), genrandom("foo", 1048576));
+      writeFileSync(join(r.dir, "bar"), genrandom("bar", 1048576));
+      r.git(["add", "foo", "bar"]);
+      r.git(["commit", "-q", "-m", "base"]);
+      const packDir = join(r.dir, ".git", "objects", "pack", "pack");
+      // two packs of two objects each, which the geometric repack rolls up
+      const p1 = `${r.git(["rev-parse", "HEAD:foo", "HEAD:bar"])}\n`;
+      const p2 = `${r.git(["rev-parse", "HEAD", "HEAD^{tree}"])}\n`;
+      r.git(["pack-objects", "-q", packDir], { input: p1 });
+      r.git(["pack-objects", "-q", packDir], { input: p2 });
+      r.git(["prune-packed"]);
+      const { native, ours } = await repackTwins(
+        caseDir,
+        ["--geometric", "2", "-d", "--max-pack-size=1048576"],
+        (c) => c.setGeometric(2).setDeleteRedundant(true).setMaxPackSize(1048576),
+      );
+      // foo, bar and the commit with its tree in packs of their own; the last is the pack
+      // below the split written again, which stays
+      expect(packSets(ours).length).toBe(3);
+      expect(packSets(ours)).toEqual(packSets(native));
+    });
+
+    it('t7700-repack: "--filter works with --max-pack-size" (the filtered packs beside the others: no --filter-to)', async () => {
+      const caseDir = newCase(root, "filter-max-pack-size");
+      const src = initRepo(root, caseDir, false, "max-pack-size");
+      src.commit("base", { "base.t": "base\n" });
+      writeFileSync(join(src.dir, "foo"), genrandom("foo", 1048576));
+      writeFileSync(join(src.dir, "bar"), genrandom("bar", 1048576));
+      src.git(["add", "foo", "bar"]);
+      src.git(["commit", "-q", "-m", "adding foo and bar"]);
+      new NativeRepo(root, join(caseDir, "src")).git([
+        "clone",
+        "-q",
+        "--no-local",
+        "--bare",
+        "max-pack-size",
+        "repo",
+      ]);
+      const { native, ours } = await repackTwins(
+        caseDir,
+        ["-a", "-d", "--filter=blob:none", "--max-pack-size=1M"],
+        (c) =>
+          c
+            .setAll(true)
+            .setDeleteRedundant(true)
+            .setFilter("blob:none")
+            .setMaxPackSize(1024 * 1024),
+        {
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "repack.writeBitmaps",
+          GIT_CONFIG_VALUE_0: "false",
+        },
+      );
+      // the commits and trees, then the three blobs in packs of their own
+      expect(packSets(ours).length).toBe(4);
+      expect(packSets(ours)).toEqual(packSets(native));
+    });
+
+    it("pack.packSizeLimit splits git repack -a -d, and a bitmap asked for is dropped with git's warning", async () => {
+      const caseDir = newCase(root, "pack-size-limit-config");
+      const r = initRepo(root, caseDir);
+      r.commit("one", { "a.txt": "a\n" });
+      writeFileSync(join(r.dir, "foo"), genrandom("foo", 700000));
+      writeFileSync(join(r.dir, "bar"), genrandom("bar", 700000));
+      r.git(["add", "foo", "bar"]);
+      r.git(["commit", "-q", "-m", "two"]);
+      r.git(["config", "pack.packSizeLimit", "1m"]);
+      const { native, ours, result, stderr } = await repackTwins(caseDir, ["-a", "-d", "-b"], (c) =>
+        c.setAll(true).setDeleteRedundant(true).setWriteBitmaps(true),
+      );
+      expect(packSets(ours).length).toBeGreaterThan(1);
+      expect(packSets(ours)).toEqual(packSets(native));
+      const warning =
+        "warning: disabling bitmap writing, packs are split due to pack.packSizeLimit";
+      expect(stderr).toContain(warning);
+      expect(result.warnings).toContain(warning);
+    });
+
+    it("a --max-pack-size below 1 MiB is raised to it with git's warning", async () => {
+      const caseDir = newCase(root, "pack-size-limit-minimum");
+      const r = initRepo(root, caseDir);
+      writeFileSync(join(r.dir, "foo"), genrandom("foo", 700000));
+      writeFileSync(join(r.dir, "bar"), genrandom("bar", 700000));
+      r.git(["add", "foo", "bar"]);
+      r.git(["commit", "-q", "-m", "one"]);
+      const { native, ours, result, stderr } = await repackTwins(
+        caseDir,
+        ["-a", "-d", "--max-pack-size=1000"],
+        (c) => c.setAll(true).setDeleteRedundant(true).setMaxPackSize(1000),
+      );
+      expect(packSets(ours)).toEqual(packSets(native));
+      expect(stderr).toContain("warning: minimum pack size limit is 1 MiB");
+      expect(result.warnings).toContain("warning: minimum pack size limit is 1 MiB");
+    });
+
+    /** t7704's max-pack-size repository: a commit and two loose 1 MiB blobs nothing reaches. */
+    function cruftCase(name: string) {
+      const caseDir = newCase(root, name);
+      const r = initRepo(root, caseDir);
+      r.commit("base", { "base.t": "base\n" });
+      const now = Math.floor(Date.now() / 1000);
+      const blobs: string[] = [];
+      for (const [seed, age] of [
+        ["foo", 1000],
+        ["bar", 2000],
+      ] as const) {
+        writeFileSync(join(r.dir, seed), genrandom(seed, 1048576));
+        const id = r.git(["hash-object", "-w", seed]);
+        const loose = join(r.dir, ".git", "objects", id.slice(0, 2), id.slice(2));
+        utimesSync(loose, now - age, now - age);
+        blobs.push(id);
+      }
+      return { caseDir, r, blobs };
+    }
+
+    it('t7704-repack-cruft.sh: "cruft repack with --max-pack-size"', async () => {
+      const { caseDir } = cruftCase("cruft-max-pack-size");
+      const { native, ours } = await repackTwins(caseDir, ["--cruft", "--max-pack-size=1M"], (c) =>
+        c.setCruft(true).setMaxPackSize(1024 * 1024),
+      );
+      const cruftPacks = (s: GcSnapshot) => s.packs.filter((p) => p.kind === "cruft");
+      expect(cruftPacks(ours).length).toBe(2);
+      expect(cruftPacks(ours)).toEqual(cruftPacks(native));
+    });
+
+    it('t7704-repack-cruft.sh: "cruft repack with pack.packSizeLimit"', async () => {
+      const { caseDir, r } = cruftCase("cruft-pack-size-limit");
+      r.git(["repack", "--cruft", "--max-pack-size=1M"]);
+      r.git(["repack", "-adk"]);
+      const { native, ours } = await repackTwins(caseDir, ["--cruft"], (c) => c.setCruft(true), {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "pack.packSizeLimit",
+        GIT_CONFIG_VALUE_0: "1M",
+      });
+      const cruftPacks = (s: GcSnapshot) => s.packs.filter((p) => p.kind === "cruft");
+      expect(cruftPacks(ours).length).toBe(2);
+      expect(cruftPacks(ours)).toEqual(cruftPacks(native));
     });
   });
 });
