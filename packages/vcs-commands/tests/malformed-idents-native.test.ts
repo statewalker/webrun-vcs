@@ -9,7 +9,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -162,6 +162,31 @@ describeGit("commits and tags with malformed idents against native git", () => {
       const text = await git.show().addRevision(tag).setOptions({ noPatch: true }).callText();
       expect(text).toBe(expected.stdout);
     }
+  });
+
+  it("refuses to cherry-pick or rebase a commit whose author line it cannot copy, changing nothing", async () => {
+    const copy = join(root, "picks");
+    execFileSync("cp", ["-a", repo, copy]);
+    const noEmail = gitIn(copy, ["rev-parse", "main~7"]).stdout.trim();
+    gitIn(copy, ["checkout", "-q", "-b", "pick", "main~8"]);
+    const status = () => gitIn(copy, ["status", "--porcelain"]).stdout;
+    const head = () => gitIn(copy, ["rev-parse", "HEAD"]).stdout.trim();
+    const before = head();
+    const git = await openOurs(copy);
+    await expect(git.cherryPick().include(noEmail).call()).rejects.toThrow(
+      `fatal: commit ${noEmail} has a malformed author line, which webrun-vcs cannot copy yet`,
+    );
+    expect(head()).toBe(before);
+    expect(status()).toBe("");
+    expect(existsSync(join(copy, ".git", "CHERRY_PICK_HEAD"))).toBe(false);
+    // a rebase refuses the pick the same way (its state stays for `rebase --abort`)
+    put(copy, "other", "other\n");
+    gitIn(copy, ["add", "other"]);
+    gitIn(copy, ["commit", "-q", "-m", "other"]);
+    gitIn(copy, ["checkout", "-q", "-b", "to-rebase", noEmail]);
+    await expect(
+      (await openOurs(copy)).rebase().setUpstream("main~8").setOnto("pick").call(),
+    ).rejects.toThrow(`fatal: commit ${noEmail} has a malformed author line`);
   });
 
   for (const args of [["--all"], ["--anonymize", "--all"]]) {
