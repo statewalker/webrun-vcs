@@ -160,7 +160,7 @@ export function extGitRequest(
  * command's peer offers more. `protocol.ext.allow` (default `never`) is checked before any
  * connector is asked.
  *
- * @throws TransportError git's lines: a bad placeholder, or a command `exec` could not start
+ * @throws TransportError git's lines (the service-path warning first when it applies): a bad placeholder, or a command `exec` could not start
  *   (`fatal: Can't run specified command`), each followed by git's "Could not read from
  *   remote repository" (the helper dies after accepting `connect`)
  */
@@ -171,16 +171,17 @@ export function createExtConnector(options: ExtConnectorOptions): GitTransportCo
     async connect(request) {
       const command = request.url.address ?? "";
       const service = request.service;
+      // transport-helper's process_connect_service: a program other than the service's own
+      // name is asked of the helper as `option servpath`, which remote-ext does not take. git
+      // warns before the helper parses or runs the command, so a failure below still starts
+      // with the warning: it leads the error's lines, else it goes to `onWarning`
+      const warn = request.program !== undefined && request.program !== service;
+      const lead = warn ? `${SERVICE_PATH_WARNING}\n` : "";
       let invocation: ExtInvocation;
       try {
         invocation = parseExtCommand(command, service);
       } catch (error) {
-        throw new TransportError(`${(error as Error).message}\n${COULD_NOT_READ}`);
-      }
-      // transport-helper's process_connect_service: a program other than the service's own
-      // name is asked of the helper as `option servpath`, which remote-ext does not take
-      if (request.program !== undefined && request.program !== service) {
-        request.onWarning?.(SERVICE_PATH_WARNING);
+        throw new TransportError(`${lead}${(error as Error).message}\n${COULD_NOT_READ}`);
       }
       const env = {
         GIT_EXT_SERVICE: service,
@@ -192,9 +193,10 @@ export function createExtConnector(options: ExtConnectorOptions): GitTransportCo
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new TransportError(
-          `${message ? `${message}\n` : ""}fatal: Can't run specified command\n${COULD_NOT_READ}`,
+          `${lead}${message ? `${message}\n` : ""}fatal: Can't run specified command\n${COULD_NOT_READ}`,
         );
       }
+      if (warn) request.onWarning?.(SERVICE_PATH_WARNING);
       const duplex = duplexOfStream(stream);
       if (invocation.gitRequest) {
         try {

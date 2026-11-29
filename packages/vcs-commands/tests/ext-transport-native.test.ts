@@ -558,6 +558,7 @@ describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
         // git's first line, before the ref lines
         expect(theirs[0]).toBe(WARNING);
         expect(result.messages[0]).toBe(WARNING);
+        expect(result.messages.filter((l) => l === WARNING)).toHaveLength(1);
         const text = fetchOutputText(result).split("\n").filter(Boolean);
         expect(text.filter((l) => l !== WARNING)).toEqual(theirs.slice(1));
         expect(refsOf(dirs.o)).toBe(refsOf(dirs.n));
@@ -618,6 +619,45 @@ describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
         native.stderr.replaceAll(targets.n, "<t>"),
       );
       expect(git(targets.o, "for-each-ref")).toBe(git(targets.n, "for-each-ref"));
+    });
+
+    // git warns before remote-ext parses or runs the command, so its failures follow the warning
+    for (const command of ["rec %Z", "no-such-program-here x"]) {
+      it(`ls-remote --upload-pack=foo "ext::${command}": the warning, then the failure`, async () => {
+        const remote = `ext::${command}`;
+        const native = gitRun(root, src, ["ls-remote", "--upload-pack=foo", remote], nativeEnv());
+        expect(native.stderr.split("\n")[0]).toBe(WARNING);
+        const g = await ours("trash");
+        const error = await failure(() =>
+          g
+            .lsRemote()
+            .setRemote(remote)
+            .setUploadPack("foo")
+            .setTransports(transportsFor(src, { calls: [], stderr: [] }))
+            .call(),
+        );
+        expect(error?.message).toBe(native.stderr.trim());
+        expect(error?.exitCode).toBe(native.status);
+      });
+    }
+
+    it("remote show with remote.<name>.uploadpack", async () => {
+      const dirs = pair("show");
+      for (const d of Object.values(dirs)) {
+        git(d, "remote", "add", "o", url());
+        git(d, "config", "remote.o.uploadpack", "foo");
+      }
+      const native = gitRun(root, dirs.n, ["remote", "show", "o"], nativeEnv());
+      expect(native.status, native.stderr).toBe(0);
+      const g = await ours(rel(dirs.o));
+      const command = g
+        .remoteShow()
+        .setRemoteNames("o")
+        .setTransports(transportsFor(dirs.o, { calls: [], stderr: [] }));
+      const text = await command.callText();
+      expect(text).toBe(native.stdout);
+      expect(command.getMessages()).toEqual([WARNING]);
+      expect(command.getMessages().join("\n")).toBe(native.stderr.trimEnd());
     });
   });
 });
