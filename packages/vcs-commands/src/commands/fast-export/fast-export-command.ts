@@ -19,7 +19,7 @@
  */
 
 import type { ObjectId, TreeEntry } from "@statewalker/vcs-core";
-import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { DEFAULT_RENAME_LIMIT } from "../../rename/index.js";
 import { ChangeType, type DiffEntry } from "../../results/diff-entry.js";
 import { quoteCStyleBody } from "../../results/quote-path.js";
@@ -177,7 +177,12 @@ function applyRefspecs(specs: readonly ExportRefspec[], name: string): string | 
  * copy or rename whose source was already changed in the commit is written as the new
  * file's `M` line, one that changes its content also gets one.
  *
- * Not supported: `--anonymize`.
+ * `--anonymize` ({@link setAnonymize}) replaces paths (each component), ref names (after
+ * `refs/heads/`, `refs/tags/`, `refs/remotes/` or `refs/`), idents, commit and tag messages,
+ * blob contents and gitlink ids by git's counted tokens (`path0`, `ref1`, `User 2
+ * <user2@example.com>`, `subject 3`, `tag message 4`, `anonymous blob 5`), each kind
+ * numbered in the order git meets it, so the stream is git's byte for byte;
+ * `--anonymize-map` ({@link addAnonymizeMap}) keeps or maps given tokens.
  *
  * Version differences (`setCompatibility`): 2.43 finds a tag's signature only as a PGP
  * signature after a newline and words several messages with a capital letter; 2.5x knows
@@ -190,6 +195,11 @@ export class FastExportCommand extends PlumbingCommand {
   private detectRename?: "rename" | "copy";
   /** diff_options' `rename_score`, as the last `-M`/`-C` gave it (`true`: the default). */
   private renameScore: true | string = true;
+  private anonymize = false;
+  /** `--anonymize-map` tokens (anonymized_seeds) */
+  private readonly anonymizeSeeds = new Map<string, string>();
+  private anonymizeMapError?: string;
+  private anonymizer?: Anonymizer;
   private findCopiesHarder = false;
   private progressEvery = 0;
   private signedTags: SignMode = "abort";
@@ -292,6 +302,28 @@ export class FastExportCommand extends PlumbingCommand {
   setFindCopiesHarder(harder: boolean): this {
     this.checkCallable();
     this.findCopiesHarder = harder;
+    return this;
+  }
+
+  /** `--anonymize`: paths, refs, idents, messages and contents replaced by git's tokens. */
+  setAnonymize(anonymize: boolean): this {
+    this.checkCallable();
+    this.anonymize = anonymize;
+    return this;
+  }
+
+  /**
+   * `--anonymize-map=<from>[:<to>]`: the path or ref component (or ident, message...) `from`
+   * is written as `to` (as itself without one); a later mapping of `from` wins. An empty
+   * token is git's option error (exit 129); without {@link setAnonymize} the run dies.
+   */
+  addAnonymizeMap(token: string): this {
+    this.checkCallable();
+    const delim = token.indexOf(":");
+    const key = delim < 0 ? token : token.slice(0, delim);
+    const value = delim < 0 ? token : token.slice(delim + 1);
+    if (!key || !value) this.anonymizeMapError ??= "error: --anonymize-map token cannot be empty";
+    else this.anonymizeSeeds.set(bin(key), bin(value));
     return this;
   }
 
@@ -450,7 +482,12 @@ export class FastExportCommand extends PlumbingCommand {
   }
 
   protected async run(): Promise<number> {
+    if (this.anonymizeMapError) throw new PlumbingError(this.anonymizeMapError, 129);
     this.walkOptions(this.setupArguments());
+    if (this.anonymizeSeeds.size > 0 && !this.anonymize) {
+      this.die("the option '--anonymize-map' requires '--anonymize'");
+    }
+    if (this.anonymize) this.anonymizer = new Anonymizer(this.anonymizeSeeds, this.objectFormat);
     const quote = configValue(this.workingCopy, "core.quotePath");
     this.quotePathFully = quote === undefined ? true : !/^(false|no|off|0)$/i.test(quote);
 
@@ -555,7 +592,8 @@ export class FastExportCommand extends PlumbingCommand {
 
     const sortedExtras = [...extraRefs.entries()].sort(([a], [b]) => compareBytes(a, b));
     for (let i = sortedExtras.length - 1; i >= 0; i--) {
-      const [name, tip] = sortedExtras[i] as [string, ObjectId];
+      const [realName, tip] = sortedExtras[i] as [string, ObjectId];
+      const name = this.anonymizer ? this.anonymizer.refname(realName) : realName;
       // refs pointing to commits seen, or to their nearest exported ancestor
       const id = this.rewrite(tip);
       if (id === null) {
@@ -787,9 +825,13 @@ export class FastExportCommand extends PlumbingCommand {
   private async exportBlob(id: ObjectId | undefined): Promise<void> {
     if (this.noData || id === undefined || /^0+$/.test(id)) return;
     if (this.shown.has(id)) return;
-    const raw = await readObjectBytes(this.objects, id);
-    if (!raw) this.die(`could not read blob ${id}`);
-    const { bytes } = raw as { bytes: Uint8Array };
+    let bytes: Uint8Array;
+    if (this.anonymizer) bytes = latin1Bytes(this.anonymizer.blob());
+    else {
+      const raw = await readObjectBytes(this.objects, id);
+      if (!raw) this.die(`could not read blob ${id}`);
+      bytes = (raw as { bytes: Uint8Array }).bytes;
+    }
     const mark = this.markNext(id, false);
     let header = `blob\nmark :${mark}\n`;
     if (this.showOriginalIds) header += `original-oid ${id}\n`;
@@ -802,7 +844,8 @@ export class FastExportCommand extends PlumbingCommand {
   }
 
   /** print_path: C-quoted when needed, else in double quotes when it holds a space. */
-  private pathText(path: string): string {
+  private pathText(name: string): string {
+    const path = this.anonymizer ? this.anonymizer.path(name) : name;
     const body = quoteCStyleBody(path, this.quotePathFully);
     if (body !== undefined) return latin1(encodeGitPath(`"${body}"`));
     const bytes = latin1(encodeGitPath(path));
@@ -821,11 +864,11 @@ export class FastExportCommand extends PlumbingCommand {
     let tree = "";
     const authorAt = buffer.indexOf("\nauthor ");
     if (authorAt < 0) this.die(`could not find author in commit ${id}`);
-    const author = buffer.slice(authorAt + 1, lineEnd(buffer, authorAt + 1));
+    const authorLine = buffer.slice(authorAt + 1, lineEnd(buffer, authorAt + 1));
     let cursor = lineEnd(buffer, authorAt + 1);
     const committerAt = buffer.indexOf("\ncommitter ", cursor);
     if (committerAt < 0) this.die(`could not find committer in commit ${id}`);
-    const committer = buffer.slice(committerAt + 1, lineEnd(buffer, committerAt + 1));
+    const committerLine = buffer.slice(committerAt + 1, lineEnd(buffer, committerAt + 1));
     cursor = lineEnd(buffer, committerAt + 1);
     for (const line of buffer.slice(0, authorAt + 1).split("\n")) {
       if (line.startsWith("tree ")) tree = line.slice(5);
@@ -878,9 +921,17 @@ export class FastExportCommand extends PlumbingCommand {
     for (const p of pairs) if (p.mode !== GITLINK_MODE) await this.exportBlob(p.id);
     const changes = await this.detectRenames(pairs);
 
+    let author = authorLine;
+    let committer = committerLine;
+    if (this.anonymizer) {
+      refname = this.anonymizer.refname(refname);
+      committer = this.anonymizer.identLine(committer);
+      author = this.anonymizer.identLine(author);
+    }
     const mark = this.markNext(id, true);
     let reencoded: string | undefined;
-    if (encoding !== undefined) {
+    if (this.anonymizer) reencoded = this.anonymizer.commitMessage();
+    else if (encoding !== undefined) {
       if (this.reencode === "yes") reencoded = reencodeToUtf8(message ?? "", encoding);
       else if (this.reencode === "abort") {
         this.die(
@@ -927,7 +978,7 @@ export class FastExportCommand extends PlumbingCommand {
       const parentMark = this.marks.get(p);
       if (!parentMark && !this.referenceExcluded) continue;
       text += i === 0 ? "from " : "merge ";
-      text += parentMark ? `:${parentMark}\n` : `${p}\n`;
+      text += parentMark ? `:${parentMark}\n` : `${this.anonymizer ? this.anonymizer.oid(p) : p}\n`;
       i++;
     }
     if (this.fullTree) text += "deleteall\n";
@@ -1047,8 +1098,11 @@ export class FastExportCommand extends PlumbingCommand {
       }
       changed.add(p.path);
       const mode = p.mode.toString(8).padStart(6, "0");
-      const ref =
-        this.noData || p.mode === GITLINK_MODE ? p.id : `:${this.marks.get(p.id as string) ?? 0}`;
+      // links name objects of another repository: their id as it is (anonymized)
+      let ref: string | undefined;
+      if (this.noData || p.mode === GITLINK_MODE) {
+        ref = this.anonymizer ? this.anonymizer.oid(p.id as string) : p.id;
+      } else ref = `:${this.marks.get(p.id as string) ?? 0}`;
       text += `M ${mode} ${ref} ${this.pathText(p.path)}\n`;
     }
     return text;
@@ -1229,6 +1283,14 @@ export class FastExportCommand extends PlumbingCommand {
         : "";
     } else {
       tagger = buf.slice(taggerAt + 1, lineEnd(buf, taggerAt + 1));
+      if (this.anonymizer) tagger = this.anonymizer.identLine(tagger);
+    }
+    if (this.anonymizer) {
+      name = this.anonymizer.refname(name);
+      if (message !== undefined) {
+        message = this.anonymizer.tagMessage(message.slice(0, messageSize));
+        messageSize = message.length;
+      }
     }
 
     if (message !== undefined) {
@@ -1295,9 +1357,141 @@ export class FastExportCommand extends PlumbingCommand {
   }
 }
 
+/**
+ * fast-export.c's anonymizers: each kind of token has its own counter and cache (git's
+ * static counters and hashmaps), the `--anonymize-map` seeds looked up first. Strings are
+ * binary (one character per byte), as the stream is.
+ */
+class Anonymizer {
+  private readonly counters = new Map<string, number>();
+  private readonly caches = new Map<string, Map<string, string>>();
+
+  constructor(
+    private readonly seeds: ReadonlyMap<string, string>,
+    private readonly format: { hexLength: number },
+  ) {}
+
+  private next(kind: string): number {
+    const n = this.counters.get(kind) ?? 0;
+    this.counters.set(kind, n + 1);
+    return n;
+  }
+
+  /** anonymize_str: the seed, else the cached token, else a new one */
+  private token(kind: string, orig: string, generate: () => string): string {
+    const seeded = this.seeds.get(orig);
+    if (seeded !== undefined) return seeded;
+    let cache = this.caches.get(kind);
+    if (!cache) {
+      cache = new Map();
+      this.caches.set(kind, cache);
+    }
+    let anon = cache.get(orig);
+    if (anon === undefined) {
+      anon = generate();
+      cache.set(orig, anon);
+    }
+    return anon;
+  }
+
+  /** anonymize_path: each component on its own */
+  private components(kind: string, path: string, prefix: string): string {
+    return path
+      .split("/")
+      .map((c) => this.token(kind, c, () => `${prefix}${this.next(kind)}`))
+      .join("/");
+  }
+
+  /** print_path's anonymize_path (a decoded path in, a decoded path out) */
+  path(path: string): string {
+    return decodeBin(this.components("path", bin(path), "path"));
+  }
+
+  /** anonymize_refname: `refs/heads/`, `refs/tags/`, `refs/remotes/` or `refs/` kept */
+  refname(name: string): string {
+    for (const prefix of ["refs/heads/", "refs/tags/", "refs/remotes/", "refs/"]) {
+      if (name.startsWith(prefix)) {
+        return prefix + decodeBin(this.components("ref", bin(name.slice(prefix.length)), "ref"));
+      }
+    }
+    return decodeBin(this.components("ref", bin(name), "ref"));
+  }
+
+  /** anonymize_blob: not cached (marks already name a blob once) */
+  blob(): string {
+    return `anonymous blob ${this.next("blob")}`;
+  }
+
+  /** anonymize_commit_message */
+  commitMessage(): string {
+    return `subject ${this.next("subject")}\n\nbody\n`;
+  }
+
+  /** anonymize_tag, cached by the message */
+  tagMessage(message: string): string {
+    return this.token("tag", message, () => `tag message ${this.next("tag")}`);
+  }
+
+  /** anonymize_oid: generate_fake_oid's null id ending in a big-endian counter from 1 */
+  oid(id: string): string {
+    return this.token("oid", id, () => {
+      const n = this.next("oid") + 1;
+      return n.toString(16).padStart(8, "0").padStart(this.format.hexLength, "0");
+    });
+  }
+
+  /** anonymize_ident_line: `<header> User N <userN@example.com> <date> <tz>` */
+  identLine(line: string): string {
+    const space = line.indexOf(" ");
+    const header = line.slice(0, space + 1);
+    const ident = line.slice(space + 1);
+    const split = splitIdentLine(ident);
+    if (!split) return `${header}Malformed Ident <malformed@example.com> 0 -0000`;
+    const anon = this.token("ident", ident.slice(0, split.mailEnd), () => {
+      const n = this.next("ident");
+      return `User ${n} <user${n}@example.com>`;
+    });
+    return `${header}${anon} ${ident.slice(split.dateBegin, split.tzEnd)}`;
+  }
+}
+
+/**
+ * ident.c's split_ident_line, as far as anonymize_ident_line reads it: where the mail ends
+ * and the date and zone lie; undefined when there is no mail or no date.
+ */
+function splitIdentLine(
+  line: string,
+): { mailEnd: number; dateBegin: number; tzEnd: number } | undefined {
+  const isSpace = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\r";
+  const lt = line.indexOf("<");
+  if (lt < 0) return undefined;
+  const mailEnd = line.indexOf(">", lt + 1);
+  if (mailEnd < 0) return undefined;
+  let cp = line.lastIndexOf(">");
+  for (cp++; cp < line.length && isSpace(line[cp]); cp++);
+  const digits = (from: number) => {
+    let e = from;
+    while (e < line.length && /[0-9]/.test(line[e] as string)) e++;
+    return e;
+  };
+  const dateBegin = cp;
+  const dateEnd = digits(cp);
+  if (cp >= line.length || dateEnd === dateBegin) return undefined;
+  for (cp = dateEnd; cp < line.length && isSpace(line[cp]); cp++);
+  if (cp >= line.length || (line[cp] !== "+" && line[cp] !== "-")) return undefined;
+  const tzEnd = digits(cp + 1);
+  if (tzEnd === cp + 1) return undefined;
+  return { mailEnd, dateBegin, tzEnd };
+}
+
 /** A name as the stream's bytes (a binary string). */
 function bin(name: string): string {
   return latin1(encodeGitPath(name));
+}
+
+/** A binary string back to a name (the inverse of {@link bin}). */
+function decodeBin(text: string): string {
+  return decodeGitPath(latin1Bytes(text));
 }
 
 function isTree(mode: number): boolean {
