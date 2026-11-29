@@ -13,7 +13,14 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDefaultTransports } from "@statewalker/vcs-transport";
@@ -75,6 +82,8 @@ describeGit("want-ref lines in git's order, as native git", () => {
     git(repo, "tag", "-a", "-m", "v1", "v1", ids.beta as string);
     git(repo, "checkout", "-q", "main");
     ids.main = commit(repo, "main");
+    // a branch at the remote HEAD's commit (statewalker/webrun-vcs#576)
+    git(repo, "branch", "same", "main");
     git(repo, "config", "uploadpack.allowRefInWant", "true");
   });
 
@@ -174,6 +183,274 @@ describeGit("want-ref lines in git's order, as native git", () => {
       .setTransports(transports(ourTrace))
       .call();
     expect(requestLines(ourTrace)).toEqual(requestLines(nativeTrace));
+  });
+});
+
+/**
+ * statewalker/webrun-vcs#576: request corners. A `--single-branch --branch <b>` clone seeks
+ * no HEAD (clone.c: `wants_head` off with `--branch` in 2.5x; 2.43's wanted_peer_refs resets
+ * its list), even when `<b>` is at the remote HEAD's commit; a `--deepen` fetch seeks only
+ * the refs not up to date (transport_fetch_refs), all of them when none is left; a tag
+ * backfill passes the tags to fetch-pack as sought refs (backfill_tags), so they go out as
+ * `want-ref refs/tags/<t>`. The backfill round needs a server that leaves the tag out of the
+ * first pack: native upload-pack with a pack-objects hook dropping `--include-tag`.
+ */
+describeGit("want-ref request corners, as native git", () => {
+  let base: string;
+  let up: string;
+  let hookEnv: Record<string, string>;
+
+  beforeAll(() => {
+    base = join(root, "corners");
+    up = join(base, "srv", "up");
+    mkdirSync(base, { recursive: true });
+    git(base, "init", "-q", "-b", "main", up);
+    for (const n of [1, 2, 3]) commit(up, `c${n}`);
+    git(up, "branch", "other", "HEAD~1");
+    git(up, "branch", "same", "main");
+    git(up, "config", "uploadpack.allowRefInWant", "true");
+    // the pack-objects hook (protected config: a global file) dropping --include-tag
+    const hook = join(base, "no-include-tag.sh");
+    writeFileSync(
+      hook,
+      '#!/bin/sh\nfor a; do shift; [ "$a" = --include-tag ] || set -- "$@" "$a"; done\nexec "$@"\n',
+    );
+    chmodSync(hook, 0o755);
+    const global = join(base, "gitconfig");
+    writeFileSync(global, `[uploadpack]\n\tpackObjectsHook = ${hook}\n`);
+    hookEnv = { GIT_CONFIG_GLOBAL: global };
+  });
+
+  const transports = (trace: string, extra: Record<string, string> = {}) =>
+    createDefaultTransports({
+      openSocket: async () =>
+        childDuplex(
+          spawn("git", daemonArgs(join(base, "srv")), {
+            env: testEnv(base, { GIT_TRACE_PACKET: trace, ...extra }),
+          }),
+        ),
+    });
+
+  async function oursAt(dir: string): Promise<Git> {
+    return openOurs(
+      base,
+      createNodeGitHostEnvironment({ env: testEnv(base) }),
+      undefined,
+      dir.slice(base.length + 1),
+    );
+  }
+
+  async function emptyAt(name: string): Promise<{ dir: string; ours: Git }> {
+    const dir = join(base, `${name}-${counter++}`);
+    git(base, "init", "-q", "-b", "main", dir);
+    git(dir, "config", "protocol.version", "2");
+    return { dir, ours: await oursAt(dir) };
+  }
+
+  it("a clone --single-branch --branch at the remote HEAD's commit seeks no HEAD", async () => {
+    const nativeTrace = join(base, `trace-${counter++}`);
+    const nativeDir = join(base, `native-${counter++}`);
+    const r = await gitAsync(
+      base,
+      base,
+      [
+        "-c",
+        "protocol.version=2",
+        "clone",
+        "-q",
+        "--single-branch",
+        "--branch",
+        "same",
+        `file://${up}`,
+        nativeDir,
+      ],
+      { GIT_TRACE_PACKET: nativeTrace },
+    );
+    expect(r.status, r.stderr).toBe(0);
+    const ourTrace = join(base, `trace-${counter++}`);
+    const mine = await emptyAt("ours-clone");
+    await mine.ours
+      .clone()
+      .setURI("git://localhost/up")
+      .setBranch("same")
+      .setSingleBranch(true)
+      .setTransports(transports(ourTrace))
+      .call();
+    expect(requestLines(ourTrace)).toEqual(requestLines(nativeTrace));
+    expect(git(mine.dir, "for-each-ref")).toBe(git(nativeDir, "for-each-ref"));
+  });
+
+  // released git (2.43 to 2.56) dies on this fetch's answer (its upload-pack writes
+  // wanted-refs before shallow-info, statewalker/webrun-vcs#571), after its request: the
+  // request lines are compared, the result only where native git succeeds (git master)
+  it("a fetch --deepen with a ref up to date seeks only the others", async () => {
+    // both clones at depth 1 (want-ref off: released git cannot clone so with it), then main
+    // moves on upstream (other stays) and the server takes want-ref
+    const deepSrv = join(base, "srv", `deep-${counter++}`);
+    git(base, "clone", "-q", "--bare", up, deepSrv);
+    const nativeDir = join(base, `native-${counter++}`);
+    const r = await gitAsync(base, base, [
+      "-c",
+      "protocol.version=2",
+      "clone",
+      "-q",
+      "--depth",
+      "1",
+      "--no-single-branch",
+      `file://${deepSrv}`,
+      nativeDir,
+    ]);
+    expect(r.status, r.stderr).toBe(0);
+    const mine = await emptyAt("ours-deep");
+    await mine.ours
+      .clone()
+      .setURI(`git://localhost/${deepSrv.slice(join(base, "srv").length + 1)}`)
+      .setDepth(1)
+      .setSingleBranch(false)
+      .setTransports(transports(join(base, `trace-${counter++}`)))
+      .call();
+    const work = join(base, `work-${counter++}`);
+    git(base, "clone", "-q", deepSrv, work);
+    commit(work, "c4");
+    git(work, "push", "-q", "origin", "main");
+    git(deepSrv, "config", "uploadpack.allowRefInWant", "true");
+
+    const nativeTrace = join(base, `trace-${counter++}`);
+    const d = await gitAsync(
+      base,
+      nativeDir,
+      ["-c", "protocol.version=2", "fetch", "-q", "--deepen=1"],
+      { GIT_TRACE_PACKET: nativeTrace },
+    );
+    if (d.status !== 0) {
+      expect(d.stderr).toContain("fatal: expected 'packfile', received 'shallow-info'");
+    }
+    const ourTrace = join(base, `trace-${counter++}`);
+    await (await oursAt(mine.dir)).fetch().setDeepen(1).setTransports(transports(ourTrace)).call();
+    const lines = requestLines(nativeTrace);
+    expect(lines).toContain("want-ref refs/heads/main");
+    expect(lines).not.toContain("want-ref refs/heads/other");
+    expect(requestLines(ourTrace)).toEqual(lines);
+    if (d.status === 0) {
+      expect(git(mine.dir, "for-each-ref")).toBe(git(nativeDir, "for-each-ref"));
+      expect(readFileSync(join(mine.dir, ".git/shallow"), "latin1")).toBe(
+        readFileSync(join(nativeDir, ".git/shallow"), "latin1"),
+      );
+    }
+  });
+
+  // review of #665: a tag the remote added on a commit here is in the ref map
+  // (find_non_local_tags) with no local ref, so never up to date: a deepening fetch seeks it,
+  // and it alone when no ref moved
+  // with an explicit refspec without a destination, main is a ref map entry of its own (no
+  // peer ref, never up to date): sought beside the tag
+  for (const refspecs of [[], ["origin", "main", "main:refs/remotes/origin/main"]]) {
+    it(`a fetch --deepen ${refspecs.join(" ")} with a new tag on a commit here seeks the tag`, async () => {
+      const deepSrv = join(base, "srv", `deeptag-${counter++}`);
+      git(base, "clone", "-q", "--bare", up, deepSrv);
+      const nativeDir = join(base, `native-${counter++}`);
+      const r = await gitAsync(base, base, [
+        "-c",
+        "protocol.version=2",
+        "clone",
+        "-q",
+        "--depth",
+        "1",
+        "--no-single-branch",
+        `file://${deepSrv}`,
+        nativeDir,
+      ]);
+      expect(r.status, r.stderr).toBe(0);
+      const mine = await emptyAt("ours-deeptag");
+      await mine.ours
+        .clone()
+        .setURI(`git://localhost/${deepSrv.slice(join(base, "srv").length + 1)}`)
+        .setDepth(1)
+        .setSingleBranch(false)
+        .setTransports(transports(join(base, `trace-${counter++}`)))
+        .call();
+      git(deepSrv, "tag", "-a", "-m", "t2", "t2", "main");
+      git(deepSrv, "config", "uploadpack.allowRefInWant", "true");
+
+      const nativeTrace = join(base, `trace-${counter++}`);
+      const d = await gitAsync(
+        base,
+        nativeDir,
+        ["-c", "protocol.version=2", "fetch", "-q", "--deepen=1", ...refspecs],
+        { GIT_TRACE_PACKET: nativeTrace },
+      );
+      if (d.status !== 0) {
+        expect(d.stderr).toContain("fatal: expected 'packfile', received 'shallow-info'");
+      }
+      const ourTrace = join(base, `trace-${counter++}`);
+      const fetch = (await oursAt(mine.dir))
+        .fetch()
+        .setDeepen(1)
+        .setTransports(transports(ourTrace));
+      if (refspecs.length > 0) fetch.setRemote("origin").setRefSpecs(...refspecs.slice(1));
+      await fetch.call();
+      const lines = requestLines(nativeTrace);
+      expect(lines.filter((l) => l.startsWith("want"))).toEqual(
+        refspecs.length > 0
+          ? ["want-ref refs/heads/main", "want-ref refs/tags/t2"]
+          : ["want-ref refs/tags/t2"],
+      );
+      expect(requestLines(ourTrace)).toEqual(lines);
+    });
+  }
+
+  it("a tag backfill seeks the tags by name", async () => {
+    // a server whose pack leaves the followed tag out: the second round fetches it
+    const tagSrv = join(base, "srv", `tags-${counter++}`);
+    git(base, "clone", "-q", "--bare", up, tagSrv);
+    git(tagSrv, "config", "uploadpack.allowRefInWant", "true");
+    const work = join(base, `work-${counter++}`);
+    git(base, "clone", "-q", tagSrv, work);
+    // a tag of a commit inside the fetched history, not of a tip: found after the fetch
+    commit(work, "c4");
+    git(work, "tag", "-a", "-m", "t1", "t1");
+    commit(work, "c5");
+    git(work, "push", "-q", "origin", "main", "t1");
+
+    const native = join(base, `native-${counter++}`);
+    git(base, "init", "-q", "-b", "main", native);
+    git(native, "remote", "add", "origin", `file://${tagSrv}`);
+    git(native, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
+    const nativeTrace = join(base, `trace-${counter++}`);
+    const r = await gitAsync(base, native, ["-c", "protocol.version=2", "fetch", "-q", "origin"], {
+      GIT_TRACE_PACKET: nativeTrace,
+      ...hookEnv,
+    });
+    expect(r.status, r.stderr).toBe(0);
+
+    const mine = await emptyAt("ours-tags");
+    git(
+      mine.dir,
+      "remote",
+      "add",
+      "origin",
+      `git://localhost/${tagSrv.slice(join(base, "srv").length + 1)}`,
+    );
+    git(mine.dir, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
+    const ourTrace = join(base, `trace-${counter++}`);
+    await (await oursAt(mine.dir))
+      .fetch()
+      .setRemote("origin")
+      .setTransports(transports(ourTrace, hookEnv))
+      .call();
+    // the backfill round: the tag sought by name. Its haves are not compared: git's second
+    // fetch-pack carries the first one's object flags (2.43 sends two haves, 2.56 none), which
+    // ours does not follow yet (statewalker/webrun-vcs#655)
+    const wantLines = (trace: string) => requestLines(trace).filter((l) => l.startsWith("want"));
+    expect(wantLines(nativeTrace)).toEqual(["want-ref refs/heads/main", "want-ref refs/tags/t1"]);
+    expect(wantLines(ourTrace)).toEqual(wantLines(nativeTrace));
+    // the remote HEAD followed by 2.48+ only (set_head), which ours follows by default
+    const refs = (d: string) =>
+      git(d, "for-each-ref")
+        .split("\n")
+        .filter((l) => !l.endsWith("refs/remotes/origin/HEAD"))
+        .join("\n");
+    expect(refs(mine.dir)).toBe(refs(native));
   });
 });
 

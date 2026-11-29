@@ -85,8 +85,8 @@ export class MergeIndexCommand extends GitCommand<PlumbingTextOutput> {
     try {
       await this.readCurrentIndex(false);
     } catch (error) {
-      // a bare repository's working copy has no index here (git reads `$GIT_INDEX_FILE`
-      // and fails in merge-one-file's cd_to_toplevel instead): refused as a death
+      // a working copy that gives no index at all (a bare one opened without a staging):
+      // refused as a death
       if (!(error instanceof WorktreeError)) throw error;
       stderr += `fatal: ${error.message}\n`;
       return done(128);

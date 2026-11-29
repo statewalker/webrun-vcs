@@ -1976,7 +1976,12 @@ export class CommitCommand extends GitCommand<CommitResult> {
       ? (this.editor as CommitEditor)
       : async () => undefined;
     const message = this.message;
+    // (no message source at all: a library call naming none is refused up front; an
+    // explicit `--no-edit` goes on as git's prepare_to_commit does, so nothing to commit is
+    // refused with the status first, and an empty message is aborted after it: an `edit`
+    // stop of `rebase -i` has no MERGE_MSG)
     if (
+      this.edit !== false &&
       !editorLike &&
       message === undefined &&
       !reused &&
