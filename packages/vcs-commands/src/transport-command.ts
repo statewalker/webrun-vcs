@@ -13,6 +13,8 @@ import {
   createBundleUriHost,
   fetchBundleUri,
 } from "./commands/bundle/index.js";
+import { configuresCredentialHelper, credentialHelperOf } from "./commands/credential-helper.js";
+import { hookRunnerOf } from "./commands/git-hooks.js";
 import { hostEnvironmentOf } from "./commands/git-ident.js";
 import { httpClientSettingsOf } from "./commands/http-config.js";
 import { remoteHookSession } from "./commands/local-transport.js";
@@ -84,6 +86,8 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
   protected credentialHelper?: HttpCredentialHelper;
   /** git's `warning:` lines of the HTTP client */
   protected warningCallback?: (line: string) => void;
+  /** The helper built from `credential.helper` for this command (see {@link httpCredentialHelper}) */
+  private configCredentialHelper?: HttpCredentialHelper | null;
 
   constructor(workingCopy: WorkingCopy) {
     super(workingCopy);
@@ -242,6 +246,24 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
   }
 
   /**
+   * The credential helper this command's HTTP requests ask: the one given to
+   * {@link setCredentialHelper}, else, when the configuration names a `credential.helper`
+   * and the host has a hook runner, git's helpers of that configuration (credential.c through
+   * {@link credentialHelperOf}: their stderr in the hook output), as git's transports read
+   * them; else none.
+   */
+  protected httpCredentialHelper(): HttpCredentialHelper | undefined {
+    if (this.credentialHelper) return this.credentialHelper;
+    if (this.configCredentialHelper === undefined) {
+      this.configCredentialHelper =
+        hookRunnerOf(this._workingCopy) && configuresCredentialHelper(this._workingCopy)
+          ? credentialHelperOf(this._workingCopy, { hooks: this.hooks })
+          : null;
+    }
+    return this.configCredentialHelper ?? undefined;
+  }
+
+  /**
    * Receives the `warning:` lines git's HTTP client prints on stderr (`rate limited, waiting
    * <n> seconds before retry`).
    */
@@ -358,7 +380,7 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       ...(this.gzipRequests !== undefined ? { gzipRequests: this.gzipRequests } : {}),
       protocolVersion: protocolVersionOf(RemoteConfigStore.from(this._workingCopy)),
       httpSettings: (url) => this.httpSettingsFor(url),
-      ...(this.credentialHelper ? { credentialHelper: this.credentialHelper } : {}),
+      ...credentialHelperOption(this.httpCredentialHelper()),
       ...httpSessionSettings(this._workingCopy),
       // a local remote's upload-pack runs the protected uploadpack.packObjectsHook through
       // this host's runner, in the remote's git directory, with local_repo_env cleared
@@ -458,7 +480,7 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       ...(options.remoteUrl !== undefined ? { remoteUrl: options.remoteUrl } : {}),
       ...(this.credentials ? { credentials: this.credentials } : {}),
       ...(this.headers ? { headers: this.headers } : {}),
-      ...(this.credentialHelper ? { credentialHelper: this.credentialHelper } : {}),
+      ...credentialHelperOption(this.httpCredentialHelper()),
       httpSettings: (url) => this.httpSettingsFor(url),
       configValue: (key) => store.value(key),
       setConfigValue:
@@ -521,4 +543,11 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       onProgressMessage: this.progressMessageCallback,
     };
   }
+}
+
+/** The `credentialHelper` option of a session or host, when there is one. */
+function credentialHelperOption(helper: HttpCredentialHelper | undefined): {
+  credentialHelper?: HttpCredentialHelper;
+} {
+  return helper ? { credentialHelper: helper } : {};
 }
