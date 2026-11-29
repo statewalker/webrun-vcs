@@ -459,6 +459,104 @@ describeGit("git fast-export against native git", () => {
     await exportTwin(["--no-data", "--use-done-feature", "--progress=2", "wer"]);
   });
 
+  it("takes setup_revisions' walk options as native git applies them (statewalker/webrun-vcs#643)", async () => {
+    for (const args of [
+      ["--simplify-by-decoration", "main", "wer"],
+      ["--simplify-by-decoration", "--all"],
+      ["--dense", "main"],
+      ["--sparse", "main", "wer"],
+      ["--show-pulls", "wer"],
+      ["--author=Thor", "--all"],
+      ["--author", "nobody", "--all"],
+      ["--grep=sitzt", "--all"],
+      ["--grep", "i", "wer"],
+      ["--committer=Mitter", "main"],
+      ["--grep=e", "--grep=s", "--all-match", "--all"],
+      ["--grep=e", "--grep=s", "--all"],
+      ["--invert-grep", "--grep=sitzt", "--all"],
+      ["-i", "--grep=SITZT", "--all"],
+      ["--regexp-ignore-case", "--author=thor", "wer"],
+      ["-E", "--grep=s(i|e)", "--all"],
+      ["-F", "--grep=s.", "--all"],
+      ["--basic-regexp", "--grep=th.rd", "--all"],
+      ["--cherry-pick", "main...wer"],
+      ["--left-only", "main...wer"],
+      ["--right-only", "main...wer"],
+      ["--cherry-mark", "main...wer"],
+      ["--cherry", "main...wer"],
+      ["--merges", "--all"],
+      ["--min-parents=2", "--all"],
+      ["--max-parents=0", "--all"],
+      ["--max-parents=1", "wer"],
+      ["--merges", "--no-min-parents", "--all"],
+      ["--no-merges", "--no-max-parents", "wer"],
+      ["--min-parents=1", "--max-parents=1", "--all"],
+      ["--min-parents=x", "--all"],
+      ["--max-count=-1", "main"],
+      ["-1", "--max-count=-1", "wer"],
+      ["-n", "-2", "main"],
+      ["--max-parents=1x", "wer"],
+      ["--remove-empty", "main"],
+      ["--do-walk", "main"],
+      ["--no-walk", "--do-walk", "rein", "muss"],
+    ]) {
+      await exportTwin(args);
+    }
+  });
+
+  it("refuses the walk options it cannot apply yet as not supported, never with git's usage", async () => {
+    for (const [args, option] of [
+      [["--reflog", "main"], "--reflog"],
+      [["--no-walk", "main", "wer"], "--no-walk"],
+      [["--no-walk=unsorted", "main"], "--no-walk"],
+      [["--remove-empty", "main", "--", "file"], "--remove-empty"],
+      [["--objects", "main"], "--objects"],
+      [["-p", "main"], "-p"],
+      [["--relative=sub", "main"], "--relative"],
+      [["--no-renames", "main"], "--no-renames"],
+      [["-m", "main"], "-m"],
+      [["--cc", "main"], "--cc"],
+      [["--diff-merges=off", "main"], "--diff-merges"],
+    ] as const) {
+      // native git takes each of them
+      expect(gitIn(repo, ["fast-export", ...args]).status).toBe(0);
+      const actual = await oursExport(repo, [...args]);
+      expect(actual.status, args.join(" ")).toBe(128);
+      expect(actual.stdout).toBe("");
+      expect(actual.stderr).toBe(
+        `fatal: fast-export option '${option}' is not supported by webrun-vcs\n`,
+      );
+    }
+    // options setup_revisions does not take stay git's usage error
+    for (const args of [
+      ["--use-bitmap-index", "main"],
+      ["--bogus", "main"],
+      ["--no-tags", "main"],
+      ["--no-reflog", "main"],
+      ["--no-topo-order", "main"],
+    ])
+      await exportTwin(args);
+  });
+
+  it("reads revisions from --stdin as setup_revisions does", async () => {
+    for (const [args, input] of [
+      [["--stdin"], "main\n^rein\n"],
+      [["--stdin", "wer"], "--not\nmain\n"],
+      [["--stdin"], ""],
+      [["--all", "--stdin"], "^muss\n"],
+    ] as const) {
+      const expected = gitIn(repo, ["fast-export", ...args], input);
+      const git = await openOurs(repo);
+      const out = await exportArgs(git.fastExport(), [...args])
+        .setCompatibility(compatibility)
+        .setStdin(input)
+        .callOutput();
+      expect(Buffer.from(out.stdout).toString("latin1")).toBe(expected.stdout);
+      expect(out.stderr).toBe(expected.stderr);
+      expect(out.exitCode).toBe(expected.status);
+    }
+  });
+
   it('t9350-fast-export.sh: "avoid uninteresting refs", "refs are updated even if no commits need to be exported"', async () => {
     gitIn(repo, ["fast-export", "--export-marks=tmp-marks-u", "main"]);
     await exportTwin(["--import-marks=tmp-marks-u", "main", "wer"]);

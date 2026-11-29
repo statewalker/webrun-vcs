@@ -20,6 +20,7 @@ import {
   type StagingEntry,
   type Worktree,
 } from "@statewalker/vcs-working-tree";
+import { GitApiError } from "../errors/index.js";
 import type { CommandCommits, CommandRefs } from "../git-command.js";
 import { StashApplyStatus } from "../results/stash-result.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
@@ -1053,4 +1054,17 @@ export async function squashMessage(
       .join("\n")}\n`;
   }
   return out;
+}
+
+/**
+ * A commit whose author line git's split_ident_line reads only in part (statewalker/webrun-vcs#647):
+ * git copies such a line as it is stored; ours cannot write it yet, so the pick is refused
+ * before anything changes.
+ */
+export function refuseMalformedAuthor(id: string, author: { malformed?: string }): void {
+  if (!author.malformed) return;
+  throw new GitApiError(
+    `fatal: commit ${id} has a malformed author line, which webrun-vcs cannot copy yet`,
+    { exitCode: 128 },
+  );
 }

@@ -54,6 +54,7 @@ import { runRerere } from "./rerere.js";
 import {
   cleanupMessage,
   moveHeadAsReset,
+  refuseMalformedAuthor,
   removeBranchState,
   resetMerge,
 } from "./sequencer-support.js";
@@ -518,6 +519,7 @@ export class PickSequencer {
     const format = objectFormatOf(deps.workingCopy.history);
     const commit = await deps.commits.load(item.id);
     if (!commit) throw new RefNotFoundError(item.id, `Cannot find commit: ${item.id}`);
+    if (action === "pick") refuseMalformedAuthor(item.id, commit.author);
     // an unborn HEAD picks onto the empty tree (repo_get_oid fails: `unborn`)
     const headId = await this.headIfBorn();
     const headCommit = headId ? await deps.commits.load(headId) : undefined;
