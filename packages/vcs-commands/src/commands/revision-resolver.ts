@@ -39,6 +39,7 @@ import {
   MINIMUM_ABBREV_LENGTH,
   objectFormatOf,
 } from "@statewalker/vcs-core";
+import { PackedRefsUnterminatedLineError } from "@statewalker/vcs-store-files";
 import { compilePosixRegex, isNullObjectId, parseGitBool } from "@statewalker/vcs-utils";
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { Staging, WorkingCopy } from "@statewalker/vcs-working-tree";
@@ -1515,10 +1516,12 @@ function formatSubject(message: string): string {
   return out.join(" ");
 }
 
+/** `fn`'s value, or undefined when it fails; a packed-refs file git dies on still throws. */
 async function safe<T>(fn: () => Promise<T>): Promise<T | undefined> {
   try {
     return await fn();
-  } catch {
+  } catch (error) {
+    if (error instanceof PackedRefsUnterminatedLineError) throw error;
     return undefined;
   }
 }
