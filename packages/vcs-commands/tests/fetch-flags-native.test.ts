@@ -479,7 +479,14 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
    */
   function repository(
     name: string,
-    extra: { branches?: string[]; tags?: string[]; before?: string[]; upstream?: boolean },
+    extra: {
+      branches?: string[];
+      tags?: string[];
+      before?: string[];
+      upstream?: boolean;
+      /** main moves on upstream after the first fetch (a fast-forward to fetch) */
+      advanceMain?: boolean;
+    },
   ): string {
     const dir = join(root, name);
     mkdirSync(dir);
@@ -497,6 +504,10 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     }
     git(dir, "remote", "add", "origin", "up.git");
     git(dir, "fetch", "-q", "origin");
+    if (extra.advanceMain) {
+      git(dir, "commit", "-q", "--allow-empty", "-m", "next");
+      git(dir, "push", "-q", "up.git", "main");
+    }
     for (const b of extra.branches ?? []) git(join(dir, "up.git"), "branch", b, "main");
     for (const t of extra.tags ?? []) git(join(dir, "up.git"), "tag", t, "main");
     installHooks(join(dir, ".git/hooks"), ["reference-transaction"]);
@@ -608,6 +619,25 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
       before: ["c", "z"],
       upstream: true,
     });
+    await expectHookTwins(dir, ["origin"], true);
+  });
+
+  // statewalker/webrun-vcs#574: git 2.43's store_updated_refs writes the refs for merge in
+  // its first pass, each ref's own transaction right after its FETCH_HEAD line, so the hook
+  // refuses main before a-new, whatever their names; 2.5x's one batched transaction refuses
+  // them together
+  it("a refusing hook: main fast-forwards, a new a-new, an upstream", async () => {
+    const dir = repository(`refusing-${counter++}`, {
+      branches: ["a-new"],
+      upstream: true,
+      advanceMain: true,
+    });
+    await expectHookTwins(dir, ["origin"], true);
+  });
+
+  // the same without an upstream: the refs in ref-map order
+  it("a refusing hook: main fast-forwards, a new a-new, no upstream", async () => {
+    const dir = repository(`refusing-${counter++}`, { branches: ["a-new"], advanceMain: true });
     await expectHookTwins(dir, ["origin"], true);
   });
 
