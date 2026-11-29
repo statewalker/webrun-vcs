@@ -58,6 +58,13 @@ export type GitServeSettings = Omit<
 /** A repository {@link ServeGitConnectionOptions.resolveRepository} found for a request. */
 export interface ServedRepository {
   repository: RepositoryFacade;
+  /**
+   * The facade upload-pack reads instead of `repository` (default: `repository`): a partial
+   * clone's view whose absent promisor objects upload-pack refuses or fetches its own way
+   * (git's upload-pack under its own `GIT_NO_LAZY_FETCH`), while receive-pack keeps reading
+   * `repository`, which never fetches
+   */
+  uploadPackRepository?: RepositoryFacade;
   refStore: RefStore;
   /**
    * Its configuration: git-daemon's per-repository `daemon.uploadpack` / `daemon.receivepack`
@@ -116,6 +123,11 @@ export interface ServedRequestContext {
   remoteUser?: string;
   /** The client's address (http-backend's `REMOTE_ADDR`) */
   remoteAddr?: string;
+  /**
+   * The ref namespace served, as given (`GIT_NAMESPACE`, which receive-pack and every hook
+   * it runs inherit), when the request is served in one
+   */
+  namespace?: string;
 }
 
 /** What a client asked for. */
@@ -744,7 +756,10 @@ export async function serveGitService(
       serveOverDuplex({
         ...settings,
         duplex,
-        repository: served.repository,
+        repository:
+          servedService === "git-upload-pack"
+            ? (served.uploadPackRepository ?? served.repository)
+            : served.repository,
         refStore: served.refStore,
         service: servedService,
         ...(service === "git-upload-pack" && version === 2
@@ -752,7 +767,13 @@ export async function serveGitService(
           : {}),
         ...(version === 1 ? { announceVersion1: true } : {}),
       });
-    const result = served.around ? await served.around(servedService, serve) : await serve();
+    const result = served.around
+      ? await served.around(
+          servedService,
+          serve,
+          settings.namespace ? { namespace: settings.namespace } : undefined,
+        )
+      : await serve();
     return { ...result, request };
   } finally {
     if (options.closeDuplex !== false) await closeQuietly(duplex);

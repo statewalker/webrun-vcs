@@ -130,15 +130,17 @@ export interface PushClientOptions {
    */
   prePush?: (updates: readonly PushRefUpdate[]) => Promise<boolean>;
   /**
-   * `push.negotiate`: called with the new id of every ref the push matched (send-pack's
-   * get_commons_through_negotiation, git's child `git fetch --negotiate-only
-   * --negotiation-tip=<id>... <url>`), it returns the commits the remote has in common; the
-   * pack then leaves out their history. Its `warnings` come first in the push's; failing (no
-   * `commons`), git adds `push negotiation failed; proceeding anyway with push`
+   * `push.negotiate`: called with the new id of every ref the push matched, none for a push
+   * of deletions only (send-pack's get_commons_through_negotiation, git's child `git fetch
+   * --negotiate-only --negotiation-tip=<id>... <url>`), it returns the commits the remote has
+   * in common; the pack then leaves out their history. Its `warnings` come first in the
+   * push's; failing (no `commons`), git adds `push negotiation failed; proceeding anyway with
+   * push`. Undefined: no negotiation ran (git's child is not started without a tip, and git
+   * 2.56 also counts the remote's `negotiationRestrict`/`negotiationInclude` values)
    */
   negotiate?: (
     tips: readonly string[],
-  ) => Promise<{ commons?: readonly string[]; warnings?: readonly string[] }>;
+  ) => Promise<{ commons?: readonly string[]; warnings?: readonly string[] } | undefined>;
 }
 
 /**
@@ -424,13 +426,15 @@ async function sendPack(
   // push.negotiate: the commits the remote has, through a fetch negotiation of its own
   const negotiated: string[] = [];
   const negotiationTips = updates.map((u) => u.newOid).filter((oid) => !isNullId(oid));
-  if (options.negotiate && negotiationTips.length > 0) {
-    const answer = await options.negotiate(negotiationTips).catch((error: unknown) => ({
-      warnings: [`error: ${error instanceof Error ? error.message : String(error)}`],
-      commons: undefined,
-    }));
-    warnings.push(...(answer.warnings ?? []));
-    if (answer.commons) negotiated.push(...answer.commons);
+  const negotiation = options.negotiate
+    ? await options.negotiate(negotiationTips).catch((error: unknown) => ({
+        warnings: [`error: ${error instanceof Error ? error.message : String(error)}`],
+        commons: undefined,
+      }))
+    : undefined;
+  if (negotiation) {
+    warnings.push(...(negotiation.warnings ?? []));
+    if (negotiation.commons) negotiated.push(...negotiation.commons);
     else warnings.push("warning: push negotiation failed; proceeding anyway with push");
   }
   const pushCert = options.signed !== undefined && caps.has("push-cert");

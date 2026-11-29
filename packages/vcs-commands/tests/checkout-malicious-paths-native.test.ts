@@ -35,6 +35,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FastForwardMode, MergeStatus, ResetMode } from "../src/index.js";
 import { openOurs } from "./merge-native-helpers.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
 
@@ -92,6 +93,7 @@ type Command =
   | "checkout"
   | "checkout-unborn"
   | "read-tree"
+  | "read-tree-one-way"
   | "reset-hard"
   | "reset-mixed"
   | "clone";
@@ -447,8 +449,17 @@ const CASES: Case[] = [
     ],
     divergence:
       "ours refuses the tree (a path below a planned link) where git keeps `d/x` and drops the link",
-    // read-tree -m and reset --mixed keep both `d` and `d/x` in our index (webrun-vcs#247)
-    commands: ["checkout", "checkout-unborn", "reset-hard", "clone"],
+    // read-tree -m and reset --mixed keep `d/x` alone, as add_index_entry's OK_TO_REPLACE
+    // (webrun-vcs#247)
+    commands: [
+      "checkout",
+      "checkout-unborn",
+      "read-tree",
+      "read-tree-one-way",
+      "reset-hard",
+      "reset-mixed",
+      "clone",
+    ],
   },
 ];
 
@@ -526,6 +537,8 @@ function nativeArgs(command: Command, c2: string): string[] {
       return ["checkout", "-q", "-b", "master", c2];
     case "read-tree":
       return ["read-tree", "-u", "-m", "HEAD", c2];
+    case "read-tree-one-way":
+      return ["read-tree", "-u", "-m", c2];
     case "reset-hard":
       return ["reset", "-q", "--hard", c2];
     case "reset-mixed":
@@ -602,6 +615,8 @@ async function runOurs(
           .addTree("HEAD")
           .addTree(c2)
           .call();
+      } else if (command === "read-tree-one-way") {
+        await ours.readTree().setMerge(true).setUpdate(true).addTree(c2).call();
       } else {
         await ours
           .reset()
@@ -666,7 +681,7 @@ describeGit("malicious tree paths against native git (verify_path)", () => {
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), "malicious-paths-"));
   });
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
   afterAll(() => {
     if (jgitDiffers.length > 0)
@@ -767,7 +782,7 @@ describeGit("git add of .git spellings, as core.protectNTFS/core.protectHFS say"
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), "malicious-add-"));
   });
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
   const cases: Array<{ path: string; config?: Record<string, string> }> = [
     { path: "git~1/x" },

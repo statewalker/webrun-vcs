@@ -35,6 +35,7 @@ import {
   CherryPickCommand,
   CleanCommand,
   CloneCommand,
+  ColumnCommand,
   CommitCommand,
   ConfigCommand,
   CopyBranchCommand,
@@ -60,8 +61,11 @@ import {
   FsckCommand,
   GarbageCollectCommand,
   GrepCommand,
+  HistoryDropCommand,
+  HistoryFixupCommand,
   HistoryRewordCommand,
   HistorySplitCommand,
+  HistorySquashCommand,
   HookListCommand,
   HookRunCommand,
   InitCommand,
@@ -76,9 +80,15 @@ import {
   LsFilesCommand,
   LsRemoteCommand,
   LsTreeCommand,
+  MaintenanceRegisterCommand,
   MaintenanceRunCommand,
+  MaintenanceStartCommand,
+  MaintenanceStopCommand,
+  MaintenanceUnregisterCommand,
   MergeBaseCommand,
   MergeCommand,
+  MergeIndexCommand,
+  MergeOneFileCommand,
   MergeTreeCommand,
   MktagCommand,
   MvCommand,
@@ -523,6 +533,48 @@ export class Git implements Disposable {
   }
 
   /**
+   * `git history drop <commit>` (git 2.56): the commit removed, its descendants replayed
+   * onto its parent, the branches on them moved; HEAD's index and worktree follow.
+   *
+   * @example
+   * ```typescript
+   * await git.historyDrop().addArgument("HEAD~1").call();
+   * ```
+   */
+  historyDrop(): HistoryDropCommand {
+    this.checkClosed();
+    return new HistoryDropCommand(this._workingCopy);
+  }
+
+  /**
+   * `git history fixup <commit>` (git 2.55): the staged changes merged into the commit, its
+   * descendants replayed, the branches on them moved; the index and worktree stay.
+   *
+   * @example
+   * ```typescript
+   * await git.historyFixup().addArgument("HEAD~1").call();
+   * ```
+   */
+  historyFixup(): HistoryFixupCommand {
+    this.checkClosed();
+    return new HistoryFixupCommand(this._workingCopy);
+  }
+
+  /**
+   * `git history squash <revision-range>` (git master): the commits of the range folded into
+   * one, its descendants replayed, the branches on them moved; trees, index and worktree stay.
+   *
+   * @example
+   * ```typescript
+   * await git.historySquash().addArgument("main~3..main").setEdit(false).call();
+   * ```
+   */
+  historySquash(): HistorySquashCommand {
+    this.checkClosed();
+    return new HistorySquashCommand(this._workingCopy);
+  }
+
+  /**
    * `git history split <commit> [<pathspec>...]`: the hunks chosen become a new commit
    * under the original one.
    *
@@ -948,6 +1000,34 @@ export class Git implements Disposable {
   }
 
   /**
+   * Create a MergeIndexCommand running a merge program over the index's unmerged paths
+   * (`git merge-index`).
+   *
+   * @example
+   * ```typescript
+   * await git.mergeIndex().setArguments(["-o", "git-merge-one-file", "-a"]).call();
+   * ```
+   */
+  mergeIndex(): MergeIndexCommand {
+    this.checkClosed();
+    return new MergeIndexCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MergeOneFileCommand merging one unmerged path from its stages
+   * (`git merge-one-file`, git's default merge program for `merge-index`).
+   *
+   * @example
+   * ```typescript
+   * await git.mergeOneFile().setArguments([base, ours, theirs, "f", "100644", "100644", "100644"]).call();
+   * ```
+   */
+  mergeOneFile(): MergeOneFileCommand {
+    this.checkClosed();
+    return new MergeOneFileCommand(this._workingCopy);
+  }
+
+  /**
    * Create a MktagCommand writing a tag object from its text after git's strict fsck check
    * (`git mktag`).
    *
@@ -1163,6 +1243,64 @@ export class Git implements Disposable {
   maintenanceRun(): MaintenanceRunCommand {
     this.checkClosed();
     return this.withTransports(new MaintenanceRunCommand(this._workingCopy));
+  }
+
+  /**
+   * Create a MaintenanceRegisterCommand (`git maintenance register [--config-file <path>]`):
+   * the repository's path added to `maintenance.repo` of the global configuration, its
+   * foreground maintenance turned off.
+   *
+   * @example
+   * ```typescript
+   * const { exitCode, stderr } = await git.maintenanceRegister().call();
+   * ```
+   */
+  maintenanceRegister(): MaintenanceRegisterCommand {
+    this.checkClosed();
+    return new MaintenanceRegisterCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MaintenanceUnregisterCommand (`git maintenance unregister [--config-file <path>]
+   * [--force]`).
+   *
+   * @example
+   * ```typescript
+   * await git.maintenanceUnregister().setForce(true).call();
+   * ```
+   */
+  maintenanceUnregister(): MaintenanceUnregisterCommand {
+    this.checkClosed();
+    return new MaintenanceUnregisterCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MaintenanceStartCommand (`git maintenance start [--scheduler=<scheduler>]`):
+   * the host's scheduler (`GitHostEnvironment.maintenanceScheduler`) told to run the hourly,
+   * daily and weekly maintenance, then the repository registered.
+   *
+   * @example
+   * ```typescript
+   * await git.maintenanceStart().setScheduler("crontab").call();
+   * ```
+   */
+  maintenanceStart(): MaintenanceStartCommand {
+    this.checkClosed();
+    return new MaintenanceStartCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a MaintenanceStopCommand (`git maintenance stop`): the host's scheduler told to
+   * remove the runs; the repository stays registered.
+   *
+   * @example
+   * ```typescript
+   * await git.maintenanceStop().call();
+   * ```
+   */
+  maintenanceStop(): MaintenanceStopCommand {
+    this.checkClosed();
+    return new MaintenanceStopCommand(this._workingCopy);
   }
 
   /**
@@ -1468,6 +1606,21 @@ export class Git implements Disposable {
   stripspace(): StripspaceCommand {
     this.checkClosed();
     return new StripspaceCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a ColumnCommand (`git column`): lines laid out in columns as git's column.c lays
+   * them out (`column.ui`, `--mode`, `--width`, `--padding`, `--indent`, `--nl`).
+   *
+   * @example
+   * ```typescript
+   * await git.column().setMode("column").setWidth(20).setInput("one\ntwo\nthree\n").call();
+   * // { exitCode: 0, stdout: "one   two   three\n", stderr: "" }
+   * ```
+   */
+  column(): ColumnCommand {
+    this.checkClosed();
+    return new ColumnCommand(this._workingCopy);
   }
 
   /**

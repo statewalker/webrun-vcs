@@ -14,10 +14,11 @@
  * of `extensions.objectStorage`). A compatibility object format
  * (`extensions.compatObjectFormat`) opens: loose writes keep `objects/loose-object-idx` as git
  * does (`compat/`). A SHA-256 repository
- * (`extensions.objectFormat = sha256`) opens: its objects, refs and reflogs are read and
- * written with 32-byte ids, its packs, `.idx`, `.rev`, `.mtimes` and index file too; what has
- * no SHA-256 path yet (the commit-graph, the multi-pack-index, bitmaps, reftable tables, the
- * transports) refuses with `UnsupportedObjectFormatError`.
+ * (`extensions.objectFormat = sha256`) opens and is read and written throughout with 32-byte
+ * ids: its objects, refs and reflogs, packs, `.idx`, `.rev`, `.mtimes`, index file,
+ * commit-graph, multi-pack-index, bitmaps and reftable tables, and the transports. Opening a
+ * repository as another object format than its own refuses with `UnsupportedObjectFormatError`
+ * (`createGitFilesBackend`).
  * The reftable ref storage (`extensions.refStorage = reftable`) is read and written by its ref
  * store (`ReftableRefStore`).
  */

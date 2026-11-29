@@ -6,7 +6,7 @@
  */
 
 import { FileMode, type ObjectId } from "@statewalker/vcs-core";
-import { foldAsciiCase } from "@statewalker/vcs-utils/encoding";
+import { compareGitPaths, foldAsciiCase } from "@statewalker/vcs-utils/encoding";
 import {
   basicStatMatches,
   IndexPathLookup,
@@ -29,11 +29,12 @@ export interface CheckedEntry {
 /**
  * Whether the worktree file at `path` no longer holds the index entry (git's
  * `verify_uptodate`): changed content, type, or executable bit where the worktree shows it.
- * A missing file is no local change, but one beneath a symbolically linked directory is. With `indexTime` (the index file's mtime, as the
- * caller's index was last read or written: git's `istate->timestamp`), a stat that matches
- * as git's `ie_match_stat` compares it, on an entry older than the index (not racy),
- * settles it without reading the file, as in git; a racy entry is read. A caller that
- * rewrites the index where git does (`write_index_as_tree`) passes the new file's time.
+ * A missing file is no local change, but one beneath a symbolically linked directory or a
+ * file is. With `indexTime` (the index file's mtime, as the caller's index was last read or
+ * written: git's `istate->timestamp`), a stat that matches as git's `ie_match_stat` compares
+ * it, on an entry older than the index (not racy), settles it without reading the file, as
+ * in git; a racy entry is read. A caller that rewrites the index where git does
+ * (`write_index_as_tree`) passes the new file's time.
  */
 export async function worktreeDiffers(
   worktree: Worktree,
@@ -45,19 +46,23 @@ export async function worktreeDiffers(
   const current = await worktree.getEntry(path);
   if (!current) {
     // git's lstat follows a symbolic link on a leading directory to whatever the file there
-    // is, never the one the index recorded: a change (the worktree never looks beyond links)
-    return entry.mode !== FileMode.GITLINK && (await beneathSymlink(worktree, path));
+    // is, never the one the index recorded: a change (the worktree never looks beyond links);
+    // so is a file among the leading components (verify_uptodate_1 takes only ENOENT as a
+    // file deleted, ENOTDIR is a change)
+    return entry.mode !== FileMode.GITLINK && (await leadingPathBlocked(worktree, path));
   }
   return differsFrom(worktree, path, entry, current, trust, indexTime);
 }
 
-/** Whether a leading directory of `path` is a symbolic link. */
-async function beneathSymlink(worktree: Worktree, path: string): Promise<boolean> {
+/**
+ * Whether `path` is missing for another reason than ENOENT: a leading directory of it is a
+ * symbolic link, or a file (ENOTDIR).
+ */
+async function leadingPathBlocked(worktree: Worktree, path: string): Promise<boolean> {
   for (let k = path.indexOf("/"); k > 0; k = path.indexOf("/", k + 1)) {
     const entry = await worktree.getEntry(path.slice(0, k)).catch(() => undefined);
     if (!entry) return false;
-    if (entry.mode === FileMode.SYMLINK) return true;
-    if (!entry.isDirectory) return false;
+    if (entry.mode === FileMode.SYMLINK || !entry.isDirectory) return true;
   }
   return false;
 }
@@ -477,7 +482,7 @@ export function overwriteMessage(
  * before overwriting or removing its file: `ie_match_stat` with `CE_MATCH_IGNORE_VALID`, so
  * a stat that no longer matches is a change (the content is not compared), and a matching
  * one on a racy entry has its content checked. A missing file is no change, but one
- * beneath a symbolically linked directory is.
+ * beneath a symbolically linked directory or a file is.
  */
 export async function flaggedEntryDiffers(
   worktree: Worktree,
@@ -493,7 +498,7 @@ export async function flaggedEntryDiffers(
     // git's lstat follows a symbolic link among the leading directories to whatever is
     // there, never the file the index recorded: a change, as for an unflagged entry (the
     // switch then never writes through the link)
-    return entry.mode !== FileMode.GITLINK && (await beneathSymlink(worktree, path));
+    return entry.mode !== FileMode.GITLINK && (await leadingPathBlocked(worktree, path));
   }
   if (current.isDirectory) return entry.mode !== FileMode.GITLINK;
   if (entry.mode === FileMode.GITLINK) return false;
@@ -532,6 +537,62 @@ export async function entryNotUptodate(
     return flaggedEntryDiffers(worktree, path, e, trust, indexTime);
   }
   return worktreeDiffers(worktree, path, entry, trust, indexTime);
+}
+
+/**
+ * git's `verify_clean_subdirectory` for a two-way switch that finds a directory at `path`
+ * where it writes a new file or deletes one the index lacks (`verify_absent`): the stage-0
+ * index entries below it are checked in index order (`verify_uptodate`), and each clean one
+ * is taken out of the switch (removed with its file, its own path then merged as if the
+ * index lacked it). The first local change stops the check: the switch refuses it.
+ *
+ * @param taken entries taken out so far (added to)
+ * @returns the entries taken by this call, or the entry whose local change refuses
+ */
+export async function takeCleanSubdirectory(
+  worktree: Worktree,
+  path: string,
+  index: ReadonlyMap<string, CheckedEntry>,
+  taken: Set<string>,
+  trust?: WorktreeModeTrust,
+  indexTime?: number,
+): Promise<{ taken: string[]; notUptodate?: string }> {
+  const below = [...index.keys()].filter((p) => p.startsWith(`${path}/`) && !taken.has(p));
+  below.sort(compareGitPaths);
+  const out: string[] = [];
+  for (const p of below) {
+    if (await entryNotUptodate(worktree, p, index.get(p) as CheckedEntry, trust, indexTime)) {
+      return { taken: out, notUptodate: p };
+    }
+    taken.add(p);
+    out.push(p);
+  }
+  return { taken: out };
+}
+
+/**
+ * The first leading directory of `path` that is a file or a link in the worktree (git's
+ * `check_leading_path`), whose removal a switch deleting `path` must check too.
+ */
+export async function leadingFileOf(worktree: Worktree, path: string): Promise<string | undefined> {
+  for (let k = path.indexOf("/"); k > 0; k = path.indexOf("/", k + 1)) {
+    const entry = await worktree.getEntry(path.slice(0, k));
+    if (!entry) return undefined;
+    if (!entry.isDirectory) return path.slice(0, k);
+  }
+  return undefined;
+}
+
+/**
+ * Whether a leading directory of `path` was refused: git's traverse_trees never enters the
+ * subtree of a path whose merge failed, so nothing below it is checked or reported.
+ */
+export function belowRefused(path: string, refused: ReadonlySet<string>): boolean {
+  if (refused.size === 0) return false;
+  for (let k = path.indexOf("/"); k > 0; k = path.indexOf("/", k + 1)) {
+    if (refused.has(path.slice(0, k))) return true;
+  }
+  return false;
 }
 
 /** What {@link statThroughLeadingLinks} found beyond a link. */

@@ -27,7 +27,7 @@ import {
   inflateWhole,
   type StreamInflater,
 } from "@statewalker/vcs-utils/compression";
-import { applyGitDelta, DeltaError } from "@statewalker/vcs-utils/diff";
+import { applyGitDelta, DeltaError, DeltaResultTooLargeError } from "@statewalker/vcs-utils/diff";
 import { type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import { CRC32 } from "@statewalker/vcs-utils/hash/crc32";
 import type { Hasher } from "@statewalker/vcs-utils/hash/hasher";
@@ -44,6 +44,32 @@ import type { PackEntryInfo } from "./unpack-objects.js";
 /** A pack refused by `installPack`: corrupt, hostile, over a limit, or with unresolvable deltas. */
 export class PackError extends CorruptObjectError {
   override name = "PackError";
+}
+
+/**
+ * A pack refused for an object larger than the import's `maxObjectSize`: an entry whose
+ * header declares more, a delta whose result would be more, or a repository object over it
+ * needed as a delta base. receive-pack tells it from other refusals by this class.
+ */
+export class ObjectTooLargeError extends PackError {
+  override name = "ObjectTooLargeError";
+  constructor(
+    message: string,
+    /** The object's size (declared, or the base's) */
+    readonly size: number,
+    /** The limit it is over */
+    readonly limit: number,
+  ) {
+    super(message);
+  }
+}
+
+/** The error a delta's {@link DeltaError} becomes in a pack at `offset`. */
+export function deltaPackError(err: DeltaError, offset: number | undefined): PackError {
+  const message = `delta at ${offset}: ${err.message}`;
+  return err instanceof DeltaResultTooLargeError
+    ? new ObjectTooLargeError(message, err.resultSize, err.maxSize)
+    : new PackError(message);
 }
 
 /**
@@ -537,8 +563,10 @@ async function parseWith(
       if (mul > 2 ** 53) throw new PackError(`object size overflow at ${offset}`);
     }
     if (size > maxObjectSize) {
-      throw new PackError(
+      throw new ObjectTooLargeError(
         `entry at ${offset} declares ${size} bytes, over the limit of ${maxObjectSize}`,
+        size,
+        maxObjectSize,
       );
     }
     t.offset[i] = offset;
@@ -879,7 +907,7 @@ class Resolver {
       return applyGitDelta(base, d, this.opts.maxObjectSize, allocBytes);
     } catch (err) {
       // only format errors become PackError; anything else (e.g. allocation failure) is not ours
-      if (err instanceof DeltaError) throw new PackError(`delta at ${at}: ${err.message}`);
+      if (err instanceof DeltaError) throw deltaPackError(err, at);
       throw err;
     }
   }
@@ -1237,7 +1265,11 @@ async function completeThin(
     const code = TYPE_CODE[base.type];
     if (!code) throw new PackError(`base ${id}: unknown type ${base.type}`);
     if (base.data.length > maxObjectSize)
-      throw new PackError(`base ${id} is larger than the limit of ${maxObjectSize}`);
+      throw new ObjectTooLargeError(
+        `base ${id} is larger than the limit of ${maxObjectSize}`,
+        base.data.length,
+        maxObjectSize,
+      );
     const actual = hex(objectId(base.type, base.data, t.format));
     if (actual !== id) throw new PackError(`base ${id} from the repository hashes to ${actual}`);
     // zlib level 6, as pako's default: valid for git, not byte-identical to git's own zlib
@@ -1451,6 +1483,12 @@ export async function installPack(
     }
     const packId = hex(packChecksum);
     const order = idxOrder(t);
+    // entries are in pack order here: the idx position of each (git's write_rev_file)
+    const reverseIndex = () => {
+      const rev = new Uint32Array(t.n);
+      for (let k = 0; k < t.n; k++) rev[order[k] as number] = k;
+      return encodeReverseIndex(rev, packChecksum, format);
+    };
     const idx = writeIdxFrom(t, packChecksum, order);
     const types: Record<ObjectTypeString, number> = { commit: 0, tree: 0, blob: 0, tag: 0 };
     for (let i = 0; i < t.n; i++) types[TYPE_NAMES[t.type[i] as number] as ObjectTypeString]++;
@@ -1467,6 +1505,12 @@ export async function installPack(
     if ((await files.exists(`${name}.pack`)) && (await files.exists(`${name}.idx`))) {
       // the same pack is already installed (a repeated fetch): keep it, as git does
       await files.remove(packFile);
+      if (options.writeReverseIndex && !(await files.exists(`${name}.rev`))) {
+        // index-pack's rename_tmp_packfile: an existing .rev is kept, a missing one installed.
+        // It describes this very pack (the name is its checksum), beside its .pack and .idx.
+        await files.write(tmpRev, [reverseIndex()]);
+        if (!(await files.move(tmpRev, `${name}.rev`))) throw new Error(`could not move ${tmpRev}`);
+      }
       if (mtimesBytes) {
         // the same cruft pack written again: its times are the new ones
         await files.write(tmpMtimes, [mtimesBytes]);
@@ -1476,12 +1520,7 @@ export async function installPack(
       return result;
     }
     await files.write(tmpIdx, [idx]);
-    if (options.writeReverseIndex) {
-      // entries are in pack order here: the idx position of each (git's write_rev_file)
-      const rev = new Uint32Array(t.n);
-      for (let k = 0; k < t.n; k++) rev[order[k] as number] = k;
-      await files.write(tmpRev, [encodeReverseIndex(rev, packChecksum, format)]);
-    }
+    if (options.writeReverseIndex) await files.write(tmpRev, [reverseIndex()]);
     if (mtimesBytes) await files.write(tmpMtimes, [mtimesBytes]);
     // The pack goes first, then its reverse index, then its idx (git's pack_copy_priority):
     // readers ignore a pack without an idx. A leftover pack-<id>.pack from a crash is

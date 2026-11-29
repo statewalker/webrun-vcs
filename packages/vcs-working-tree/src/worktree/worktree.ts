@@ -18,7 +18,7 @@
 import type { History, ObjectId } from "@statewalker/vcs-core";
 import type { FilesApi } from "@statewalker/vcs-utils/files";
 import type { GitHostEnvironment } from "../convert/host-environment.js";
-import type { IgnoreMatch } from "../ignore/index.js";
+import type { IgnoreMatch, IgnoreMatchOptions } from "../ignore/index.js";
 import type { LinkedWorktrees } from "../linked-worktrees/index.js";
 import type { UntrackedScanHost } from "../status/untracked-scan.js";
 import type { WorkingCopy } from "../working-copy.js";
@@ -326,9 +326,15 @@ export interface Worktree {
    * The pattern deciding whether `path` is ignored (git's `last_matching_pattern`, what `git
    * check-ignore -v` prints): an excluded leading directory's, else the path's last matching
    * one, negated or not; undefined when none matches. The path is judged as a directory when
-   * one is there (never through a link), or with `asDirectory`.
+   * one is there (never through a link), or with `asDirectory`. With `options.asWritten` the
+   * path keeps its `.` and `..` components (a `:/` element of `git check-ignore`): see
+   * {@link IgnoreMatchOptions}.
    */
-  ignoreMatch?(path: string, asDirectory?: boolean): Promise<IgnoreMatch | undefined>;
+  ignoreMatch?(
+    path: string,
+    asDirectory?: boolean,
+    options?: IgnoreMatchOptions,
+  ): Promise<IgnoreMatch | undefined>;
 
   // ========== Writing ==========
 

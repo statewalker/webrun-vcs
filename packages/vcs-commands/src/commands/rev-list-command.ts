@@ -16,8 +16,16 @@
  * ```
  */
 
-import type { ObjectId } from "@statewalker/vcs-core";
+import {
+  listObjects,
+  ObjectFilterError,
+  type ObjectId,
+  parseObjectFilter,
+  type ResolvedObjectFilter,
+  resolveObjectFilter,
+} from "@statewalker/vcs-core";
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { sparseFilterMatcher } from "@statewalker/vcs-working-tree";
 
 import { GitApiError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
@@ -31,6 +39,8 @@ import {
 import type { DiffTextOptions } from "./diff-command.js";
 import { LogCommand, type LogOrder, type LogResult, RevFilter } from "./log-command.js";
 import type { LogOutputOptions } from "./log-output.js";
+import { objectDiskInfoOf } from "./object-disk-info.js";
+import { humaniseBytes } from "./range-diff/index.js";
 import type { CommitFilter, GrepPatternType } from "./rev-filter/index.js";
 import { revisionMergeBases } from "./rev-parse-command.js";
 import { parseRevisionAndPathArgs, type RevisionAndPathArgs } from "./revision-filenames.js";
@@ -84,6 +94,16 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   private printParents = false;
   /** `--ancestry-path=<commit>` revisions, resolved when called */
   private readonly ancestryPaths: string[] = [];
+  /** `--objects` */
+  private objects = false;
+  /** `--disk-usage` (true) or `--disk-usage=<format>` (its format, checked when called) */
+  private diskUsage: boolean | string = false;
+  /** `--filter=<spec>` */
+  private filterSpec?: string;
+  /** `--use-bitmap-index` */
+  private useBitmapIndex = false;
+  /** Whether an option changing which commits the walk shows was given */
+  private walkLimited = false;
 
   /** What git prints while reading replace refs and grafts (see GitCommand). */
   override async replacementMessages(): Promise<string[]> {
@@ -132,7 +152,9 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
 
   /** The git version to follow where versions differ (see `LogCommand.setCompatibility`). */
   setCompatibility(version: "2.43" | "2.56"): this {
-    return this.configured((log) => log.setCompatibility(version));
+    this.checkCallable();
+    this.configure.push((log) => log.setCompatibility(version));
+    return this;
   }
 
   /** `--grep-reflog=<pattern>` (see `LogCommand.addGrepReflog`). */
@@ -277,6 +299,58 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   setCount(count: boolean): this {
     this.checkCallable();
     this.count = count;
+    return this;
+  }
+
+  /**
+   * `--objects`: the trees, blobs and tags the walk reaches count too. Supported with
+   * {@link setDiskUsage} only, and there with revisions alone (no paths or options limiting
+   * the commits): the listing itself refuses it.
+   */
+  setObjects(objects: boolean): this {
+    this.checkCallable();
+    this.objects = objects;
+    return this;
+  }
+
+  /**
+   * `--disk-usage` (`true`) or `--disk-usage=<format>` (its format): {@link callText} prints,
+   * instead of the list, the bytes on disk of the objects the walk shows (the commits, and
+   * with {@link setObjects} every listed object; each counted once, as a pack entry or a loose
+   * file), as `<n>`, or with `"human"` in git's units (`1.50 KiB`, `12 bytes`). Any other
+   * format dies as git's option parsing does.
+   *
+   * @example
+   * ```typescript
+   * // git rev-list --disk-usage=human --objects --all
+   * await git.revList().addRevision("--all").setObjects(true).setDiskUsage("human").callText();
+   * // "3.04 KiB\n"
+   * ```
+   */
+  setDiskUsage(diskUsage: boolean | string): this {
+    this.checkCallable();
+    this.diskUsage = diskUsage;
+    return this;
+  }
+
+  /**
+   * `--filter=<spec>` (`--no-filter` with undefined): a partial clone filter of the objects
+   * {@link setObjects} counts (list-objects-filter.c); git dies without `--objects`.
+   */
+  setFilter(spec: string | undefined): this {
+    this.checkCallable();
+    this.filterSpec = spec;
+    return this;
+  }
+
+  /**
+   * `--use-bitmap-index`: {@link setObjects}' objects come from the reachability bitmap when
+   * the walk allows it, which counts exactly what the wants reach and the haves do not (the
+   * plain walk may count more of a range's trees and blobs, as git's does).
+   */
+  setUseBitmapIndex(use: boolean): this {
+    this.checkCallable();
+    this.useBitmapIndex = use;
     return this;
   }
 
@@ -489,6 +563,7 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   private configured(step: (log: LogCommand) => void): this {
     this.checkCallable();
     this.configure.push(step);
+    this.walkLimited = true;
     return this;
   }
 
@@ -521,7 +596,7 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
     return {
       entries: [...parsed.entries, ...more.entries],
       warnings: resolver.warnings,
-      inputGiven: !!parsed.inputGiven || more.entries.length > 0,
+      inputGiven: !!parsed.inputGiven || !!more.inputGiven,
       paths: [...stdinPaths, ...more.paths],
     };
   }
@@ -551,6 +626,13 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
    * `--cherry-mark`. With {@link setCount}, the counts instead.
    */
   async callText(): Promise<string> {
+    const human = this.checkDiskUsage();
+    if (this.filterSpec !== undefined && !this.objects) {
+      throw new GitApiError("fatal: object filtering requires --objects", { exitCode: 128 });
+    }
+    if (this.diskUsage !== false) return this.diskUsageText(human);
+    if (this.objects)
+      throw new GitApiError("rev-list --objects is supported with --disk-usage only");
     let out = "";
     // git rev-list has no default revision: nothing given, nothing listed
     const log = await this.prepare(false);
@@ -575,6 +657,118 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
     if (this.leftRight) return `${left}\t${right}\n`;
     if (this.cherryMark) return `${left + right}\t${same}\n`;
     return `${left + right}\n`;
+  }
+
+  /** `--disk-usage=<format>` as builtin/rev-list.c reads it: whether it asks for `human`. */
+  private checkDiskUsage(): boolean {
+    if (typeof this.diskUsage !== "string") return false;
+    if (this.diskUsage === "human") return true;
+    throw new GitApiError(
+      `fatal: invalid value for '--disk-usage=<format>': '${this.diskUsage}', the only allowed format is 'human'`,
+      { exitCode: 128 },
+    );
+  }
+
+  /**
+   * `--disk-usage`: the bytes on disk of what the walk shows (show_commit and show_object's
+   * get_object_disk_usage), printed by print_disk_usage.
+   */
+  private async diskUsageText(human: boolean): Promise<string> {
+    const info = await objectDiskInfoOf(this._workingCopy);
+    let total = 0;
+    const add = async (id: ObjectId) => {
+      const size = await info.diskSize(id);
+      if (size === undefined) {
+        throw new GitApiError(`fatal: unable to get disk usage of ${id}`, { exitCode: 128 });
+      }
+      total += size;
+    };
+    if (this.objects) {
+      for (const id of await this.listedObjects()) await add(id);
+    } else {
+      const log = await this.prepare(false);
+      if (log) for await (const commit of await log.call()) await add(commit.id);
+    }
+    return `${human ? humaniseBytes(BigInt(total)) : total}\n`;
+  }
+
+  /**
+   * `--objects`' walk (list-objects.c over the revisions: the commits shown, then the tags,
+   * trees and blobs), through the bitmap under {@link setUseBitmapIndex} where git's
+   * prepare_bitmap_walk would answer.
+   */
+  private async listedObjects(): Promise<ObjectId[]> {
+    this.checkCallable();
+    this.setCallable(false);
+    const objects = this._workingCopy.history.objects;
+    if (!objects) throw new GitApiError("rev-list --objects needs the object store");
+    if (this.walkLimited || this.mixed.length > 0 || this.walkReflogs) {
+      throw new GitApiError(
+        "rev-list --objects --disk-usage is supported with revisions alone (no paths or walk options)",
+      );
+    }
+    const { entries, warnings } = await this.resolve();
+    this.warnings = [...warnings];
+    const wants: ObjectId[] = [];
+    const haves: ObjectId[] = [];
+    for (const entry of entries) (entry.exclude ? haves : wants).push(entry.id);
+    if (wants.length === 0) return [];
+    const filter = await this.resolvedFilter();
+    const bitmap = this.useBitmapIndex
+      ? await this._workingCopy.history.packs?.bitmap?.().catch(() => undefined)
+      : undefined;
+    const ids: ObjectId[] = [];
+    for await (const o of listObjects(objects, {
+      wants,
+      haves,
+      ...(filter ? { filter } : {}),
+      ...(bitmap ? { bitmap } : {}),
+    })) {
+      ids.push(o.id);
+    }
+    return ids;
+  }
+
+  /** `--filter=<spec>` parsed, a `sparse:oid` blob read (git dies on a bad one). */
+  private async resolvedFilter(): Promise<ResolvedObjectFilter | undefined> {
+    if (this.filterSpec === undefined) return undefined;
+    let parsed: ReturnType<typeof parseObjectFilter>;
+    try {
+      parsed = parseObjectFilter(this.filterSpec);
+    } catch (error) {
+      if (error instanceof ObjectFilterError) {
+        throw new GitApiError(`fatal: ${error.message}`, { exitCode: 128 });
+      }
+      throw error;
+    }
+    return resolveObjectFilter(parsed, async (name) => {
+      const resolver = this.revisionResolver();
+      const id = await resolver.resolve(name).catch(() => undefined);
+      const object = id !== undefined ? await this.loadBlobText(id) : undefined;
+      if (object === undefined) {
+        throw new GitApiError(`fatal: unable to access sparse blob in '${name}'`, {
+          exitCode: 128,
+        });
+      }
+      return sparseFilterMatcher(object);
+    });
+  }
+
+  /** A blob's content as text, undefined when `id` names no blob. */
+  private async loadBlobText(id: ObjectId): Promise<string | undefined> {
+    const blobs = this._workingCopy.history.blobs;
+    if (!(await blobs.has(id).catch(() => false))) return undefined;
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of (await blobs.load(id)) ?? []) chunks.push(chunk);
+    let length = 0;
+    for (const c of chunks) length += c.length;
+    const bytes = new Uint8Array(length);
+    let at = 0;
+    for (const c of chunks) {
+      bytes.set(c, at);
+      at += c.length;
+    }
+    return new TextDecoder().decode(bytes);
   }
 
   /** revision.c's get_revision_mark for rev-list (no graph). */
@@ -653,6 +847,14 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       `bisect_steps=${estimateBisectSteps(all)}`,
       "",
     ].join("\n");
+  }
+
+  /**
+   * fast-export.c's rewrite_commit over the walk {@link call} made (see
+   * `LogCommand.rewriteCommit`): `id` itself before a walk.
+   */
+  rewriteCommit(id: ObjectId): ObjectId | null {
+    return this.log ? this.log.rewriteCommit(id) : id;
   }
 
   /** The log walking the revisions; undefined when they name nothing to walk. */

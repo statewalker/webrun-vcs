@@ -46,10 +46,12 @@ import type {
   RefTransactionState,
   RefTransactionUpdate,
   RefUpdateResult,
+  ShallowWriteOptions,
   SymbolicRef,
   SymbolicRefLogOptions,
 } from "@statewalker/vcs-core";
 import {
+  abortedTransactionUpdates,
   createPeeledTagRef,
   createRef,
   createSymbolicRef,
@@ -61,7 +63,7 @@ import {
   ReflogEntryNotFoundError,
   RefStorage,
   RefTransactionAbortedError,
-  reflogInChain,
+  refusedInPrepare,
   symrefReflogWrites,
 } from "@statewalker/vcs-core";
 import { atomicFilesOver, joinPath } from "@statewalker/vcs-utils/files";
@@ -426,8 +428,12 @@ export class ReftableRefStore implements Refs {
     return this.fileState.removeGrafts();
   }
 
-  setShallow(commits: Iterable<ObjectId>, expected?: Iterable<ObjectId>): Promise<void> {
-    return this.fileState.setShallow(commits, expected);
+  setShallow(
+    commits: Iterable<ObjectId>,
+    expected?: Iterable<ObjectId>,
+    options?: ShallowWriteOptions,
+  ): Promise<void> {
+    return this.fileState.setShallow(commits, expected, options);
   }
 
   // Writes: each one transaction, one table per stack it changes (git's reftable backend)
@@ -807,6 +813,11 @@ export class ReftableRefStore implements Refs {
 
   private async transact(commands: RefCommand[], o: BatchOptions): Promise<BatchResult> {
     const hook = o.transactionHook ?? this.transactionHook;
+    // git's ref_transaction_abort of an open transaction: the hook hears `aborted` alone
+    if (o.abortTransaction) {
+      await hook?.("aborted", abortedTransactionUpdates(commands), { asAsked: true });
+      return { ok: false, rejected: [] };
+    }
     if (commands.length === 0) {
       if (o.emptyTransaction && hook) {
         await this.tell(hook, "preparing", []);
@@ -829,7 +840,14 @@ export class ReftableRefStore implements Refs {
     const plan = async () =>
       root ? this.planRoot(commands[0] as RefCommand) : this.planBatch(commands);
     const unlocked = await plan();
-    if (!unlocked.ok) return fail(unlocked.rejected);
+    if (!unlocked.ok) {
+      // refused while preparing: git's hook has heard `preparing` (the updates as asked),
+      // and update-ref dies without telling it more
+      if (hook && refusedInPrepare(unlocked.rejected)) {
+        await this.tell(hook, "preparing", abortedTransactionUpdates(commands), { asAsked: true });
+      }
+      return fail(unlocked.rejected);
+    }
     await this.tell(hook, "preparing", this.told(unlocked.updates), { asAsked: true });
 
     const tx = new Transaction();
@@ -1055,7 +1073,7 @@ export class ReftableRefStore implements Refs {
         if (!at) continue;
         const atView = tx.addition(at.stack).view;
         // REF_FORCE_CREATE_REFLOG reaches the symbolic refs on the way, not HEAD-also
-        const force = o.createReflog === true && reflogInChain(u, also);
+        const force = o.createReflog === true;
         if (!this.shouldLog(at.name, atView, force)) continue;
         tx.log(at.stack, this.logLine(at.name, tx.addition(at.stack).nextUpdateIndex, line));
       }

@@ -22,7 +22,12 @@
 
 import type { RefTransactionHook } from "@statewalker/vcs-core";
 import { parseGitBool } from "@statewalker/vcs-utils";
-import { type FilesApi, sharedRepositoryOf, withSharedPerm } from "@statewalker/vcs-utils/files";
+import {
+  type FilesApi,
+  sharedRepositoryOf,
+  withReadOnlyObjectFiles,
+  withSharedPerm,
+} from "@statewalker/vcs-utils/files";
 import {
   expandUserPath,
   type GitHostEnvironment,
@@ -989,9 +994,9 @@ export class HookSession {
   }
 
   /**
-   * The repository's FilesApi for writes in its git directories: under `core.sharedRepository`
-   * wrapped so what is created there gets git's modes (`adjust_shared_perm`), as the files
-   * backend's own FilesApi is.
+   * The repository's FilesApi for writes in its git directories, wrapped as the files
+   * backend's own FilesApi is: under `core.sharedRepository` what is created there gets git's
+   * modes (`adjust_shared_perm`), otherwise the object files git keeps read-only are 0444.
    */
   private async repositoryFiles(layout: HookLayout): Promise<FilesApi> {
     let shared = 0;
@@ -1000,8 +1005,9 @@ export class HookSession {
     } catch {
       shared = 0;
     }
-    if (!shared) return layout.files;
     const common = await commonDirOf(layout.files, layout.gitDir);
+    // unshared, git still creates loose objects and pack-family files 0444 (umask applied)
+    if (!shared) return withReadOnlyObjectFiles(layout.files, joinFilesPath(common, "objects"));
     return withSharedPerm(layout.files, () => shared, common);
   }
 
@@ -1077,6 +1083,91 @@ export class HookSession {
     }
     if (!outcome) return { exitCode: 1, stdout: new Uint8Array(0), stderr: new Uint8Array(0) };
     return { exitCode: outcome.exitCode, stdout: outcome.stdout, stderr: outcome.stderr };
+  }
+
+  /**
+   * A credential helper as credential.c's `run_credential_helper` starts it: `command` (the
+   * helper and its operation, `git credential-store get`) through the shell (`use_shell`) in
+   * the directory git runs in, `stdin` written to it, its stdout kept (read only for `get`),
+   * its stderr git's. Undefined without a runner or a layout (no helper runs); an exit code of
+   * 127 when the runner fails to start it.
+   */
+  async runCredentialHelper(
+    command: string,
+    stdin: string,
+  ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array } | undefined> {
+    const runner = this.runner;
+    if (!runner) return undefined;
+    const layout = await this.host.layout();
+    if (!layout) return undefined;
+    const { invocation } = this.invocationOf(
+      layout,
+      "credential-helper",
+      { kind: "configured", name: "credential-helper", command },
+      { keepStdout: true, prefix: false, stdin },
+    );
+    let outcome: HookOutcome | undefined;
+    try {
+      outcome = await runner.run(invocation);
+    } catch {
+      outcome = undefined;
+    }
+    if (!outcome) return { exitCode: 127, stdout: new Uint8Array(0), stderr: new Uint8Array(0) };
+    return { exitCode: outcome.exitCode, stdout: outcome.stdout, stderr: outcome.stderr };
+  }
+
+  /**
+   * Runs a program git starts from an argv without a shell (run-command.c with `use_shell =
+   * 0`, as `pipe_command` runs `gpg.ssh.defaultKeyCommand`): `argv[0]` as `execvp` runs it
+   * (a word with a `/` is a path from the directory git runs in, any other is looked up in
+   * `PATH`; no `~` or variable expansion), the arguments verbatim, stdin closed, git's own
+   * variables with nothing removed. Its exit code and output; `startError` is the line git
+   * prints when it cannot start the program (`error: cannot run <word>: <reason>` for a word
+   * it looks up in `PATH`, `fatal: cannot exec '<path>': <reason>` for a path), the program
+   * then counting as failed (exit code 127). Undefined without a runner or a layout.
+   */
+  async runArgv(
+    name: string,
+    argv: readonly string[],
+  ): Promise<
+    { exitCode: number; stdout: string; stderr: string; startError?: string } | undefined
+  > {
+    const runner = this.runner;
+    if (!runner) return undefined;
+    const layout = await this.host.layout();
+    if (!layout) return undefined;
+    const [program = "", ...args] = argv;
+    const { invocation } = this.invocationOf(
+      layout,
+      name,
+      { kind: "configured", name, command: program },
+      { args, keepStdout: true },
+    );
+    delete invocation.command;
+    invocation.argv = true;
+    let outcome: HookOutcome | undefined;
+    let failure: string | undefined;
+    try {
+      outcome = await runner.run(invocation);
+    } catch (error) {
+      failure = String((error as Error)?.message ?? error);
+    }
+    failure = outcome ? outcome.startFailure : (failure ?? "No such file or directory");
+    if (failure !== undefined) {
+      // run-command.c: a PATH lookup that fails is the parent's error(), an exec that fails
+      // is the child's die (child_err_spew)
+      // locate_in_PATH skips files that are not executable, so a word it cannot run is
+      // always ENOENT there, where execvp may answer EACCES
+      const startError = program.includes("/")
+        ? `fatal: cannot exec '${program}': ${failure}`
+        : `error: cannot run ${program}: No such file or directory`;
+      return { exitCode: 127, stdout: "", stderr: "", startError };
+    }
+    return {
+      exitCode: outcome?.exitCode ?? 127,
+      stdout: decoder.decode(outcome?.stdout ?? new Uint8Array(0)),
+      stderr: decoder.decode(outcome?.stderr ?? new Uint8Array(0)),
+    };
   }
 
   /**

@@ -40,6 +40,7 @@ import type {
   GitlinkHeadState,
   IgnoreManager,
   IgnoreMatch,
+  IgnoreMatchOptions,
   IgnoreNode,
   NestedRepositoryState,
   NewHasher,
@@ -64,6 +65,7 @@ import {
   hashWorktreeFile,
   MemoryCheckout,
   MemoryWorkingCopy,
+  rawPathSteps,
   smudgeContent,
   type WorkingCopy,
   withoutCommandLineConfig,
@@ -132,6 +134,8 @@ export class FileWorktree implements Worktree {
   private ignoreCaseReader?: () => boolean;
   /** Reads a `.gitignore` the worktree lacks from its skip-worktree index entry */
   private skipWorktreeIgnoreReader?: (path: string) => Promise<string | undefined>;
+  /** Directories whose `.gitignore` rules were read from a skip-worktree index entry */
+  private readonly ignoreRulesFromIndex = new Set<string>();
   private readonly rootFiles: WorktreeFilesApi;
   /** The FilesApi of the batch in progress (`withLstatCache` view), if any */
   private scoped?: WorktreeFilesApi;
@@ -478,6 +482,8 @@ export class FileWorktree implements Worktree {
     else if (this.skipWorktreeIgnoreReader) {
       text = await this.skipWorktreeIgnoreReader(path).catch(() => undefined);
     }
+    if (result.kind !== "file" && text !== undefined) this.ignoreRulesFromIndex.add(dir);
+    else this.ignoreRulesFromIndex.delete(dir);
     if (this.ignoreManager.setIgnoreFile) this.ignoreManager.setIgnoreFile(dir, text);
     else if (text !== undefined) this.ignoreManager.addIgnoreFile(dir, text);
     return result;
@@ -851,12 +857,64 @@ export class FileWorktree implements Worktree {
     return this.ignoreManager.isIgnored(path, kind === "directory");
   }
 
-  async ignoreMatch(path: string, asDirectory = false): Promise<IgnoreMatch | undefined> {
+  async ignoreMatch(
+    path: string,
+    asDirectory = false,
+    options?: IgnoreMatchOptions,
+  ): Promise<IgnoreMatch | undefined> {
+    if (options?.asWritten && this.ignoreManager.matchingPatternAsWritten) {
+      return this.ignoreMatchAsWritten(path, asDirectory, options.hostTop);
+    }
     await this.loadIgnoresFor(path, this.batchIgnores ?? new Set<string>());
     if (!this.ignoreManager.matchingPattern) return undefined;
     const isDirectory =
       asDirectory || (await this.kindOrError(joinPath(this.rootPath, path))) === "directory";
     return this.ignoreManager.matchingPattern(path, isDirectory);
+  }
+
+  /**
+   * `last_matching_pattern` of a path as written: each raw leading directory reads the
+   * `.gitignore` the operating system opens for it from the top (`sub/../.gitignore` is the
+   * top's), and none where it lands outside the worktree, beyond a name that is no directory
+   * (a link included: never followed), or on a skip-worktree entry git would look up under
+   * the raw name (`read_skip_worktree_file_from_index` finds no `sub/../.gitignore`).
+   */
+  private async ignoreMatchAsWritten(
+    path: string,
+    asDirectory: boolean,
+    hostTop: string | undefined,
+  ): Promise<IgnoreMatch | undefined> {
+    const loaded = this.batchIgnores ?? new Set<string>();
+    await this.loadIgnoresFor("", loaded);
+    const trimmed = path.replace(/\/+$/, "");
+    const steps = rawPathSteps(trimmed, hostTop);
+    const leadingCount = path.endsWith("/") ? steps.length : steps.length - 1;
+    const opened = new Map<string, string | undefined>([["", ""]]);
+    // whether every name so far opened as a directory (lstat, never through a link)
+    let open = true;
+    let isDirectory = asDirectory;
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i] as (typeof steps)[number];
+      const lands = step.inside !== undefined || step.above;
+      let directory: boolean;
+      if (!open || !lands) directory = false;
+      else if (step.above || step.inside === "") directory = true;
+      else if (step.name === "." || step.name === ".." || step.name === "") directory = true;
+      else {
+        const kind = await this.kindOrError(joinPath(this.rootPath, step.inside as string));
+        directory = kind === "directory";
+      }
+      if (!directory) open = false;
+      if (i === steps.length - 1 && directory) isDirectory = true;
+      if (i < leadingCount) opened.set(step.raw, open ? step.inside : undefined);
+    }
+    for (const [raw, dir] of opened) {
+      if (dir === undefined) continue;
+      await this.loadIgnoresFor(dir, loaded, this.files, true);
+      if (raw !== dir && this.ignoreRulesFromIndex.has(dir)) opened.set(raw, undefined);
+    }
+    const manager = this.ignoreManager;
+    return manager.matchingPatternAsWritten?.(path, isDirectory, (raw) => opened.get(raw));
   }
 
   // ========== Writing ==========
@@ -906,6 +964,14 @@ export class FileWorktree implements Worktree {
     const asLink = options?.mode === FileMode.SYMLINK && !!this.files.symlink;
     // a link at the path is replaced, never written through; a file makes way for a link
     if (existing === "symlink" || (existing && asLink)) {
+      await this.files.remove(fullPath);
+      if (await this.kindOf(fullPath)) throw new Error(`Cannot replace ${path}`);
+    }
+
+    // a file with setuid, setgid or sticky bits is removed first: a FilesApi `write` keeps an
+    // existing file's bits, and git's checkout_entry never carries them over (it unlinks and
+    // creates the file afresh), so new content never inherits a setuid bit
+    if (existing === "file" && ((await this.files.lstat?.(fullPath))?.mode ?? 0) & 0o7000) {
       await this.files.remove(fullPath);
       if (await this.kindOf(fullPath)) throw new Error(`Cannot replace ${path}`);
     }
@@ -1534,6 +1600,58 @@ export class FileWorktree implements Worktree {
   ): Promise<OpenedRepository | undefined> {
     const base = this.locate(location);
     if (base === undefined) return undefined;
+    const opened = await this.openRepositoryFrom(base, options);
+    if (opened) return opened;
+    // enter_repo's chdir follows symbolic links: a path through one (`serverTwo -> lop`)
+    // names the repository the links lead to, which the storage reads at its physical path
+    const physical = await this.followLinks(base);
+    return physical !== undefined && physical !== base
+      ? this.openRepositoryFrom(physical, options)
+      : undefined;
+  }
+
+  /**
+   * `path` with every symbolic link on it followed through the storage's `lstat`/`readlink`
+   * (absolute targets mapped into its root); undefined where a link leads outside it, cannot
+   * be read, or more than 40 are met (ELOOP).
+   */
+  private async followLinks(path: string): Promise<string | undefined> {
+    const files = this.rootFiles;
+    if (!files.lstat || !files.readlink) return path;
+    let current = path;
+    for (let links = 0; links <= 40; links++) {
+      const parts = current.split("/");
+      let done = current.startsWith("/") ? "/" : "";
+      let relinked: string | undefined;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i] as string;
+        if (part === "" || part === ".") continue;
+        const candidate = joinPath(done, part);
+        const kind = (await files.lstat(candidate).catch(() => undefined))?.kind;
+        if (kind !== "symlink") {
+          done = candidate;
+          continue;
+        }
+        const bytes = await files.readlink(candidate).catch(() => undefined);
+        const target = bytes ? decodeGitPath(bytes) : undefined;
+        if (!target) return undefined;
+        const resolved = target.startsWith("/")
+          ? this.locate(target)
+          : resolveDots(joinPath(done || "/", target));
+        if (resolved === undefined) return undefined;
+        relinked = [resolved, ...parts.slice(i + 1)].join("/");
+        break;
+      }
+      if (relinked === undefined) return resolveDots(done);
+      current = relinked;
+    }
+    return undefined;
+  }
+
+  private async openRepositoryFrom(
+    base: string,
+    options: OpenRepositoryOptions,
+  ): Promise<OpenedRepository | undefined> {
     // enter_repo (strict = 0): each suffix in turn, a gitfile followed
     for (const suffix of ["/.git", "", ".git/.git", ".git"]) {
       const candidate = resolveDots(`${base}${suffix}`);
@@ -2157,6 +2275,8 @@ export class FileWorktree implements Worktree {
       const indexPath = relativePath ? `${relativePath}/.gitignore` : ".gitignore";
       text = await this.skipWorktreeIgnoreReader(indexPath).catch(() => undefined);
     }
+    if (!opened && text !== undefined) this.ignoreRulesFromIndex.add(relativePath);
+    else this.ignoreRulesFromIndex.delete(relativePath);
     if (this.ignoreManager.setIgnoreFile) this.ignoreManager.setIgnoreFile(relativePath, text);
     else if (text !== undefined) this.ignoreManager.addIgnoreFile(relativePath, text);
   }

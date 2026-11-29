@@ -492,6 +492,86 @@ export function withLazyFetch(objects: GitObjects, promisor: ObjectPromisor): Gi
 }
 
 /**
+ * A view of `base` (a store's promisor) that fetches through `fetcher` instead of the
+ * store's own fetcher, with warnings and a fetch count of its own; what it knows of the
+ * promisor packs is `base`'s. The store's promisor is left as it is, so one reader (a served
+ * upload-pack) can fetch, or refuse, its own way while every other reader of the store keeps
+ * the store's fetcher. `objects` answers which ids a prefetch still needs.
+ *
+ * @example
+ * ```typescript
+ * const lazy = withLazyFetch(direct, promisorWithFetcher(store.promisor, fetcher, direct));
+ * ```
+ */
+export function promisorWithFetcher(
+  base: ObjectPromisor,
+  fetcher: PromisorFetcher,
+  objects: Pick<GitObjects, "has">,
+): ObjectPromisor {
+  let current: PromisorFetcher | undefined = fetcher;
+  let fetchCount = 0;
+  const warnings: string[] = [];
+  const hasPromisorRemote = () => {
+    try {
+      return current?.hasPromisorRemote() === true;
+    } catch {
+      return false;
+    }
+  };
+  const fetchObjects = async (ids: readonly ObjectId[]): Promise<readonly ObjectId[]> => {
+    if (ids.length === 0) return [];
+    const using = current;
+    if (!using) return ids;
+    fetchCount++;
+    const before = warnings.length;
+    const remaining = await using.fetch(ids);
+    for (const id of remaining) {
+      if (await base.isPromisorObject(id)) {
+        throw new PromisorFetchError(id, warnings.slice(before));
+      }
+    }
+    return remaining;
+  };
+  return {
+    get fetcher() {
+      return current;
+    },
+    setFetcher(f) {
+      current = f;
+    },
+    hasPromisorRemote,
+    get lazyFetchEnabled() {
+      if (!current) return false;
+      try {
+        return current.fetchIfMissing?.() ?? true;
+      } catch {
+        return true;
+      }
+    },
+    async prefetch(ids) {
+      if (!hasPromisorRemote()) return 0;
+      const missing: ObjectId[] = [];
+      for (const id of ids) {
+        if (!OID.test(id)) continue;
+        if (!(await objects.has(id))) missing.push(id);
+      }
+      await fetchObjects(missing);
+      return missing.length;
+    },
+    fetchObjects,
+    isPromisorObject: (id) => base.isPromisorObject(id),
+    promisorPackObjects: () => base.promisorPackObjects(),
+    promisedObjects: (options) => base.promisedObjects(options),
+    promisorPacks: () => base.promisorPacks(),
+    localLinkObjects: (links) => base.localLinkObjects(links),
+    warnings,
+    get fetchCount() {
+      return fetchCount;
+    },
+  };
+}
+
+/**
  * `objects` as walks that must not fetch read it: its `withoutLazyFetch` view, or `objects`
  * itself (a store without lazy fetch).
  */

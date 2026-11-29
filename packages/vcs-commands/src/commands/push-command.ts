@@ -199,6 +199,7 @@ export class PushCommand extends TransportCommand<PushResult> {
   private useBitmaps?: boolean;
   private pushOptions: string[] = [];
   private receivePack?: string;
+  private localReceiveMaxObjectSize?: number;
   private prune = false;
   private streamRequestBody?: boolean;
   /** Leases (an entry without a ref: every other pushed ref at its tracking value) */
@@ -470,7 +471,11 @@ export class PushCommand extends TransportCommand<PushResult> {
   private pushCertSigner(remoteUrl: string): PushCertSigner {
     const committer = () => committerIdentOf(this.workingCopy);
     return {
-      pusher: () => signingKeyIdOf(this.workingCopy, "", committer()),
+      pusher: () =>
+        signingKeyIdOf(this.workingCopy, "", committer(), {
+          host: this.hooks,
+          compatibility: this.compatibility ?? this.hooks.compatibility,
+        }),
       pushee: anonymizeUrl(remoteUrl),
       date: () => {
         const timestamp = Math.floor(Date.now() / 1000);
@@ -642,6 +647,24 @@ export class PushCommand extends TransportCommand<PushResult> {
    */
   getReceivePack(): string | undefined {
     return this.receivePack;
+  }
+
+  /**
+   * The largest object a local repository's receive-pack (run in process for a path remote)
+   * takes in the pushed pack, in bytes: a pack holding a larger one is refused as git reports
+   * its child's death (`unpack index-pack abnormal exit` / `unpack-objects abnormal exit`,
+   * every ref `unpacker error`). JGit's `ReceivePack.setMaxObjectSizeLimit`; git has no such
+   * setting, so no config key gives it. Absent: 1 GiB. A remote server applies its own.
+   *
+   * @example
+   * ```ts
+   * await git.push().setRemote("../bare.git").setLocalReceiveMaxObjectSize(1 << 20).call();
+   * ```
+   */
+  setLocalReceiveMaxObjectSize(bytes: number | undefined): this {
+    this.checkCallable();
+    this.localReceiveMaxObjectSize = bytes;
+    return this;
   }
 
   /**
@@ -873,6 +896,9 @@ export class PushCommand extends TransportCommand<PushResult> {
           host: {
             ...(environment ? { environment } : {}),
             compatibility: this.hooks.compatibility,
+            ...(this.localReceiveMaxObjectSize !== undefined
+              ? { maxObjectSize: this.localReceiveMaxObjectSize }
+              : {}),
           },
           // receive-pack's config warnings reach the shared stderr
           onWarning: (line) => receiveWarnings.push(line),
@@ -1361,16 +1387,37 @@ export class PushCommand extends TransportCommand<PushResult> {
   /**
    * get_commons_through_negotiation: `git fetch --negotiate-only --negotiation-tip=<id>...
    * <url>` run as git's child, its acknowledged commits the commons; its warnings (stderr)
-   * passed on, and no commons when it fails (git's "push negotiation failed").
+   * passed on, and no commons when it fails (git's "push negotiation failed"). git 2.56 passes
+   * the pushed remote's `remote.<name>.negotiationRestrict` values in place of the pushed ids
+   * when it has any, and its `negotiationInclude` values as `--negotiation-include`; with
+   * nothing to pass the child is not run (undefined).
    */
   private async negotiateCommons(
     url: string,
     tips: readonly string[],
-  ): Promise<{ commons?: readonly string[]; warnings?: readonly string[] }> {
+  ): Promise<{ commons?: readonly string[]; warnings?: readonly string[] } | undefined> {
+    const compatibility = this.compatibility ?? this.hooks.compatibility;
+    const option = (key: string): string[] => {
+      if (compatibility === "2.43") return [];
+      const list: string[] = [];
+      // parse_transport_option: an empty value clears the list
+      for (const value of RemoteConfigStore.from(this._workingCopy).values(
+        `remote.${this.remote}.${key}`,
+      )) {
+        if (value === "") list.length = 0;
+        else list.push(value);
+      }
+      return list;
+    };
+    const restrict = option("negotiationRestrict");
+    const include = option("negotiationInclude");
+    const restricting = restrict.length > 0 ? restrict : tips;
+    if (restricting.length + include.length === 0) return undefined;
     const fetch = this.configureChild(new FetchCommand(this._workingCopy))
       .setRemote(url)
-      .setNegotiationTips(...tips)
+      .setNegotiationTips(...restricting)
       .setNegotiateOnly(true);
+    if (include.length > 0) fetch.setNegotiationIncludes(...include);
     try {
       const result = await fetch.call();
       return {
@@ -1816,9 +1863,11 @@ export class PushCommand extends TransportCommand<PushResult> {
       if (matches.length !== 1) return () => undefined;
       tracking = matches[0] as string;
     }
+    // remote->fetch as configured: no default refspec (a remote made of `remote.<x>.*`
+    // settings alone tracks nothing)
     const specs = store
-      .read(tracking)
-      .fetchRefspecs.map((spec) => parseRefSpec(spec))
+      .configuredFetchRefspecs(tracking)
+      .map((spec) => parseRefSpec(spec))
       .filter((spec) => !spec.negative && spec.source && spec.destination);
     return (remoteRef) => {
       const spec = specs.find((s) => matchSource(s, remoteRef));

@@ -317,6 +317,7 @@ function httpOptionsOf(
     uploadPackRequestPolicy,
     allowRefInWant,
     allowSidebandAll,
+    acknowledgeEveryHave,
     blobPackfileUris,
     bundleUris,
     advertiseSID,
@@ -345,6 +346,7 @@ function httpOptionsOf(
   if (uploadPackRequestPolicy !== undefined) out.uploadPackRequestPolicy = uploadPackRequestPolicy;
   if (allowRefInWant !== undefined) out.allowRefInWant = allowRefInWant;
   if (allowSidebandAll !== undefined) out.allowSidebandAll = allowSidebandAll;
+  if (acknowledgeEveryHave !== undefined) out.acknowledgeEveryHave = acknowledgeEveryHave;
   if (blobPackfileUris !== undefined) out.blobPackfileUris = blobPackfileUris;
   if (bundleUris !== undefined) out.bundleUris = bundleUris;
   if (advertiseSID !== undefined) out.advertiseSID = advertiseSID;
@@ -721,7 +723,11 @@ export function createServedHttpHandler(
     }
     const settings = resolveServeSettings(options.settings, served);
     const serverOptions = httpOptionsOf(settings, options);
-    const { repository, refStore } = served;
+    const { refStore } = served;
+    const repository =
+      service === "git-upload-pack"
+        ? (served.uploadPackRepository ?? served.repository)
+        : served.repository;
     // git has no v2 push: receive-pack is v0 whatever the client asks
     const v2 = service === "git-upload-pack" && isProtocolV2Request(request, serverOptions);
     const uploadPackOptions: HttpServerOptions = {
@@ -761,6 +767,7 @@ export function createServedHttpHandler(
           http: true,
           ...(remoteUser !== undefined ? { remoteUser } : {}),
           ...(remoteAddr !== undefined ? { remoteAddr } : {}),
+          ...(settings.namespace ? { namespace: settings.namespace } : {}),
         },
       );
     } catch (error) {

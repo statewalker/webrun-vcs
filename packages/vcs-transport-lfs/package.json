@@ -1,6 +1,6 @@
 {
   "name": "@statewalker/vcs-transport-lfs",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Standard Git LFS batch protocol + basic whole-object transfer over content-store",
   "bugs": {
     "url": "https://github.com/statewalker/webrun-vcs/issues"
@@ -28,7 +28,15 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "!**/__tests__",
+    "!**/__mocks__",
+    "!**/__fixtures__",
+    "!**/fixtures",
+    "!**/tests",
+    "!**/test",
+    "!**/*.test.*",
+    "!**/*.spec.*"
   ],
   "scripts": {
     "build": "rm -rf dist && rolldown -c && tsc --emitDeclarationOnly --declaration",

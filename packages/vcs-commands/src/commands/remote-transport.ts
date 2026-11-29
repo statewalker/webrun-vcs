@@ -43,6 +43,8 @@ import {
   withLocalReceivePack,
   withLocalUploadPack,
 } from "./local-transport.js";
+import { packObjectsHookOf } from "./serve-repository.js";
+import type { ServedLazyFetchOptions } from "./served-lazy-fetch.js";
 import { repositoryPlaceOf } from "./worktree-support.js";
 
 /** A remote URL resolved to the transport that reaches it. */
@@ -354,6 +356,37 @@ export interface RemoteSessionOptions {
   alternateAllowed?: (scheme: string) => boolean;
   /** HTTP: `$GIT_SMART_HTTP` (false: the dumb protocol) */
   smartHttp?: boolean;
+  /**
+   * A local remote's hooks, as the upload-pack git's local transport spawns runs them
+   * (`remoteHookSession(workingCopy, remote, { localPush: true })`): its
+   * `uploadpack.packObjectsHook`, from the system and global files only
+   */
+  localHooks?: (remote: OpenedRepository) => HookSession | undefined;
+  /**
+   * `$GIT_NAMESPACE` (the host environment's `namespace`): the ref namespace a local remote's
+   * upload-pack and receive-pack serve, as git's spawned ones inherit it
+   */
+  namespace?: string;
+  /**
+   * The host environment's `GIT_NO_LAZY_FETCH=0`, which git's spawned upload-pack inherits: a
+   * local remote's upload-pack then fetches the absent promisor objects a pack needs from the
+   * remote's own promisor remotes (see `localLazyFetchOf`); unset, it refuses them as git's
+   */
+  localLazyFetch?: ServedLazyFetchOptions;
+}
+
+/**
+ * What a local remote's upload-pack inherits of the client for its lazy fetch: only under
+ * the host environment's `GIT_NO_LAZY_FETCH=0` (git's upload-pack sets it to 1 unless the
+ * variable is set), through the client's transports and per-URL credential helper. Static
+ * credentials and headers never go: the promisor URLs are the remote repository's config.
+ */
+export function localLazyFetchOf(
+  environment: GitHostEnvironment | undefined,
+  options: Omit<ServedLazyFetchOptions, "environment">,
+): { localLazyFetch?: ServedLazyFetchOptions } {
+  if (environment?.noLazyFetch !== false) return {};
+  return { localLazyFetch: { ...options, environment } };
 }
 
 /**
@@ -467,8 +500,16 @@ export async function withRemoteUploadPack<T>(
   run: (connection: UploadPackConnection) => Promise<T>,
 ): Promise<T> {
   if (remote.kind === "local") {
+    // git-upload-pack '<path>' reads the system and global files, never the command line's
+    // config (connect.c's local_repo_env) nor the repository's
+    const packObjectsHook = await packObjectsHookOf(options.localHooks?.(remote.repository), {
+      commandLine: false,
+    });
     return withLocalUploadPack(remote.repository, run, {
       protocolVersion: options.protocolVersion,
+      ...(options.localLazyFetch ? { lazyFetch: options.localLazyFetch } : {}),
+      ...(options.namespace ? { namespace: options.namespace } : {}),
+      ...(packObjectsHook ? { packObjectsHook } : {}),
     });
   }
   if (remote.kind === "bundle") return withBundleUploadPack(remote.remote, createDuplexPair, run);
@@ -509,6 +550,7 @@ export async function withRemoteReceivePack<T>(
   if (remote.kind === "local") {
     return withLocalReceivePack(remote.repository, run, hooks, transactionHooks, {
       protocolVersion: options.protocolVersion,
+      ...(options.namespace ? { namespace: options.namespace } : {}),
       ...local,
     });
   }

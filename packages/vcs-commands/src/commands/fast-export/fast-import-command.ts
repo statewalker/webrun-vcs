@@ -52,11 +52,23 @@ interface Branch {
   oid: ObjectId | undefined;
   root: Node;
   delete: boolean;
+  /** The notes counted in the branch's tree (fast-import.c's uintmax_t num_notes) */
+  numNotes: bigint;
 }
 
 interface MarkedObject {
   id: ObjectId;
   type: string;
+}
+
+/** uintmax_t's range: fast-import's note count wraps below zero */
+const UINTMAX = (1n << 64n) - 1n;
+
+/** convert_num_notes_to_fanout */
+function noteFanoutOf(numNotes: bigint): number {
+  let fanout = 0;
+  for (let n = numNotes >> 8n; n > 0n; n >>= 8n) fanout++;
+  return fanout;
 }
 
 /** fast-import.c's hc_str over the name's bytes as signed chars. */
@@ -75,7 +87,7 @@ class FastImportDeath extends Error {}
 /**
  * Writes the objects and refs a fast-import stream describes (`git fast-import`).
  *
- * Supported: `blob`, `commit` (`M`, `D`, `R`, `C`, `deleteall`, `ls`, `cat-blob` among its
+ * Supported: `blob`, `commit` (`M`, `D`, `R`, `C`, `N`, `deleteall`, `ls`, `cat-blob` among its
  * changes; `from`, `merge`, `encoding`, `original-oid`, and 2.5x's `gpgsig`), `tag`,
  * `reset`, `checkpoint`, `progress`, `done`, `alias`, `get-mark`, `cat-blob`, `ls`,
  * `feature` and `option git`; marks files through {@link setMarksFiles}. Branches are
@@ -84,7 +96,12 @@ class FastImportDeath extends Error {}
  * unconditionally, every update logged as `fast-import`. Where git dies, the objects
  * written so far stay, marks are exported, and no ref moves.
  *
- * Not supported: notes (`N`), submodule rewriting (`rewrite-submodules-*`), the statistics
+ * Notes (`N <dataref> <commit-ish>`, `N inline`, a null id removing the note) are laid out
+ * with fast-import's fanout: one more level of two-digit directories for every factor of 256
+ * notes the branch holds, the tree re-fanned when a commit crosses a level (as
+ * `do_change_note_fanout`), so trees and commits are native git's.
+ *
+ * Not supported: submodule rewriting (`rewrite-submodules-*`), the statistics
  * report (`--stats`; ours prints none, as `--quiet`), the crash report file, and pack
  * options (`--max-pack-size`, `--depth`, `--big-file-threshold`, accepted and ignored).
  *
@@ -726,6 +743,7 @@ export class FastImportCommand extends PlumbingCommand {
       oid: undefined,
       root: { mode: S_IFDIR, id: undefined, entries: new Map() },
       delete: false,
+      numNotes: 0n,
     };
     const hc = hcStr(decodeGitPath(latin1Bytes(name))) % BRANCH_TABLE_SIZE;
     const bucket = this.branchTable[hc] ?? [];
@@ -1007,6 +1025,133 @@ export class FastImportCommand extends PlumbingCommand {
     await this.treeSet(b.root, dest, node.id, node.mode, node.entries);
   }
 
+  // ---------------------------------------------------------------- notes
+
+  /** construct_path_with_fanout: `fanout` levels of two hex digits, then the rest */
+  private notePath(hex: string, fanout: number): string {
+    if (fanout >= this.objectFormat.rawLength) this.die(`too large fanout (${fanout})`);
+    let path = "";
+    let at = 0;
+    for (let i = 0; i < fanout; i++, at += 2) path += `${hex.slice(at, at + 2)}/`;
+    return path + hex.slice(at);
+  }
+
+  /**
+   * change_note_fanout: moves every note (a path of exactly one id's hex digits, in
+   * components of even length) of the tree to its place under `fanout`, and gives the
+   * number of notes; 0xff only counts them.
+   */
+  private changeNoteFanout(root: Node, fanout: number): Promise<bigint> {
+    return this.doChangeNoteFanout(root, root, "", "", fanout);
+  }
+
+  private async doChangeNoteFanout(
+    origRoot: Node,
+    root: Node,
+    hexPrefix: string,
+    fullPath: string,
+    fanout: number,
+  ): Promise<bigint> {
+    const hexsz = this.objectFormat.hexLength;
+    let count = 0n;
+    // entries in tree order, those added on the way (moved notes) visited too
+    for (const [name, e] of await this.loadTree(root)) {
+      const hex = hexPrefix + name;
+      if (hex.length > hexsz || name.length % 2) continue;
+      const path = fullPath ? `${fullPath}/${name}` : name;
+      if (hex.length === hexsz && /^[0-9a-fA-F]+$/.test(hex)) {
+        if (fanout === 0xff) {
+          count++;
+          continue;
+        }
+        const realPath = this.notePath(hex, fanout);
+        if (path === realPath) {
+          count++;
+          continue;
+        }
+        const leaf = await this.treeRemove(origRoot, path, false);
+        if (leaf === undefined || leaf === true) this.die(`failed to remove path ${path}`);
+        const moved = leaf as Node;
+        await this.treeSet(origRoot, realPath, moved.id, moved.mode, moved.entries);
+      } else if (isDir(e.mode)) {
+        count += await this.doChangeNoteFanout(origRoot, e, hex, path, fanout);
+      }
+    }
+    return count;
+  }
+
+  /** note_change_n: `N <dataref> <commit-ish>` (or `N inline <commit-ish>` and its data). */
+  private async noteChangeN(text: string, b: Branch, fanout: { value: number }): Promise<void> {
+    // a notes ref loaded from a commit has not been counted yet
+    if (b.numNotes === 0n && fanout.value === 0) {
+      b.numNotes = await this.changeNoteFanout(b.root, 0xff);
+      fanout.value = noteFanoutOf(b.numNotes);
+    }
+    let p = text;
+    let id: ObjectId | undefined;
+    let knownType: string | undefined;
+    let inline = false;
+    if (p.startsWith(":")) {
+      const { mark, rest } = this.parseMarkRefSpace(p);
+      const oe = this.findMark(mark);
+      id = oe.id;
+      knownType = oe.type;
+      p = rest;
+    } else if (p.startsWith("inline ")) {
+      inline = true;
+      p = p.slice(7);
+    } else {
+      const hex = this.objectFormat.hexLength;
+      const candidate = p.slice(0, hex);
+      if (candidate.length !== hex || !/^[0-9a-fA-F]+$/.test(candidate)) {
+        this.die(`invalid dataref: ${this.line}`);
+      }
+      id = candidate.toLowerCase();
+      knownType = this.objectTypes.get(id);
+      if (p[hex] !== " ") this.die(`missing space after SHA1: ${this.line}`);
+      p = p.slice(hex + 1);
+    }
+
+    let commit: ObjectId;
+    const s = this.lookupBranch(p);
+    if (s) {
+      if (s.oid === undefined) this.die("can't add a note on empty branch.");
+      commit = s.oid as string;
+    } else if (p.startsWith(":")) {
+      const mark = this.parseMarkRefEol(p);
+      const oe = this.findMark(mark);
+      if (oe.type !== "commit")
+        this.die(`mark :${mark} not a commit`, `Mark :${mark} not a commit`);
+      commit = oe.id;
+    } else {
+      const named = await this.getOid(p);
+      if (named === undefined) this.die(`invalid ref name or SHA1 expression: ${p}`);
+      const peeled = await this.peelToCommit(named as string);
+      if (!peeled) this.die(`not a valid commit: ${p}`);
+      commit = peeled as string;
+    }
+
+    const isNull = id !== undefined && /^0+$/.test(id);
+    if (inline) {
+      await this.readNextCommand();
+      id = await this.storeObject("blob", await this.parseData(), 0);
+    } else if (knownType !== undefined) {
+      if (knownType !== "blob") this.die(`not a blob (actually a ${knownType}): ${this.line}`);
+    } else if (!isNull) {
+      const type = await this.odbType(id as string);
+      if (type === undefined) this.die(`blob not found: ${this.line}`);
+      if (type !== "blob") this.die(`not a blob (actually a ${type}): ${this.line}`);
+    }
+
+    if (await this.treeRemove(b.root, this.notePath(commit, fanout.value), false)) {
+      b.numNotes = (b.numNotes - 1n) & UINTMAX;
+    }
+    if (isNull) return;
+    b.numNotes = (b.numNotes + 1n) & UINTMAX;
+    const path = this.notePath(commit, noteFanoutOf(b.numNotes));
+    await this.treeSet(b.root, path, id, S_IFREG | 0o644);
+  }
+
   private async parseObjectish(b: Branch, objectish: string): Promise<void> {
     const s = this.lookupBranch(objectish);
     if (s === b) this.die(`can't create a branch from itself: ${b.name}`);
@@ -1017,7 +1162,8 @@ export class FastImportCommand extends PlumbingCommand {
     } else if (objectish.startsWith(":")) {
       const mark = this.parseMarkRefEol(objectish);
       const oe = this.findMark(mark);
-      if (oe.type !== "commit") this.die(`mark :${mark} not a commit`);
+      if (oe.type !== "commit")
+        this.die(`mark :${mark} not a commit`, `Mark :${mark} not a commit`);
       if (b.oid !== oe.id) {
         b.oid = oe.id;
         await this.setRootFromCommit(b);
@@ -1057,7 +1203,8 @@ export class FastImportCommand extends PlumbingCommand {
       else if (from.startsWith(":")) {
         const mark = this.parseMarkRefEol(from);
         const oe = this.findMark(mark);
-        if (oe.type !== "commit") this.die(`mark :${mark} not a commit`);
+        if (oe.type !== "commit")
+          this.die(`mark :${mark} not a commit`, `Mark :${mark} not a commit`);
         id = oe.id;
       } else {
         const named = await this.getOid(from);
@@ -1150,6 +1297,7 @@ export class FastImportCommand extends PlumbingCommand {
     if (this.line.startsWith("from ")) await this.parseObjectish(b, this.line.slice(5));
     const merges = await this.parseMerge();
 
+    const fanout = { value: noteFanoutOf(b.numNotes) };
     while (this.line.length > 0) {
       const cmd = this.line;
       if (cmd.startsWith("M ")) await this.fileChangeM(cmd.slice(2), b);
@@ -1157,10 +1305,10 @@ export class FastImportCommand extends PlumbingCommand {
         await this.treeRemove(b.root, this.parsePathEol(cmd.slice(2), "path"), true);
       } else if (cmd.startsWith("R ")) await this.fileChangeCR(cmd.slice(2), b, true);
       else if (cmd.startsWith("C ")) await this.fileChangeCR(cmd.slice(2), b, false);
-      else if (cmd.startsWith("N ")) {
-        throw new PlumbingError("fatal: fast-import notes (N) are not supported");
-      } else if (cmd === "deleteall") {
+      else if (cmd.startsWith("N ")) await this.noteChangeN(cmd.slice(2), b, fanout);
+      else if (cmd === "deleteall") {
         b.root = { mode: S_IFDIR, id: undefined, entries: new Map() };
+        b.numNotes = 0n;
       } else if (cmd.startsWith("ls ")) await this.parseLs(cmd.slice(3), b);
       else if (cmd.startsWith("cat-blob ")) await this.parseCatBlob(cmd.slice(9));
       else {
@@ -1169,6 +1317,8 @@ export class FastImportCommand extends PlumbingCommand {
       }
       if (!(await this.readNextCommand())) break;
     }
+    const newFanout = noteFanoutOf(b.numNotes);
+    if (newFanout !== fanout.value) b.numNotes = await this.changeNoteFanout(b.root, newFanout);
 
     const tree = await this.storeTree(b.root);
     let data = `tree ${tree}\n`;
@@ -1371,6 +1521,7 @@ export class FastImportCommand extends PlumbingCommand {
       oid: undefined,
       root: { mode: S_IFDIR, id: undefined },
       delete: false,
+      numNotes: 0n,
     };
     await this.parseObjectish(b, this.line.slice(3));
     if (b.oid) this.insertMark(mark, { id: b.oid, type: "commit" });

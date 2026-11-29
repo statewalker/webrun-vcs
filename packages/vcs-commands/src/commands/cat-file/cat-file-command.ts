@@ -16,8 +16,12 @@ import type { CompatObjects, GitObjects, ObjectId } from "@statewalker/vcs-core"
 import { ObjectInfoError } from "@statewalker/vcs-transport";
 import { parseGitBool } from "@statewalker/vcs-utils";
 import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { FilterDriverError } from "@statewalker/vcs-working-tree";
+import { GitApiError } from "../../errors/index.js";
 import { RemoteConfigStore } from "../../remote-config/index.js";
 import { quotePath } from "../../results/quote-path.js";
+import { DiffCommand } from "../diff-command.js";
+import { type ObjectDiskInfo, objectDiskInfoOf } from "../object-disk-info.js";
 import { PlumbingCommand, PlumbingError } from "../plumbing-command.js";
 import { concatBytes, objectTypeOfMode } from "../plumbing-shared.js";
 import {
@@ -27,6 +31,7 @@ import {
 } from "../remote-object-info-command.js";
 import { applyMailmapToHeader } from "../rev-filter/index.js";
 import type { RevisionResolver } from "../revision-resolver.js";
+import { splitCmdline } from "../split-cmdline.js";
 import {
   type BatchFormat,
   type BatchObjectData,
@@ -35,8 +40,11 @@ import {
   parseBatchFormat,
 } from "./batch-format.js";
 
-/** `-t`, `-s`, `-e`, `-p`. */
-export type CatFileMode = "type" | "size" | "exists" | "pretty";
+/**
+ * `-t`, `-s`, `-e`, `-p`, `--textconv` (the path's textconv driver over the blob, else `-p`)
+ * and `--filters` (the blob as checkout writes it to the worktree).
+ */
+export type CatFileMode = "type" | "size" | "exists" | "pretty" | "textconv" | "filters";
 
 /** `--batch` (contents), `--batch-check` (info), `--batch-command` (command). */
 export type CatFileBatchMode = "contents" | "info" | "command";
@@ -47,6 +55,7 @@ export type CatFileInput = string | Uint8Array | AsyncIterable<Uint8Array> | Ite
 const OBJECT_TYPES = new Set(["blob", "tree", "commit", "tag"]);
 const S_IFMT = 0o170000;
 const S_IFGITLINK = 0o160000;
+const S_IFREG = 0o100000;
 const encoder = new TextEncoder();
 const MAILMAP_HEADERS = ["author ", "committer ", "tagger "].map((h) => encoder.encode(h));
 /** git's `MAXREPLACEDEPTH` */
@@ -70,16 +79,27 @@ interface ObjectInfo {
  * `object-info` through {@link setRemoteObjectInfo}'s command: only the atoms the server
  * answered expand (`%(objectname)` always), and an object it lacks prints `<id> missing`.
  *
- * Not implemented: `--textconv`, `--filters`, `--path`, `--follow-symlinks`, `--filter`
- * (2.5x), and the `%(objectsize:disk)` and `%(deltabase)` atoms (refused: the stores report
- * neither; git's `remote-object-info` would print them empty). `--unordered` lists objects in
+ * `--textconv` and `--filters` (git's `textconv_object` and `filter_object`) convert a blob for
+ * the path its name reads (`<rev>:<path>`, `:<path>`) or {@link setPath} gives, with the mode
+ * of its entry (a symbolic link is left as it is); textconv goes through the driver's cache
+ * (`diff.<driver>.cachetextconv`) and needs a host textconv runner, without which the blob is
+ * printed as `-p` prints it. In the batch modes the path is each line's rest (the header keeps
+ * the object's own size, as git's) and a converted blob is held whole, as git holds it.
+ *
+ * `%(objectsize:disk)` and `%(deltabase)` read the object's pack entry header or loose file
+ * (`objectDiskInfoOf`); a `remote-object-info` line prints them empty, as git.
+ *
+ * Not implemented: `--follow-symlinks`, `--filter` (2.5x). `--unordered` lists objects in
  * the store's listing order, not pack order. The promisor-remote warning of
  * `--batch-all-objects` is not printed.
  */
 export class CatFileCommand extends PlumbingCommand {
   private mode?: CatFileMode;
+  /** The on-disk measures, for `%(objectsize:disk)` and `%(deltabase)` */
+  private diskInfo?: Promise<ObjectDiskInfo>;
   private type?: string;
   private object?: string;
+  private path?: string;
   private batch?: CatFileBatchMode;
   private format?: string;
   private buffer?: boolean;
@@ -95,6 +115,7 @@ export class CatFileCommand extends PlumbingCommand {
   setMode(mode: CatFileMode): this {
     this.checkCallable();
     this.mode = mode;
+    this.modeSetLast = true;
     return this;
   }
 
@@ -102,6 +123,13 @@ export class CatFileCommand extends PlumbingCommand {
   setType(type: string): this {
     this.checkCallable();
     this.type = type;
+    return this;
+  }
+
+  /** `--path=<path>`: the path `--textconv`/`--filters` convert for (ignored in batch modes). */
+  setPath(path: string): this {
+    this.checkCallable();
+    this.path = path;
     return this;
   }
 
@@ -148,8 +176,12 @@ export class CatFileCommand extends PlumbingCommand {
   setBatchAllObjects(all: boolean): this {
     this.checkCallable();
     this.allObjects = all;
+    if (all) this.modeSetLast = false;
     return this;
   }
+
+  /** Whether {@link setMode} came after {@link setBatchAllObjects} (both git's cmdmodes) */
+  private modeSetLast = false;
 
   /** `--unordered` (with `--batch-all-objects`): the store's order, not sorted by id. */
   setUnordered(unordered: boolean): this {
@@ -204,9 +236,27 @@ export class CatFileCommand extends PlumbingCommand {
   /** The option checks of cmd_cat_file that the setters can still break. */
   private checkOptions(): void {
     const usage = (message: string) => new PlumbingError(`fatal: ${message}`, 129);
+    const transform = this.mode === "textconv" || this.mode === "filters";
+    if (this.path !== undefined && !transform) {
+      throw usage("'--path=<path|tree-ish>' needs '--filters' or '--textconv'");
+    }
+    if (transform && this.allObjects) {
+      // OPT_CMDMODE: --batch-all-objects is a cmdmode too, refused by parse_options
+      const [first, second] = this.modeSetLast
+        ? ["--batch-all-objects", `--${this.mode}`]
+        : [`--${this.mode}`, "--batch-all-objects"];
+      throw new PlumbingError(
+        this.compatibility === "2.43"
+          ? `error: ${second} is incompatible with ${first}`
+          : `error: options '${second}' and '${first}' cannot be used together`,
+        129,
+      );
+    }
     if (this.batch) {
-      if (this.mode) throw usage(`'-${modeLetter(this.mode)}' is incompatible with batch mode`);
-      if (this.object !== undefined || this.type !== undefined) {
+      if (this.mode && !transform)
+        throw usage(`'-${modeLetter(this.mode)}' is incompatible with batch mode`);
+      // with --textconv/--filters git takes the transform branch first and ignores arguments
+      if (!transform && (this.object !== undefined || this.type !== undefined)) {
         throw usage("batch modes take no arguments");
       }
       return;
@@ -223,6 +273,9 @@ export class CatFileCommand extends PlumbingCommand {
               : undefined;
     if (batchOption) throw usage(`'${batchOption}' requires a batch mode`);
     if (this.mode) {
+      if (this.object === undefined && transform) {
+        throw usage(`<rev> required with '--${this.mode}'`);
+      }
       if (this.object === undefined) {
         throw usage(`<object> required with '-${modeLetter(this.mode)}'`);
       }
@@ -230,6 +283,13 @@ export class CatFileCommand extends PlumbingCommand {
     } else if (this.object === undefined || this.type === undefined) {
       throw usage("only two arguments allowed in <type> <object> mode, not 1");
     }
+  }
+
+  /** The batch modes' transform (`--textconv`, `--filters`) */
+  private get transformMode(): "textconv" | "filters" | undefined {
+    return this.batch && (this.mode === "textconv" || this.mode === "filters")
+      ? this.mode
+      : undefined;
   }
 
   private get objects(): GitObjects {
@@ -299,15 +359,23 @@ export class CatFileCommand extends PlumbingCommand {
   private async catOne(name: string): Promise<number> {
     const resolver = this.revisionResolver();
     let id: ObjectId | undefined;
+    const transform = this.mode === "textconv" || this.mode === "filters";
     try {
       // GET_OID_HASH_ANY: an id of the compatibility format (full or abbreviated) names the
       // object as that format sees it (its storage object converted)
-      id = await resolver.resolve(name, { onlyToDie: true, hashAny: true });
+      id = await resolver.resolve(name, {
+        onlyToDie: true,
+        hashAny: true,
+        requirePath: transform && this.path === undefined,
+      });
     } finally {
       for (const line of resolver.warnings) this.warn(line);
       resolver.warnings.length = 0;
     }
     if (id === undefined) throw new PlumbingError(`fatal: Not a valid object name ${name}`);
+    // GET_OID_RECORD_PATH: the path and mode the name read (a mode it did not read: 0100644)
+    const path = this.path ?? resolver.lastPath ?? "";
+    const mode = resolver.lastMode ?? 0o100644;
     const compat = this.compatIdOf(id);
     if (compat) return this.catOneCompat(id, compat);
     const couldNotGetInfo = () =>
@@ -335,6 +403,25 @@ export class CatFileCommand extends PlumbingCommand {
         return (await this.objects.has(id)) ? 0 : 1;
       case "pretty":
         return this.pretty(name, await this.replaced(id));
+      case "filters": {
+        const object = await this.read(await this.replaced(id));
+        if (!object) {
+          this.warn(`error: cannot read object ${id} '${path}'`);
+          return 255;
+        }
+        await this.write(
+          object.type === "blob" ? await this.filtered(path, mode, id, object.bytes) : object.bytes,
+        );
+        return 0;
+      }
+      case "textconv": {
+        const converted = await this.textconv(path, mode, await this.replaced(id), id);
+        if (converted) {
+          await this.write(converted);
+          return 0;
+        }
+        return this.pretty(name, await this.replaced(id));
+      }
       default:
         return this.catTyped(name, id, this.type as string);
     }
@@ -402,6 +489,67 @@ export class CatFileCommand extends PlumbingCommand {
         );
         return 0;
       }
+    }
+  }
+
+  /**
+   * filter_object's conversion of a blob: `convert_to_working_tree` for `path` when `mode` is
+   * a regular file's (smudge filter, `eol`, `ident`, `working-tree-encoding`).
+   */
+  private async filtered(
+    path: string,
+    mode: number,
+    id: ObjectId,
+    bytes: Uint8Array,
+  ): Promise<Uint8Array> {
+    if ((mode & S_IFMT) !== S_IFREG) return bytes;
+    const filter = this.worktreeAccess?.contentFilter;
+    if (!filter) return bytes;
+    try {
+      const conversion = await filter.checkout(path);
+      if (!conversion) return bytes;
+      return await conversion.apply(bytes, {
+        onWarning: (message) => this.warn(message),
+        metadata: { blob: id },
+      });
+    } catch (error) {
+      if (
+        error instanceof FilterDriverError ||
+        (error instanceof Error &&
+          error.message === "true/false are no valid working-tree-encodings")
+      ) {
+        throw new PlumbingError(`fatal: ${(error as Error).message}`);
+      }
+      throw error;
+    }
+  }
+
+  /** The diff command whose textconv caches this run shares (git's per-process caches) */
+  private textconvDiff?: DiffCommand;
+
+  /**
+   * textconv_object: the output of `path`'s textconv driver over the blob `target` (read for
+   * `id`, the name the cache is keyed by), or undefined when no driver applies.
+   */
+  private async textconv(
+    path: string,
+    mode: number,
+    target: ObjectId,
+    id: ObjectId,
+  ): Promise<Uint8Array | undefined> {
+    this.textconvDiff ??= new DiffCommand(this._workingCopy);
+    const read = async () => {
+      const object = await this.read(target);
+      if (!object) throw new PlumbingError(`fatal: unable to read ${id}`);
+      return object.bytes;
+    };
+    try {
+      return await this.textconvDiff.textconvBlob(path, mode, read, id);
+    } catch (error) {
+      if (error instanceof GitApiError) throw error;
+      // fill_textconv: run_textconv fails without a line of its own (finish_command's
+      // status), then the death
+      throw new PlumbingError("fatal: unable to read files to diff");
     }
   }
 
@@ -490,11 +638,9 @@ export class CatFileCommand extends PlumbingCommand {
   /** batch_objects */
   private async runBatch(): Promise<number> {
     const compatibility = this.compatibility;
-    // --batch-command defers %(objectsize:disk)/%(deltabase) to the first local object: a
-    // remote-object-info line prints them empty, as git
-    const format = parseBatchFormat(this.format ?? DEFAULT_BATCH_FORMAT, compatibility, {
-      deferUnsupported: this.batch === "command",
-    });
+    // a remote-object-info line of --batch-command prints %(objectsize:disk)/%(deltabase)
+    // empty, as git
+    const format = parseBatchFormat(this.format ?? DEFAULT_BATCH_FORMAT, compatibility);
     const plain = this.format === undefined || this.format === DEFAULT_BATCH_FORMAT;
     const state: BatchState = {
       format,
@@ -524,7 +670,7 @@ export class CatFileCommand extends PlumbingCommand {
     for await (const line of lines) {
       let name = line;
       let rest: string | undefined;
-      if (format.splitOnWhitespace) {
+      if (format.splitOnWhitespace || this.transformMode) {
         const split = /[ \t]/.exec(line);
         if (split) {
           name = line.slice(0, split.index);
@@ -730,6 +876,16 @@ export class CatFileCommand extends PlumbingCommand {
     await this.write(state.delim);
   }
 
+  /** `disk_sizep` and `delta_base_oid` of the object info batch_object_write asks for. */
+  private async onDisk(id: ObjectId, data: BatchObjectData): Promise<void> {
+    this.diskInfo ??= objectDiskInfoOf(this._workingCopy);
+    const info = await this.diskInfo;
+    const diskSize = await info.diskSize(id);
+    const deltaBase = await info.deltaBase(id);
+    if (diskSize !== undefined) data.diskSize = diskSize;
+    if (deltaBase !== undefined) data.deltaBase = deltaBase;
+  }
+
   /** batch_object_write */
   private async batchObjectWrite(
     state: BatchState,
@@ -752,6 +908,7 @@ export class CatFileCommand extends PlumbingCommand {
     }
     data.type = info.type;
     data.size = info.size;
+    if (state.format.needsDisk) await this.onDisk(target, data);
     let content: Uint8Array | undefined;
     if (this.useMailmap && (info.type === "commit" || info.type === "tag")) {
       const object = await this.read(target);
@@ -764,7 +921,17 @@ export class CatFileCommand extends PlumbingCommand {
       : `${expandBatchFormat(state.format, data)}${state.delim}`;
     await this.write(header);
     if (!state.contents) return;
-    if (info.type === "blob") {
+    if (info.type === "blob" && this.transformMode) {
+      // print_object_or_die: the line's rest is the path, the blob held whole
+      if (data.rest === undefined) throw new PlumbingError(`fatal: missing path for '${data.id}'`);
+      const object = await this.read(target);
+      if (!object) throw new PlumbingError(`fatal: could not convert '${data.id}' ${data.rest}`);
+      const converted =
+        this.transformMode === "filters"
+          ? await this.filtered(data.rest, 0o100644, data.id, object.bytes)
+          : ((await this.textconv(data.rest, 0o100644, target, data.id)) ?? object.bytes);
+      await this.write(converted);
+    } else if (info.type === "blob") {
       await this.streamBlob(target);
     } else {
       if (!content) {
@@ -794,39 +961,6 @@ const MAX_ALLOWED_OBJ_LIMIT = 10000;
 
 /** cat-file.c's MAX_REMOTE_OBJ_INFO_LINE: a URL of 8 KiB and the ids (GIT_MAX_HEXSZ + 1 each). */
 const MAX_REMOTE_OBJ_INFO_LINE = 8 * 1024 + MAX_ALLOWED_OBJ_LIMIT * (64 + 1);
-
-/**
- * alias.c's split_cmdline: words split on whitespace, quotes removed, a backslash escaping
- * the next character outside single quotes; split_cmdline_strerror's text on an error.
- */
-function splitCmdline(line: string): string[] | string {
-  // one word to begin with; every whitespace run ends one and starts the next (a trailing
-  // run leaves an empty last word, as git's)
-  const args: string[] = [];
-  let current = "";
-  let quoted = "";
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i] as string;
-    if (!quoted && /[ \t\n\r]/.test(c)) {
-      args.push(current);
-      current = "";
-      while (i + 1 < line.length && /[ \t\n\r]/.test(line[i + 1] as string)) i++;
-    } else if (!quoted && (c === "'" || c === '"')) {
-      quoted = c;
-    } else if (c === quoted) {
-      quoted = "";
-    } else {
-      if (c === "\\" && quoted !== "'") {
-        i++;
-        if (i >= line.length) return "cmdline ends with \\";
-      }
-      current += line[i];
-    }
-  }
-  if (quoted) return "unclosed quote";
-  args.push(current);
-  return args;
-}
 
 function modeLetter(mode: CatFileMode): string {
   return mode === "type" ? "t" : mode === "size" ? "s" : mode === "exists" ? "e" : "p";

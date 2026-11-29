@@ -118,6 +118,11 @@ export interface ServeOverDuplexOptions {
   /** receive-pack: git's `receive.maxInputSize` (see `ReceivePackConfig.maxInputSize`) */
   maxInputSize?: number;
   /**
+   * receive-pack: the largest object a pushed pack may hold (see
+   * `ReceivePackConfig.maxObjectSize`); never read from a repository's config
+   */
+  maxObjectSize?: number;
+  /**
    * receive-pack: git's `receive.certNonceSeed` (advertise `push-cert=<nonce>`; see
    * `PushCertSettings.nonceSeed`)
    */
@@ -210,6 +215,13 @@ export interface ServeOverDuplexOptions {
    * an unexpected line
    */
   allowSidebandAll?: boolean;
+  /**
+   * Protocol v2 upload-pack acknowledges every have it holds, repeats and parents of an
+   * earlier have included, as git before 2.45 (`process_haves`' `common`). Default false:
+   * git 2.45+ acknowledges a have only when no child of it (and no copy) came first in the
+   * request (`do_got_oid`'s `THEY_HAVE`, `send_acks` over `have_obj`)
+   */
+  acknowledgeEveryHave?: boolean;
   /** Protocol v2 `packfile-uris` (git's `uploadpack.blobPackfileUri` values) */
   blobPackfileUris?: readonly string[];
   /**
@@ -359,6 +371,7 @@ export async function serveOverDuplex(options: ServeOverDuplexOptions): Promise<
       (useV2 || service === "git-receive-pack" ? undefined : options.uploadPackRequestPolicy),
     ...(options.allowRefInWant ? { allowRefInWant: true } : {}),
     ...(options.allowSidebandAll ? { allowSidebandAll: true } : {}),
+    ...(options.acknowledgeEveryHave ? { acknowledgeEveryHave: true } : {}),
     ...(options.blobPackfileUris?.length ? { blobPackfileUris: options.blobPackfileUris } : {}),
     ...(options.bundleUris !== undefined && service !== "git-receive-pack"
       ? { bundleUris: options.bundleUris }
@@ -390,9 +403,12 @@ export async function serveOverDuplex(options: ServeOverDuplexOptions): Promise<
     currentBranch: options.currentBranch,
     receivePack: {
       hooks: options.hooks,
+      // GIT_NAMESPACE as given, for the hooks receive-pack runs
+      ...(namespace ? { namespaceName: options.namespace } : {}),
       maxCommands: options.maxCommands,
       keepAliveMs: options.receiveKeepAliveMs ?? options.keepAliveMs,
       ...(options.maxInputSize ? { maxInputSize: options.maxInputSize } : {}),
+      ...(options.maxObjectSize !== undefined ? { maxObjectSize: options.maxObjectSize } : {}),
       ...pushCertificatesOf(options),
       ...(options.unpackLimit !== undefined ? { unpackLimit: options.unpackLimit } : {}),
       ...(options.afterPush ? { afterPush: options.afterPush } : {}),

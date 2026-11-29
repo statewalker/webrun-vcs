@@ -158,6 +158,8 @@ export interface HttpServerOptions {
   allowRefInWant?: boolean;
   /** Protocol v2: `fetch=... sideband-all` (git's `uploadpack.allowSidebandAll`) */
   allowSidebandAll?: boolean;
+  /** Protocol v2 acknowledges every have held (git before 2.45; see `ProcessConfiguration`) */
+  acknowledgeEveryHave?: boolean;
   /**
    * Protocol v2: `fetch=... packfile-uris` and the `uploadpack.blobPackfileUri` values
    * (`<object-hash> <pack-hash> <uri>`): objects left out of the pack for a client taking
@@ -340,6 +342,8 @@ export interface ReceivePackServerOptions {
   advertiseAtomic?: boolean;
   /** git's `receive.maxInputSize` (see `ReceivePackConfig.maxInputSize`) */
   maxInputSize?: number;
+  /** The largest object a pushed pack may hold (see `ReceivePackConfig.maxObjectSize`) */
+  maxObjectSize?: number;
   /** Signed pushes (see `ReceivePackConfig.pushCertificates`) */
   pushCertificates?: PushCertSettings;
   /** git's `receive.certNonceSeed` (over `pushCertificates.nonceSeed`) */
@@ -963,6 +967,7 @@ export async function handleUploadPackV2(
     requestPolicy: options.requestPolicy ?? "ANY",
     ...(options.allowRefInWant ? { allowRefInWant: true } : {}),
     ...(options.allowSidebandAll ? { allowSidebandAll: true } : {}),
+    ...(options.acknowledgeEveryHave ? { acknowledgeEveryHave: true } : {}),
     ...(options.blobPackfileUris?.length ? { blobPackfileUris: options.blobPackfileUris } : {}),
     ...(options.bundleUris !== undefined ? { bundleUris: options.bundleUris } : {}),
     ...(advertisedSessionId(options) !== undefined
@@ -1319,6 +1324,7 @@ export async function handleReceivePack(
       maxCommands: rp.maxCommands,
       keepAliveMs: rp.receiveKeepAliveMs ?? rp.keepAliveMs,
       ...(rp.maxInputSize ? { maxInputSize: rp.maxInputSize } : {}),
+      ...(rp.maxObjectSize !== undefined ? { maxObjectSize: rp.maxObjectSize } : {}),
       ...pushCertificatesOf(rp),
       ...(rp.unpackLimit !== undefined ? { unpackLimit: rp.unpackLimit } : {}),
       ...(rp.afterPush ? { afterPush: rp.afterPush } : {}),
@@ -1349,6 +1355,8 @@ export async function handleReceivePack(
       repoPath: context.repoPath,
       ...(context.remoteUser !== undefined ? { remoteUser: context.remoteUser } : {}),
       ...(context.remoteAddr !== undefined ? { remoteAddr: context.remoteAddr } : {}),
+      // GIT_NAMESPACE as given, for the hooks receive-pack runs
+      ...(view.namespace ? { namespaceName: options.namespace } : {}),
       // a push refused as a whole is a 403, its body unread
       authorizeFailure: "fatal",
       // a pack refused once the head is out is read and dropped (at most the body limit):
@@ -1524,6 +1532,8 @@ export interface HttpHandlerOptions {
   allowRefInWant?: boolean;
   /** v2 `sideband-all` (see {@link HttpServerOptions.allowSidebandAll}) */
   allowSidebandAll?: boolean;
+  /** v2 ACKs of every have (see {@link HttpServerOptions.acknowledgeEveryHave}) */
+  acknowledgeEveryHave?: boolean;
   /**
    * Protocol v2: `fetch=... packfile-uris` and the `uploadpack.blobPackfileUri` values
    * (`<object-hash> <pack-hash> <uri>`): objects left out of the pack for a client taking
@@ -1589,6 +1599,7 @@ export function createHttpHandler(
     advertiseObjectInfo,
     allowRefInWant,
     allowSidebandAll,
+    acknowledgeEveryHave,
     blobPackfileUris,
     bundleUris,
     advertiseSID,
@@ -1622,6 +1633,7 @@ export function createHttpHandler(
       advertiseObjectInfo,
       ...(allowRefInWant ? { allowRefInWant } : {}),
       ...(allowSidebandAll ? { allowSidebandAll } : {}),
+      ...(acknowledgeEveryHave ? { acknowledgeEveryHave } : {}),
       ...(blobPackfileUris?.length ? { blobPackfileUris } : {}),
       ...(bundleUris !== undefined ? { bundleUris } : {}),
       ...(advertiseSID ? { advertiseSID } : {}),

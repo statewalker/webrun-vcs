@@ -587,13 +587,22 @@ export async function* listObjects(
       yield { id, type: "commit" };
     }
 
+    /**
+     * git's process_tree: a tree, then its entries in tree order, each subtree walked where it
+     * stands (depth first), so the list order (the delta search's tie-break, the write order)
+     * is git's traversal order.
+     */
     async function* walkTree(root: ObjectId, rootPath: string): AsyncGenerator<ListedObject> {
-      const stack: { id: ObjectId; path: string; depth: number }[] = [
-        { id: root, path: rootPath, depth: 0 },
-      ];
+      type Item = { id: ObjectId; path: string; depth: number; tree: boolean };
+      const stack: Item[] = [{ id: root, path: rootPath, depth: 0, tree: true }];
       while (stack.length) {
-        const { id, path, depth } = stack.pop() as { id: ObjectId; path: string; depth: number };
+        const { id, path, depth, tree } = stack.pop() as Item;
         if (has(id, UNINTERESTING | ADDED)) continue;
+        if (!tree) {
+          set(id, ADDED);
+          yield { id, type: "blob", path };
+          continue;
+        }
         // process_tree's core.maxTreeDepth (the root at depth 0)
         if (depth > maxTreeDepth) throw new TreeDepthError();
         set(id, ADDED);
@@ -601,7 +610,7 @@ export async function* listObjects(
         if (!o) continue;
         if (o.type !== "tree") throw new Error(`object ${id} is a ${o.type}, not a tree`);
         yield { id, type: "tree", path };
-        const subtrees: { id: ObjectId; path: string; depth: number }[] = [];
+        const entries: Item[] = [];
         const data = o.data;
         // entries already listed or excluded are skipped before their names are decoded
         for (let at = 0; at < data.length; ) {
@@ -612,15 +621,9 @@ export async function* listObjects(
           const eid = bytesToHex(data.subarray(e.nul + 1, e.nul + 1 + raw));
           const name = decodeGitPath(data.subarray(e.nameStart, e.nul));
           const p = path ? `${path}/${name}` : name;
-          if (e.kind === TREE) subtrees.push({ id: eid, path: p, depth: depth + 1 });
-          else {
-            flags.addAt(data, e.nul + 1, ADDED);
-            yield { id: eid, type: "blob", path: p };
-          }
+          entries.push({ id: eid, path: p, depth: depth + 1, tree: e.kind === TREE });
         }
-        // depth first, in tree order
-        for (let i = subtrees.length - 1; i >= 0; i--)
-          stack.push(subtrees[i] as (typeof subtrees)[0]);
+        for (let i = entries.length - 1; i >= 0; i--) stack.push(entries[i] as Item);
       }
     }
 

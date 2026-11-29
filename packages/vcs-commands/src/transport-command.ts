@@ -6,18 +6,23 @@ import {
   type HttpCredentialHelper,
   type ProgressInfo,
 } from "@statewalker/vcs-transport";
+import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import {
   type BundleUriHost,
   createBundleUriHost,
   fetchBundleUri,
 } from "./commands/bundle/index.js";
+import { configuresCredentialHelper, credentialHelperOf } from "./commands/credential-helper.js";
+import { hookRunnerOf } from "./commands/git-hooks.js";
 import { hostEnvironmentOf } from "./commands/git-ident.js";
 import { httpClientSettingsOf } from "./commands/http-config.js";
+import { remoteHookSession } from "./commands/local-transport.js";
 import { createPromisorFetcher, promisorOf } from "./commands/promisor-remote.js";
 import {
   bundleRemoteOf,
   httpSessionSettings,
+  localLazyFetchOf,
   openResolvedRemote,
   type PreparedRemote,
   prepareRemote,
@@ -81,17 +86,21 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
   protected credentialHelper?: HttpCredentialHelper;
   /** git's `warning:` lines of the HTTP client */
   protected warningCallback?: (line: string) => void;
+  /** The helper built from `credential.helper` for this command (see {@link httpCredentialHelper}) */
+  private configCredentialHelper?: HttpCredentialHelper | null;
 
   constructor(workingCopy: WorkingCopy) {
     super(workingCopy);
     // a partial clone's lazy fetch during the call (a clone's checkout, a pull's merge) reaches
-    // the promisor remote as this command does: its transports, credentials, headers, timeout;
+    // the promisor remote as this command does: its transports, credentials, headers, timeout,
+    // credential helper and warning sink;
     // the store's previous fetcher comes back when the call ends
     this.aroundEntryPoints(() => {
       if (
         !this.transportRegistry &&
         !this.credentials &&
         !this.headers &&
+        !this.credentialHelper &&
         this.timeout === undefined
       ) {
         return undefined;
@@ -102,6 +111,10 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       const fetcher = createPromisorFetcher(this._workingCopy, {
         ...this.promisorFetcherAuth(),
         ...(this.timeout !== undefined ? { timeout: this.timeout } : {}),
+        // git's child fetch reads credential.helper: the helper is asked per URL, so the
+        // guarded commands hand it over too
+        ...(this.credentialHelper ? { credentialHelper: this.credentialHelper } : {}),
+        ...(this.warningCallback ? { warningCallback: this.warningCallback } : {}),
       });
       promisor.setFetcher(fetcher);
       return () => {
@@ -233,6 +246,24 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
   }
 
   /**
+   * The credential helper this command's HTTP requests ask: the one given to
+   * {@link setCredentialHelper}, else, when the configuration names a `credential.helper`
+   * and the host has a hook runner, git's helpers of that configuration (credential.c through
+   * {@link credentialHelperOf}: their stderr in the hook output), as git's transports read
+   * them; else none.
+   */
+  protected httpCredentialHelper(): HttpCredentialHelper | undefined {
+    if (this.credentialHelper) return this.credentialHelper;
+    if (this.configCredentialHelper === undefined) {
+      this.configCredentialHelper =
+        hookRunnerOf(this._workingCopy) && configuresCredentialHelper(this._workingCopy)
+          ? credentialHelperOf(this._workingCopy, { hooks: this.hooks })
+          : null;
+    }
+    return this.configCredentialHelper ?? undefined;
+  }
+
+  /**
    * Receives the `warning:` lines git's HTTP client prints on stderr (`rate limited, waiting
    * <n> seconds before retry`).
    */
@@ -349,8 +380,23 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       ...(this.gzipRequests !== undefined ? { gzipRequests: this.gzipRequests } : {}),
       protocolVersion: protocolVersionOf(RemoteConfigStore.from(this._workingCopy)),
       httpSettings: (url) => this.httpSettingsFor(url),
-      ...(this.credentialHelper ? { credentialHelper: this.credentialHelper } : {}),
+      ...credentialHelperOption(this.httpCredentialHelper()),
       ...httpSessionSettings(this._workingCopy),
+      // a local remote's upload-pack runs the protected uploadpack.packObjectsHook through
+      // this host's runner, in the remote's git directory, with local_repo_env cleared
+      localHooks: (remote) => remoteHookSession(this._workingCopy, remote, { localPush: true }),
+      // GIT_NAMESPACE: what a local remote's upload-pack and receive-pack serve
+      ...(() => {
+        const namespace = hostEnvironmentOf(this._workingCopy)?.namespace;
+        return namespace ? { namespace } : {};
+      })(),
+      // GIT_NO_LAZY_FETCH=0: a local remote's upload-pack fetches what it lacks
+      ...localLazyFetchOf(hostEnvironmentOf(this._workingCopy), {
+        transports: this.getTransports(),
+        ...(this.credentialHelper ? { credentialHelper: this.credentialHelper } : {}),
+        ...(this.timeout !== undefined ? { timeout: this.timeout } : {}),
+        ...(this.warningCallback ? { warningCallback: this.warningCallback } : {}),
+      }),
     };
   }
 
@@ -398,10 +444,33 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
     message(line: string): void;
     setConfigValue?(key: string, value: string): Promise<void>;
     tempFileName?(): string;
+    /** The hash bundle headers are read in (default the repository's) */
+    objectFormat?: ObjectFormat;
   }): BundleUriHost {
     const store = RemoteConfigStore.from(this._workingCopy);
     const worktree = repositoryPlaceOf(this._workingCopy);
+    const environment = hostEnvironmentOf(this._workingCopy);
     return createBundleUriHost({
+      ...(options.objectFormat ? { objectFormat: options.objectFormat } : {}),
+      // git 2.46+'s unbundle_from_file: VERIFY_BUNDLE_FSCK under fetch_pack_fsck_objects, an
+      // index-pack --fsck-objects given no message types (fetch.fsck.* is not read)
+      ...(options.compatibility !== "2.43"
+        ? {
+            fsckObjects: async () => {
+              const { fetchFsckOf } = await import("./commands/fsck/index.js");
+              return fetchFsckOf({
+                value: (key) => (/^fetch\.fsck\./i.test(key) ? undefined : store.value(key)),
+                compatibility: options.compatibility,
+                ...(environment
+                  ? {
+                      readFile: (path: string) => environment.readFile(path),
+                      home: environment.home,
+                    }
+                  : {}),
+              });
+            },
+          }
+        : {}),
       workingCopy: this._workingCopy,
       setRef: (name, id, log) => this.refsStore.set(name, id, log),
       getRef: async (name) => (await this.refsStore.resolve(name).catch(() => undefined))?.objectId,
@@ -411,7 +480,7 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       ...(options.remoteUrl !== undefined ? { remoteUrl: options.remoteUrl } : {}),
       ...(this.credentials ? { credentials: this.credentials } : {}),
       ...(this.headers ? { headers: this.headers } : {}),
-      ...(this.credentialHelper ? { credentialHelper: this.credentialHelper } : {}),
+      ...credentialHelperOption(this.httpCredentialHelper()),
       httpSettings: (url) => this.httpSettingsFor(url),
       configValue: (key) => store.value(key),
       setConfigValue:
@@ -474,4 +543,11 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       onProgressMessage: this.progressMessageCallback,
     };
   }
+}
+
+/** The `credentialHelper` option of a session or host, when there is one. */
+function credentialHelperOption(helper: HttpCredentialHelper | undefined): {
+  credentialHelper?: HttpCredentialHelper;
+} {
+  return helper ? { credentialHelper: helper } : {};
 }

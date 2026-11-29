@@ -116,6 +116,8 @@ export interface NodeGitHostEnvironment {
     >
   >;
   httpVariables?: Partial<Record<(typeof HTTP_VARIABLES)[number], string>>;
+  /** `$COLUMNS` (term_columns) */
+  columns?: string;
   diffVariables?: Partial<Record<(typeof DIFF_VARIABLES)[number], string>>;
   tempDirectory?: string;
   readFile(path: string): Promise<Uint8Array | undefined>;
@@ -139,6 +141,7 @@ export interface NodeGitHostEnvironment {
   attrSource?: string;
   noReplaceObjects?: boolean;
   noLazyFetch?: boolean;
+  namespace?: string;
   smartHttp?: boolean;
   breakingChanges?: boolean;
   indexVersion?: string;
@@ -503,6 +506,7 @@ export function createNodeGitHostEnvironment(
     programVariables,
     httpVariables,
     diffVariables,
+    ...(env.COLUMNS !== undefined ? { columns: env.COLUMNS } : {}),
     // git's `$TMPDIR`, else `/tmp` (tempfile.c's `mks_tempfile_t`)
     tempDirectory: env.TMPDIR || "/tmp",
     ...(options.defaultEditor !== undefined ? { defaultEditor: options.defaultEditor } : {}),
@@ -582,6 +586,8 @@ export function createNodeGitHostEnvironment(
     // git: set to anything (even empty) turns replace refs off
     ...(env.GIT_NO_REPLACE_OBJECTS !== undefined ? { noReplaceObjects: true } : {}),
     ...(env.GIT_NO_LAZY_FETCH !== undefined ? { noLazyFetch: envBool(env.GIT_NO_LAZY_FETCH) } : {}),
+    // the ref namespace a local transport's upload-pack/receive-pack serve (inherited)
+    ...(env.GIT_NAMESPACE ? { namespace: env.GIT_NAMESPACE } : {}),
     ...(env.GIT_SMART_HTTP !== undefined ? { smartHttp: envBool(env.GIT_SMART_HTTP) } : {}),
     ...(options.breakingChanges ? { breakingChanges: true } : {}),
     // the object format of a new repository (validate_hash_algorithm), as given

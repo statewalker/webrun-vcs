@@ -32,6 +32,7 @@ import {
   computeDeltaIslands,
   createGitObjects,
   joinPath,
+  loadMultiPackIndex,
   objectFormatOf,
   objectsWithoutLazyFetch,
   type PackFile,
@@ -65,6 +66,7 @@ import {
 import { listReachableObjects } from "./reachable-objects.js";
 import { assertObjectsAtGitDir } from "./relocated-objects.js";
 import { geometricRepack } from "./repack-geometric.js";
+import { writeIncrementalMidx } from "./repack-midx-incremental.js";
 import { assertObjectsDeletable, readRepositoryFormat } from "./repository-format.js";
 import { updateServerInfo } from "./server-info.js";
 import { filesStagingStore } from "./storage/loose/files-staging-store.js";
@@ -198,8 +200,27 @@ export interface RepackOptions extends RepackTarget {
    * the packs that stay (`.keep` packs, the new ones, and with `all: false` every existing pack)
    * is written before anything is removed, the new pack preferred (`multiPackIndexWrite` with
    * `--stdin-packs`). A bitmap asked for (`writeBitmaps`) then goes to the midx, not the pack.
+   *
+   * `"incremental"` (`--write-midx=incremental`, git 2.55+) rebuilds the incremental chain
+   * instead (`writeIncrementalMidx`): without `geometric` a new layer of the new packs goes on top
+   * of the chain, and with `all` and `deleteRedundant` the packs the chain names stay
+   * (`existing_packs_retain_midx_packs`); with `geometric` only the tip layer's packs take part
+   * in the progression (and only when the layer has `midxNewLayerThreshold` packs), and layers
+   * are compacted by `midxSplitFactor`. Packs removed then clear only a plain midx naming them,
+   * never the chain.
    */
-  writeMidx?: boolean;
+  writeMidx?: boolean | "incremental";
+  /** `repack.midxSplitFactor` (default 2; git dies below 2, see `RepackCommand`) */
+  midxSplitFactor?: number;
+  /** `repack.midxNewLayerThreshold` (default 8; git dies below 1) */
+  midxNewLayerThreshold?: number;
+  /**
+   * git master (after 2.56) for `writeMidx: "incremental"`: the new layer also takes the packs
+   * `midx_included_packs` names that the chain below it lacks (kept packs, packs that stay,
+   * cruft packs the midx must contain), so its bitmap closes over them; 2.55 and 2.56 leave them
+   * out (see `WriteIncrementalMidxOptions.includedPacks`).
+   */
+  incrementalMidxClosure?: boolean;
   /**
    * The `pack.*` settings (`readPackWriteSettings`): read from the config (with
    * `environment`'s system, global and command-line config) when not given. `deltaSearch`
@@ -449,8 +470,9 @@ export interface RepackResult {
   /** `filter`: the pack of the objects the filter left out (`pack-<id>`), when any was */
   filteredPack?: string;
   /**
-   * No pack but `filteredPack` was written: git prints `Nothing new to pack.` before it writes
-   * the filtered pack
+   * pack-objects wrote no pack (`packName` is "" unless `filteredPack` was written): git prints
+   * `Nothing new to pack.`, then still removes the replaced packs (`-a -d`), writes the cruft
+   * or filtered pack and prunes the packed loose objects (`-d`)
    */
   nothingNew?: boolean;
   /** `cruft`: the cruft packs written (`pack-<id>`), when any was */
@@ -530,6 +552,9 @@ export async function snapshotPacks(packs: PackSet): Promise<PackSnapshot> {
  */
 export async function repack(options: RepackOptions): Promise<RepackResult | null> {
   assertObjectsAtGitDir(options.gitDir ?? ".git", "repack", options.objects, options.packs);
+  // 2.43 has no --write-midx=incremental (refused before anything is written)
+  if (options.writeMidx === "incremental" && options.compatibility === "2.43")
+    throw new Error("repack --write-midx=incremental needs git 2.55 or later");
   // repack deletes what the new pack replaces: not in a precious-objects repo (git: "cannot
   // delete packs in a precious-objects repo")
   // git's errors reading the alternates are printed and repack goes on (see gc)
@@ -637,7 +662,7 @@ export async function repackListed(
     (bitmaps.explicit === true && !options.writeMidx);
   // --write-midx: a bitmap asked for is the midx's (pack-objects writes none), only when
   // write_bitmaps > 0 (-b or repack.writeBitmaps)
-  const midxBitmap = options.writeMidx === true && bitmaps.mode === "loud";
+  const midxBitmap = !!options.writeMidx && bitmaps.mode === "loud";
   if (options.writeMidx) bitmaps.mode = "off";
 
   // -a: everything reachable but what .keep packs hold (all of it with --pack-kept-objects);
@@ -716,7 +741,15 @@ export async function repackListed(
   // nothing new: --filter's write_filtered_pack still runs over the existing packs (git's
   // `names` then holds only the filtered pack, so no "Nothing new to pack.")
   const nothingNew = ids.length === 0 && promised.length === 0 && unreachable.length === 0;
-  if (nothingNew && (!options.filter || dryRun)) return null;
+  // with nothing new pack-objects writes no pack, but git's repack still goes on: -a -d removes
+  // every replaced pack (loosening per --unpack-unreachable), --cruft writes its cruft pack,
+  // -d prunes the packed loose objects (statewalker/webrun-vcs#389), --write-midx writes its
+  // midx
+  const goesOn =
+    !dryRun && (options.filter || deleteRedundant || (all && options.cruft) || options.writeMidx);
+  if (nothingNew && !goesOn) return null;
+  // no pack, no bitmap (and none of its warnings)
+  if (nothingNew) bitmaps.mode = "off";
   if ((exclusions || options.filter) && bitmaps.mode !== "off") {
     // the promisor objects are not packed with the rest: no closure for a bitmap
     if (bitmaps.mode === "loud") warnings.push(NO_CLOSURE_BITMAP_WARNING);
@@ -767,10 +800,20 @@ export async function repackListed(
   };
   // pack.writeReverseIndex: a `.rev` beside each pack written (git 2.41+ default)
   const installOptions = { writeReverseIndex: settings.writeReverseIndex };
+  const install = async (source: Parameters<typeof packs.install>[0]) => {
+    const written = await packs.install(source, installOptions);
+    // generated_pack_install: a pack written under the name of one already there loses the
+    // `.rev` it did not write (installPack keeps or adds one when it writes them)
+    if (settings.writeReverseIndex === false) {
+      const rev = joinPath(packDir, `pack-${written.packId}.rev`);
+      if ((await files.stats(rev))?.kind === "file") await files.remove(rev);
+    }
+    return written;
+  };
   // the promisor pack first, with its (empty) `.promisor` file, as repack-promisor.c writes it
   let promisorPack: string | undefined;
   if (promised.length > 0) {
-    const written = await packs.install(writePack(objects, promised, packOptions), installOptions);
+    const written = await install(writePack(objects, promised, packOptions));
     promisorPack = written.packId;
     if (packs.writePromisor) await packs.writePromisor(promisorPack, "");
     else await files.write(joinPath(packDir, `pack-${promisorPack}.promisor`), []);
@@ -784,7 +827,7 @@ export async function repackListed(
     ...packOptions,
     ...(options.progress ? { progress: options.progress } : {}),
   });
-  const installed = await packs.install(stream, installOptions);
+  const installed = await install(stream);
   // Install before remove: every reader finds each object in the new pack from now on
   await packs.refresh();
   let bitmapWritten: boolean;
@@ -834,15 +877,13 @@ export async function repackListed(
         }
       }
       if (left.length > 0) {
-        filteredPack = (await packs.install(writePack(objects, left, packOptions), installOptions))
-          .packId;
+        filteredPack = (await install(writePack(objects, left, packOptions))).packId;
         filteredCount = left.length;
         newPacks.add(filteredPack);
         await packs.refresh();
       }
     }
-    if (!mainPack && !filteredPack) return null;
-    const packId = (mainPack ?? filteredPack) as string;
+    const packId = mainPack ?? filteredPack;
     const count = mainPack ? mainCount : filteredCount;
     // Only packs of the snapshot, and none modified since the walk started (defence in depth)
     const replacedPacks: { pack: Pack; modified?: number }[] = [];
@@ -924,22 +965,74 @@ export async function repackListed(
       if (modified !== undefined && modified !== r.modified && modified > snapshot.walkStartedAt)
         removable.splice(i, 1);
     }
+    const incrementalMidx = options.writeMidx === "incremental";
+    // existing_packs_retain_midx_packs: with -a -d and an incremental midx, the packs the
+    // chain names stay (its layers kept as they are still name them)
+    if (incrementalMidx && all && deleteRedundant) {
+      const chain = (
+        await loadMultiPackIndex(files, packDir, { objectFormat: objectFormatOf(objects) }).catch(
+          () => undefined,
+        )
+      )?.midx;
+      if (chain)
+        for (let i = removable.length - 1; i >= 0; i--)
+          if (
+            chain.containsPack(
+              `${packNameOf((removable[i] as (typeof removable)[number]).pack)}.pack`,
+            )
+          )
+            removable.splice(i, 1);
+    }
     const packsRemoved = removable.map((r) => packNameOf(r.pack));
     // --write-midx: the midx of what stays, written before anything is removed
     let midxWritten: string | undefined;
-    if (options.writeMidx) {
+    const include = new Set<string>();
+    if (incrementalMidx) {
+      // write_midx_incremental's append plan: the new packs on top of the chain
+      let includedPacks: ((base: unknown) => string[]) | undefined;
+      if (options.incrementalMidxClosure) {
+        // midx_included_packs: kept packs, the new ones, the existing packs that stay, and the
+        // cruft packs that stay when the midx must contain them (always without -a)
+        const mustContainCruft =
+          !all || (options.midxMustContainCruft ?? bitmaps.settings?.midxMustContainCruft ?? true);
+        const removed = new Set(removable.map((r) => r.pack.packId));
+        const names: string[] = [];
+        for (const p of [...kept, ...keptInCore]) names.push(`${packNameOf(p)}.idx`);
+        for (const id of newPacks) names.push(`pack-${id}.idx`);
+        for (const p of replaced) {
+          if (removed.has(p.packId)) continue;
+          const cruftPack = await files.exists(joinPath(packDir, `${packNameOf(p)}.mtimes`));
+          if (!cruftPack || mustContainCruft) names.push(`${packNameOf(p)}.idx`);
+        }
+        includedPacks = () => names;
+      }
+      const hashes = await writeIncrementalMidx({
+        files,
+        gitDir,
+        names: [...newPacks].sort(),
+        ...(includedPacks ? { includedPacks } : {}),
+        ...(options.midxSplitFactor !== undefined ? { splitFactor: options.midxSplitFactor } : {}),
+        bitmap: midxBitmap,
+        compatibility: options.compatibility ?? "2.56",
+        ...(options.environment ? { environment: options.environment } : {}),
+        objectFormat: objectFormatOf(objects),
+      });
+      midxWritten = hashes.at(-1);
+    } else if (options.writeMidx) {
       const removed = new Set(removable.map((r) => r.pack.packId));
-      const include = new Set<string>();
       for (const p of [...kept, ...keptInCore]) include.add(`${packNameOf(p)}.idx`);
       for (const id of newPacks) include.add(`pack-${id}.idx`);
       for (const p of replaced) if (!removed.has(p.packId)) include.add(`${packNameOf(p)}.idx`);
+    }
+    // write_midx_included_packs writes nothing when no pack stays (nothing reachable)
+    if (options.writeMidx && !incrementalMidx && include.size > 0) {
       const midx = await multiPackIndexWrite({
         files,
         gitDir,
         compatibility: options.compatibility ?? "2.56",
         ...(options.environment ? { environment: options.environment } : {}),
         stdinPacks: [...include].sort(),
-        preferredPack: `pack-${packId}.pack`,
+        ...(packId ? { preferredPack: `pack-${packId}.pack` } : {}),
         bitmap: midxBitmap,
         ...(options.writeMidxBitmap ? { writeBitmap: options.writeMidxBitmap } : {}),
       });
@@ -960,7 +1053,7 @@ export async function repackListed(
         files,
         packDir,
         packsRemoved.map((name) => `${name}.pack`),
-        { wroteIncremental: false, objectFormat: objectFormatOf(objects) },
+        { wroteIncremental: incrementalMidx, objectFormat: objectFormatOf(objects) },
       );
     if (packsRemoved.length) await packs.remove(removable.map((r) => r.pack));
 
@@ -975,7 +1068,7 @@ export async function repackListed(
     }
 
     return {
-      packName: `pack-${packId}`,
+      packName: packId ? `pack-${packId}` : "",
       objectCount: count,
       looseObjectsRemoved,
       packsRemoved,

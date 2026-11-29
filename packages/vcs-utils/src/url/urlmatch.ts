@@ -368,6 +368,7 @@ export function* urlMatchedEntries<E extends { key: string }>(
   section: string,
   url: NormalizedUrl,
   key?: string,
+  options: UrlMatchedEntriesOptions = {},
 ): Generator<{ name: string; entry: E; match: UrlMatch }> {
   const best = new Map<string, UrlMatch>();
   for (const entry of entries) {
@@ -377,19 +378,37 @@ export function* urlMatchedEntries<E extends { key: string }>(
     let match = NO_URL_MATCH;
     const dot = rest.lastIndexOf(".");
     if (dot >= 0) {
-      const pattern = normalizeUrl(rest.slice(0, dot), { allowGlobs: true });
-      if (isUrlNormalizeError(pattern)) continue;
-      const matched = matchUrls(url, pattern);
-      if (!matched) continue;
-      match = matched;
+      const configUrl = rest.slice(0, dot);
+      const pattern = normalizeUrl(configUrl, { allowGlobs: true });
+      if (isUrlNormalizeError(pattern)) {
+        if (!options.fallbackMatch?.(configUrl)) continue;
+      } else {
+        const matched = matchUrls(url, pattern);
+        if (!matched) continue;
+        match = matched;
+      }
       rest = rest.slice(dot + 1);
     }
     if (key !== undefined && rest !== key) continue;
     const previous = best.get(rest);
-    if (previous && compareUrlMatches(match, previous) < 0) continue;
+    if (!options.selectAll && previous && compareUrlMatches(match, previous) < 0) continue;
     best.set(rest, match);
     yield { name: rest, entry, match };
   }
+}
+
+/** How {@link urlMatchedEntries} picks entries beyond git's defaults (`struct urlmatch_config`). */
+export interface UrlMatchedEntriesOptions {
+  /**
+   * Every matching entry is passed on, however well its URL matched (`select_fn` answering 0
+   * for all, as credential.c's `select_all`)
+   */
+  selectAll?: boolean;
+  /**
+   * Asked for a subsection `url_normalize` refuses (git's `fallback_match_fn`, credential.c's
+   * `match_partial_url`): true takes the entry as matching (with no URL match to compare)
+   */
+  fallbackMatch?(configUrl: string): boolean;
 }
 
 /**

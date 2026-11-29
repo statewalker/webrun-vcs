@@ -21,6 +21,7 @@ import {
 } from "../src/index.js";
 import { gitOk, openOurs, put } from "./merge-native-helpers.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform !== "win32" ? describe : describe.skip;
 
@@ -81,6 +82,9 @@ function exportArgs(cmd: FastExportCommand, args: string[]): FastExportCommand {
     else if (opt === "--show-original-ids") cmd.setShowOriginalIds(true);
     else if (opt === "--mark-tags") cmd.setMarkTags(true);
     else if (opt === "--progress") cmd.setProgressEvery(Number(value));
+    else if (opt === "--find-copies-harder") cmd.setFindCopiesHarder(true);
+    else if (/^-M/.test(arg)) cmd.setFindRenames(arg.slice(2) || true);
+    else if (/^-C/.test(arg)) cmd.setFindCopies(arg.slice(2) || true);
     else cmd.addArgument(arg);
   }
   return cmd;
@@ -222,7 +226,7 @@ describeGit("git fast-export against native git", () => {
     g(repo, "merge", "-q", "-s", "ours", "main");
   });
 
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
   it('t9350-fast-export.sh: "fast-export | fast-import"', async () => {
     const { stdout } = await exportTwin(["--all"]);
@@ -506,7 +510,7 @@ describeGit("git fast-import against native git", () => {
     commitA = gitOk(root, base, "rev-parse", "HEAD").trim();
   });
 
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
   const C = "committer C O Mitter <committer@example.com> 1112912473 -0700";
   const A = "author A U Thor <author@example.com> 1112912473 -0700";
@@ -872,5 +876,307 @@ checkpoint
 
 `;
     await importTwin(base, stream);
+  });
+});
+
+/** test_commit: `<name>.t` (or `file`) holding `content`, committed as `name`, tagged `name`. */
+function testCommit(dir: string, name: string, file = `${name}.t`, content = name): void {
+  put(dir, file, `${content}\n`);
+  g(dir, "add", file);
+  g(dir, "commit", "-q", "-m", name);
+  g(dir, "tag", name);
+}
+
+/** Imports both streams natively into empty repositories: both must give the same history. */
+function roundTripTwin(ours: string, native: string, args: string[] = []): void {
+  const a = emptyRepo(`rt-${Math.random().toString(36).slice(2, 8)}`);
+  const b = emptyRepo(`rt-${Math.random().toString(36).slice(2, 8)}`);
+  const ra = gitIn(a, ["fast-import", "--quiet", ...args], Buffer.from(ours, "latin1"));
+  const rb = gitIn(b, ["fast-import", "--quiet", ...args], Buffer.from(native, "latin1"));
+  expect(ra.status).toBe(rb.status);
+  expect(repositoryState(a)).toEqual(repositoryState(b));
+}
+
+/** exportTwin, then our stream and native git's both fed to native fast-import. */
+async function exportRoundTrip(args: string[], dir: string, importArgs: string[] = []) {
+  const expected = await exportTwin(args, dir);
+  const ours = await oursExport(dir, args);
+  roundTripTwin(ours.stdout, expected.stdout, importArgs);
+  return expected;
+}
+
+describeGit("git fast-export path limiting against native git", () => {
+  let limit: string;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "fast-export-paths-native-"));
+    const version = gitOk(root, root, "--version");
+    compatibility = /git version 2\.(\d+)/.exec(version)?.[1] === "43" ? "2.43" : "2.56";
+    // t9350's 'setup for limiting exports by PATH'
+    limit = emptyRepo("limit-by-paths");
+    put(limit, "there", "hi\n");
+    g(limit, "add", "there");
+    g(limit, "commit", "-q", "-m", "First file");
+    put(limit, "bar", "foo\n");
+    g(limit, "add", "bar");
+    g(limit, "commit", "-q", "-m", "Second file");
+    g(limit, "tag", "-a", "-m", "msg", "mytag");
+    put(limit, "bar", "foo\nmorefoo\n");
+    g(limit, "add", "bar");
+    g(limit, "commit", "-q", "-m", "Change to second file");
+  });
+
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  it('t9350-fast-export.sh: "dropping tag of filtered out object"', async () => {
+    await exportRoundTrip(["--tag-of-filtered-object=drop", "mytag", "--", "there"], limit);
+  });
+
+  it('t9350-fast-export.sh: "rewriting tag of filtered out object"', async () => {
+    const { stdout } = await exportRoundTrip(
+      ["--tag-of-filtered-object=rewrite", "mytag", "--", "there"],
+      limit,
+    );
+    expect(stdout).toContain("tag mytag\nfrom :2\n");
+  });
+
+  it("aborts on a tag of a filtered out object by default", async () => {
+    const { status, stderr } = await exportTwin(["mytag", "--", "there"], limit);
+    expect(status).toBe(128);
+    expect(stderr).toContain("tags unexported object");
+  });
+
+  it('t9350-fast-export.sh: "rewrite tag predating pathspecs to nothing"', async () => {
+    const dir = emptyRepo("rewrite_tag_predating_pathspecs");
+    testCommit(dir, "initial");
+    g(dir, "tag", "-a", "-m", "Some old tag", "v0.0.0.0.0.0.1");
+    testCommit(dir, "bar");
+    const { stdout } = await exportRoundTrip(
+      ["--tag-of-filtered-object=rewrite", "--all", "--", "bar.t"],
+      dir,
+    );
+    expect(stdout).toContain(`from ${"0".repeat(40)}`);
+    await exportTwin(["--tag-of-filtered-object=drop", "--all", "--", "bar.t"], dir);
+  });
+
+  it('t9350-fast-export.sh: "path limiting with import-marks does not lose unmodified files", "path limiting works"', async () => {
+    // t9350's history up to 'import/export-marks': simple starts at marks~2 (main~1)
+    const dir = emptyRepo("simple");
+    put(dir, "file0", "break it\n");
+    put(dir, "file", "Wohlauf\n");
+    g(dir, "add", "file0", "file");
+    g(dir, "commit", "-q", "-m", "initial");
+    put(dir, "file", "die Luft\n");
+    put(dir, "file2", "geht frisch\n");
+    g(dir, "add", "file", "file2");
+    g(dir, "commit", "-q", "-m", "second");
+    put(dir, "file2", "und\n");
+    g(dir, "commit", "-q", "-m", "third", "file2");
+    g(dir, "checkout", "-q", "-b", "simple", "main~1");
+    await exportTwin(["--export-marks=marks", "simple", "--", "file"], dir);
+    gitIn(dir, ["fast-export", "--export-marks=marks", "simple", "--", "file"]);
+    put(dir, "file", "die Luft\nmore content\n");
+    g(dir, "commit", "-q", "-m", "next", "file");
+    const { stdout } = await exportTwin(
+      ["--import-marks=marks", "simple", "--", "file", "file0"],
+      dir,
+    );
+    expect(stdout).toContain("file0");
+    const limited = await exportRoundTrip(["simple", "--", "file"], dir);
+    const files = new Set(
+      limited.stdout
+        .split("\n")
+        .filter((l) => l.startsWith("M "))
+        .map((l) => l.slice(l.lastIndexOf(" ") + 1)),
+    );
+    expect([...files]).toEqual(["file"]);
+    // parse_options takes the first `--`: what follows must be a revision or an existing
+    // file (verify_filename), unless a second `--` comes
+    await exportTwin(["simple", "file"], dir);
+    await exportTwin(["simple", "--", "no-such-file"], dir);
+    await exportTwin(["simple", "--", "--", "no-such-file"], dir);
+    await exportTwin(["--", "simple", "file"], dir);
+    // no revision: nothing is exported (no default revision), whatever the paths
+    await exportTwin(["--", "file"], dir);
+    await exportTwin(["file"], dir);
+    // parse_options stops at `--end-of-options`: a `--` after it is setup_revisions'
+    await exportTwin(["--end-of-options", "simple", "--", "no-such-file"], dir);
+    await exportTwin(["--end-of-options", "simple", "--", "--", "file"], dir);
+  });
+
+  it('t9350-fast-export.sh: "avoid corrupt stream with non-existent mark"', async () => {
+    const dir = emptyRepo("avoid_non_existent_mark");
+    testCommit(dir, "important-path");
+    testCommit(dir, "ignored");
+    g(dir, "branch", "A");
+    g(dir, "branch", "B");
+    put(dir, "important-path.t", "important-path\nfoo\n");
+    g(dir, "add", "important-path.t");
+    testCommit(dir, "more", "changes.t", "changes");
+    await exportRoundTrip(["--all", "--", "important-path.t"], dir, ["--force"]);
+  });
+
+  it("limits merges, directories and wildcards, rewriting parents past filtered commits", async () => {
+    const dir = emptyRepo("merges");
+    testCommit(dir, "base", "d/a.t");
+    testCommit(dir, "other", "e/b.t");
+    g(dir, "checkout", "-q", "-b", "side");
+    testCommit(dir, "side1", "d/c.t");
+    testCommit(dir, "side2", "e/b.t", "side");
+    g(dir, "checkout", "-q", "main");
+    testCommit(dir, "main1", "d/a.t", "main");
+    testCommit(dir, "main2", "f.t");
+    g(dir, "merge", "-q", "--no-ff", "-m", "merge side", "side");
+    testCommit(dir, "after", "e/b.t", "after");
+    g(dir, "tag", "-a", "-m", "on other", "annotated", "other");
+    g(dir, "branch", "only-e", "other");
+    for (const paths of [["d"], ["e/b.t"], ["*.t"], ["d/a.t", "f.t"], [":(exclude)d"]]) {
+      await exportRoundTrip(["--tag-of-filtered-object=rewrite", "--all", "--", ...paths], dir);
+      await exportTwin(["--tag-of-filtered-object=drop", "main", "side", "--", ...paths], dir);
+    }
+    await exportTwin(["--tag-of-filtered-object=rewrite", "main~1..main", "--", "e"], dir);
+    await exportTwin(
+      [
+        "--reference-excluded-parents",
+        "--tag-of-filtered-object=rewrite",
+        "main~1..main",
+        "--",
+        "e",
+      ],
+      dir,
+    );
+    await exportTwin(["--full-tree", "main", "--", "e"], dir);
+  });
+});
+
+describeGit("git fast-export rename and copy detection against native git", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "fast-export-copies-native-"));
+    const version = gitOk(root, root, "--version");
+    compatibility = /git version 2\.(\d+)/.exec(version)?.[1] === "43" ? "2.43" : "2.56";
+  });
+
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  it('t9350-fast-export.sh: "setup copies", "fast-export -C -C | fast-import"', async () => {
+    // t9350's history up to 'rein', then 'setup copies'
+    const dir = emptyRepo("copies");
+    put(dir, "file0", "break it\n");
+    put(dir, "file", "Wohlauf\n");
+    g(dir, "add", "file0", "file");
+    g(dir, "commit", "-q", "-m", "initial");
+    put(dir, "file", "die Luft\n");
+    put(dir, "file2", "geht frisch\n");
+    g(dir, "add", "file", "file2");
+    g(dir, "commit", "-q", "-m", "second");
+    put(dir, "file2", "und\n");
+    g(dir, "commit", "-q", "-m", "third", "file2");
+    g(dir, "tag", "rein");
+    g(dir, "checkout", "-q", "-b", "copy", "rein");
+    g(dir, "mv", "file", "file3");
+    g(dir, "commit", "-q", "-m", "move1");
+    put(dir, "file4", "und\n");
+    g(dir, "add", "file4");
+    g(dir, "mv", "file2", "file5");
+    g(dir, "commit", "-q", "-m", "copy1");
+    put(dir, "file6", "die Luft\n");
+    g(dir, "add", "file6");
+    g(dir, "commit", "-q", "-m", "copy2");
+    put(dir, "file6", "die Luft\nmore text\neven more text\n");
+    g(dir, "add", "file6");
+    g(dir, "commit", "-q", "-m", "modify");
+    put(dir, "file7", "die Luft\nmore text\neven more text\ntest\n");
+    g(dir, "add", "file7");
+    g(dir, "commit", "-q", "-m", "copy_modify");
+    const { stdout } = await exportRoundTrip(["-C", "-C", "--signed-tags=strip", "--all"], dir);
+    expect(stdout).toMatch(/^C file2 file4$/m);
+    await exportRoundTrip(["-C", "--all"], dir);
+    await exportRoundTrip(["-M", "--all"], dir);
+    await exportRoundTrip(["--find-copies-harder", "-C", "copy~3..copy"], dir);
+    await exportTwin(["-C", "-C", "--no-data", "copy"], dir);
+    // imported marks name commits only: -C -C lists the unchanged paths' blobs again
+    gitIn(dir, ["fast-export", "--export-marks=cmarks", "copy~2"]);
+    await exportTwin(["-C", "-C", "--import-marks=cmarks", "copy"], dir);
+  });
+
+  it('t9350-fast-export.sh: "when using -C, do not declare copy when source of copy is also modified"', async () => {
+    const dir = emptyRepo("src");
+    put(dir, "file.txt", "a_line\n");
+    g(dir, "add", "file.txt");
+    g(dir, "commit", "-q", "-m", "1st_commit");
+    put(dir, "file2.txt", "a_line\n");
+    put(dir, "file.txt", "a_line\nanother_line\n");
+    g(dir, "add", "file.txt", "file2.txt");
+    g(dir, "commit", "-q", "-m", "2nd_commit");
+    await exportRoundTrip(["--all", "-C"], dir);
+    await exportRoundTrip(["--all", "-C", "-C"], dir);
+  });
+
+  it("writes renames, copies, renames with changes and quoted paths as git does", async () => {
+    const dir = emptyRepo("renames");
+    const text = (n: number) =>
+      Array.from({ length: 20 }, (_, i) => `line ${i} of file ${n}`).join("\n") + "\n";
+    put(dir, "a.txt", text(1));
+    put(dir, "d/b.txt", text(2));
+    put(dir, "d/c.txt", text(3));
+    put(dir, "keep.txt", text(4));
+    g(dir, "add", ".");
+    g(dir, "commit", "-q", "-m", "base");
+    g(dir, "mv", "a.txt", "path with space.txt");
+    g(dir, "commit", "-q", "-m", "plain rename to a quoted path");
+    execFileSync("mkdir", ["-p", join(dir, "e")]);
+    g(dir, "mv", "d/b.txt", "e/b.txt");
+    put(dir, "e/b.txt", `${text(2)}one more line\n`);
+    g(dir, "add", "-A");
+    g(dir, "commit", "-q", "-m", "rename with a change");
+    put(dir, "caf\u00e9.txt", text(4));
+    put(dir, 'copy"quote.txt', `${text(3)}x\n`);
+    g(dir, "add", "-A");
+    g(dir, "commit", "-q", "-m", "copies of an unchanged path");
+    g(dir, "mv", "d", "moved");
+    g(dir, "commit", "-q", "-m", "directory rename");
+    put(dir, "keep.txt", `${text(4)}changed\n`);
+    put(dir, "keep-copy.txt", text(4));
+    g(dir, "add", "-A");
+    g(dir, "commit", "-q", "-m", "copy of a changed path");
+    g(dir, "mv", "e/b.txt", "b.txt");
+    g(dir, "rm", "-q", "path with space.txt");
+    put(dir, "e/b.txt", "replaced\n");
+    g(dir, "add", "-A");
+    g(dir, "commit", "-q", "-m", "rename and a new file in its place");
+    for (const opts of [["-M"], ["-M90%"], ["-C"], ["-C", "-C"], ["-C30"], ["-M", "-C"]]) {
+      await exportRoundTrip([...opts, "main"], dir);
+    }
+    await exportTwin(["-M", "main", "--", "e", "b.txt"], dir);
+    await exportTwin(["-C", "-C", "main", "--", "moved", 'copy"quote.txt'], dir);
+  });
+
+  it("takes the last of -M and -C as git's option parser does, and reads no diff.renameLimit", async () => {
+    const dir = emptyRepo("option-order");
+    const text = (n: number) =>
+      Array.from({ length: 20 }, (_, i) => `line ${i} of file ${n}`).join("\n") + "\n";
+    put(dir, "a1.txt", text(1));
+    put(dir, "a2.txt", text(2));
+    g(dir, "add", ".");
+    g(dir, "commit", "-q", "-m", "base");
+    put(dir, "a1.txt", `${text(1)}changed\n`);
+    put(dir, "c1.txt", `${text(1)}near copy\n`);
+    g(dir, "mv", "a2.txt", "b2.txt");
+    put(dir, "b2.txt", `${text(2)}edited\n`);
+    g(dir, "add", "-A");
+    g(dir, "commit", "-q", "-m", "modify, copy and rename");
+    for (const opts of [
+      ["-C", "-M"],
+      ["-C30", "-M"],
+      ["-M90%", "-C"],
+      ["-C", "-C", "-M"],
+      ["--find-copies-harder", "-M"],
+      ["--find-copies-harder"],
+    ]) {
+      await exportTwin([...opts, "main"], dir);
+    }
+    g(dir, "config", "diff.renameLimit", "1");
+    await exportTwin(["-M", "main"], dir);
+    await exportTwin(["-C", "main"], dir);
   });
 });

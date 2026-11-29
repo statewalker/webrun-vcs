@@ -20,8 +20,21 @@
 
 import type { ObjectId, TreeEntry } from "@statewalker/vcs-core";
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { DEFAULT_RENAME_LIMIT } from "../../rename/index.js";
+import { ChangeType, type DiffEntry } from "../../results/diff-entry.js";
 import { quoteCStyleBody } from "../../results/quote-path.js";
+import { DiffCommand } from "../diff-command.js";
+import type { LogResult } from "../log-command.js";
 import { configValue } from "../merge-config.js";
+import {
+  ALL_ENTRIES_INTERESTING,
+  ALL_ENTRIES_NOT_INTERESTING,
+  ENTRY_NOT_INTERESTING,
+  parsePathspecItem,
+  type TreePathspec,
+  treeEntryInteresting,
+  treePathspec,
+} from "../pathspec.js";
 import { PlumbingCommand, PlumbingError } from "../plumbing-command.js";
 import { RevListCommand } from "../rev-list-command.js";
 import {
@@ -46,10 +59,15 @@ const NULL_SHA1 = "0".repeat(40);
 
 /** One changed path of a commit's diff against its parent (diff_filepair). */
 interface FilePair {
-  status: "A" | "D" | "M" | "T";
+  /** `=`: an unchanged path `-C -C` lists (find_copies_harder), a copy source only */
+  status: "A" | "D" | "M" | "T" | "R" | "C" | "=";
   path: string;
   mode: number;
   id: ObjectId | undefined;
+  /** The old side's path (a rename's or copy's source), mode and id */
+  oldPath?: string;
+  oldMode?: number;
+  oldId?: ObjectId;
 }
 
 /**
@@ -147,7 +165,18 @@ function applyRefspecs(specs: readonly ExportRefspec[], name: string): string | 
  * name get `reset` lines, annotated tags `tag` commands, at the end. Marks are numbered as
  * git numbers them, so the stream is git's byte for byte.
  *
- * Not supported: pathspecs, `--anonymize`, rename and copy detection (`-M`, `-C`).
+ * Paths after the revisions (`-- <path>...`, or {@link addPath}) limit the export as git's
+ * walk does: only commits changing them are written, with their parents rewritten past the
+ * others and their `M`/`D` lines limited to the paths; refs and tags of commits left out move
+ * to the nearest exported ancestor (git's `rewrite_commit`), or are reset to the null id when
+ * none is left. With `--import-marks`, paths imply `--full-tree`, as in git.
+ *
+ * `-M`, `-C` and `-C -C` ({@link setFindRenames}, {@link setFindCopies}) run diffcore's
+ * rename and copy detection over each commit's diff and write `R`/`C` lines as git does: a
+ * copy or rename whose source was already changed in the commit is written as the new
+ * file's `M` line, one that changes its content also gets one.
+ *
+ * Not supported: `--anonymize`.
  *
  * Version differences (`setCompatibility`): 2.43 finds a tag's signature only as a PGP
  * signature after a newline and words several messages with a capital letter; 2.5x knows
@@ -155,6 +184,12 @@ function applyRefspecs(specs: readonly ExportRefspec[], name: string): string | 
  */
 export class FastExportCommand extends PlumbingCommand {
   private readonly revisions: string[] = [];
+  private readonly paths: string[] = [];
+  /** diff_options' `detect_rename`: the last of `-M`/`-C` wins, as git parses them. */
+  private detectRename?: "rename" | "copy";
+  /** diff_options' `rename_score`, as the last `-M`/`-C` gave it (`true`: the default). */
+  private renameScore: true | string = true;
+  private findCopiesHarder = false;
   private progressEvery = 0;
   private signedTags: SignMode = "abort";
   private signedCommits: SignMode = "strip";
@@ -182,6 +217,10 @@ export class FastExportCommand extends PlumbingCommand {
   private readonly shown = new Set<ObjectId>();
   private progressCounter = 0;
   private quotePathFully = true;
+  /** The paths limiting the export, as tree-diff matches them */
+  private pathspec?: TreePathspec;
+  /** fast-export.c's rewrite_commit over the walk (the commit itself before it) */
+  private rewrite: (id: ObjectId) => ObjectId | null = (id) => id;
 
   private outputStream?: WritableStream<Uint8Array>;
 
@@ -203,10 +242,62 @@ export class FastExportCommand extends PlumbingCommand {
     }
   }
 
-  /** A revision argument (`main`, `^v1`, `a..b`, `--all`, ...), as `git rev-list` reads it. */
+  /**
+   * An argument as git's `setup_revisions` reads it: a revision (`main`, `^v1`, `a..b`,
+   * `--all`, ...), `--`, or a path. As in git, the first `--` is fast-export's own (its
+   * option parser drops it), so paths after it must exist in the worktree (or look like a
+   * pathspec) as any argument that names no revision; only a second `--` takes them as given.
+   */
   addArgument(arg: string): this {
     this.checkCallable();
     this.revisions.push(arg);
+    return this;
+  }
+
+  /**
+   * `-M[<n>]` / `--find-renames[=<n>]`: renames written as `R` lines (`true` for the default
+   * 50% threshold, else git's `90%`, `9`, `.9`).
+   */
+  setFindRenames(value: boolean | string = true): this {
+    this.checkCallable();
+    if (value === false) {
+      this.detectRename = undefined;
+      return this;
+    }
+    // diff_opt_find_renames: the score is reset, the mode is renames whatever came before
+    this.renameScore = value;
+    this.detectRename = "rename";
+    return this;
+  }
+
+  /**
+   * `-C[<n>]` / `--find-copies[=<n>]`: renames and copies written as `R`/`C` lines; given
+   * twice, as git's `-C -C`, unchanged paths are copy sources too ({@link setFindCopiesHarder}).
+   */
+  setFindCopies(value: boolean | string = true): this {
+    this.checkCallable();
+    if (value === false) {
+      this.detectRename = undefined;
+      return this;
+    }
+    // diff_opt_find_copies: a second -C while copies are on finds them harder
+    this.renameScore = value;
+    if (this.detectRename === "copy") this.findCopiesHarder = true;
+    else this.detectRename = "copy";
+    return this;
+  }
+
+  /** `--find-copies-harder`: every path of the parent is a copy source. */
+  setFindCopiesHarder(harder: boolean): this {
+    this.checkCallable();
+    this.findCopiesHarder = harder;
+    return this;
+  }
+
+  /** A pathspec element limiting the export, taken as given (git's `-- -- <path>`). */
+  addPath(path: string): this {
+    this.checkCallable();
+    this.paths.push(path);
     return this;
   }
 
@@ -373,6 +464,15 @@ export class FastExportCommand extends PlumbingCommand {
 
     // the command line's entries (rev_cmdline_info), objects as named
     const parsed = await this.revList().setCommittish(false).resolve();
+    const paths = [...this.paths, ...parsed.paths];
+    if (paths.length > 0) {
+      const items = paths.map((p) => parsePathspecItem(p));
+      // parse_pathspec: only exclusions match everything else
+      if (items.every((i) => i.exclude)) items.push(parsePathspecItem("."));
+      this.pathspec = treePathspec(items);
+    }
+    // git: `if (import_filename && revs.prune_data.nr) full_tree = 1;`
+    if (this.importMarksPath !== undefined && paths.length > 0) this.fullTree = true;
     const extraRefs = new Map<string, ObjectId>();
     const tagRefs: { name: string; tag: ObjectId }[] = [];
     /** revision_sources set before the walk (get_tags_and_duplicates) */
@@ -433,8 +533,11 @@ export class FastExportCommand extends PlumbingCommand {
     }
 
     // the walk: git's --topo-order, reversed, with each commit's source
-    const walk = this.revList().setOrder("topo").setReverse(true).setSource(true);
-    const commits = this.revisions.length > 0 ? await walk.call() : [];
+    const walk = this.revList().setOrder("topo").setReverse(true).setSource(true).setParents(true);
+    // no revision named: nothing walked (fast-export sets no default revision)
+    const commits = parsed.entries.some((e) => !e.exclude)
+      ? await walk.call()
+      : ([] as LogResult[]);
     for await (const commit of commits) {
       if (this.shown.has(commit.id)) continue;
       let name = preset.get(commit.id);
@@ -444,12 +547,19 @@ export class FastExportCommand extends PlumbingCommand {
         name = (tip !== undefined ? preset.get(tip) : undefined) ?? source;
       }
       extraRefs.delete(name);
-      await this.handleCommit(commit.id, name);
+      await this.handleCommit(commit.id, name, commit.parents);
     }
+    this.rewrite = (id) => walk.rewriteCommit(id);
 
     const sortedExtras = [...extraRefs.entries()].sort(([a], [b]) => compareBytes(a, b));
     for (let i = sortedExtras.length - 1; i >= 0; i--) {
-      const [name, id] = sortedExtras[i] as [string, ObjectId];
+      const [name, tip] = sortedExtras[i] as [string, ObjectId];
+      // refs pointing to commits seen, or to their nearest exported ancestor
+      const id = this.rewrite(tip);
+      if (id === null) {
+        await this.out(`reset ${bin(name)}\nfrom ${NULL_SHA1}\n\n`);
+        continue;
+      }
       const mark = this.marks.get(id);
       if (!mark) {
         await this.out(`reset ${bin(name)}\nfrom ${this.referenceExcluded ? id : NULL_SHA1}\n\n`);
@@ -479,8 +589,23 @@ export class FastExportCommand extends PlumbingCommand {
 
   private revList(): RevListCommand {
     const cmd = new RevListCommand(this.workingCopy);
-    for (const r of this.revisions) cmd.addRevision(r);
+    const args = this.setupArguments();
+    if (this.paths.length > 0 && !args.includes("--")) args.push("--");
+    for (const a of [...args, ...this.paths]) cmd.addArgument(a);
     return cmd;
+  }
+
+  /**
+   * The arguments setup_revisions gets: fast-export's parse_options stops at the first `--`,
+   * which it drops (what follows is read as more arguments: paths must then exist, unless a
+   * second `--` comes), or at `--end-of-options`, which git 2.44+ keeps for setup_revisions
+   * (`PARSE_OPT_KEEP_UNKNOWN_OPT`) and 2.43 drops; a `--` after it reaches setup_revisions.
+   */
+  private setupArguments(): string[] {
+    const args = [...this.revisions];
+    const stop = args.findIndex((a) => a === "--" || a === "--end-of-options");
+    if (stop >= 0 && (args[stop] === "--" || this.compatibility === "2.43")) args.splice(stop, 1);
+    return args;
   }
 
   private marksFilesOrDie(): FastMarksFiles {
@@ -564,7 +689,11 @@ export class FastExportCommand extends PlumbingCommand {
     return bytes.includes(" ") ? `"${bytes}"` : bytes;
   }
 
-  private async handleCommit(id: ObjectId, refname: string): Promise<void> {
+  private async handleCommit(
+    id: ObjectId,
+    refname: string,
+    walkParents?: readonly ObjectId[],
+  ): Promise<void> {
     const raw = await readObjectBytes(this.objects, id);
     if (!raw) this.die(`could not read commit ${id}`);
     const buffer = latin1((raw as { bytes: Uint8Array }).bytes);
@@ -582,6 +711,8 @@ export class FastExportCommand extends PlumbingCommand {
       if (line.startsWith("tree ")) tree = line.slice(5);
       else if (line.startsWith("parent ")) parents.push(line.slice(7));
     }
+    // the parents as the walk has them (rewritten past the commits a pathspec leaves out)
+    if (walkParents) parents.splice(0, parents.length, ...walkParents);
 
     // the headers after the committer: encoding, then the signatures
     let encoding: string | undefined;
@@ -619,11 +750,13 @@ export class FastExportCommand extends PlumbingCommand {
 
     // the diff against the first parent, when it is exported (or referenced)
     const first = parents[0];
+    const ps = this.pathspec;
     const pairs =
       first !== undefined && (this.marks.has(first) || this.referenceExcluded) && !this.fullTree
-        ? await this.diffTrees(await this.treeOf(first), tree)
-        : await this.diffTrees(undefined, tree);
+        ? await this.diffTrees(await this.treeOf(first), tree, "", [], ps)
+        : await this.diffTrees(undefined, tree, "", [], ps);
     for (const p of pairs) if (p.mode !== GITLINK_MODE) await this.exportBlob(p.id);
+    const changes = await this.detectRenames(pairs);
 
     const mark = this.markNext(id, true);
     let reencoded: string | undefined;
@@ -678,21 +811,121 @@ export class FastExportCommand extends PlumbingCommand {
       i++;
     }
     if (this.fullTree) text += "deleteall\n";
-    text += this.fileChanges(pairs);
+    text += this.fileChanges(changes);
     text += "\n";
     await this.out(text);
     await this.showProgress();
   }
 
+  /**
+   * diffcore_std's rename and copy detection over the queue (`-M`, `-C`, `-C -C`); the
+   * queue itself without them. Unchanged pairs (`-C -C`) are copy sources only.
+   */
+  private async detectRenames(pairs: readonly FilePair[]): Promise<FilePair[]> {
+    const changed = pairs.filter((p) => p.status !== "=");
+    // diff_setup_done: find_copies_harder turns copy detection on, whatever -M said after it
+    const detect = this.findCopiesHarder ? "copy" : this.detectRename;
+    if (detect === undefined) return changed;
+    const queue: DiffEntry[] = changed.map((p) => {
+      if (p.status === "A") {
+        return {
+          changeType: ChangeType.ADD,
+          newPath: p.path,
+          newId: p.id,
+          newMode: p.mode,
+        } as DiffEntry;
+      }
+      if (p.status === "D") {
+        return {
+          changeType: ChangeType.DELETE,
+          oldPath: p.path,
+          oldId: p.oldId,
+          oldMode: p.oldMode,
+        } as DiffEntry;
+      }
+      return {
+        changeType: ChangeType.MODIFY,
+        oldPath: p.path,
+        newPath: p.path,
+        oldId: p.oldId,
+        newId: p.id,
+        oldMode: p.oldMode,
+        newMode: p.mode,
+      } as DiffEntry;
+    });
+    const sources = new Map<string, { mode: number; id: ObjectId }>();
+    for (const p of pairs) {
+      if (p.status === "=")
+        sources.set(p.path, { mode: p.oldMode as number, id: p.oldId as ObjectId });
+    }
+    const diff = new DiffCommand(this.workingCopy)
+      .setOptions({
+        ...(detect === "rename"
+          ? { findRenames: this.renameScore }
+          : { findCopies: this.renameScore }),
+        ...(this.findCopiesHarder ? { findCopiesHarder: true } : {}),
+      })
+      // fast-export reads only git_default_config: never diff.renameLimit
+      .setRenameLimit(DEFAULT_RENAME_LIMIT);
+    diff.setQueue(queue, {
+      diffcore: true,
+      ...(this.findCopiesHarder ? { copySources: async () => sources } : {}),
+    });
+    const entries = await diff.call();
+    return entries.map((e): FilePair => {
+      switch (e.changeType) {
+        case ChangeType.ADD:
+          return { status: "A", path: e.newPath as string, mode: e.newMode as number, id: e.newId };
+        case ChangeType.DELETE:
+          return {
+            status: "D",
+            path: e.oldPath as string,
+            mode: e.oldMode as number,
+            id: undefined,
+          };
+        case ChangeType.RENAME:
+        case ChangeType.COPY:
+          return {
+            status: e.changeType === ChangeType.RENAME ? "R" : "C",
+            path: e.newPath as string,
+            mode: e.newMode as number,
+            id: e.newId,
+            oldPath: e.oldPath as string,
+            oldMode: e.oldMode as number,
+            oldId: e.oldId as ObjectId,
+          };
+        default:
+          return { status: "M", path: e.newPath as string, mode: e.newMode as number, id: e.newId };
+      }
+    });
+  }
+
   /** show_filemodify: the changes sorted depth first, files below a directory before it. */
   private fileChanges(pairs: readonly FilePair[]): string {
-    const sorted = [...pairs].sort((a, b) => depthFirst(a.path, b.path));
+    // depth_first: by the old side's path, a rename after the other entries of its path
+    const sorted = [...pairs].sort(
+      (a, b) =>
+        depthFirst(a.oldPath ?? a.path, b.oldPath ?? b.path) ||
+        Number(a.status === "R") - Number(b.status === "R"),
+    );
+    /** The paths written so far (git's `changed`) */
+    const changed = new Set<string>();
     let text = "";
     for (const p of sorted) {
       if (p.status === "D") {
         text += `D ${this.pathText(p.path)}\n`;
+        changed.add(p.path);
         continue;
       }
+      if (p.status === "R" || p.status === "C") {
+        // declared only when its source was not changed already
+        if (!changed.has(p.oldPath as string)) {
+          text += `${p.status} ${this.pathText(p.oldPath as string)} ${this.pathText(p.path)}\n`;
+          changed.add(p.path);
+          if (p.oldId === p.id && p.oldMode === p.mode) continue;
+        }
+      }
+      changed.add(p.path);
       const mode = p.mode.toString(8).padStart(6, "0");
       const ref =
         this.noData || p.mode === GITLINK_MODE ? p.id : `:${this.marks.get(p.id as string) ?? 0}`;
@@ -707,13 +940,72 @@ export class FastExportCommand extends PlumbingCommand {
     return text.startsWith("tree ") ? text.slice(5, text.indexOf("\n")) : "";
   }
 
+  /**
+   * The entries of `tree` under `prefix` the pathspec takes (tree-diff.c's skip_uninteresting),
+   * with whether everything below each is taken (no more matching needed there).
+   */
+  private async interestingEntries(
+    tree: ObjectId | undefined,
+    prefix: string,
+    ps: TreePathspec | undefined,
+  ): Promise<{ entry: TreeEntry; all: boolean }[]> {
+    const entries = tree ? await this.treeEntries(tree) : [];
+    if (!ps) return entries.map((entry) => ({ entry, all: true }));
+    const base = encodeGitPath(prefix);
+    const out: { entry: TreeEntry; all: boolean }[] = [];
+    for (const entry of entries) {
+      const name = encodeGitPath(entry.name);
+      const r = treeEntryInteresting(ps, name, 0, name.length, entry.mode, base);
+      if (r === ALL_ENTRIES_NOT_INTERESTING) break;
+      if (r <= ENTRY_NOT_INTERESTING) continue;
+      out.push({ entry, all: r === ALL_ENTRIES_INTERESTING });
+    }
+    return out;
+  }
+
   /** diff_tree_oid with `recursive`, in tree-diff order (no rename detection). */
   private async diffTrees(
     a: ObjectId | undefined,
     b: ObjectId,
     prefix = "",
     out: FilePair[] = [],
+    ps?: TreePathspec,
   ): Promise<FilePair[]> {
+    if (ps) {
+      const left = await this.interestingEntries(a, prefix, ps);
+      const right = await this.interestingEntries(b, prefix, ps);
+      const key = ({ entry: e }: { entry: TreeEntry }) => (isTree(e.mode) ? `${e.name}/` : e.name);
+      let i = 0;
+      let j = 0;
+      while (i < left.length || j < right.length) {
+        const l = left[i];
+        const r = right[j];
+        const cmp = !l ? 1 : !r ? -1 : compareBytes(key(l), key(r));
+        if (cmp < 0) {
+          const { entry, all } = l as { entry: TreeEntry; all: boolean };
+          await this.side(entry, "D", prefix, out, all ? undefined : ps);
+          i++;
+        } else if (cmp > 0) {
+          const { entry, all } = r as { entry: TreeEntry; all: boolean };
+          await this.side(entry, "A", prefix, out, all ? undefined : ps);
+          j++;
+        } else {
+          const le = (l as { entry: TreeEntry }).entry;
+          const { entry: re, all } = r as { entry: TreeEntry; all: boolean };
+          i++;
+          j++;
+          const same = le.id === re.id && le.mode === re.mode;
+          if (same && !this.findCopiesHarder) continue;
+          const path = prefix + re.name;
+          if (isTree(le.mode) && isTree(re.mode)) {
+            await this.diffTrees(le.id, re.id, `${path}/`, out, all ? undefined : ps);
+            continue;
+          }
+          out.push(this.changePair(le, re, path, same));
+        }
+      }
+      return out;
+    }
     const left = a ? await this.treeEntries(a) : [];
     const right = b ? await this.treeEntries(b) : [];
     const key = (e: TreeEntry) => (isTree(e.mode) ? `${e.name}/` : e.name);
@@ -734,17 +1026,30 @@ export class FastExportCommand extends PlumbingCommand {
         const re = r as TreeEntry;
         i++;
         j++;
-        if (le.id === re.id && le.mode === re.mode) continue;
+        const same = le.id === re.id && le.mode === re.mode;
+        if (same && !this.findCopiesHarder) continue;
         const path = prefix + re.name;
-        if (isTree(le.mode)) {
+        if (isTree(le.mode) && isTree(re.mode)) {
           await this.diffTrees(le.id, re.id, `${path}/`, out);
           continue;
         }
-        const typeChanged = (le.mode & 0o170000) !== (re.mode & 0o170000);
-        out.push({ status: typeChanged ? "T" : "M", path, mode: re.mode, id: re.id });
+        out.push(this.changePair(le, re, path, same));
       }
     }
     return out;
+  }
+
+  /** A path both sides hold as non-trees (`=` when unchanged, listed by `-C -C`). */
+  private changePair(le: TreeEntry, re: TreeEntry, path: string, same: boolean): FilePair {
+    const typeChanged = (le.mode & 0o170000) !== (re.mode & 0o170000);
+    return {
+      status: same ? "=" : typeChanged ? "T" : "M",
+      path,
+      mode: re.mode,
+      id: re.id,
+      oldMode: le.mode,
+      oldId: le.id,
+    };
   }
 
   private async side(
@@ -752,17 +1057,18 @@ export class FastExportCommand extends PlumbingCommand {
     status: "A" | "D",
     prefix: string,
     out: FilePair[],
+    ps?: TreePathspec,
   ): Promise<void> {
     const path = prefix + e.name;
     if (isTree(e.mode)) {
-      for (const child of await this.treeEntries(e.id)) {
-        await this.side(child, status, `${path}/`, out);
+      for (const { entry, all } of await this.interestingEntries(e.id, `${path}/`, ps)) {
+        await this.side(entry, status, `${path}/`, out, all ? undefined : ps);
       }
       return;
     }
     out.push(
       status === "D"
-        ? { status, path, mode: e.mode, id: undefined }
+        ? { status, path, mode: e.mode, id: undefined, oldMode: e.mode, oldId: e.id }
         : { status, path, mode: e.mode, id: e.id },
     );
   }
@@ -845,8 +1151,14 @@ export class FastExportCommand extends PlumbingCommand {
               "cannot export nested tags unless --mark-tags is specified.",
               "Error: Cannot export nested tags unless --mark-tags is specified.",
             );
-          }
-          taggedMark = this.marks.get(direct.id) ?? 0;
+          } else if (direct.type === "commit") {
+            const p = this.rewrite(direct.id);
+            if (p === null) {
+              await this.out(`reset ${bin(name)}\nfrom ${NULL_SHA1}\n\n`);
+              return;
+            }
+            taggedMark = this.marks.get(p) ?? 0;
+          } else taggedMark = this.marks.get(direct.id) ?? 0;
       }
     }
 

@@ -9,7 +9,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createDefaultTransports } from "@statewalker/vcs-transport";
@@ -19,8 +19,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Git } from "../src/index.js";
 import { openOurs } from "./merge-native-helpers.js";
 import { childDuplex, daemonArgs } from "./native-connect-support.js";
-import { nativeGitAvailable } from "./native-git-http-backend.js";
+import { nativeGitAvailable, nativeGitHttpBackend } from "./native-git-http-backend.js";
+import { git3Binary } from "./native-git3.js";
 import { gitOut, gitRun, testEnv } from "./status-native-support.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
 
@@ -28,6 +30,12 @@ const describeGit = nativeGitAvailable() && process.platform === "linux" ? descr
 function nativeIs243(): boolean {
   if (!nativeGitAvailable()) return false;
   return /git version 2\.43\./.test(gitOut(tmpdir(), tmpdir(), ["--version"]));
+}
+
+/** Whether native git has 2.56's `--negotiation-include` (`git fetch -h` lists it). */
+function nativeHasNegotiationInclude(): boolean {
+  if (!nativeGitAvailable()) return false;
+  return gitRun(tmpdir(), tmpdir(), ["fetch", "-h"]).stdout.includes("negotiation-include");
 }
 
 let root: string;
@@ -136,9 +144,9 @@ describeGit("fetch negotiators and negotiation tips (native twins)", () => {
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), "negotiators-"));
   });
-  afterAll(() => {
-    rmSync(root, { recursive: true, force: true });
-  });
+  afterAll(async () => {
+    await removeTempDir(root);
+  }, CLEANUP_TIMEOUT);
 
   it(`t5552-skipping-fetch-negotiator.sh: "commits with no parents are sent regardless of skip distance"`, async () => {
     const dir = scenario("server", "client");
@@ -624,5 +632,421 @@ describeGit("fetch negotiators and negotiation tips (native twins)", () => {
       }
       expect(git(dest, "for-each-ref").trim()).toBe("");
     }
+  });
+
+  // ── --negotiation-include, remote.<name>.negotiationInclude/Restrict (git 2.56) ─────────
+
+  const describeInclude = nativeHasNegotiationInclude() ? describe : describe.skip;
+
+  /** The 2.56 twins, against the git on PATH or (below) `$GIT3`. */
+  const negotiationIncludeTwins = (): void => {
+    /**
+     * Our fetch from `client`'s copy as remote `origin`, its URL `url` (default: native
+     * upload-pack behind `git daemon --inetd` over `dir`), and the haves upload-pack read.
+     */
+    async function ourOriginFetch(
+      copy: string,
+      dir: string,
+      configure: (fetch: ReturnType<Git["fetch"]>) => ReturnType<Git["fetch"]>,
+    ): Promise<{ haves: string[]; messages: string[] }> {
+      const trace = join(root, `trace-${counter++}`);
+      git(copy, "config", "remote.origin.url", "git://localhost/server");
+      const ours = await oursAt(copy);
+      const result = await configure(
+        ours
+          .fetch()
+          .setRemote("origin")
+          .setTransports(
+            createDefaultTransports({
+              openSocket: async () =>
+                childDuplex(
+                  spawn("git", daemonArgs(dir, false), {
+                    env: testEnv(root, { GIT_TRACE_PACKET: trace }),
+                  }),
+                ),
+            }),
+          ),
+      ).call();
+      return { haves: havesIn(trace), messages: result.messages ?? [] };
+    }
+
+    const id = (client: string, name: string) => git(client, "rev-parse", name).trim();
+
+    /** t5510's cases: native options, ours configured alike, and the config both read. */
+    const CASES: Array<{
+      title: string;
+      args: string[];
+      config?: Array<[string, string]>;
+      configure: (f: ReturnType<Git["fetch"]>) => ReturnType<Git["fetch"]>;
+      check: (client: string, haves: string[]) => void;
+    }> = [
+      {
+        title: `t5510-fetch.sh: "--negotiation-include includes configured refs as haves"`,
+        args: ["--negotiation-restrict=alpha_1", "--negotiation-include=refs/tags/beta_1"],
+        configure: (f) =>
+          f.setNegotiationTips("alpha_1").setNegotiationIncludes("refs/tags/beta_1"),
+        check: (client, haves) => {
+          expect(haves).toContain(id(client, "alpha_1"));
+          expect(haves).toContain(id(client, "beta_1"));
+        },
+      },
+      {
+        title: `t5510-fetch.sh: "--negotiation-include works with glob patterns"`,
+        args: ["--negotiation-restrict=alpha_1", "--negotiation-include=refs/tags/beta_*"],
+        configure: (f) =>
+          f.setNegotiationTips("alpha_1").setNegotiationIncludes("refs/tags/beta_*"),
+        check: (client, haves) => {
+          expect(haves).toContain(id(client, "beta_1"));
+          expect(haves).toContain(id(client, "beta_2"));
+        },
+      },
+      {
+        title: `t5510-fetch.sh: "--negotiation-include is additive with negotiation"`,
+        args: ["--negotiation-include=refs/tags/beta_1"],
+        configure: (f) => f.setNegotiationIncludes("refs/tags/beta_1"),
+        check: (client, haves) => expect(haves).toContain(id(client, "beta_1")),
+      },
+      {
+        title: `t5510-fetch.sh: "--negotiation-include avoids duplicates with negotiator", "--negotiation-include avoids duplicates with v0"`,
+        args: ["--negotiation-restrict=alpha_1", "--negotiation-include=refs/tags/alpha_1"],
+        configure: (f) =>
+          f.setNegotiationTips("alpha_1").setNegotiationIncludes("refs/tags/alpha_1"),
+        check: (client, haves) =>
+          expect(haves.filter((h) => h === id(client, "alpha_1"))).toHaveLength(1),
+      },
+      {
+        title: `t5510-fetch.sh: "remote.<name>.negotiationInclude used as default for --negotiation-include"`,
+        args: ["--negotiation-restrict=beta_2"],
+        config: [
+          ["remote.origin.negotiationInclude", "refs/tags/alpha_1"],
+          ["remote.origin.negotiationInclude", ""],
+          ["remote.origin.negotiationInclude", "refs/tags/beta_1"],
+        ],
+        configure: (f) => f.setNegotiationTips("beta_2"),
+        check: (client, haves) => {
+          expect(haves).not.toContain(id(client, "alpha_1"));
+          expect(haves).toContain(id(client, "beta_1"));
+        },
+      },
+      {
+        title: `t5510-fetch.sh: "remote.<name>.negotiationInclude works with glob patterns"`,
+        args: ["--negotiation-restrict=alpha_1"],
+        config: [["remote.origin.negotiationInclude", "refs/tags/beta_*"]],
+        configure: (f) => f.setNegotiationTips("alpha_1"),
+        check: (client, haves) => {
+          expect(haves).toContain(id(client, "beta_1"));
+          expect(haves).toContain(id(client, "beta_2"));
+        },
+      },
+      {
+        title: `t5510-fetch.sh: "CLI --negotiation-include overrides remote.<name>.negotiationInclude"`,
+        args: ["--negotiation-restrict=alpha_1", "--negotiation-include=refs/tags/beta_1"],
+        config: [["remote.origin.negotiationInclude", "refs/tags/beta_2"]],
+        configure: (f) =>
+          f.setNegotiationTips("alpha_1").setNegotiationIncludes("refs/tags/beta_1"),
+        check: (client, haves) => {
+          expect(haves).toContain(id(client, "beta_1"));
+          expect(haves).not.toContain(id(client, "beta_2"));
+        },
+      },
+      {
+        title: `t5510-fetch.sh: "remote.<name>.negotiationRestrict used as default"`,
+        args: [],
+        config: [
+          ["remote.origin.negotiationRestrict", "alpha_2"],
+          ["remote.origin.negotiationRestrict", ""],
+          ["remote.origin.negotiationRestrict", "alpha_1"],
+          ["remote.origin.negotiationRestrict", "beta_1"],
+        ],
+        configure: (f) => f,
+        check: (client, haves) => {
+          expect(haves).toContain(id(client, "alpha_1"));
+          expect(haves).toContain(id(client, "beta_1"));
+          expect(haves).not.toContain(id(client, "alpha_2"));
+          expect(haves).not.toContain(id(client, "beta_2"));
+        },
+      },
+    ];
+    for (const { title, args, config, configure, check } of CASES) {
+      for (const v2 of [false, true]) {
+        it(`${title} (protocol v${v2 ? 2 : 0})`, async () => {
+          const { dir, client } = negotiationTipSetup(v2);
+          for (const [key, value] of config ?? []) git(client, "config", "--add", key, value);
+          const copy = copyOf(client);
+          const theirs = nativeFetch(client, [...args, "origin", "alpha_s", "beta_s"]);
+          check(client, theirs);
+          const mine = await ourOriginFetch(copy, dir, (f) =>
+            configure(f).setRefSpecs("alpha_s", "beta_s"),
+          );
+          expect(mine.haves).toEqual(theirs);
+        });
+      }
+    }
+
+    it(`--negotiation-include of many commits: sent in git's oidset (khash) order, protocol v0 and v2`, async () => {
+      for (const v2 of [false, true]) {
+        const { dir, client } = negotiationTipSetup(v2);
+        git(client, "checkout", "-q", "-b", "extra");
+        for (let i = 1; i <= 13; i++) testCommit(client, `x${i}`);
+        const copy = copyOf(client);
+        const theirs = nativeFetch(client, [
+          "--negotiation-restrict=alpha_1",
+          "--negotiation-include=refs/tags/x*",
+          "origin",
+          "alpha_s",
+          "beta_s",
+        ]);
+        expect(theirs.length).toBeGreaterThanOrEqual(14);
+        const mine = await ourOriginFetch(copy, dir, (f) =>
+          f
+            .setNegotiationTips("alpha_1")
+            .setNegotiationIncludes("refs/tags/x*")
+            .setRefSpecs("alpha_s", "beta_s"),
+        );
+        expect(mine.haves).toEqual(theirs);
+      }
+    });
+
+    it(`--negotiation-include under fetch.negotiationAlgorithm=skipping and noop (have_sent), protocol v0 and v2`, async () => {
+      for (const algorithm of ["skipping", "noop"]) {
+        for (const v2 of [false, true]) {
+          const { dir, client } = negotiationTipSetup(v2);
+          git(client, "checkout", "-q", "-b", "extra");
+          for (let i = 1; i <= 6; i++) testCommit(client, `y${i}`);
+          git(client, "config", "fetch.negotiationAlgorithm", algorithm);
+          const copy = copyOf(client);
+          const theirs = nativeFetch(client, [
+            "--negotiation-include=refs/tags/y3",
+            "--negotiation-include=refs/tags/beta_1",
+            "origin",
+            "alpha_s",
+            "beta_s",
+          ]);
+          const mine = await ourOriginFetch(copy, dir, (f) =>
+            f
+              .setNegotiationIncludes("refs/tags/y3", "refs/tags/beta_1")
+              .setRefSpecs("alpha_s", "beta_s"),
+          );
+          expect(mine.haves, `${algorithm} v${v2 ? 2 : 0}`).toEqual(theirs);
+        }
+      }
+    });
+
+    it(`t5510-fetch.sh: "--negotiation-include ignores non-existent refs silently"`, async () => {
+      for (const v2 of [false, true]) {
+        const { dir, client } = negotiationTipSetup(v2);
+        const copy = copyOf(client);
+        const args = [
+          "--negotiation-restrict=alpha_1",
+          "--negotiation-include=refs/tags/nonexistent",
+        ];
+        const theirs = gitRun(root, client, [
+          "fetch",
+          "--quiet",
+          ...args,
+          "origin",
+          "alpha_s",
+          "beta_s",
+        ]);
+        expect(theirs.status).toBe(0);
+        expect(theirs.stderr).toBe("");
+        const mine = await ourOriginFetch(copy, dir, (f) =>
+          f
+            .setNegotiationTips("alpha_1")
+            .setNegotiationIncludes("refs/tags/nonexistent")
+            .setRefSpecs("alpha_s", "beta_s"),
+        );
+        expect(mine.messages.filter((m) => /warning|error|fatal/.test(m))).toEqual([]);
+      }
+    });
+
+    it(`--negotiation-include matching no ref warns as git 2.56 (glob)`, async () => {
+      const { dir, client } = negotiationTipSetup(true);
+      const copy = copyOf(client);
+      const args = ["--negotiation-restrict=alpha_1", "--negotiation-include=refs/tags/none_*"];
+      const theirs = gitRun(root, client, ["fetch", "--quiet", ...args, "origin", "alpha_s"]);
+      expect(theirs.status, theirs.stderr).toBe(0);
+      const mine = await ourOriginFetch(copy, dir, (f) =>
+        f
+          .setNegotiationTips("alpha_1")
+          .setNegotiationIncludes("refs/tags/none_*")
+          .setRefSpecs("alpha_s"),
+      );
+      expect(mine.messages.filter((m) => m.startsWith("warning: "))).toEqual(
+        theirs.stderr.split("\n").filter((l) => l.startsWith("warning: ")),
+      );
+    });
+
+    it(`t5510-fetch.sh: "--negotiation-include includes configured refs as haves" (stateless HTTP, protocol v0 and v2)`, async () => {
+      for (const v2 of [false, true]) {
+        const { dir, client } = negotiationTipSetup(v2);
+        const copy = copyOf(client);
+        const theirs = nativeFetch(client, [
+          "--negotiation-restrict=alpha_1",
+          "--negotiation-include=refs/tags/beta_*",
+          "origin",
+          "alpha_s",
+          "beta_s",
+        ]);
+        const trace = join(root, `trace-${counter++}`);
+        const backend = nativeGitHttpBackend(dir, root, { GIT_TRACE_PACKET: trace });
+        const saved = globalThis.fetch;
+        globalThis.fetch = backend.fetch;
+        try {
+          git(copy, "config", "remote.origin.url", "http://localhost/server");
+          const ours = await oursAt(copy);
+          await ours
+            .fetch()
+            .setRemote("origin")
+            .setNegotiationTips("alpha_1")
+            .setNegotiationIncludes("refs/tags/beta_*")
+            .setRefSpecs("alpha_s", "beta_s")
+            .call();
+        } finally {
+          globalThis.fetch = saved;
+          backend.close();
+        }
+        expect(havesIn(trace)).toEqual(theirs);
+      }
+    });
+
+    it(`--negotiate-only with --negotiation-include (after t5702-protocol-v2.sh's file:// --negotiate-only)`, async () => {
+      const { dir, client } = negotiationTipSetup(true);
+      const trace = join(root, `trace-${counter++}`);
+      const args = [
+        "--negotiate-only",
+        "--negotiation-restrict=alpha_1",
+        "--negotiation-include=refs/tags/beta_*",
+        "origin",
+      ];
+      const theirs = gitRun(root, client, ["fetch", ...args], { GIT_TRACE_PACKET: trace });
+      expect(theirs.status, theirs.stderr).toBe(0);
+      const ourTrace = join(root, `trace-${counter++}`);
+      const ours = await oursAt(client);
+      const result = await ours
+        .fetch()
+        .setRemote("git://localhost/server")
+        .setTransports(
+          createDefaultTransports({
+            openSocket: async () =>
+              childDuplex(
+                spawn("git", daemonArgs(dir, false), {
+                  env: testEnv(root, { GIT_TRACE_PACKET: ourTrace }),
+                }),
+              ),
+          }),
+        )
+        .setNegotiationTips("alpha_1")
+        .setNegotiationIncludes("refs/tags/beta_*")
+        .setNegotiateOnly(true)
+        .call();
+      expect(havesIn(ourTrace)).toEqual(havesIn(trace));
+      expect(havesIn(trace)).toContain(id(client, "beta_2"));
+      expect([...(result.negotiatedCommits ?? [])].sort()).toEqual(
+        theirs.stdout.split("\n").filter(Boolean).sort(),
+      );
+    });
+
+    /**
+     * t5516's push with push.negotiate and a remote's negotiation settings: native push to
+     * the relative path (remote.c ignores `remote.<name>.*` of a name starting with `/`),
+     * ours to its copy behind `git daemon --inetd` (receive-pack enabled); the objects each
+     * wrote and the haves each negotiation sent.
+     */
+    async function pushTwins(setting: string, value: string) {
+      const { repo, testrepo, mine } = pushSetup();
+      const refspec = "refs/heads/main:refs/remotes/origin/main";
+      const trace = join(root, `trace-${counter++}`);
+      const theirs = nativePush(
+        repo,
+        [
+          "-c",
+          "protocol.version=2",
+          "-c",
+          "push.negotiate=1",
+          "-c",
+          `remote.../testrepo.${setting}=${value}`,
+          "push",
+          "../testrepo",
+          refspec,
+        ],
+        { GIT_TRACE_PACKET: trace },
+      );
+      const ourRepo = `${repo}-ours`;
+      cpSync(repo, ourRepo, { recursive: true });
+      const url = `git://localhost/${mine.slice(dirname(mine).length + 1)}`;
+      git(ourRepo, "config", "protocol.version", "2");
+      git(ourRepo, "config", "push.negotiate", "1");
+      git(ourRepo, "config", `remote.${url}.${setting}`, value);
+      const ourTrace = join(root, `trace-${counter++}`);
+      const ours = await oursAt(ourRepo);
+      const result = await ours
+        .push()
+        .setRemote(url)
+        .setRefSpecs(refspec)
+        .setTransports(
+          createDefaultTransports({
+            openSocket: async () =>
+              childDuplex(
+                spawn("git", daemonArgs(dirname(mine)), {
+                  env: testEnv(root, { GIT_TRACE_PACKET: ourTrace }),
+                }),
+              ),
+          }),
+        )
+        .call();
+      expect(result.objectCount).toBe(theirs.wrote);
+      expect(havesIn(ourTrace)).toEqual(havesIn(trace));
+      expect(git(mine, "rev-parse", "refs/remotes/origin/main")).toBe(
+        git(testrepo, "rev-parse", "refs/remotes/origin/main"),
+      );
+      return { theirs, haves: havesIn(trace), repo };
+    }
+
+    it(`t5516-fetch-push.sh: "push with negotiation and remote.<name>.negotiationInclude"`, async () => {
+      // the pushed commit sent as an unconditional have is common to the negotiator at once,
+      // so nothing else is offered: the server has none of it, and the whole history goes
+      // (git 2.56 writes 5 objects here; t5516's own repository has more history)
+      const { theirs, haves, repo } = await pushTwins("negotiationInclude", "refs/heads/main");
+      expect(haves).toEqual([git(repo, "rev-parse", "HEAD").trim()]);
+      expect(theirs.wrote).toBe(5);
+    });
+
+    it(`t5516-fetch-push.sh: "push with negotiation and remote.<name>.negotiationRestrict"`, async () => {
+      const { theirs } = await pushTwins("negotiationRestrict", "refs/heads/main");
+      expect(theirs.wrote).toBe(2);
+    });
+
+    it(`push.negotiate: remote.<name>.negotiationRestrict replaces the pushed ids as tips`, async () => {
+      const { haves, repo } = await pushTwins("negotiationRestrict", "HEAD~1");
+      expect(haves).not.toContain(git(repo, "rev-parse", "HEAD").trim());
+    });
+  };
+
+  describeInclude("git 2.56's --negotiation-include", negotiationIncludeTwins);
+
+  // git master ($GIT3, built by the git3-oracle workflow): the same twins, its git first on PATH
+  const git3 = git3Binary();
+  const describeGit3 =
+    git3 &&
+    gitRun(tmpdir(), tmpdir(), ["fetch", "-h"], {
+      PATH: `${dirname(git3)}:${process.env.PATH ?? ""}`,
+    }).stdout.includes("negotiation-include")
+      ? describe
+      : describe.skip;
+  describeGit3("git 2.56's --negotiation-include ($GIT3)", () => {
+    const saved: { path?: string; execPath?: string } = {};
+    beforeAll(() => {
+      saved.path = process.env.PATH;
+      saved.execPath = process.env.GIT_EXEC_PATH;
+      process.env.PATH = `${dirname(git3 as string)}:${saved.path ?? ""}`;
+      // the build finds its own helpers (nativeGit3Env)
+      delete process.env.GIT_EXEC_PATH;
+    });
+    afterAll(() => {
+      process.env.PATH = saved.path;
+      if (saved.execPath !== undefined) process.env.GIT_EXEC_PATH = saved.execPath;
+    });
+    negotiationIncludeTwins();
   });
 });
