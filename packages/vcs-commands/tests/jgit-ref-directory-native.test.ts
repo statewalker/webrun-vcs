@@ -21,7 +21,7 @@
  * - `getRefs("refs/heads")` (no slash) lists nothing in JGit; `for-each-ref refs/heads`
  *   matches by path component, and our `list` by string prefix, both listing the heads;
  * - JGit's autoPeelAnyUnpeeledTags writes packed-refs without a final newline, which git
- *   refuses (`unterminated line`); ours reads it (statewalker/webrun-vcs#626);
+ *   refuses (`unterminated line`), and so does ours (statewalker/webrun-vcs#626);
  * - JGit deletes HEAD before two packed-only listings; git takes no directory without
  *   HEAD for a repository, so HEAD stays (it names the unborn master);
  * - JGit's "not peeled" packed entries are storage details: git peels any tag when asked,
@@ -484,6 +484,8 @@ interface PackCase {
   skip?: string;
   /** Twinned with git 2.43 only (2.5x writes what ours deliberately does not) */
   only243?: boolean;
+  /** git dies reading the refs: our `pack-refs` command must die with git's stderr */
+  dies?: boolean;
 }
 
 const PACK_CASES: Record<string, PackCase> = {
@@ -515,8 +517,8 @@ const PACK_CASES: Record<string, PackCase> = {
       t.writeGitFile("refs/tags/other", `${ids.B}\n`);
     },
   },
-  "autoPeelAnyUnpeeledTags (packed-refs as JGit writes it, unterminated)": {
-    skip: "statewalker/webrun-vcs#626",
+  "autoPeelAnyUnpeeledTags (packed-refs as JGit writes it, unterminated: git dies)": {
+    dies: true,
     setup: (t, ids) => {
       writePacked(
         t,
@@ -636,6 +638,15 @@ for (const git of gits) {
           expect(ours === undefined, `${theirs.stderr} / ${String(ours)}`).toBe(
             theirs.status === 0,
           );
+          if (c.dies) {
+            expect(theirs.status).toBe(128);
+            const command = await (await openOurs(twins.ours))
+              .packRefs()
+              .setAll(true)
+              .call()
+              .catch((e: { message: string; exitCode?: number }) => e);
+            expect(command).toMatchObject({ message: theirs.stderr.trim(), exitCode: 128 });
+          }
           for (const dir of [twins.theirs, twins.ours]) {
             if (c.lock) {
               expect(existsSync(join(dir, ".git", c.lock)), "the lock is still held").toBe(true);
@@ -645,7 +656,15 @@ for (const git of gits) {
           expect(twins.refsTree(twins.ours)).toEqual(twins.refsTree(twins.theirs));
           if (c.lock)
             for (const dir of [twins.theirs, twins.ours]) rmSync(join(dir, ".git", c.lock));
-          expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
+          // (a listing of a refused packed-refs dies alike in both twins)
+          const listing = (dir: string) => {
+            try {
+              return twins.listing(dir);
+            } catch (error) {
+              return String(error);
+            }
+          };
+          expect(listing(twins.ours)).toBe(listing(twins.theirs));
           expect(twins.ourHookLog).toEqual(twins.theirHookLog());
         },
       );
