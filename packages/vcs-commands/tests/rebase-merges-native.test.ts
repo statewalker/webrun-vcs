@@ -9,6 +9,7 @@
  * stop and at the end.
  */
 
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,7 +31,7 @@ import {
   put,
   snapshot,
 } from "./merge-native-helpers.js";
-import { nativeGitAvailable } from "./native-git-http-backend.js";
+import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform !== "win32" ? describe : describe.skip;
@@ -47,6 +48,9 @@ function modernTodo(): boolean {
   const version = git(root, root, "--version").stdout.match(/(\d+)\.(\d+)/);
   return !!version && (Number(version[1]) > 2 || Number(version[2]) >= 50);
 }
+
+/** Our rebase follows the native git's version (2.43, else 2.5x) */
+const compatibility = (): "2.43" | "2.56" => (modernTodo() ? "2.56" : "2.43");
 
 /**
  * The state files as both git versions write them: normalizeState, and git 2.43's blank
@@ -158,7 +162,10 @@ async function ours(
   /** `config`: none given, rebase.rebaseMerges decides */
   mode: boolean | "rebase-cousins" | "no-rebase-cousins" | "config" = true,
 ): Promise<RebaseResult> {
-  const command = (await openOurs(dir)).rebase().setCommitter(INTEROP_IDENT);
+  const command = (await openOurs(dir))
+    .rebase()
+    .setCommitter(INTEROP_IDENT)
+    .setCompatibility(compatibility());
   if (operation !== RebaseOperation.BEGIN) return command.setOperation(operation).call();
   if (mode !== "config") command.setRebaseMerges(mode);
   await command.setUpstreamBranch("main");
@@ -401,20 +408,20 @@ describeGit("rebase --rebase-merges, native twins", () => {
     }
   });
   /**
-   * Every HEAD reflog line's id and message (the octopus logs as git's merge); git 2.43 logs
-   * a recreated merge `rebase (pick)`, 2.5x `rebase (merge)`.
+   * Every HEAD reflog line's id and message (the octopus logs as git's merge; a recreated
+   * merge as each version logs it, statewalker/webrun-vcs#597).
    */
-  const reflog = (dir: string) => {
-    const text = gitOk(root, dir, "reflog", "--format=%H %gs", "HEAD");
-    return modernTodo() ? text : text.replace(/ rebase \(merge\): /g, " rebase (pick): ");
-  };
+  const reflog = (dir: string) => gitOk(root, dir, "reflog", "--format=%H %gs", "HEAD");
 
   /** Ours with the command set up by `configure` (the upstream is main). */
   async function oursWith(
     dir: string,
     configure: (command: RebaseCommand) => void,
   ): Promise<RebaseResult> {
-    const command = (await openOurs(dir)).rebase().setCommitter(INTEROP_IDENT);
+    const command = (await openOurs(dir))
+      .rebase()
+      .setCommitter(INTEROP_IDENT)
+      .setCompatibility(compatibility());
     configure(command);
     await command.setUpstreamBranch("main");
     return command.call();
@@ -719,5 +726,113 @@ describeGit("rebase --rebase-merges, native twins", () => {
     expect(result.message).toBe(expected.stderr.trim());
     expect(result.message).toBe("fatal: Unknown rebase-merges mode: bogus");
     expectSame(native, mine, "refused");
+  });
+
+  /**
+   * git 2.43 gives a `merge` step's `git commit` the stale `opts->reflog_message`
+   * (statewalker/webrun-vcs#597): set only by pick_one_commit to the static buffer of
+   * `reflog_message()`, which every later call rewrites (a `reset`'s `rebase (reset):
+   * '<label>'`); before any pick of the run (the first command, or after `--continue`) it is
+   * the bare action. git 2.5x logs `rebase (merge)`.
+   */
+  describe("the merge step's reflog action, as each git version logs it", () => {
+    /** side merged into topic (`Merge side`), then topic's last commit conflicts with main */
+    const history: Step[] = [
+      { branch: "side", from: "main" },
+      { branch: "topic", from: "main" },
+      { commit: "side", files: { "s.txt": "s\n" } },
+      { commit: "topic", files: { "t.txt": "t\n" } },
+      { merge: "side", into: "topic", message: "Merge side" },
+      { commit: "topic", files: { "a.txt": "topic\n" }, message: "conflicting" },
+      { commit: "main", files: { "m.txt": "m\n", "a.txt": "main\n" } },
+    ];
+    /** HEAD's reflog messages, read from the file (`reflog --format=%gs` hides some) */
+    const messages = (dir: string) =>
+      readFileSync(join(dir, ".git/logs/HEAD"), "utf8")
+        .split("\n")
+        .filter((l) => l !== "")
+        .map((l) => l.slice(l.indexOf("\t") + 1));
+
+    const cases: [string, (id: (rev: string) => string) => string, boolean][] = [
+      // t3430-rebase-merges.sh: "create completely different structure"
+      [
+        "after a pick",
+        (id) =>
+          `label onto\nreset onto\npick ${id("side")}\nlabel side\nreset onto\npick ${id("topic~2")}\nmerge -C ${id("topic~1")} side\n`,
+        false,
+      ],
+      [
+        "after a reword",
+        (id) =>
+          `label onto\nreset onto\npick ${id("side")}\nlabel side\nreset onto\nreword ${id("topic~2")}\nmerge -C ${id("topic~1")} side\n`,
+        false,
+      ],
+      [
+        "after a pick and a reset",
+        (id) =>
+          `label onto\nreset onto\npick ${id("side")}\nlabel side\nreset onto\nmerge -C ${id("topic~1")} side\n`,
+        false,
+      ],
+      [
+        "as the first command",
+        (id) => `label onto\nmerge -C ${id("topic~1")} ${id("side")}\n`,
+        false,
+      ],
+      [
+        "first after --continue",
+        (id) => `label onto\npick ${id("topic")}\nmerge -C ${id("topic~1")} ${id("side")}\n`,
+        true,
+      ],
+      [
+        "after --continue and a pick",
+        (id) =>
+          `label onto\npick ${id("topic")}\npick ${id("topic~2")}\nmerge -C ${id("topic~1")} ${id("side")}\n`,
+        true,
+      ],
+    ];
+    for (const [label, todoOf, stops] of cases) {
+      it(label, async () => {
+        const { native, ours: mine } = twins(history);
+        const id = (rev: string) => gitOk(root, native, "rev-parse", rev).trim();
+        const todo = todoOf(id);
+        const todoFile = join(root, `todo-${counter++}`);
+        writeFileSync(todoFile, todo);
+        const env = {
+          ...nativeGitEnv(root),
+          GIT_EDITOR: "true",
+          GIT_SEQUENCE_EDITOR: `cp ${todoFile}`,
+        };
+        const run = (...args: string[]) =>
+          spawnSync("git", args, { cwd: native, env, encoding: "utf8" });
+        const begun = run("rebase", "-i", "--rebase-merges", "main");
+        const rebase = async () =>
+          (await openOurs(mine))
+            .rebase()
+            .setCommitter(INTEROP_IDENT)
+            .setCompatibility(compatibility());
+        const command = (await rebase())
+          .setRebaseMerges(true)
+          .runInteractively({ editTodo: () => todo, modifyCommitMessage: (m) => m });
+        await command.setUpstreamBranch("main");
+        const result = await command.call();
+        if (stops) {
+          expect(begun.status, begun.stderr).toBe(1);
+          expect(result.status, result.message).toBe(RebaseStatus.STOPPED);
+          for (const dir of [native, mine]) {
+            writeFileSync(join(dir, "a.txt"), "resolved\n");
+            gitOk(root, dir, "add", "a.txt");
+          }
+          const continued = run("rebase", "--continue");
+          expect(continued.status, continued.stderr).toBe(0);
+          const ours = await (await rebase()).setOperation(RebaseOperation.CONTINUE).call();
+          expect(ours.status, ours.message).toBe(RebaseStatus.OK);
+        } else {
+          expect(begun.status, begun.stderr).toBe(0);
+          expect(result.status, result.message).toBe(RebaseStatus.OK);
+        }
+        expect(messages(mine), label).toEqual(messages(native));
+        expectSame(native, mine, label);
+      });
+    }
   });
 });
