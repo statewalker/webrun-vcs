@@ -54,6 +54,7 @@ import { CompatObjectConversionError, LooseObjectMap } from "./compat/index.js";
 import { objectLinks, recentPackedObjects, writeCruftPacks } from "./cruft-pack.js";
 import { type MultiPackIndexWriteOptions, multiPackIndexWrite } from "./multi-pack-index.js";
 import { keepPackNames, objectIdPattern } from "./object-names.js";
+import { removeUnwrittenPackFiles } from "./pack/generated-pack-install.js";
 import {
   type PackWriteSettings,
   packDeltaSearch,
@@ -816,14 +817,17 @@ export async function repackListed(
   };
   // pack.writeReverseIndex: a `.rev` beside each pack written (git 2.41+ default)
   const installOptions = { writeReverseIndex: settings.writeReverseIndex };
-  const install = async (source: Parameters<typeof packs.install>[0]) => {
+  // generated_pack_install: a pack written under the name of one already there (a cruft or
+  // promisor pack of the same objects) loses the optional files this run did not write; the
+  // `.promisor` and `.bitmap` are written after this (installPack keeps or adds a `.rev`)
+  const dropUnwritten = (packId: string, bitmap = false) =>
+    removeUnwrittenPackFiles(files, packDir, `pack-${packId}`, {
+      rev: settings.writeReverseIndex !== false,
+      bitmap,
+    });
+  const installOne = async (source: Parameters<typeof packs.install>[0]) => {
     const written = await packs.install(source, installOptions);
-    // generated_pack_install: a pack written under the name of one already there loses the
-    // `.rev` it did not write (installPack keeps or adds one when it writes them)
-    if (settings.writeReverseIndex === false) {
-      const rev = joinPath(packDir, `pack-${written.packId}.rev`);
-      if ((await files.stats(rev))?.kind === "file") await files.remove(rev);
-    }
+    await dropUnwritten(written.packId);
     return written;
   };
   // --max-pack-size, else pack.packSizeLimit (pack-objects reads it when the option is 0)
@@ -836,10 +840,15 @@ export async function repackListed(
   const installAll = async (
     list: ListedObject[],
     extra: { progress?: ProgressMonitor } = {},
-  ): Promise<Awaited<ReturnType<typeof install>>[]> => {
+    /** leave the stale files of a pack named as one already there for the caller to drop */
+    keepStale = false,
+  ): Promise<Awaited<ReturnType<typeof installOne>>[]> => {
+    const install = keepStale
+      ? (source: Parameters<typeof packs.install>[0]) => packs.install(source, installOptions)
+      : installOne;
     if (!packSizeLimit)
       return [await install(writePack(objects, list, { ...packOptions, ...extra }))];
-    const out: Awaited<ReturnType<typeof install>>[] = [];
+    const out: Awaited<ReturnType<typeof installOne>>[] = [];
     let lastMtime: number | undefined;
     for await (const part of writePackSplit(objects, list, {
       ...packOptions,
@@ -878,9 +887,13 @@ export async function repackListed(
     return finishRepack(promisorPack, promised.length, false);
   }
   // One stream: objects are read one at a time, the pack goes straight into its temporary file
+  // the main packs' stale files go only once the bitmap step is done: git's pack-objects dies
+  // on a bitmap it cannot write before repack installs anything, so a pack already there
+  // keeps its files then
   const parts = await installAll(
     unreachable.length ? [...ids, ...unreachable] : ids,
     options.progress ? { progress: options.progress } : {},
+    true,
   );
   // the main pack: the first in name order (git's string list of names, which the midx's
   // preferred pack is picked from)
@@ -900,6 +913,8 @@ export async function repackListed(
   try {
     if (parts.length === 1)
       bitmapWritten = await installBitmap(options, packDir, installed.packId, ids, bitmaps);
+    // the bitmap just written is this run's
+    for (const p of parts) await dropUnwritten(p.packId, bitmapWritten && p === installed);
   } catch (e) {
     // pack-objects died before naming the pack: repack replaces nothing, and the new pack is
     // not left installed (unless it is one of the packs already there, which stays)

@@ -46,6 +46,7 @@ import {
 } from "@statewalker/vcs-core";
 import { multiPackIndexWrite } from "./multi-pack-index.js";
 import { keepPackNames, looseObjectIdsInGitOrder, objectIdPattern } from "./object-names.js";
+import { removeUnwrittenPackFiles } from "./pack/generated-pack-install.js";
 import { packDeltaSearch, readPackWriteSettings } from "./pack/pack-write-settings.js";
 import {
   IncrementalBitmapError,
@@ -580,12 +581,9 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
     // generated_pack_install: a pack named as one already there (the same objects in the same
     // order, as a follow walk's rescue of a whole cruft pack) loses the optional files the new
     // pack did not write, so a stale `.mtimes` no longer makes it a cruft pack
-    const base = joinPath(packDir, `pack-${written.packId}`);
-    const stale = ["mtimes", "bitmap", "promisor"];
-    if (settings.writeReverseIndex === false) stale.push("rev");
-    for (const ext of stale)
-      if ((await files.stats(`${base}.${ext}`))?.kind === "file")
-        await files.remove(`${base}.${ext}`);
+    await removeUnwrittenPackFiles(files, packDir, `pack-${written.packId}`, {
+      rev: settings.writeReverseIndex !== false,
+    });
     return written;
   };
 
