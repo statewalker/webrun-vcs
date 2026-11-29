@@ -14,10 +14,12 @@
 
 import { RevisionError } from "../errors/index.js";
 import {
+  handleRefOption,
   handleRevisionArg,
   type ParsedRevisionArgs,
   type RevisionArgEntry,
   type RevisionArgOptions,
+  type RevisionArgState,
   unknownRevisionMessage,
 } from "./revision-range.js";
 import type { RevisionResolver } from "./revision-resolver.js";
@@ -227,10 +229,26 @@ export async function parseRevisionAndPathArgs(
   const revisions = dashdash < 0 ? args : args.slice(0, dashdash);
   const paths = dashdash < 0 ? [] : args.slice(dashdash + 1);
   let not = false;
-  for (const [i, arg] of revisions.entries()) {
-    if (arg === "--not") {
+  let endOfOptions = false;
+  const state: RevisionArgState = { excludes: [], inputGiven: false, stdinPaths: [] };
+  for (let i = 0; i < revisions.length; i++) {
+    const arg = revisions[i] as string;
+    // setup_revisions: the pseudo options (`--not`, `--all`, `--branches`...) and
+    // `--end-of-options` wherever they stand among the revisions
+    if (!endOfOptions && arg === "--not") {
       not = !not;
       continue;
+    }
+    if (!endOfOptions && arg === "--end-of-options") {
+      endOfOptions = true;
+      continue;
+    }
+    if (!endOfOptions && arg.startsWith("--")) {
+      const taken = await handleRefOption(revisions, i, not, options, state, entries);
+      if (taken > 0) {
+        i += taken - 1;
+        continue;
+      }
     }
     const handled = await handleRevisionArg(resolver, arg, not, options, entries, dashdash >= 0);
     if (handled === false) {
@@ -243,12 +261,22 @@ export async function parseRevisionAndPathArgs(
       for (let j = i; j < revisions.length; j++) {
         await verifyFilename(files, resolver, revisions[j], j === i);
       }
-      return { entries, warnings: resolver.warnings, paths: [...revisions.slice(i), ...paths] };
+      return {
+        entries,
+        warnings: resolver.warnings,
+        inputGiven: state.inputGiven || entries.length > 0,
+        paths: [...revisions.slice(i), ...paths],
+      };
     }
     if (dashdash < 0 && handled.verifyName !== undefined) {
       const message = await verifyNonFilename(files, handled.verifyName);
       if (message) throw new RevisionError(arg, [...resolver.warnings, message].join("\n"));
     }
   }
-  return { entries, warnings: resolver.warnings, paths };
+  return {
+    entries,
+    warnings: resolver.warnings,
+    inputGiven: state.inputGiven || entries.length > 0,
+    paths,
+  };
 }
