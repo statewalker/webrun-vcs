@@ -993,6 +993,12 @@ describeGit("git fast-export path limiting against native git", () => {
     await exportTwin(["simple", "--", "no-such-file"], dir);
     await exportTwin(["simple", "--", "--", "no-such-file"], dir);
     await exportTwin(["--", "simple", "file"], dir);
+    // no revision: nothing is exported (no default revision), whatever the paths
+    await exportTwin(["--", "file"], dir);
+    await exportTwin(["file"], dir);
+    // parse_options stops at `--end-of-options`: a `--` after it is setup_revisions'
+    await exportTwin(["--end-of-options", "simple", "--", "no-such-file"], dir);
+    await exportTwin(["--end-of-options", "simple", "--", "--", "file"], dir);
   });
 
   it('t9350-fast-export.sh: "avoid corrupt stream with non-existent mark"', async () => {

@@ -476,7 +476,8 @@ export class FastExportCommand extends PlumbingCommand {
 
     // the walk: git's --topo-order, reversed, with each commit's source
     const walk = this.revList().setOrder("topo").setReverse(true).setSource(true).setParents(true);
-    const commits = this.revisions.some((r) => r !== "--")
+    // no revision named: nothing walked (fast-export sets no default revision)
+    const commits = parsed.entries.some((e) => !e.exclude)
       ? await walk.call()
       : ([] as LogResult[]);
     for await (const commit of commits) {
@@ -530,14 +531,23 @@ export class FastExportCommand extends PlumbingCommand {
 
   private revList(): RevListCommand {
     const cmd = new RevListCommand(this.workingCopy);
-    // fast-export's parse_options takes the first `--` itself: setup_revisions reads what
-    // follows it as more arguments (paths must then exist, unless a second `--` comes)
-    const args = [...this.revisions];
-    const dashdash = args.indexOf("--");
-    if (dashdash >= 0) args.splice(dashdash, 1);
+    const args = this.setupArguments();
     if (this.paths.length > 0 && !args.includes("--")) args.push("--");
     for (const a of [...args, ...this.paths]) cmd.addArgument(a);
     return cmd;
+  }
+
+  /**
+   * The arguments setup_revisions gets: fast-export's parse_options stops at the first `--`,
+   * which it drops (what follows is read as more arguments: paths must then exist, unless a
+   * second `--` comes), or at `--end-of-options`, which git 2.44+ keeps for setup_revisions
+   * (`PARSE_OPT_KEEP_UNKNOWN_OPT`) and 2.43 drops; a `--` after it reaches setup_revisions.
+   */
+  private setupArguments(): string[] {
+    const args = [...this.revisions];
+    const stop = args.findIndex((a) => a === "--" || a === "--end-of-options");
+    if (stop >= 0 && (args[stop] === "--" || this.compatibility === "2.43")) args.splice(stop, 1);
+    return args;
   }
 
   private marksFilesOrDie(): FastMarksFiles {
