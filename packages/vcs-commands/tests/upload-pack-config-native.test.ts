@@ -759,6 +759,42 @@ describeGit("upload-pack configuration, as native git", () => {
       expect(theirsDashC.ran).toBe(false);
       expect(mine.ran).toBe(false);
     });
+
+    // statewalker/webrun-vcs#581: git-upload-pack '<path>' runs with local_repo_env cleared,
+    // so the client's command-line remote URLs match no `hasconfig:remote.*.url:` there
+    it("the client's -c remote URL satisfies no hasconfig: include of a local path's upload-pack", async () => {
+      const include = join(root, "hasconfig-hook.inc");
+      writeFileSync(include, "[uploadpack]\n\tpackObjectsHook = ./hook\n");
+      const condition = `[includeIf "hasconfig:remote.*.url:https://example.com/**"]\n\tpath = ${include}\n`;
+      const viaCommandLine = join(root, "hasconfig-cmdline.gitconfig");
+      writeFileSync(viaCommandLine, condition);
+      const cmdline = testEnv(root, { GIT_CONFIG_GLOBAL: viaCommandLine });
+      const count = Number(cmdline.GIT_CONFIG_COUNT ?? "0");
+      const env = {
+        ...cmdline,
+        GIT_CONFIG_COUNT: String(count + 1),
+        [`GIT_CONFIG_KEY_${count}`]: "remote.x.url",
+        [`GIT_CONFIG_VALUE_${count}`]: "https://example.com/r",
+      };
+      const theirs = await clone(hooked, env);
+      const mine = await ourLocalClone(env);
+      expect(theirs.status, theirs.stderr).toBe(0);
+      expect(mine.error).toBeUndefined();
+      expect(theirs.ran).toBe(false);
+      expect(mine.ran).toBe(false);
+
+      // the same URL in the global file reaches upload-pack: the hook runs in both
+      const viaGlobal = join(root, "hasconfig-global.gitconfig");
+      writeFileSync(viaGlobal, `[remote "x"]\n\turl = https://example.com/r\n${condition}`);
+      const globalEnv = testEnv(root, { GIT_CONFIG_GLOBAL: viaGlobal });
+      const theirsGlobal = await clone(hooked, globalEnv);
+      const mineGlobal = await ourLocalClone(globalEnv);
+      expect(theirsGlobal.status, theirsGlobal.stderr).toBe(0);
+      expect(mineGlobal.error).toBeUndefined();
+      expect(theirsGlobal.ran).toBe(true);
+      expect(mineGlobal.ran).toBe(true);
+      expect(mineGlobal.args).toBe(theirsGlobal.args);
+    });
   });
 
   // ── transfer.advertiseSID (t5705) ──────────────────────────────────────────────────────
