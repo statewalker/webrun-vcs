@@ -653,7 +653,6 @@ export class FastExportCommand extends PlumbingCommand {
       const arg = args[i] as string;
       if (arg === "--" || arg === "--end-of-options") break;
       if (!arg.startsWith("-") || arg === "-") continue;
-      let m: RegExpExecArray | null;
       if (/^--(all|not|branches|tags|remotes)(=.*)?$|^--(glob|exclude)=/s.test(arg)) continue;
       if (arg === "--glob" || arg === "--exclude") {
         i++; // parse_long_opt: the pattern is the next argument
@@ -696,16 +695,20 @@ export class FastExportCommand extends PlumbingCommand {
           continue;
         }
       }
-      if ((m = /^--ancestry-path=(.*)$/s.exec(arg))) {
-        const c = m[1] as string;
+      const ancestry = /^--ancestry-path=(.*)$/s.exec(arg);
+      const maxCount = /^(?:--max-count=|-n)(.*)$/s.exec(arg) ?? /^-(\d+)$/.exec(arg);
+      const skip = /^--skip=(.*)$/s.exec(arg);
+      const m = /^--(since|after|max-age|until|before|min-age)(?:=(.*))?$/s.exec(arg);
+      if (ancestry) {
+        const c = ancestry[1] as string;
         set(i, (cmd) => cmd.addAncestryPath(c));
-      } else if ((m = /^(?:--max-count=|-n)(.*)$/s.exec(arg)) || (m = /^-(\d+)$/.exec(arg))) {
-        const n = count(m[1]);
+      } else if (maxCount) {
+        const n = count(maxCount[1]);
         set(i, (cmd) => cmd.setMaxCount(n));
-      } else if ((m = /^--skip=(.*)$/s.exec(arg))) {
-        const n = count(m[1]);
+      } else if (skip) {
+        const n = count(skip[1]);
         set(i, (cmd) => cmd.setSkip(n));
-      } else if ((m = /^--(since|after|max-age|until|before|min-age)(?:=(.*))?$/s.exec(arg))) {
+      } else if (m) {
         const at = i;
         let value = m[2];
         if (value === undefined && !m[1]?.endsWith("-age")) {
