@@ -246,7 +246,7 @@ describeGit("EOIE and IEOT index extensions against native git", () => {
       { length: entries },
       (_, i) => `100644 ${blob}\tdir${Math.floor(i / 1000)}/file${i}`,
     ).join("\n");
-    for (const config of [
+    for (const config of <Record<string, string>[]>[
       { "index.threads": "true" },
       { "index.threads": "true", "index.version": "4" },
       { "index.threads": "4", "index.recordEndOfIndexEntries": "false" },
