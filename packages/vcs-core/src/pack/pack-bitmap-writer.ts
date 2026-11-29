@@ -94,6 +94,19 @@ export interface PackBitmapWriteOptions {
    */
   nameTags?: boolean;
   /**
+   * Select only the commits `listed` gives (a multi-pack bitmap: git's
+   * find_commits_for_midx_bitmap selects the commits its walk from the refs meets, never one
+   * of a pack no ref reaches); default false, every commit of the pack (pack-objects lists
+   * exactly what it packs).
+   */
+  onlyListedCommits?: boolean;
+  /**
+   * The layers below an incremental multi-pack-index layer (git's `bitmap_writer_init` with a
+   * base midx): every bit of the layer's objects is shifted by `base.objects`, and objects of
+   * the base layers are found at their positions there (what the layer's commits reach).
+   */
+  base?: BitmapBase;
+  /**
    * Pseudo-merges (git 2.46+'s `bitmapPseudoMerge.*`): the configured groups, the refs in
    * name order with their fully peeled ids, and the table layout (2.55's by default).
    * Without groups (or with no ref matching) the file has no pseudo-merge section.
@@ -103,6 +116,16 @@ export interface PackBitmapWriteOptions {
     refs: Iterable<PseudoMergeRef>;
     layout?: PseudoMergeLayout;
   };
+}
+
+/** The positions of the objects below an incremental multi-pack-index layer. */
+export interface BitmapBase {
+  /** objects in the base layers (their positions are `0..objects - 1`) */
+  readonly objects: number;
+  /** The position of `id` in the base layers, -1 when absent. */
+  position(id: ObjectId): number;
+  /** The id at base position `pos`. */
+  idAt(pos: number): ObjectId;
 }
 
 interface CommitData {
@@ -136,10 +159,22 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
   const order = pack.packOrder();
   const packPos = new Uint32Array(count);
   for (let p = 0; p < count; p++) packPos[order[p] as number] = p;
-  const posOf = (id: ObjectId): number => {
+  // an incremental midx layer's bits come after its base layers' objects (find_object_pos)
+  const base = options.base;
+  const B = base?.objects ?? 0;
+  /** the position of `id` among the pack's (the layer's) own objects, -1 when absent */
+  const localPos = (id: ObjectId): number => {
     const i = pack.indexOf(id);
     return i < 0 ? -1 : (packPos[i] as number);
   };
+  /** its bit position: the pack's objects after the base layers', those of the base */
+  const posOf = (id: ObjectId): number => {
+    const p = localPos(id);
+    if (p >= 0) return p + B;
+    return base ? base.position(id) : -1;
+  };
+  const idOfPos = (p: number): ObjectId =>
+    p < B ? (base as BitmapBase).idAt(p) : pack.idAt(order[p - B] as number);
   const need = (id: ObjectId): number => {
     const p = posOf(id);
     if (p < 0) throw new BitmapClosureError(id);
@@ -154,7 +189,7 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
   const commitOrder: number[] = [];
   const tagsToName: number[] = [];
   for (const o of options.listed ?? []) {
-    const p = posOf(o.id);
+    const p = localPos(o.id);
     if (p < 0 || types[p]) continue;
     types[p] = TYPE_CODE[o.type];
     if (o.type === "commit") commitOrder.push(p);
@@ -187,8 +222,9 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
     if (!o) throw new MissingObjectError(`object ${id} is missing`);
     await o.content[Symbol.asyncIterator]().return?.();
     types[p] = TYPE_CODE[o.type];
-    if (o.type === "commit") commitOrder.push(p);
-    else if (o.type === "tag") tagsToName.push(p);
+    if (o.type === "commit") {
+      if (!options.onlyListedCommits) commitOrder.push(p);
+    } else if (o.type === "tag") tagsToName.push(p);
   }
   // a tag listed without a name is named by its `tag` header, as the revision walk names it
   for (const p of options.nameTags === false ? [] : tagsToName) {
@@ -197,7 +233,7 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
   }
 
   const typeBitmaps = [new EwahBitmap(), new EwahBitmap(), new EwahBitmap(), new EwahBitmap()];
-  for (let p = 0; p < count; p++) (typeBitmaps[(types[p] as number) - 1] as EwahBitmap).set(p);
+  for (let p = 0; p < count; p++) (typeBitmaps[(types[p] as number) - 1] as EwahBitmap).set(p + B);
 
   // ---- the commits: tree, parents, date ----
   const commits = new Map<number, CommitData>();
@@ -213,9 +249,9 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
       const o = await read(id);
       info = parseCommitHeader(id, o.data);
     }
-    commits.set(p, {
+    commits.set(p + B, {
       id,
-      pos: p,
+      pos: p + B,
       tree: info.tree,
       parents: info.parents,
       date: info.time,
@@ -282,7 +318,7 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
       const t = stack.pop() as number;
       if (bitmap.get(t)) continue;
       bitmap.set(t);
-      const children = await childrenOf(t, pack.idAt(order[t] as number));
+      const children = await childrenOf(t, idOfPos(t));
       for (let k = 0; k < children.length; k++) {
         const c = children[k] as number;
         if (c >= 0) bitmap.set(c);
@@ -291,6 +327,19 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
     }
   };
   const built = new Map<number, RawBitmap>();
+  // a commit of the base layers the walk reaches (git parses it and walks on)
+  const baseCommits = new Map<number, CommitData>();
+  const baseCommit = async (c: number): Promise<CommitData | undefined> => {
+    let data = baseCommits.get(c);
+    if (data) return data;
+    const id = idOfPos(c);
+    const o = await read(id);
+    if (o.type !== "commit") return undefined;
+    const info = parseCommitHeader(id, o.data);
+    data = { id, pos: c, tree: info.tree, parents: info.parents, date: info.time, seq: -1 };
+    baseCommits.set(c, data);
+    return data;
+  };
   const selectedSet = new Set(selected.map((c) => c.pos));
   // oldest first: ancestors are usually built before their descendants and reused whole
   const buildOrder = [...selected];
@@ -308,8 +357,8 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
         bitmap.or(done);
         continue;
       }
-      const data = commits.get(c);
-      if (!data) throw new BitmapClosureError(pack.idAt(order[c] as number));
+      const data = commits.get(c) ?? (c < B ? await baseCommit(c) : undefined);
+      if (!data) throw new BitmapClosureError(idOfPos(c));
       bitmap.set(c);
       trees.push(need(data.tree));
       for (const parent of data.parents) {
@@ -385,7 +434,7 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
           parents: pseudoParents,
           bitmaps: pseudoBitmaps,
           commits: pseudo.commits,
-          idOf: (p) => pack.idAt(order[p] as number),
+          idOf: (p) => idOfPos(p),
           ...(options.pseudoMerges?.layout ? { layout: options.pseudoMerges.layout } : {}),
         })
       : undefined;
@@ -402,7 +451,8 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
   out.set(hexToBytes(pack.packId), 12);
   let at = headerSize;
   for (const b of typeBitmaps) at = b.writeTo(out, at);
-  const commitIdxPos = entries.map((c) => order[c.pos] as number);
+  // stored->commit_pos: the commit's idx position, after the base layers' objects
+  const commitIdxPos = entries.map((c) => (order[c.pos - B] as number) + B);
   for (let i = 0; i < entries.length; i++) {
     view.setUint32(at, commitIdxPos[i] as number);
     out[at + 4] = xorOffsets[i] as number;
