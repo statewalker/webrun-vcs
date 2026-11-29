@@ -3,6 +3,7 @@ import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
 import {
   applyStatUpdate,
   compareWithWorktree,
+  FilterDriverError,
   IndexPathLookup,
   type IndexStatUpdate,
   type NestedRepositoryState,
@@ -994,7 +995,7 @@ export class AddCommand extends GitCommand<AddResult> {
         if (outcome === "added") output.push(`add '${displayPath}'`);
         return "ok";
       } catch (error) {
-        if (!(error instanceof AddToIndexError)) throw error;
+        if (!(error instanceof AddToIndexError)) throw withEarlierWarnings(error, warnings);
         errors.push(...error.lines);
         failed.push(path);
         return "failed";
@@ -1666,7 +1667,7 @@ export class AddCommand extends GitCommand<AddResult> {
           onWarning: (message) => warnings.push(message),
         });
       } catch (error) {
-        if (!(error instanceof AddToIndexError)) throw error;
+        if (!(error instanceof AddToIndexError)) throw withEarlierWarnings(error, warnings);
         errors.push(...error.lines);
         failed.push(path);
         continue;
@@ -1828,4 +1829,16 @@ function embeddedRepoAdvice(path: string): string[] {
     "hint:",
     'hint: See "git help submodule" for more information.',
   ];
+}
+
+/**
+ * A required filter's death (`FilterDriverError`) with the lines git printed before it (the
+ * conversion's warnings so far: a filter's `error:` lines and stderr); other errors as
+ * they are.
+ */
+function withEarlierWarnings(error: unknown, warnings: readonly string[]): unknown {
+  if (error instanceof FilterDriverError && warnings.length > 0) {
+    error.warnings = [...warnings, ...(error.warnings ?? [])];
+  }
+  return error;
 }

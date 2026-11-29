@@ -63,6 +63,7 @@ import {
   FilterDriverRunError,
   lookupFilterDriver,
 } from "./filter-driver.js";
+import { FilterProcessPool, type FilterProcessStarter } from "./filter-process.js";
 import { expandUserPath, type GitHostEnvironment, xdgConfigPath } from "./host-environment.js";
 import { identToGit, identToWorktree } from "./ident.js";
 
@@ -407,6 +408,8 @@ export class GitContentFilter implements WorktreeContentFilter {
   /** The operation in progress ({@link batch}) */
   private scope?: Scope;
   private sourceResolver?: AttributesSourceResolver;
+  /** The long-running filter processes (`filter.<driver>.process`) started so far */
+  private readonly processes = new FilterProcessPool(() => this.processStarter());
 
   constructor(private readonly options: GitContentFilterOptions) {
     this.resolver = new AttributesResolver(
@@ -473,6 +476,43 @@ export class GitContentFilter implements WorktreeContentFilter {
     );
   }
 
+  /**
+   * How a long-running filter process is started: through the host's hook runner, its stdin
+   * and stdout piped (`HookRunner.start`), as git's `subprocess_start` runs the command
+   * through the shell in the worktree's top; none without a runner that can.
+   */
+  private processStarter(): FilterProcessStarter | undefined {
+    const runner = this.environment?.hookRunner;
+    if (!runner?.start) return undefined;
+    const start = runner.start.bind(runner);
+    const hostCwd = this.options.worktree.hostPath;
+    return (command, onStderr) =>
+      start(
+        {
+          name: "filter-process",
+          path: command,
+          command,
+          args: [],
+          env: {},
+          cwd: "",
+          ...(hostCwd !== undefined ? { hostCwd } : {}),
+          stdoutToStderr: false,
+        },
+        { onStderr },
+      );
+  }
+
+  /**
+   * Keeps the long-running filter processes (`filter.<driver>.process`) started from now on
+   * running until the returned function is called: a command holds them for its whole run,
+   * as git keeps its filter processes for its process's lifetime. When the last hold goes,
+   * each process is shut down as git does at exit (its stdin closed, its exit awaited).
+   * Without a hold a process lives for one operation ({@link batch}), else for one file.
+   */
+  holdProcesses(): () => Promise<void> {
+    return this.processes.hold();
+  }
+
   /** A fresh scope: the configuration re-read (conditional includes re-evaluated). */
   private async openScope(): Promise<Scope> {
     const refresh = (this.options.config as { refresh?: () => Promise<unknown> } | undefined)
@@ -488,6 +528,20 @@ export class GitContentFilter implements WorktreeContentFilter {
   }
 
   async batch<T>(fn: () => Promise<T>, options?: OperationOptions): Promise<T> {
+    const outer = this.scope;
+    if (!outer) {
+      // an operation keeps its filter processes for all of it
+      const release = this.processes.hold();
+      try {
+        return await this.batchInScope(fn, options);
+      } finally {
+        await release();
+      }
+    }
+    return this.batchInScope(fn, options);
+  }
+
+  private async batchInScope<T>(fn: () => Promise<T>, options?: OperationOptions): Promise<T> {
     const outer = this.scope;
     const scope = outer ?? (await this.openScope());
     if (!outer && options?.onAttributeWarning) scope.onWarning = options.onAttributeWarning;
@@ -759,6 +813,13 @@ export class GitContentFilter implements WorktreeContentFilter {
     options: { onWarning?: (m: string) => void; metadata?: CheckoutMetadata } = {},
   ): Promise<Uint8Array | undefined> {
     if (!driver) return undefined;
+    const warn = options.onWarning ?? this.options.onWarning;
+    if (!driver.host && driver.process !== undefined) {
+      // apply_multi_file_filter: the long-running process wins over clean/smudge (an empty
+      // `process` runs nothing, those neither)
+      if (driver.process === "") return undefined;
+      return this.applyProcess(driver.process, direction, path, content, options.metadata, warn);
+    }
     const command = driver[direction];
     // an empty command turns the direction off (git's `-c filter.<driver>.smudge=`)
     if (command === "") return undefined;
@@ -774,10 +835,33 @@ export class GitContentFilter implements WorktreeContentFilter {
       // apply_single_file_filter: the command's own lines, then its failure (printed for a
       // required driver too, before its death), content kept
       if (command !== undefined) {
-        const warn = options.onWarning ?? this.options.onWarning;
         for (const line of filterFailureLines(error, command)) warn?.(`error: ${line}`);
       }
       return undefined;
+    }
+  }
+
+  /** A file through the long-running filter process `command`, held for this file at least. */
+  private async applyProcess(
+    command: string,
+    direction: "clean" | "smudge",
+    path: string,
+    content: Uint8Array,
+    metadata: CheckoutMetadata | undefined,
+    warn: ((m: string) => void) | undefined,
+  ): Promise<Uint8Array | undefined> {
+    const release = this.processes.held ? undefined : this.processes.hold();
+    try {
+      return await this.processes.apply({
+        command,
+        direction,
+        path,
+        content,
+        ...(metadata ? { metadata } : {}),
+        warn: (line) => warn?.(line),
+      });
+    } finally {
+      await release?.();
     }
   }
 

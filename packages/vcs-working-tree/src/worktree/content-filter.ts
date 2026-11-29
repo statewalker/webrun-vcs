@@ -159,6 +159,12 @@ export interface WorktreeContentFilter {
    */
   batch?<T>(fn: () => Promise<T>, options?: OperationOptions): Promise<T>;
   /**
+   * Keeps the long-running filter processes (`filter.<driver>.process`) running until the
+   * returned function is called, which shuts them down once no other hold remains: a
+   * command holds them for its whole run, as git keeps them for its process's lifetime
+   */
+  holdProcesses?(): () => Promise<void>;
+  /**
    * git's `get_convert_attr_ascii`: the `attr/` column of `git ls-files --eol` for `path`
    * (`text`, `-text`, `text=auto`, `text eol=crlf`, ... ; "" when nothing is set)
    */

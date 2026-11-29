@@ -499,7 +499,8 @@ class CheckoutIndexRun {
     } else if (!link) {
       // smudged with the entry's own attributes, wherever it is written
       const conversion = await worktree.contentFilter?.checkout(ce.path);
-      if (conversion) content = await conversion.apply(blob);
+      // checkout_entry's metadata: the blob, for a long-running filter process
+      if (conversion) content = await conversion.apply(blob, { metadata: { blob: ce.objectId } });
     }
     if (path !== undefined) await this.createDirectories(path);
     const target = path ?? (await this.tempName(link));

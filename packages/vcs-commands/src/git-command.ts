@@ -94,6 +94,7 @@ import {
 import { type ResolveOptions, RevisionResolver } from "./commands/revision-resolver.js";
 import { type SignRequest, signCommit } from "./commands/signing.js";
 import { readSparseCheckoutPatterns } from "./commands/sparse-checkout-support.js";
+import type { CheckoutRef } from "./commands/tree-restore.js";
 import {
   GitApiError,
   InvalidConfigError,
@@ -377,6 +378,26 @@ export abstract class GitCommand<T> {
     if (promisor && !promisor.fetcher) promisor.setFetcher(createPromisorFetcher(workingCopy));
     this.releaseHooksAfterCalls();
     this.warnOfAutoCommentChar();
+    this.holdFilterProcessesDuringCalls();
+  }
+
+  /**
+   * Each entry point keeps the worktree's long-running filter processes
+   * (`filter.<driver>.process`) running until it ends, then shuts them down (unless an outer
+   * call still holds them): git starts such a process once per command run and stops it at
+   * its exit, whatever the number of files filtered.
+   */
+  private holdFilterProcessesDuringCalls(): void {
+    this.aroundEntryPoints(() => {
+      let worktree: Worktree | undefined;
+      try {
+        worktree = this._workingCopy.worktree;
+      } catch {
+        // a bare repository's working copy refuses its worktree
+        return undefined;
+      }
+      return worktree?.contentFilter?.holdProcesses?.();
+    });
   }
 
   /**
@@ -459,7 +480,7 @@ export abstract class GitCommand<T> {
    * function it returns runs when that call ends, whatever the outcome (subclasses scope
    * state to their calls with it: a transport command's promisor fetcher).
    */
-  protected aroundEntryPoints(enter: () => (() => void) | undefined): void {
+  protected aroundEntryPoints(enter: () => (() => void | Promise<void>) | undefined): void {
     const self = this as unknown as Record<string, unknown>;
     for (const name of entryPointNames(Object.getPrototypeOf(this))) {
       const method = self[name];
@@ -470,13 +491,14 @@ export abstract class GitCommand<T> {
         try {
           result = (method as (...a: unknown[]) => unknown).apply(this, args);
         } catch (error) {
-          leave?.();
+          void Promise.resolve(leave?.()).catch(() => {});
           throw error;
         }
         if (leave && result && typeof (result as Promise<unknown>).finally === "function") {
+          // a leave returning a promise is awaited before the call settles
           return (result as Promise<unknown>).finally(leave);
         }
-        leave?.();
+        void Promise.resolve(leave?.()).catch(() => {});
         return result;
       };
     }
@@ -1610,6 +1632,31 @@ export abstract class GitCommand<T> {
     } catch {
       return { type };
     }
+  }
+
+  /**
+   * git's checkout metadata (`init_checkout_metadata`) of a checkout of `name` (the revision
+   * as given) at `id`: the ref the name names (`repo_dwim_ref`; with `fullRefsOnly` only one
+   * under `refs/`, as `git reset` keeps it), and `id` peeled to its commit (else `id` as it
+   * is: a tree). A long-running filter process is told them with each file's blob.
+   */
+  protected async checkoutRefOf(
+    name: string | undefined,
+    id: ObjectId | undefined,
+    options: { fullRefsOnly?: boolean } = {},
+  ): Promise<CheckoutRef> {
+    const resolver = this.revisionResolver();
+    let ref: string | undefined;
+    if (name !== undefined) {
+      ref = (await resolver.dwimRef(name).catch(() => []))[0]?.ref;
+      if (ref !== undefined && options.fullRefsOnly && !ref.startsWith("refs/")) ref = undefined;
+    }
+    let treeish = id;
+    if (id !== undefined) {
+      const peeled = await resolver.peelTags(id).catch(() => undefined);
+      if (peeled?.type === "commit") treeish = peeled.id;
+    }
+    return { ...(ref !== undefined ? { ref } : {}), ...(treeish ? { treeish } : {}) };
   }
 
   /**
