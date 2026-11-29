@@ -1512,6 +1512,42 @@ D Renamed
 ls "file"
 
 `);
+      // git keeps a removed entry until the tree is stored: a case-only rename, or a delete
+      // and an add of another spelling in one commit, keeps the stored name
+      await fastImport(`commit refs/heads/icase
+${committerNow()}
+data 2
+k
+from refs/heads/icase^0
+M 644 inline sub/other
+data 2
+g
+M 644 inline sub/third
+data 2
+h
+
+commit refs/heads/icase
+${committerNow()}
+data 2
+l
+D file
+M 644 inline FILE
+data 2
+i
+R sub/other sub/Other
+R sub/third Sub/THIRD
+D copy
+ls "File"
+
+commit refs/heads/icase
+${committerNow()}
+data 2
+m
+M 644 inline Copy
+data 2
+j
+
+`);
     });
   });
 
@@ -1580,6 +1616,9 @@ get-mark :2
       "max-pack-size=2m",
       "big-file-threshold=-1",
       "big-file-threshold=1g",
+      // past an unsigned long: strtoumax's ERANGE
+      "max-pack-size=99999999999999999999999",
+      "big-file-threshold=99999999999999999999g",
     ]) {
       await fastImport(`option git ${option}\nblob\ndata 0\n`);
     }

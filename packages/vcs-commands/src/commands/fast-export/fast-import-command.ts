@@ -218,6 +218,12 @@ export class FastImportCommand extends PlumbingCommand {
   private readonly marks = new Map<number, MarkedObject>();
   /** `core.ignorecase`: tree paths match ignoring ASCII case */
   private ignoreCase = false;
+  /**
+   * Under `core.ignorecase`, the names of entries removed from a tree since it was last stored,
+   * by folded name: git leaves a removed entry in place (mode 0) until `store_tree`, so a later
+   * set of another spelling in the same tree reuses it and keeps the stored name.
+   */
+  private removedNames = new WeakMap<Map<string, Node>, Map<string, string>>();
   /** `rewrite-submodules-from`/`-to`: each submodule's marks, by name */
   private readonly subMarksFrom = new Map<string, Map<number, ObjectId>>();
   private readonly subMarksTo = new Map<string, Map<number, ObjectId>>();
@@ -1059,7 +1065,7 @@ export class FastImportCommand extends PlumbingCommand {
       return false;
     }
     e = { mode: S_IFDIR, id: undefined, entries: new Map() };
-    entries.set(name, e);
+    entries.set(this.ignoreCase ? this.revivedName(entries, name) : name, e);
     if (slash < 0) {
       e.mode = mode;
       e.id = id;
@@ -1091,7 +1097,7 @@ export class FastImportCommand extends PlumbingCommand {
     if (!e || (name === "" && slash >= 0)) return undefined;
     if (slash >= 0 && !isDir(e.mode)) return true;
     if (slash < 0 || !isDir(e.mode)) {
-      entries.delete(key);
+      this.removeEntry(entries, key);
       root.id = undefined;
       return e;
     }
@@ -1101,9 +1107,28 @@ export class FastImportCommand extends PlumbingCommand {
       root.id = undefined;
       return removed;
     }
-    entries.delete(key);
+    this.removeEntry(entries, key);
     root.id = undefined;
     return removed;
+  }
+
+  private removeEntry(entries: Map<string, Node>, key: string): void {
+    entries.delete(key);
+    if (!this.ignoreCase) return;
+    let names = this.removedNames.get(entries);
+    if (!names) this.removedNames.set(entries, (names = new Map()));
+    const folded = asciiLower(key);
+    if (!names.has(folded)) names.set(folded, key);
+  }
+
+  /** The name a new entry takes: that of an entry of its spelling removed before the store. */
+  private revivedName(entries: Map<string, Node>, name: string): string {
+    const names = this.removedNames.get(entries);
+    const folded = asciiLower(name);
+    const stored = names?.get(folded);
+    if (stored === undefined) return name;
+    names?.delete(folded);
+    return stored;
   }
 
   /** tree_content_get */
@@ -1128,6 +1153,7 @@ export class FastImportCommand extends PlumbingCommand {
   private async storeTree(node: Node): Promise<ObjectId> {
     if (node.id !== undefined) return node.id;
     const entries = await this.loadTree(node);
+    this.removedNames.delete(entries);
     for (const e of entries.values())
       if (isDir(e.mode) && e.id === undefined) await this.storeTree(e);
     const sorted = [...entries.entries()].sort(([a, x], [b, y]) =>
@@ -2028,7 +2054,9 @@ function parseGitUlong(value: string): number | undefined {
   const factor =
     unit === "" ? 1 : unit === "k" ? 1024 : unit === "m" ? 1 << 20 : unit === "g" ? 1 << 30 : 0;
   if (!factor) return undefined;
-  return strtoulValue(m[1] as string) * factor;
+  const parsed = strtoulValue(m[1] as string) * factor;
+  // git_parse_unsigned refuses what overflows an unsigned 64-bit value (ERANGE)
+  return parsed > 2 ** 64 - 1 ? undefined : parsed;
 }
 
 /** strtoul's digits with base 0: hex after 0x, octal after 0, else decimal */
