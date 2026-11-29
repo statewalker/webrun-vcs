@@ -63,7 +63,7 @@ import {
   ReflogEntryNotFoundError,
   RefStorage,
   RefTransactionAbortedError,
-  reflogInChain,
+  refusedInPrepare,
   symrefReflogWrites,
 } from "@statewalker/vcs-core";
 import { atomicFilesOver, joinPath } from "@statewalker/vcs-utils/files";
@@ -840,7 +840,14 @@ export class ReftableRefStore implements Refs {
     const plan = async () =>
       root ? this.planRoot(commands[0] as RefCommand) : this.planBatch(commands);
     const unlocked = await plan();
-    if (!unlocked.ok) return fail(unlocked.rejected);
+    if (!unlocked.ok) {
+      // refused while preparing: git's hook has heard `preparing` (the updates as asked),
+      // and update-ref dies without telling it more
+      if (hook && refusedInPrepare(unlocked.rejected)) {
+        await this.tell(hook, "preparing", abortedTransactionUpdates(commands), { asAsked: true });
+      }
+      return fail(unlocked.rejected);
+    }
     await this.tell(hook, "preparing", this.told(unlocked.updates), { asAsked: true });
 
     const tx = new Transaction();
@@ -1066,7 +1073,7 @@ export class ReftableRefStore implements Refs {
         if (!at) continue;
         const atView = tx.addition(at.stack).view;
         // REF_FORCE_CREATE_REFLOG reaches the symbolic refs on the way, not HEAD-also
-        const force = o.createReflog === true && reflogInChain(u, also);
+        const force = o.createReflog === true;
         if (!this.shouldLog(at.name, atView, force)) continue;
         tx.log(at.stack, this.logLine(at.name, tx.addition(at.stack).nextUpdateIndex, line));
       }
