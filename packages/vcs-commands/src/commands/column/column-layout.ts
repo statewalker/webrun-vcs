@@ -46,6 +46,12 @@ export const COL_PLAIN = 15;
  * used together`, exit 128). `message` holds git's stderr lines.
  */
 export class ColumnOptionError extends GitApiError {
+  /**
+   * What the command had written to its standard output before it died (git's stdout is
+   * flushed at exit): `git clean -i`'s listing header before its layout's `size_t overflow`
+   */
+  output?: string;
+
   constructor(
     message: string,
     /** git's exit status */

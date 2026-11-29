@@ -11,11 +11,8 @@ import {
 import { GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import type { PatchSelector } from "./add-patch/index.js";
-import {
-  type CleanInteractiveResult,
-  parseColumnLayout,
-  runCleanInteractive,
-} from "./clean-interactive.js";
+import { type CleanInteractiveResult, runCleanInteractive } from "./clean-interactive.js";
+import { columnConfigOf, terminalColumnsOf } from "./column/index.js";
 import { coreBool } from "./core-config.js";
 import {
   DO_MATCH_LEADING_PATHSPEC,
@@ -99,6 +96,8 @@ export class CleanCommand extends GitCommand<CleanResult> {
   private excludePatterns: string[] = [];
   private interactive?: PatchSelector;
   private columns?: number;
+  /** column.ui/column.clean as git_clean_config read them */
+  private colopts = 0;
   private compatibility: "2.43" | "2.56" = "2.56";
 
   /**
@@ -197,7 +196,7 @@ export class CleanCommand extends GitCommand<CleanResult> {
   /**
    * `git clean -i` (`--interactive`): builtin/clean.c's `interactive_main_loop` over the
    * items to delete before anything is removed. The items are listed in columns
-   * (`column.ui`/`column.clean` layout, {@link setColumns} wide), then the "*** Commands ***"
+   * (`column.ui`/`column.clean` layout, {@link setColumns} or the host's `$COLUMNS` wide), then the "*** Commands ***"
    * menu offers clean, filter by pattern (items matching ignore patterns are kept), select by
    * numbers, ask each ("Remove <item> [y/N]? "), quit and help. Every read git makes from
    * standard input goes to `selector`: the menus as `choose` requests ("What now> ", "Select
@@ -220,7 +219,10 @@ export class CleanCommand extends GitCommand<CleanResult> {
     return this;
   }
 
-  /** The terminal width `git clean -i` lays its columns out in (git's `term_columns`, 80). */
+  /**
+   * The terminal width `git clean -i` lays its columns out in (git's `term_columns`: by default
+   * the host's `$COLUMNS`, else 80).
+   */
   setColumns(columns: number): this {
     this.checkCallable();
     this.columns = columns;
@@ -255,6 +257,9 @@ export class CleanCommand extends GitCommand<CleanResult> {
   async call(): Promise<CleanResult> {
     this.checkCallable();
     this.setCallable(false);
+    // git_clean_config: column.ui/column.clean, read before anything (a bad value dies in
+    // every mode)
+    this.colopts = columnConfigOf(this.workingCopy, "clean");
     // the index as it is now (git reads it at its start); clean writes none, so unwritten
     // edits of this instance are kept and used as they are
     await this.readCurrentIndex(false);
@@ -322,15 +327,12 @@ export class CleanCommand extends GitCommand<CleanResult> {
     let interactive: CleanInteractiveResult | undefined;
     if (this.interactive && names.length > 0) {
       const config = RemoteConfigStore.from(this.workingCopy);
-      const layout = parseColumnLayout(
-        ["column.ui", "column.clean"].flatMap((key) => config.value(key) ?? []),
-      );
       const session = await runCleanInteractive({
         selector: this.interactive,
         items: names,
         isDirectory: (item) => item.endsWith("/"),
-        ...(this.columns !== undefined ? { columns: this.columns } : {}),
-        layout,
+        columns: terminalColumnsOf(this.workingCopy, this.columns),
+        colopts: this.colopts,
         quotePath: parseGitBool(config.value("core.quotePath") ?? "true") ?? true,
         ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
         compatibility: this.compatibility,
