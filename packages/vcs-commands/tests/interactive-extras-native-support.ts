@@ -61,9 +61,9 @@ export function put(dir: string, path: string, content: string | Uint8Array): vo
 }
 
 /** Our working copy over the repository native git made in `dir`, with the same identities. */
-export async function openOurs(home: string, dir: string): Promise<Git> {
+export async function openOurs(home: string, dir: string, env: Env = {}): Promise<Git> {
   const files = createNodeFilesApi({ rootDir: dir });
-  const environment = createNodeGitHostEnvironment({ env: envOf(home) });
+  const environment = createNodeGitHostEnvironment({ env: envOf(home, env) });
   const { history } = await createGitFilesBackend({ files, gitDir: ".git", environment });
   const worktrees = await openGitLinkedWorktrees({ files, gitDir: ".git", history, environment });
   return Git.fromWorkingCopy(await worktrees.openCurrent());
