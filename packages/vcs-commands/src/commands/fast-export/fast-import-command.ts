@@ -1063,8 +1063,9 @@ export class FastImportCommand extends PlumbingCommand {
     const slash = path.indexOf("/");
     const name = slash < 0 ? path : path.slice(0, slash);
     if (!name) {
+      // tree_content_get: an empty first component is the root, whatever follows it
       if (!allowRoot) this.die("empty path component found in input");
-      return slash < 0 ? cloneNode(root) : this.treeGet(root, path.slice(slash + 1), false);
+      return cloneNode(root);
     }
     const entries = await this.loadTree(root);
     const e = entries.get(name);

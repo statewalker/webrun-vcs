@@ -647,6 +647,30 @@ C ${root} oldroot
     });
   }
 
+  // not in t9300: git's tree_content_get takes a source whose first component is empty as the
+  // root, whatever follows it (`C /d x` copies the whole tree to `x`)
+  for (const source of ["/", "/d", "//d", "/d/"]) {
+    it(`fast-import: copy source ${source} names the root`, async () => {
+      await fastImport(`commit refs/heads/N-leading-slash
+${committerNow()}
+data <<COMMIT
+copy with a leading slash
+COMMIT
+
+deleteall
+M 100644 inline d/f
+data <<DATA_END
+hello
+DATA_END
+C ${source} x
+ls "${source}"
+
+`);
+      expect(both("ls-tree", "-r", "--name-only", "N-leading-slash")).toBe("d/f\nx/d/f\n");
+      both("branch", "-D", "N-leading-slash");
+    });
+  }
+
   it('t9300-fast-import.sh: "N: delete directory by copying"', async () => {
     const emptyTree = both("mktree").trim();
     await fastImport(`commit refs/heads/N-delete
