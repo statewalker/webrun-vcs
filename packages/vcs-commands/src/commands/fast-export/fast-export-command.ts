@@ -24,7 +24,8 @@ import { DEFAULT_RENAME_LIMIT } from "../../rename/index.js";
 import { ChangeType, type DiffEntry } from "../../results/diff-entry.js";
 import { quoteCStyleBody } from "../../results/quote-path.js";
 import { DiffCommand } from "../diff-command.js";
-import type { LogResult } from "../log-command.js";
+import { approxidateCareful } from "../git-date.js";
+import type { LogOrder, LogResult } from "../log-command.js";
 import { configValue } from "../merge-config.js";
 import {
   ALL_ENTRIES_INTERESTING,
@@ -449,7 +450,7 @@ export class FastExportCommand extends PlumbingCommand {
   }
 
   protected async run(): Promise<number> {
-    this.checkOptions();
+    this.walkOptions(this.setupArguments());
     const quote = configValue(this.workingCopy, "core.quotePath");
     this.quotePathFully = quote === undefined ? true : !/^(false|no|off|0)$/i.test(quote);
 
@@ -534,7 +535,7 @@ export class FastExportCommand extends PlumbingCommand {
     }
 
     // the walk: git's --topo-order, reversed, with each commit's source
-    const walk = this.revList().setOrder("topo").setReverse(true).setSource(true).setParents(true);
+    const walk = this.revList().setReverse(true).setSource(true).setParents(true);
     // no revision named: nothing walked (fast-export sets no default revision)
     const commits = parsed.entries.some((e) => !e.exclude)
       ? await walk.call()
@@ -591,12 +592,17 @@ export class FastExportCommand extends PlumbingCommand {
   private revList(): RevListCommand {
     const cmd = new RevListCommand(this.workingCopy);
     const args = this.setupArguments();
+    const options = this.walkOptions(args);
     if (this.paths.length > 0 && !args.includes("--")) args.push("--");
-    for (const a of [...args, ...this.paths]) {
-      if (this.revisionOption(cmd, a, args)) continue;
-      cmd.addArgument(a);
-    }
-    return cmd;
+    // cmd_fast_export sets topo_order before setup_revisions; --date-order changes the sort
+    let order: LogOrder = "topo";
+    args.forEach((a, i) => {
+      const apply = options.get(i);
+      if (apply) order = apply(cmd) ?? order;
+      else cmd.addArgument(a);
+    });
+    for (const p of this.paths) cmd.addArgument(p);
+    return cmd.setOrder(order);
   }
 
   /**
@@ -612,61 +618,111 @@ export class FastExportCommand extends PlumbingCommand {
     return args;
   }
 
-  /**
-   * setup_revisions leaves an option it does not know in argv, and fast-export then prints
-   * its usage (exit 129): every option before setup's `--` and `--end-of-options` must be a
-   * revision option ({@link revisionOption}) or a ref option (`--all`, `--branches`...).
-   */
-  private checkOptions(): void {
-    const args = this.setupArguments();
-    for (const arg of args) {
-      if (arg === "--" || arg === "--end-of-options") break;
-      if (!arg.startsWith("-")) continue;
-      if (/^--(all|not|branches|tags|remotes)(=.*)?$|^--(glob|exclude)=/s.test(arg)) continue;
-      if (REVISION_OPTIONS.has(arg)) continue;
-      throw new PlumbingError(
-        this.compatibility === "2.43"
-          ? "usage: git fast-export [<rev-list-opts>]"
-          : "usage: git fast-export [<options>] [<revision-range>] [[--] <path>...]",
-        129,
-      );
-    }
+  /** setup_revisions left an option in argv: fast-export prints its usage (exit 129). */
+  private usage(): never {
+    throw new PlumbingError(
+      this.compatibility === "2.43"
+        ? "usage: git fast-export [<rev-list-opts>]"
+        : "usage: git fast-export [<options>] [<revision-range>] [[--] <path>...]",
+      129,
+    );
   }
 
   /**
-   * The walk options setup_revisions reads among fast-export's arguments (before its own
-   * `--` and `--end-of-options`); true when `arg` was one. `--reverse` changes nothing: the
-   * walk is reversed after setup_revisions (`revs.reverse = 1`).
+   * The walk options setup_revisions reads among fast-export's arguments, before its own `--`
+   * and `--end-of-options`: by position, how each changes the walk (a sort order returned).
+   * Ref options (`--all`, `--glob <pattern>`...) stay revisions. Any other option is one
+   * setup_revisions leaves in argv, or one the walk cannot take yet: fast-export's usage.
+   * `--reverse` changes nothing: the walk is reversed after setup_revisions (`revs.reverse = 1`).
    */
-  private revisionOption(cmd: RevListCommand, arg: string, args: readonly string[]): boolean {
-    const at = args.indexOf(arg);
-    const stop = (name: string) => {
-      const i = args.indexOf(name);
-      return i >= 0 && i < at;
+  private walkOptions(
+    args: readonly string[],
+  ): Map<number, (cmd: RevListCommand) => LogOrder | undefined> {
+    const options = new Map<number, (cmd: RevListCommand) => LogOrder | undefined>();
+    const set = (i: number, f: (cmd: RevListCommand) => unknown, order?: LogOrder) =>
+      options.set(i, (cmd) => {
+        f(cmd);
+        return order;
+      });
+    const count = (value: string | undefined): number => {
+      if (value === undefined || !/^-?\d+$/.test(value)) this.usage();
+      return Number.parseInt(value, 10);
     };
-    if (at < 0 || stop("--") || stop("--end-of-options")) return false;
-    switch (arg) {
-      case "--first-parent":
-        cmd.setFirstParent(true);
-        return true;
-      case "--reverse":
-      case "--topo-order":
-        return true;
-      case "--full-history":
-        cmd.setFullHistory(true);
-        return true;
-      case "--no-merges":
-        cmd.setNoMerges(true);
-        return true;
-      case "--simplify-merges":
-        cmd.setSimplifyMerges(true);
-        return true;
-      case "--ancestry-path":
-        cmd.setAncestryPath(true);
-        return true;
-      default:
-        return false;
+    const date = (value: string) => approxidateCareful(value).timestamp;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      if (arg === "--" || arg === "--end-of-options") break;
+      if (!arg.startsWith("-") || arg === "-") continue;
+      let m: RegExpExecArray | null;
+      if (/^--(all|not|branches|tags|remotes)(=.*)?$|^--(glob|exclude)=/s.test(arg)) continue;
+      if (arg === "--glob" || arg === "--exclude") {
+        i++; // parse_long_opt: the pattern is the next argument
+        continue;
+      }
+      switch (arg) {
+        case "--first-parent":
+          set(i, (cmd) => cmd.setFirstParent(true));
+          continue;
+        case "--reverse":
+          set(i, () => undefined);
+          continue;
+        case "--topo-order":
+          set(i, () => undefined, "topo");
+          continue;
+        case "--date-order":
+          set(i, () => undefined, "date");
+          continue;
+        case "--author-date-order":
+          set(i, () => undefined, "author-date");
+          continue;
+        case "--full-history":
+          set(i, (cmd) => cmd.setFullHistory(true));
+          continue;
+        case "--no-merges":
+          set(i, (cmd) => cmd.setNoMerges(true));
+          continue;
+        case "--simplify-merges":
+          set(i, (cmd) => cmd.setSimplifyMerges(true));
+          continue;
+        case "--ancestry-path":
+          set(i, (cmd) => cmd.setAncestryPath(true));
+          continue;
+        case "-n":
+        case "--max-count": {
+          const n = count(args[i + 1]);
+          set(i, (cmd) => cmd.setMaxCount(n));
+          options.set(i + 1, () => undefined);
+          i++;
+          continue;
+        }
+      }
+      if ((m = /^--ancestry-path=(.*)$/s.exec(arg))) {
+        const c = m[1] as string;
+        set(i, (cmd) => cmd.addAncestryPath(c));
+      } else if ((m = /^(?:--max-count=|-n)(.*)$/s.exec(arg)) || (m = /^-(\d+)$/.exec(arg))) {
+        const n = count(m[1]);
+        set(i, (cmd) => cmd.setMaxCount(n));
+      } else if ((m = /^--skip=(.*)$/s.exec(arg))) {
+        const n = count(m[1]);
+        set(i, (cmd) => cmd.setSkip(n));
+      } else if ((m = /^--(since|after|max-age|until|before|min-age)(?:=(.*))?$/s.exec(arg))) {
+        const at = i;
+        let value = m[2];
+        if (value === undefined && !m[1]?.endsWith("-age")) {
+          value = args[i + 1];
+          options.set(i + 1, () => undefined);
+          i++;
+        }
+        if (value === undefined) this.usage();
+        const t = m[1]?.endsWith("-age") ? count(value) : date(value);
+        if (m[1] === "since" || m[1] === "after" || m[1] === "max-age") {
+          set(at, (cmd) => cmd.setSince(t));
+        } else set(at, (cmd) => cmd.setUntil(t));
+      } else {
+        this.usage();
+      }
     }
+    return options;
   }
 
   private marksFilesOrDie(): FastMarksFiles {
@@ -1235,17 +1291,6 @@ export class FastExportCommand extends PlumbingCommand {
     await this.out(text);
   }
 }
-
-/** The walk options fast-export passes on to its walk (see `FastExportCommand.revisionOption`) */
-const REVISION_OPTIONS = new Set([
-  "--first-parent",
-  "--reverse",
-  "--topo-order",
-  "--full-history",
-  "--no-merges",
-  "--simplify-merges",
-  "--ancestry-path",
-]);
 
 /** A name as the stream's bytes (a binary string). */
 function bin(name: string): string {

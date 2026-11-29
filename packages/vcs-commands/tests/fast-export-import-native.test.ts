@@ -1234,6 +1234,39 @@ describeGit(
       await exportTwin(["main", "--", "--full-history", "--", "B.t"], dir);
     });
 
+    it("takes setup_revisions' walk options with values and orders as git does", async () => {
+      const dir = emptyRepo("walk-options");
+      testCommit(dir, "A");
+      g(dir, "checkout", "-q", "-b", "topic1");
+      testCommit(dir, "B");
+      g(dir, "checkout", "-q", "main");
+      testCommit(dir, "C");
+      g(dir, "merge", "-q", "--no-ff", "--no-edit", "topic1");
+      testCommit(dir, "D");
+      const at = (rev: string) => g(dir, "log", "-1", "--format=%ct", rev).trim();
+      for (const args of [
+        ["--glob", "refs/heads/*"],
+        ["--exclude", "topic1", "--branches"],
+        ["--glob=refs/heads/t*"],
+        ["--ancestry-path=B", "A..main"],
+        ["--max-count=1", "main"],
+        ["-n", "2", "main"],
+        ["-n2", "main"],
+        ["-3", "main"],
+        ["--skip=1", "main"],
+        ["--date-order", "main"],
+        ["--author-date-order", "main"],
+        ["--date-order", "--topo-order", "main"],
+        [`--since=@${at("C")}`, "main"],
+        ["--since", `@${at("C")}`, "main"],
+        [`--until=@${at("B")}`, "main"],
+        [`--max-age=${at("C")}`, "main"],
+        [`--min-age=${at("B")}`, "main"],
+      ]) {
+        await exportTwin(args, dir);
+      }
+    });
+
     it('t9350-fast-export.sh: "merge commit gets exported with --import-marks"', async () => {
       const dir = emptyRepo("merging");
       testCommit(dir, "initial");
