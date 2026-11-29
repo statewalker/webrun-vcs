@@ -656,6 +656,195 @@ describe("GitWorkingCopyConfig <-> native git", () => {
     });
   });
 
+  describe("section edits after pending changes, as git config makes them in order", () => {
+    /**
+     * Applies `edit` through ours and `gitArgs` (each a `git config -f` call, or a `git`
+     * command when it starts with `!`) to a copy in a repository with a branch `feat`;
+     * same bytes, and the values ours holds read the same after a reload.
+     */
+    async function inOrder(
+      content: string,
+      edit: (config: GitWorkingCopyConfig) => void,
+      gitArgs: string[][],
+      keys: string[],
+    ): Promise<string[]> {
+      const nativeRepo = await fs.mkdtemp(path.join(testDir, "native-"));
+      await git(["init", "-q"], nativeRepo);
+      const env = {
+        GIT_AUTHOR_NAME: "A",
+        GIT_AUTHOR_EMAIL: "a@x",
+        GIT_COMMITTER_NAME: "A",
+        GIT_COMMITTER_EMAIL: "a@x",
+      };
+      await execFileAsync("git", ["commit", "-q", "--allow-empty", "-m", "c"], {
+        cwd: nativeRepo,
+        env: { ...GIT_ENV, ...env },
+      });
+      await git(["branch", "feat"], nativeRepo);
+      const ours = path.join(repoDir, ".git", "config");
+      const native = path.join(nativeRepo, ".git", "config");
+      await fs.writeFile(ours, content);
+      await fs.writeFile(native, content);
+      const config = openConfig();
+      await config.load();
+      edit(config);
+      const before = keys.map((key) => config.getAll(key));
+      await config.save();
+      const refusals: string[] = [];
+      for (const args of gitArgs) {
+        if (args[0] === "!") await git(args.slice(1), nativeRepo);
+        else {
+          await git(["config", "-f", native, ...args], testDir).catch(
+            (error: { code: number; stderr: string }) => {
+              refusals.push(`${error.code} ${error.stderr.trim()}`);
+            },
+          );
+        }
+      }
+      expect(await fs.readFile(ours, "latin1")).toBe(await fs.readFile(native, "latin1"));
+      expect(keys.map((key) => config.getAll(key))).toEqual(before);
+      const reloaded = openConfig();
+      await reloaded.load();
+      expect(keys.map((key) => reloaded.getAll(key))).toEqual(before);
+      return refusals;
+    }
+
+    const NO_SUCH_B = ["128 fatal: no such section: b"];
+
+    it("adds a key of a section whose last header shares its line right after that header", async () => {
+      await inOrder("[a] [b] z = 2\n", (c) => c.set("a.x", "v"), [["a.x", "v"]], ["a.x", "b.z"]);
+      await inOrder("[a][b][c]\n\tz = 1\n", (c) => c.set("b.k", "v"), [["b.k", "v"]], []);
+      await inOrder(
+        "[a][b][c]\n\tz = 1\n",
+        (c) => {
+          c.set("b.k", "v");
+          c.set("a.k", "w");
+        },
+        [
+          ["b.k", "v"],
+          ["a.k", "w"],
+        ],
+        ["a.k", "b.k", "b.z"],
+      );
+      await inOrder('[a "x]y"] [b] z = 1\n', (c) => c.set("a.x]y.k", "v"), [["a.x]y.k", "v"]], []);
+      await inOrder("[a][b]\n\tz = 1\n[a] [c]\n", (c) => c.set("a.k", "v"), [["a.k", "v"]], []);
+    });
+
+    // config.c's section_name_match looks only at a line's first header
+    it("renames no header written after another on its line (git: no such section)", async () => {
+      expect(
+        await inOrder(
+          "[a] [b] z = 2\n",
+          (c) => c.renameSection("b", "c"),
+          [["--rename-section", "b", "c"]],
+          ["b.z", "c.z"],
+        ),
+      ).toEqual(NO_SUCH_B);
+      await inOrder(
+        "[a] [b] z = 2\n",
+        (c) => {
+          c.set("b.z", "3");
+          c.renameSection("b", "c");
+        },
+        [
+          ["b.z", "3"],
+          ["--rename-section", "b", "c"],
+        ],
+        ["b.z", "c.z"],
+      );
+      await inOrder(
+        "[a] [b] z = 2\n",
+        (c) => {
+          c.set("b.y", "3");
+          c.renameSection("b", "c");
+        },
+        [
+          ["b.y", "3"],
+          ["--rename-section", "b", "c"],
+        ],
+        ["b.z", "b.y", "c.z", "c.y"],
+      );
+    });
+
+    it("removes a section whose header a set moved to a line of its own", async () => {
+      await inOrder(
+        "[a][b]\n\tz = 1\n\ty = 2\n",
+        (c) => {
+          c.set("a.x", "v");
+          c.unsetSection("b");
+        },
+        [
+          ["a.x", "v"],
+          ["--remove-section", "b"],
+        ],
+        ["a.x", "b.z", "b.y"],
+      );
+      // the other order: git's remove finds no section, the set then splits the line
+      await inOrder(
+        "[a][b]\n\tz = 1\n\ty = 2\n",
+        (c) => {
+          c.unsetSection("b");
+          c.set("a.x", "v");
+        },
+        [
+          ["--remove-section", "b"],
+          ["a.x", "v"],
+        ],
+        ["a.x", "b.z", "b.y"],
+      );
+      expect(
+        await inOrder(
+          "[a][b]\n\tz = 1\n",
+          (c) => c.unsetSection("b"),
+          [["--remove-section", "b"]],
+          ["b.z"],
+        ),
+      ).toEqual(NO_SUCH_B);
+      // a value added to the section stays under the shared header line
+      await inOrder(
+        "[a][b]\n\tz = 1\n",
+        (c) => {
+          c.set("b.k", "w");
+          c.unsetSection("b");
+        },
+        [
+          ["b.k", "w"],
+          ["--remove-section", "b"],
+        ],
+        ["b.z", "b.k"],
+      );
+    });
+
+    it("copies a section with values added before the copy (git branch -c)", async () => {
+      await inOrder(
+        '[branch "feat"]\n\tm = 1\n[branch "feat2"]\n\tm = 0\n',
+        (c) => {
+          c.add("branch.feat.m", "2");
+          c.copySection("branch.feat", "branch.feat2");
+        },
+        [
+          ["--add", "branch.feat.m", "2"],
+          ["!", "branch", "-c", "feat", "feat2"],
+        ],
+        ["branch.feat.m", "branch.feat2.m"],
+      );
+      await inOrder(
+        '[branch "feat2"]\n\tm = 0\n[branch "feat"]\n\tm = 1\n\tm = 2\n',
+        (c) => {
+          c.unset("branch.feat.m");
+          c.add("branch.feat.m", "3");
+          c.copySection("branch.feat", "branch.feat2");
+        },
+        [
+          ["--unset-all", "branch.feat.m"],
+          ["--add", "branch.feat.m", "3"],
+          ["!", "branch", "-c", "feat", "feat2"],
+        ],
+        ["branch.feat.m", "branch.feat2.m"],
+      );
+    });
+  });
+
   describe("booleans, as git_config_bool reads them", () => {
     it("a key with no `=` is true, an empty value false, and integers count", async () => {
       const lines = [
