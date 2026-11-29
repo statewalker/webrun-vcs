@@ -59,6 +59,7 @@ import {
   type ObjectFormat,
   SHA1_OBJECT_FORMAT,
 } from "@statewalker/vcs-utils/hash";
+import { assertPackedRefsTerminated } from "./packed-refs-reader.js";
 import { parseReflogLine } from "./reflog-reader.js";
 
 /** `chunks` as one buffer. */
@@ -237,6 +238,8 @@ function log2u(n: number): number {
 function parsePacked(text: string | undefined): Map<string, PackedEntry> {
   const out = new Map<string, PackedEntry>();
   if (!text) return out;
+  // git refuses the whole file when its last line has no newline (verify_buffer_safe)
+  assertPackedRefsTerminated(text, PACKED);
   // the header's traits say which entries without a peel line are known not to peel
   // (packed-backend.c create_snapshot / next_record): every one under `fully-peeled`, those
   // under refs/tags/ under `peeled`; a `^` line makes its entry known whatever the traits
