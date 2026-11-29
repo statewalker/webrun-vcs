@@ -1,0 +1,5 @@
+---
+"@statewalker/vcs-commands": patch
+---
+
+Two-way switches (`git checkout <branch>`, `read-tree -m -u`, and the merges and picks that switch through `switchTrees`) follow unpack-trees where a directory and a file share a name, as JGit's `DirCacheCheckoutTest` showed against native git: a directory found where the switch writes a new file, or deletes one the index lacks, takes the clean index entries below it out of the switch (`verify_clean_subdirectory`: removed, their own paths merged as if the index lacked them; a local change there refuses), a deletion whose leading directory is a file the result keeps refuses that file (`Untracked working tree file 'DF' would be removed by merge.`), an entry whose leading directory became a file is not up to date (`verify_uptodate` takes only ENOENT as a deletion), and nothing below a refused path is checked or reported (traverse_trees enters no subtree of a failed path). `git checkout` of an index holding both `a` and `a/b` prints git's `You have both a and a/b` lines and switches, as `cache_tree_update` fails without stopping it.
