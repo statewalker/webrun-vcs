@@ -1120,6 +1120,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       atomic: this.atomic || undefined,
       // git 2.5x writes a fetch's refs in one transaction that refuses each on its own
       ...(compatibility !== "2.43" ? { batchNonAtomic: true } : {}),
+      // add_merge_config's refs: marked on the configured refspecs' entries
+      ...(mergeRefs.length > 0 ? { mergeRefspecs: mergeRefs } : {}),
       // git 2.43's one transaction per ref, in store_updated_refs' two passes: the refs for
       // merge first (statewalker/webrun-vcs#574)
       writeFirst: async (result) =>
