@@ -168,6 +168,27 @@ export function createPromisorFetcher(
     compatibilityOf() !== "2.43" && hostEnvironmentOf(workingCopy)?.noLazyFetch === true;
   let warned = false;
   const promisor = () => workingCopy.history.objects?.promisor;
+  /**
+   * git's child `fetch` reads `credential.helper` itself: with no helper given, each lazy
+   * fetch builds the one the configuration names now (asked per URL, so only for the promisor
+   * remote's own origin), run through the host's hook runner (none: no helper runs); its
+   * stderr joins the promisor's warnings, as the child's stderr is git's
+   */
+  const configuredHelper = async (): Promise<HttpCredentialHelper | undefined> => {
+    // loaded when first needed: the hook session's module imports GitCommand
+    const { configuresCredentialHelper, credentialHelperOf } = await import(
+      "./credential-helper.js"
+    );
+    const { hookRunnerOf } = await import("./git-hooks.js");
+    if (!hookRunnerOf(workingCopy) || !configuresCredentialHelper(workingCopy)) return undefined;
+    return credentialHelperOf(workingCopy, {
+      onStderr: (text) => {
+        for (const line of text.split("\n")) {
+          if (line) promisor()?.warnings.push(line);
+        }
+      },
+    });
+  };
   const fetchFrom = async (remote: PromisorRemote, ids: readonly ObjectId[]) => {
     if (noLazyFetch()) {
       if (!warned) {
@@ -211,6 +232,7 @@ export function createPromisorFetcher(
       const { localLazyFetchOf, prepareRemote, protocolVersionOf, withRemoteUploadPack } =
         await import("./remote-transport.js");
       const { remoteHookSession } = await import("./local-transport.js");
+      const credentialHelper = options.credentialHelper ?? (await configuredHelper());
       const prepared = await prepareRemote(
         workingCopy,
         url,
@@ -232,7 +254,7 @@ export function createPromisorFetcher(
               ? { ...settings, onWarning: options.warningCallback }
               : settings;
           },
-          ...(options.credentialHelper ? { credentialHelper: options.credentialHelper } : {}),
+          ...(credentialHelper ? { credentialHelper } : {}),
           // a local promisor's upload-pack runs the protected uploadpack.packObjectsHook
           localHooks: (remote) => remoteHookSession(workingCopy, remote, { localPush: true }),
           // the child fetch's local upload-pack inherits GIT_NAMESPACE
@@ -240,7 +262,7 @@ export function createPromisorFetcher(
           // and its GIT_NO_LAZY_FETCH=0: a local promisor's upload-pack fetches what it lacks
           ...localLazyFetchOf(environment, {
             transports: options.transports ?? createDefaultTransports(),
-            ...(options.credentialHelper ? { credentialHelper: options.credentialHelper } : {}),
+            ...(credentialHelper ? { credentialHelper } : {}),
             ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
             ...(options.warningCallback ? { warningCallback: options.warningCallback } : {}),
           }),

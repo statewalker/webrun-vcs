@@ -337,6 +337,98 @@ describeGit("configured credential helpers on HTTP, as native git", () => {
     expect(t.ours.seen).toEqual(t.native.seen);
   });
 
+  /** A served repository allowing filters: `main` at a second commit, `old` at the first. */
+  function servedForPartialClone(): string {
+    const name = `repo-${counter++}`;
+    const work = fresh("work");
+    git(work, "init", "-q", "-b", "main", ".");
+    writeFileSync(join(work, "a"), "a one\n");
+    git(work, "add", "a");
+    git(work, "commit", "-qm", "one");
+    git(work, "branch", "old");
+    writeFileSync(join(work, "a"), "a two\n");
+    writeFileSync(join(work, "b"), "b two\n");
+    git(work, "add", "a", "b");
+    git(work, "commit", "-qm", "two");
+    const bare = join(srv, `${name}.git`);
+    git(work, "clone", "-q", "--bare", ".", bare);
+    git(bare, "config", "uploadpack.allowFilter", "true");
+    return name;
+  }
+
+  /**
+   * statewalker/webrun-vcs#635: a partial clone's lazy fetches (the clone's checkout, a later
+   * switch) ask the configured helper, as git's child `fetch` reads `credential.helper`.
+   */
+  async function partialCloneBoth(url: string, config: [string, string][]) {
+    const result: (Side & { switched: boolean })[] = [];
+    for (const which of ["native", "ours"] as const) {
+      const base = fresh(which);
+      const log = join(base, "helper.log");
+      const env = envFor(log, config);
+      seen = [];
+      let ok: boolean;
+      let switched = false;
+      const dest = join(base, "dest");
+      if (which === "native") {
+        ok =
+          (await gitAsync(root, base, ["clone", "-q", "--filter=blob:none", url, "dest"], env))
+            .status === 0;
+        if (ok) switched = (await gitAsync(root, dest, ["switch", "-q", "old"], env)).status === 0;
+      } else {
+        await emptyDest(base);
+        const g = await ours(dest, env);
+        ok = await g
+          .clone()
+          .setURI(url)
+          .setFilter("blob:none")
+          .call()
+          .then(
+            () => true,
+            () => false,
+          );
+        if (ok) {
+          switched = await (await ours(dest, env))
+            .switch()
+            .setName("old")
+            .call()
+            .then(
+              () => true,
+              () => false,
+            );
+        }
+      }
+      if (switched) expect(readFileSync(join(dest, "a"), "utf8")).toBe("a one\n");
+      result.push({ ok, switched, log: readLog(log), seen: [...seen] });
+    }
+    return {
+      native: result[0] as Side & { switched: boolean },
+      ours: result[1] as Side & { switched: boolean },
+    };
+  }
+
+  it("partial clone: lazy fetches of the checkout and a later switch ask the helper (#635)", async () => {
+    const url = `${server.baseUrl}/auth/${servedForPartialClone()}.git`;
+    const t = await partialCloneBoth(url, [["credential.helper", logger("lazy", USER, PASS)]]);
+    expect(t.native.ok).toBe(true);
+    expect(t.native.switched).toBe(true);
+    expect(t.ours.ok).toBe(true);
+    expect(t.ours.switched).toBe(true);
+    expect(t.ours.log).toBe(t.native.log);
+    expect(t.ours.seen).toEqual(t.native.seen);
+  });
+
+  it("partial clone: a helper for another origin is never asked by a lazy fetch (#635)", async () => {
+    const url = `${server.baseUrl}/auth/${servedForPartialClone()}.git`;
+    const t = await partialCloneBoth(url, [
+      ["credential.http://elsewhere.example.helper", logger("elsewhere", USER, PASS)],
+    ]);
+    expect(t.native.ok).toBe(false);
+    expect(t.ours.ok).toBe(false);
+    expect(t.native.log).toBe("");
+    expect(t.ours.log).toBe("");
+  });
+
   it("no hook runner: no configured helper runs", async () => {
     const url = `${server.baseUrl}/auth/${served()}.git`;
     const base = fresh("no-runner");
