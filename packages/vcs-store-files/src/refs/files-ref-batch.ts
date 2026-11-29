@@ -875,13 +875,13 @@ export function createFilesRefOps(
   /**
    * Where git refuses a transaction `planRefBatch` refused, as the index of the update whose
    * lock fails (the deletions before it are queued in the nested packed transaction), or
-   * `Infinity` when git finds the refusal only after locking every update:
-   * `files_transaction_prepare` locks in order, and `lock_raw_ref` refuses there an old value
-   * that does not match and a conflict with a loose ref (an ancestor's file, a directory of
-   * refs, the directory a new ref locked before it made: a child created before its parent);
-   * git 2.5x checks names against the packed refs, and a new ref against another under it,
-   * only afterwards (`refs_verify_refnames_available`), where 2.43's `lock_raw_ref` checked
-   * every name, the first of two new refs in conflict refused.
+   * `Infinity` when git finds the refusal only after locking every update. This follows
+   * `files_transaction_prepare`'s loop: each update is locked in order (`lock_raw_ref`), which
+   * fails on a loose ref at an ancestor's name, on a directory holding loose refs or the lock
+   * of an update locked before it (a lock makes its directories: `X/y` locked, then `X`), and
+   * on an old value that does not match; a ref neither loose nor packed is checked against
+   * the other refs and the transaction's names right there by git 2.43, but only after every
+   * update is locked by 2.5x (`refs_verify_refnames_available`).
    */
   async function refusalPoints(
     commands: RefCommand[],
@@ -890,13 +890,40 @@ export function createFilesRefOps(
   ): Promise<{ legacy: number; current: number }> {
     let legacy = Number.POSITIVE_INFINITY;
     let current = Number.POSITIVE_INFINITY;
-    const early = (i: number, both = true) => {
-      legacy = Math.min(legacy, i);
-      if (both) current = Math.min(current, i);
+    const ancestorsOf = (name: string) => {
+      const parts = name.split("/");
+      const out: string[] = [];
+      for (let k = 2; k < parts.length; k++) out.push(parts.slice(0, k).join("/"));
+      return out;
+    };
+    // the transaction's names, and for each directory the first update below it
+    const names = new Set(commands.map((c) => c.name));
+    const firstBelow = new Map<string, number>();
+    for (const [i, c] of commands.entries()) {
+      for (const a of ancestorsOf(c.name)) if (!firstBelow.has(a)) firstBelow.set(a, i);
+    }
+    // the packed refs' directories (built once, only when a name must be checked)
+    let packedDirs: Set<string> | undefined;
+    const packedDirectory = (name: string) => {
+      if (!packedDirs) {
+        packedDirs = new Set();
+        for (const k of packed.keys()) for (const a of ancestorsOf(k)) packedDirs.add(a);
+      }
+      return packedDirs.has(name);
     };
     // (a directory, even an empty one a refused lock left, is no loose ref: its read fails)
-    const isLooseFile = async (name: string) =>
-      (await readText(name).catch(() => undefined)) !== undefined;
+    const looseFiles = new Map<string, Promise<boolean>>();
+    const isLooseFile = (name: string) => {
+      let known = looseFiles.get(name);
+      if (!known) {
+        known = readText(name).then(
+          (t) => t !== undefined,
+          () => false,
+        );
+        looseFiles.set(name, known);
+      }
+      return known;
+    };
     const hasLooseChildren = async (name: string) => {
       try {
         for await (const p of files.list(name)) if (!p.endsWith(".lock")) return true;
@@ -905,38 +932,35 @@ export function createFilesRefOps(
       }
       return false;
     };
-    const isAncestor = (a: string, b: string) => b.startsWith(`${a}/`);
-    const isNew = async (c: RefCommand) =>
-      c.new !== null && !packed.has(c.name) && !(await isLooseFile(c.name));
+    const read = onceEach();
     const refused = new Map(plan.rejected.map((r) => [r.name, r.reason]));
     for (const [i, c] of commands.entries()) {
-      const reason = refused.get(c.name);
-      if (reason === "mismatch" || reason === "locked") early(i);
-      // an old value planRefBatch did not get to (it stops at name conflicts)
-      if (c.old !== undefined && reason !== "mismatch") {
-        if (mismatch(c.old, await resolveId(c.name).catch(() => undefined))) early(i);
+      const early = async (): Promise<boolean> => {
+        if (refused.get(c.name) === "locked") return true;
+        for (const a of ancestorsOf(c.name)) if (await isLooseFile(a)) return true;
+        if ((firstBelow.get(c.name) ?? i) < i) return true;
+        if (await hasLooseChildren(c.name)) return true;
+        if (c.old === undefined) return false;
+        if (refused.get(c.name) === "mismatch") return true;
+        // (an old value planRefBatch did not get to: it stops at name conflicts)
+        const target = await deref(c.name, read).catch(() => c.name);
+        const ref = await readRefOrOutside(target, packed, read).catch(() => undefined);
+        return mismatch(c.old, ref && "objectId" in ref ? ref.objectId : undefined);
+      };
+      if (await early()) {
+        legacy = Math.min(legacy, i);
+        current = i;
+        break;
       }
-      // two new refs of the batch in conflict (an existing ref's lock checks no name)
-      for (const [j, other] of commands.entries()) {
-        if (j === i || !isAncestor(c.name, other.name)) continue;
-        if (!(await isNew(c)) || !(await isNew(other))) continue;
-        // (a new ref's lock makes its directories: the parent, locked later, finds one)
-        legacy = Math.min(legacy, i, j);
-        if (j < i) current = Math.min(current, i);
+      // a ref that does not exist yet: 2.43 checks its name while locking it
+      if (legacy === Number.POSITIVE_INFINITY && c.new !== null && !packed.has(c.name)) {
+        if (await isLooseFile(c.name)) continue;
+        const clash =
+          ancestorsOf(c.name).some((a) => packed.has(a) || names.has(a)) ||
+          firstBelow.has(c.name) ||
+          packedDirectory(c.name);
+        if (clash) legacy = i;
       }
-      if (reason !== "df-conflict" || c.new === null) continue;
-      // a conflict with an existing ref: a loose one (or loose refs below) found while
-      // locking, a packed one only by 2.5x's later check
-      const parts = c.name.split("/");
-      let loose = await hasLooseChildren(c.name);
-      for (let k = 3; !loose && k < parts.length; k++) {
-        loose = await isLooseFile(parts.slice(0, k).join("/"));
-      }
-      const inPacked = [...packed.keys()].some(
-        (k) => isAncestor(k, c.name) || isAncestor(c.name, k),
-      );
-      if (loose) early(i);
-      else if (inPacked) early(i, false);
     }
     if (legacy === Number.POSITIVE_INFINITY) {
       // (none recognised: git's first refused update)

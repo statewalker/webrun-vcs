@@ -37,15 +37,17 @@ interface Step {
 const del = (name: string): Step => ({ kind: "delete", name });
 const create = (name: string): Step => ({ kind: "create", name, value: "A" });
 
-/** Packed: b, d1, d2, p, z (at A); loose: d3 (at A), master (at B). */
+/** Packed: b, d1, d2, p, pc/y, z (at A); loose: d3, q/y, refs/stash (at A), master (at B). */
 function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile(
     "packed-refs",
-    `# pack-refs with: peeled fully-peeled sorted \n${["b", "d1", "d2", "p", "z"]
+    `# pack-refs with: peeled fully-peeled sorted \n${["b", "d1", "d2", "p", "pc/y", "z"]
       .map((n) => `${ids.A} refs/heads/${n}\n`)
       .join("")}`,
   );
   t.writeGitFile("refs/heads/d3", `${ids.A}\n`);
+  t.writeGitFile("refs/heads/q/y", `${ids.A}\n`);
+  t.writeGitFile("refs/stash", `${ids.A}\n`);
   t.writeGitFile("refs/heads/master", `${ids.B}\n`);
 }
 
@@ -80,6 +82,35 @@ const CASES: Record<string, Step[]> = {
     create("refs/heads/p/x"),
     del("refs/heads/d2"),
     { kind: "update", name: "refs/heads/z", value: "B", old: "B" },
+    del("refs/heads/d3"),
+  ],
+  "a new ref under a loose ref two levels deep (refs/stash)": [
+    del("refs/heads/d1"),
+    create("refs/stash/x"),
+    del("refs/heads/d2"),
+  ],
+  "a new parent after the deletion of its loose child": [
+    del("refs/heads/d1"),
+    del("refs/heads/q/y"),
+    create("refs/heads/q"),
+    del("refs/heads/d2"),
+  ],
+  "a new parent after the deletion of its packed child": [
+    del("refs/heads/d1"),
+    del("refs/heads/pc/y"),
+    create("refs/heads/pc"),
+    del("refs/heads/d3"),
+  ],
+  "a new parent after an update of its packed child": [
+    del("refs/heads/d1"),
+    { kind: "update", name: "refs/heads/pc/y", value: "B", old: "A" },
+    create("refs/heads/pc"),
+    del("refs/heads/d3"),
+  ],
+  "a new parent before the deletion of its packed child": [
+    del("refs/heads/d1"),
+    create("refs/heads/pc"),
+    del("refs/heads/pc/y"),
     del("refs/heads/d3"),
   ],
   "deletions, then a packed conflict": [
