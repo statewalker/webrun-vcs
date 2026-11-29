@@ -679,3 +679,25 @@ describe("credential helpers without a hook runner", () => {
     }
   });
 });
+
+describe("readCredential's url= (credential_from_url's credential_clear)", () => {
+  it("drops a token, its authtype, a refresh token and an expiry read before it", () => {
+    const c = newCredential();
+    readCredential(
+      c,
+      lines(
+        "authtype=Bearer",
+        "credential=tok",
+        "oauth_refresh_token=r",
+        "password_expiry_utc=9999999999",
+        "url=https://other.example/",
+      ),
+      "helper",
+    );
+    expect(c.credential).toBeUndefined();
+    expect(c.authtype).toBeUndefined();
+    expect(c.oauthRefreshToken).toBeUndefined();
+    expect(c.passwordExpiryUtc).toBeUndefined();
+    expect(c.host).toBe("other.example");
+  });
+});

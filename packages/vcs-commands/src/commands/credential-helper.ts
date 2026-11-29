@@ -329,7 +329,20 @@ function credentialFromUrlGently(
   allowPartial: boolean,
 ): string | undefined {
   Object.assign(c, newCredential());
-  for (const key of ["protocol", "host", "path", "username", "password"] as const) delete c[key];
+  // credential_clear: every field, secrets and their metadata included
+  for (const key of [
+    "protocol",
+    "host",
+    "path",
+    "username",
+    "password",
+    "credential",
+    "authtype",
+    "oauthRefreshToken",
+    "passwordExpiryUtc",
+  ] as const) {
+    delete c[key];
+  }
   const protoEnd = url.indexOf("://");
   if (!allowPartial && protoEnd <= 0) return `warning: url has no scheme: ${url}\n`;
   const cp = protoEnd >= 0 ? protoEnd + 3 : 0;
