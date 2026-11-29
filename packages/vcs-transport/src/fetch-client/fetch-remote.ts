@@ -251,6 +251,13 @@ export interface FetchClientOptions {
    */
   cloneWithoutHead?: boolean;
   /**
+   * The refspecs given only for FETCH_HEAD's merge lines (fetch.c add_merge_config: the
+   * branch's `branch.<name>.merge` refs on a configured fetch). git marks the ref map entry
+   * the configured refspecs already made for such a ref instead of adding one, so the entry
+   * is up to date with it
+   */
+  mergeRefspecs?: readonly string[];
+  /**
    * `git fetch --update-shallow`: the shallow commits of a shallow server that the fetched
    * history needs are added to the shallow file, where without it each ref whose new history
    * needs one is rejected ("shallow roots are not allowed to be updated")
@@ -929,14 +936,20 @@ export async function fetchFromConnection(
   // the refs fetch-pack is asked for (transport_fetch_refs): those not up to date here, all
   // of them when none is left (a deepening fetch whose refs did not move)
   const sought: PlannedRef[] = [];
+  const mergeRefspecs = new Set(
+    (options.mergeRefspecs ?? []).flatMap((r) =>
+      r.startsWith("refs/") ? [r] : [r, `refs/heads/${r}`],
+    ),
+  );
   const upToDate = async (p: PlannedRef) =>
     p.localRef !== undefined && (await refStore.get(p.localRef)) === p.oid;
   for (const p of planned) {
     // an entry for FETCH_HEAD alone (a merge ref) of a ref the refspecs also map is git's one
     // ref map entry marked for merge (add_merge_config): up to date with that entry
-    const mapped = p.localRef
-      ? undefined
-      : planned.find((q) => q.localRef && q.remoteRef === p.remoteRef && q.oid === p.oid);
+    const mapped =
+      p.localRef || !mergeRefspecs.has(p.remoteRef)
+        ? undefined
+        : planned.find((q) => q.localRef && q.remoteRef === p.remoteRef && q.oid === p.oid);
     if (!(await upToDate(mapped ?? p))) sought.push(p);
   }
   // find_non_local_tags' tags in the ref map: no local ref, so never up to date

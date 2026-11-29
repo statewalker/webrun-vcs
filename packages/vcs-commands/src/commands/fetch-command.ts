@@ -1106,6 +1106,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       atomic: this.atomic || undefined,
       // git 2.5x writes a fetch's refs in one transaction that refuses each on its own
       ...(compatibility !== "2.43" ? { batchNonAtomic: true } : {}),
+      // add_merge_config's refs: marked on the configured refspecs' entries
+      ...(mergeRefs.length > 0 ? { mergeRefspecs: mergeRefs } : {}),
       // do_fetch commits its transaction even with no update: 2.5x always, 2.43 with --atomic
       ...(compatibility !== "2.43" || this.atomic ? { emptyTransaction: true } : {}),
       dryRun: this.dryRun,
