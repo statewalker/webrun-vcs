@@ -801,4 +801,25 @@ EOF
     t.lsTree(["refs/notes/flat~1"]);
     t.lsTree(["refs/notes/flat"]);
   });
+
+  it("re-fan skips a note moved into a dead tree slot (fast-import.c's tree_content_remove tombstones, statewalker/webrun-vcs#632)", async () => {
+    // P's own path at fanout 1 is written by M, so the first N counts it with P's note; c2
+    // deletes it (a tombstone at pp's index, revived by the re-fan's move of P, which git
+    // never visits); c3's count decides whether it re-fans
+    const ids = gitIn(t.native, ["rev-list", "-n", "256", "refs/heads/many_commits"])
+      .stdout.split("\n")
+      .filter(Boolean);
+    const [p, ...rest] = ids;
+    const others = rest.slice(0, 253);
+    const [q, r] = rest.slice(253);
+    const pDir = `${p.slice(0, 2)}/${p.slice(2)}`;
+    let input = `commit refs/notes/x\n${committer()}\ndata 3\nc1\nM 100644 inline ${pDir}\ndata 2\nf\n`;
+    for (const id of [p, ...others]) input += `N inline ${id}\ndata 2\nn\n`;
+    input += `\ncommit refs/notes/x\n${committer()}\ndata 3\nc2\nD ${pDir}\nN inline ${q}\ndata 2\nq\n\n`;
+    input += `commit refs/notes/x\n${committer()}\ndata 3\nc3\nN inline ${r}\ndata 2\nr\n\n`;
+    await t.import(input);
+    for (const rev of ["refs/notes/x~2", "refs/notes/x~1", "refs/notes/x"]) {
+      t.lsTree(["-r", "-t", rev]);
+    }
+  });
 });

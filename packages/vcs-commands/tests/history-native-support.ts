@@ -22,6 +22,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1027,6 +1028,68 @@ export function historyTwins(
       ok(dir, "switch", "-q", "--detach", "HEAD");
       const t = twins(dir);
       await drop(t, ["--update-refs=head", "second"]);
+    });
+
+    /**
+     * An unfinished merge's conflict: update_worktree's reset_working_tree reads the index
+     * with repo_read_index_unmerged (the dry run index_state_unmerged_to_stage0), and
+     * twoway_merge then takes the new tree's entry where the old and new HEAD trees agree on
+     * the conflicted path, else refuses it (statewalker/webrun-vcs#616).
+     */
+    const conflicted = (dropped: "kept" | "conflicting") => {
+      const dir = repository();
+      commit(dir, "a");
+      if (dropped === "conflicting") {
+        // the dropped commit (HEAD) adds the file the merge conflicts on
+        ok(dir, "branch", "t");
+        commit(dir, "c", "c.t", "main");
+        ok(dir, "switch", "-q", "t");
+        commit(dir, "theirs", "c.t", "theirs");
+      } else {
+        commit(dir, "b");
+        ok(dir, "branch", "t", "HEAD~");
+        ok(dir, "switch", "-q", "t");
+        commit(dir, "theirs", "a.t", "theirs");
+        ok(dir, "switch", "-q", "main");
+        commit(dir, "m", "a.t", "m");
+      }
+      ok(dir, "switch", "-q", "main");
+      tick();
+      expect(git(dir, ["merge", "-q", "--no-edit", "t"]).status).toBe(1);
+      return dir;
+    };
+
+    itDrop(
+      "an unfinished merge's conflict where both HEAD trees agree: taken from the new tree",
+      async () => {
+        const t = twins(conflicted("kept"));
+        await drop(t, ["--dry-run", "HEAD~"]);
+        await drop(t, ["HEAD~"]);
+        for (const dir of [t.native, t.ours])
+          expect(readFileSync(join(dir, "a.t"), "utf8")).toBe("m\n");
+      },
+    );
+
+    itDrop(
+      "an unfinished merge's conflicted path now a directory with an untracked file: refused",
+      async () => {
+        const dir = conflicted("kept");
+        rmSync(join(dir, "a.t"));
+        mkdirSync(join(dir, "a.t"));
+        writeFileSync(join(dir, "a.t", "u"), "untracked\n");
+        const t = twins(dir);
+        await drop(t, ["--dry-run", "HEAD~"]);
+        const native = await drop(t, ["HEAD~"]);
+        expect(native.status).not.toBe(0);
+      },
+    );
+
+    itDrop("an unfinished merge's conflict where the HEAD trees differ: refused", async () => {
+      const t = twins(conflicted("conflicting"));
+      const dry = await drop(t, ["--dry-run", "HEAD"]);
+      expect(dry.status).not.toBe(0);
+      const native = await drop(t, ["HEAD"]);
+      expect(native.status).not.toBe(0);
     });
 
     itDrop('t3454-history-drop.sh: "conflict with replayed commit aborts cleanly"', async () => {
