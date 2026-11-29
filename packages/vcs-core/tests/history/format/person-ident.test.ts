@@ -41,16 +41,31 @@ describe("parsePersonIdent", () => {
     }
   });
 
-  it("reads a line without a date and zone as a person only", () => {
-    for (const line of ["A <a@x>", "A <a@x> 1112911993", "A <a@x> junk +0000", "A <a@x> 1 +"]) {
+  it("reads a line without a date and zone as a person only, dated as git's walks date it", () => {
+    for (const [line, timestamp] of [
+      ["A <a@x>", 0],
+      ["A <a@x> 1112911993", 1112911993],
+      ["A <a@x> junk +0000", 0],
+      ["A <a@x> 1 +", 1],
+    ] as const) {
       expect(parsePersonIdent(line)).toEqual({
         name: "A",
         email: "a@x",
-        timestamp: 0,
+        timestamp,
         tzOffset: "+0000",
         malformed: "date",
       });
     }
+  });
+
+  it("dates a line without '<' by the number after its last '>' (parse_commit_date)", () => {
+    expect(parsePersonIdent("C c@x> 1700000005 +0000")).toEqual({
+      name: "",
+      email: "",
+      timestamp: 1700000005,
+      tzOffset: "+0000",
+      malformed: "ident",
+    });
   });
 
   it("refuses to write a malformed ident", () => {

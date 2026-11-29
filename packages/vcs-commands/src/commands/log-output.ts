@@ -1728,8 +1728,9 @@ export class LogPrinter {
     inBody: string[] = [],
     tagger = false,
   ): string {
-    // split_ident_line found no `<...>`: nothing is printed
+    // split_ident_line found no `<...>`: nothing is printed; no date: show_ident_date's 0
     if (ident.malformed === "ident") return sb;
+    if (ident.malformed === "date") ident = { ...ident, timestamp: 0, tzOffset: "+0000" };
     const mailmap = !tagger;
     let { name, email } = mailmap ? this.mapped(ident) : ident;
     let out = sb;

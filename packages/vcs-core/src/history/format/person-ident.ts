@@ -55,7 +55,9 @@ function isDigit(code: number): boolean {
  * after it, the date and zone follow the last `>` of the line. A line without `<` or `>` reads
  * as `malformed: "ident"`, one without a number then a `+`/`-` zone after its last `>` as
  * `malformed: "date"` (git's "person only"): git walks and prints such objects, so reading
- * never refuses one; writing it back does ({@link formatPersonIdent}).
+ * never refuses one; writing it back does ({@link formatPersonIdent}). A malformed ident's
+ * timestamp is the one git's walks read (commit.c `parse_commit_date`: the number after the
+ * last `>`, else 0), its zone `+0000`; git's formats print it without a date.
  *
  * @param str String in format "Name <email> timestamp timezone"
  * @returns Parsed PersonIdent
@@ -65,7 +67,7 @@ export function parsePersonIdent(str: string): PersonIdent {
   const mailBegin = str.indexOf("<") + 1;
   const mailEnd = mailBegin > 0 ? str.indexOf(">", mailBegin) : -1;
   if (mailEnd < 0) {
-    return { name: "", email: "", timestamp: 0, tzOffset: "+0000", malformed: "ident" };
+    return { name: "", email: "", timestamp: walkDate(str), tzOffset: "+0000", malformed: "ident" };
   }
   let nameEnd = mailBegin - 1;
   while (nameEnd > 0 && isSpace(str.charCodeAt(nameEnd - 1))) nameEnd--;
@@ -83,7 +85,7 @@ export function parsePersonIdent(str: string): PersonIdent {
   cp = tzBegin;
   while (cp < len && isDigit(str.charCodeAt(cp))) cp++;
   if (dateEnd === dateBegin || (sign !== "+" && sign !== "-") || cp === tzBegin) {
-    return { name, email, timestamp: 0, tzOffset: "+0000", malformed: "date" };
+    return { name, email, timestamp: walkDate(str), tzOffset: "+0000", malformed: "date" };
   }
   const timestamp = Number(str.slice(dateBegin, dateEnd));
   return { name, email, timestamp, tzOffset: `${sign}${zoneDigits(str.slice(tzBegin, cp))}` };
@@ -120,6 +122,21 @@ export function parseStrictPersonIdent(str: string): PersonIdent {
     throw new Error(`Invalid timezone in person ident: ${tzOffset}`);
   }
   return { name, email, timestamp, tzOffset };
+}
+
+/**
+ * The date git's walks give a malformed ident (commit.c `parse_commit_date`): the number
+ * after the line's last `>` (blanks skipped), else 0. Printing ignores it: git's formats
+ * show such an ident without a date.
+ */
+function walkDate(str: string): number {
+  let cp = str.lastIndexOf(">");
+  if (cp < 0) return 0;
+  cp++;
+  while (cp < str.length && isSpace(str.charCodeAt(cp))) cp++;
+  const begin = cp;
+  while (cp < str.length && isDigit(str.charCodeAt(cp))) cp++;
+  return cp === begin ? 0 : Number(str.slice(begin, cp));
 }
 
 /**

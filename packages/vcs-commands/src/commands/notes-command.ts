@@ -507,10 +507,8 @@ abstract class NotesMessageCommand<T> extends NotesSubcommand<T> {
     // pp_user_info prints nothing for a line split_ident_line cannot split
     const who = parsePersonIdent(ident);
     if (who.malformed === "ident") return "";
-    return (
-      `Tagger: ${who.name} <${who.email}>\n` +
-      `Date:   ${showDate(who.timestamp, who.tzOffset, mode)}\n`
-    );
+    const [time, zone] = who.malformed ? [0, "+0000"] : [who.timestamp, who.tzOffset];
+    return `Tagger: ${who.name} <${who.email}>\nDate:   ${showDate(time, zone, mode)}\n`;
   }
 
   protected async writeNote(text: string): Promise<ObjectId> {

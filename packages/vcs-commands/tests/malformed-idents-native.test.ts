@@ -87,6 +87,20 @@ describeGit("commits and tags with malformed idents against native git", () => {
       `tree ${tree}\nparent ${parent}\nauthor A U Thor <author@example.com> 1112911993 -0700\ncommitter C O Mitter\n\nbad committer\n`,
     );
     gitIn(repo, ["update-ref", "refs/heads/side", side]);
+    // committers git's walk still dates (parse_commit_date: the number after the last '>')
+    const base = gitIn(repo, ["rev-parse", "main~8"]).stdout.trim();
+    let dated = base;
+    for (const committer of [
+      "C c@x> 1112999999 -0700",
+      "C <c@x> 1112000000",
+      "C <c@x>> 1112911990",
+    ]) {
+      dated = hashLiterally(
+        "commit",
+        `tree ${tree}\nparent ${dated}\nauthor A U Thor <author@example.com> 1112911993 -0700\ncommitter ${committer}\n\ndated ${committer}\n`,
+      );
+      gitIn(repo, ["update-ref", `refs/heads/dated-${dated.slice(0, 7)}`, dated]);
+    }
     const tag = hashLiterally(
       "tag",
       `object ${parent}\ntype commit\ntag no-email\ntagger T A Gger\n\nno email\n`,
@@ -101,13 +115,16 @@ describeGit("commits and tags with malformed idents against native git", () => {
 
   afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
-  it("rev-list --all lists every commit", async () => {
-    const expected = gitIn(repo, ["rev-list", "--all"]);
-    expect(expected.status).toBe(0);
-    const git = await openOurs(repo);
-    const text = await git.revList().addArgument("--all").callText();
-    expect(text).toBe(expected.stdout);
-  });
+  for (const order of [[], ["--date-order"], ["--topo-order"]]) {
+    it(`rev-list --all ${order.join(" ")} lists every commit in git's order`, async () => {
+      const expected = gitIn(repo, ["rev-list", "--all", ...order]);
+      expect(expected.status).toBe(0);
+      const git = await openOurs(repo);
+      const cmd = git.revList().addArgument("--all");
+      if (order.length > 0) cmd.setOrder(order[0] === "--date-order" ? "date" : "topo");
+      expect(await cmd.callText()).toBe(expected.stdout);
+    });
+  }
 
   for (const format of [
     "%s|%an|%ae|%ad|%at|%ai|%aI|%aD|%as",
