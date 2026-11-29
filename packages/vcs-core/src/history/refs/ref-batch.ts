@@ -544,19 +544,26 @@ export function planReflog(updates: PlannedRefUpdate[], options: BatchOptions = 
         op: "append",
         name,
         line,
-        create: (options.createReflog === true && reflogInChain(u, name)) || create(name),
+        create: options.createReflog === true || create(name),
       });
   }
   return writes;
 }
 
 /**
- * Whether `name`, one of `update.reflogAlso`, is a symbolic ref the update went through
- * (which git's REF_FORCE_CREATE_REFLOG reaches: split_symref_update keeps the flags) rather
- * than HEAD recording its branch's update (split_head_update, no forced log).
+ * Whether git's REF_FORCE_CREATE_REFLOG reaches `name`, one of `update.reflogAlso`: always,
+ * as both split_symref_update (a symbolic ref the update went through) and split_head_update
+ * (HEAD recording its branch's update) keep the update's flags, so `git update-ref
+ * --create-reflog refs/heads/main` under `core.logAllRefUpdates=false` creates HEAD's log
+ * too when HEAD names main (JGit BatchRefUpdateTest#forceRefLogInUpdate's twin).
+ *
+ * @deprecated every ref recording the update gets the forced log; kept for callers
  */
-export function reflogInChain(update: Pick<PlannedRefUpdate, "requested">, name: string): boolean {
-  return name !== "HEAD" || update.requested === "HEAD";
+export function reflogInChain(
+  _update: Pick<PlannedRefUpdate, "requested">,
+  _name: string,
+): boolean {
+  return true;
 }
 
 /** The identity of a reflog line written without one: `webrun-vcs <vcs@localhost>`, now. */
@@ -740,6 +747,30 @@ export class RefTransactionAbortedError extends Error {
  * the commands as queued, each by the name it gave (git's `run_transaction_hook` over the
  * transaction's updates, before any was dereferenced).
  */
+/**
+ * Whether git refuses such a batch while preparing its transaction, after its
+ * reference-transaction hook heard `preparing` (an old value that does not match, a
+ * directory/file conflict, a lock held): `git update-ref --stdin` then dies without telling
+ * the hook more (no `aborted`). A malformed command, a bad name or value and a duplicate are
+ * refused while the commands are queued or before `preparing` (the hook hears nothing), and
+ * so are the refusals that are this project's policy (`not-atomic`, `unsupported`).
+ *
+ * @example
+ * ```typescript
+ * if (!plan.ok && hook && refusedInPrepare(plan.rejected)) {
+ *   await hook("preparing", abortedTransactionUpdates(commands), { asAsked: true });
+ * }
+ * ```
+ */
+export function refusedInPrepare(rejected: readonly RefRejection[]): boolean {
+  return (
+    rejected.length > 0 &&
+    rejected.every(
+      (r) => r.reason === "mismatch" || r.reason === "df-conflict" || r.reason === "locked",
+    )
+  );
+}
+
 export function abortedTransactionUpdates(commands: readonly RefCommand[]): RefTransactionUpdate[] {
   return commands.map((c) => ({
     requested: c.name,
