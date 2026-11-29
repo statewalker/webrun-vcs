@@ -1,5 +1,25 @@
 # @statewalker/vcs-utils-node
 
+## 0.13.0
+
+### Minor Changes
+
+- 18c3cd9: Column layouts as git's column.c lays them out: `git.column()` (`git column`: `--mode`, `--raw-mode`, `--width`, `--padding`, `--indent`, `--nl`, `--command`), `--column[=<options>]`/`--no-column` on `branchList()`, `tagList()` (`setColumn`, `setColumns`) and `status().callText({ column, columns })`, with `column.ui`, `column.branch`, `column.tag` and `column.status`; `auto` never lays out (no terminal), the width is the setter's, else `$COLUMNS` (`GitHostEnvironment.columns`, read from the environment by `createNodeGitHostEnvironment`), else 80. Values and combinations git refuses die as git (`ColumnOptionError`, `InvalidConfigError`). `clean -i` uses the shared layout. New exports: `printColumns`, `parseColumnMode`, `applyColumnOption`, `readColumnConfig`, `finalizeColopts`, `columnActive`, `termColumns` and the `COL_*` bits.
+  
+  Breaking: `printColumns` (formerly `clean -i`'s, taking a `ColumnLayout`) now takes git's `colopts` bits (`printColumns(list, colopts, { width, padding, indent, nl, termColumns })`); build them from a `ColumnLayout` with `COL_ENABLED | COL_ROW | COL_DENSE` and so on. `clean -i` with a terminal one column wide now lays out as git does (`term_columns() - 1`, not 79).
+- 069d7a4: `GIT_NAMESPACE` on the client side: `GitHostEnvironment.namespace` (the Node host environment reads `$GIT_NAMESPACE`) makes a local remote's in-process upload-pack and receive-pack serve that ref namespace, as git's spawned ones inherit the variable (a bad value is their `bad git namespace path` death), and receive hooks of a namespaced push, local or served (git://, smart HTTP), run with `GIT_NAMESPACE` set as git's do. New fields: `ReceivePackHookContext.namespace`, `ServedRequestContext.namespace`, `ReceivePackConfig.namespaceName`, `RemoteSessionOptions.namespace`.
+
+### Patch Changes
+
+- 94ae591: `push --signed` runs `gpg.ssh.defaultKeyCommand` as git's `get_default_ssh_signing_key` does: its `split_cmdline` words are exec'd without a shell (`pipe_command`, `use_shell = 0`), so a quoted program path holding a space runs as given, `~` and `$HOME` are not expanded, git's variables are kept, and a program that cannot start prints git's `error: cannot run <word>` / `fatal: cannot exec '<path>'` line before the warning. The hook contract gains an argv mode for this: `HookInvocation.argv` (the runner exec's `path` with `args` as `execvp` would, `PATH` lookup for a bare word) and `HookOutcome.startFailure` (the `strerror` text of a program that could not start), implemented by `createNodeHookRunner`; `HookSession.runArgv` runs a program this way and `SigningKeyHost` now asks for `runArgv` instead of `runShellCommand`.
+- 70d389e: The Node FilesApi's `write` gives the replacement an existing file's `mode & 0o7777` before writing it, as git chmods its lock before the write (so an unprivileged process loses setuid as the kernel clears it, exactly as native git does), and `PosixFilesApi.chmod` takes `{ highBitsFrom }`: a regular file keeps only the high bits that file already carries, so `git config` edits keep a 02640 `.git/config` at 02640 as git's lock does, while a plain `chmod` still never raises them (statewalker/webrun-vcs#273). Worktree writes (checkout, `reset --hard`) still never carry those bits onto new content: `FileWorktree` removes such a file first, as git's `checkout_entry` creates it afresh.
+- Updated dependencies [f728b38]
+- Updated dependencies [bc2f3e3]
+- Updated dependencies [1c69bdd]
+- Updated dependencies [70d389e]
+- Updated dependencies [c15ea53]
+  - @statewalker/vcs-utils@0.12.0
+
 ## 0.12.1
 
 ### Patch Changes

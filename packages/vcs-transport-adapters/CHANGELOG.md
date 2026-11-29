@@ -1,5 +1,37 @@
 # @statewalker/vcs-transport-adapters
 
+## 0.15.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-transport crosses a breaking line
+  - @statewalker/vcs-utils crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [f728b38]
+- Updated dependencies [bc2f3e3]
+- Updated dependencies [a01e449]
+- Updated dependencies [a5a278f]
+- Updated dependencies [8f797af]
+- Updated dependencies [1c69bdd]
+- Updated dependencies [069d7a4]
+- Updated dependencies [89366e2]
+- Updated dependencies [70d389e]
+- Updated dependencies [7855008]
+- Updated dependencies [c15ea53]
+- Updated dependencies [d331e47]
+- Updated dependencies [9b9c962]
+- Updated dependencies [41aac9c]
+- Updated dependencies [51cb7c8]
+- Updated dependencies [c880b92]
+  - @statewalker/vcs-utils@0.12.0
+  - @statewalker/vcs-transport@0.15.0
+  - @statewalker/vcs-core@0.14.0
+
 ## 0.14.0
 
 ### Minor Changes

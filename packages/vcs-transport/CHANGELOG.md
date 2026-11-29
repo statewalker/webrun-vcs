@@ -1,5 +1,34 @@
 # @statewalker/vcs-transport
 
+## 0.15.0
+
+### Minor Changes
+
+- a01e449: `ext::<command>` remotes (git's remote-ext): `createExtConnector` / `createDefaultTransports({ extExec })` expand the command line as remote-ext does (`%S`, `%s`, `% `, `%%`, `%G<repo>`, `%V<host>`) and hand the argv to a host callback returning the command's stdio as a `MessagePort` (or `Duplex`); `protocol.ext.allow` still gates it. A native remote that closes before its first packet now dies with git's "Could not read from remote repository" lines, and connector deaths in git's `fatal:` words exit 128.
+- 069d7a4: `GIT_NAMESPACE` on the client side: `GitHostEnvironment.namespace` (the Node host environment reads `$GIT_NAMESPACE`) makes a local remote's in-process upload-pack and receive-pack serve that ref namespace, as git's spawned ones inherit the variable (a bad value is their `bad git namespace path` death), and receive hooks of a namespaced push, local or served (git://, smart HTTP), run with `GIT_NAMESPACE` set as git's do. New fields: `ReceivePackHookContext.namespace`, `ServedRequestContext.namespace`, `ReceivePackConfig.namespaceName`, `RemoteSessionOptions.namespace`.
+- 7855008: git 2.56's `--negotiation-include`: `FetchCommand.setNegotiationIncludes` (else `remote.<name>.negotiationInclude`, an empty value clearing the list) sends those commits as `have` lines before the negotiator's own, in protocol v0 (once), v2 (every round) and `--negotiate-only`, in git's oidset order (new export `oidsetOrder`), each reported to the negotiator through the new `FetchNegotiator.haveSent` (git's `have_sent`). `push.negotiate` passes the pushed remote's `negotiationRestrict` values in place of the pushed ids and its `negotiationInclude` values (send-pack's `negotiate` callback may now answer undefined: no negotiation ran). `remote.<name>.negotiationRestrict` now resets on an empty value and is read for a remote named by URL or path too; protocol v2 replays every acknowledged commit in git's oidset order; push updates tracking refs only through the remote's configured fetch refspecs. Under 2.43 compatibility none of this exists, as in git 2.43.
+- c15ea53: receive-pack's per-object limit is now the caller's to set (JGit's `ReceivePack.setMaxObjectSizeLimit`; git has no such setting, so no config key gives it): `ReceivePackConfig.maxObjectSize` (also `ServeOverDuplexOptions`/HTTP `receivePack.maxObjectSize`, a served repository's `ReceivePackHost.maxObjectSize`, and `PushCommand.setLocalReceiveMaxObjectSize` for a local path's in-process receive-pack) is passed to the pack import as `PackImportOptions.maxObjectSize` (store and transport facade alike, default 1 GiB). A pushed pack holding a larger object is refused as git reports its child's death: `unpack index-pack abnormal exit` or `unpack-objects abnormal exit` by `receive.unpackLimit`, every ref `unpacker error`, nothing kept. New: `ObjectTooLargeError` (vcs-core, a `PackError` with `size` and `limit`) and `DeltaResultTooLargeError` (vcs-utils) (statewalker/webrun-vcs#382).
+- 51cb7c8: upload-pack of a partial clone handles an absent promisor object as git's does. By default (git's upload-pack sets `GIT_NO_LAZY_FETCH=1`) the pack fails with pack-objects' lines, `warning: lazy fetching disabled; some objects may not be available` and `fatal: could not fetch <id> from promisor remote`, and the local transport then prints upload-pack's own lines as git's does. Lazy fetching is an explicit opt-in: `servedRepositoryOf(opened, { lazyFetch: { transports } })` for a served repository (never read from its config), and the client's `GIT_NO_LAZY_FETCH=0` for a local remote's in-process upload-pack, which then fetches through the client's transports. The fetch never carries static credentials or headers, since the promisor URLs are the served repository's configuration. Upload-pack reads a view of its own (`uploadPackHistory`), so the store's promisor, its fetcher and receive-pack's reads are never touched. New exports: `ServedLazyFetchOptions`, `uploadPackHistory` and `localLazyFetchOf` (vcs-commands), `historyWithPromisorFetcher` and `promisorWithFetcher` (vcs-core), and `ServedRepository.uploadPackRepository` (vcs-transport), the facade upload-pack reads instead of `repository`.
+
+### Patch Changes
+
+- a5a278f: `git fetch --atomic` with a refused update (a non-fast-forward without `+`, a tag it would clobber) now aborts its transaction as git does: the reference-transaction hook hears `aborted` with the updates queued so far (the pruned refs, then the accepted updates; none in a dry run), in git 2.43 and 2.5x alike. `BatchOptions.abortTransaction` asks a ref store for such an aborted transaction (files, reftable and linked-worktree stores), and a linked worktree's store now tells an empty transaction to its hook too (statewalker/webrun-vcs#500). Every store answers such a batch without writing (`abortedBatch` for stores with no hook of their own: memory, KV, SQL).
+- 8f797af: A fetch without `--atomic` whose reference-transaction hook refuses now leaves in `FETCH_HEAD` the lines git writes before it dies: every line under git 2.5x (one transaction after them all, a no-op fetch's empty one included), the lines up to the refused ref's own transaction under 2.43. With `--atomic` `FETCH_HEAD` stays truncated, as before. vcs-transport's `fetchResultOf(error)` and `refusedRefOf(error)` give a caller what the fetch had done when the hook refused (statewalker/webrun-vcs#503).
+- 41aac9c: upload-archive follow-ups (statewalker/webrun-vcs#516): a 65th argument dies with git's `Too many options (>63)`. `serveUploadArchive`'s documentation example takes the sink, and a hung-up client still leaves no `error`, as git's SIGPIPE does. `requestRemoteArchive` sends one `argument` packet per write and returns git's SIGPIPE death (exit 141) when the request cannot be written, instead of throwing. The local `git archive --remote` buffers a pipe's 64 KiB each way, as git's pipes do.
+- c880b92: A v2 fetch from a server that takes `want-ref` now writes its wants in git's `add_wants` order. The sought refs go in one pass sorted by name, a clone's `HEAD` first, followed tags as `want-ref` too, then the ids exact-id refspecs ask for as `want <id>`, even when a named ref lists the same id. `FetchPackRequest.wantRefs` takes these entries in order (`WantEntry`: a name, or an id alone).
+- Updated dependencies [f728b38]
+- Updated dependencies [bc2f3e3]
+- Updated dependencies [a5a278f]
+- Updated dependencies [1c69bdd]
+- Updated dependencies [89366e2]
+- Updated dependencies [70d389e]
+- Updated dependencies [c15ea53]
+- Updated dependencies [d331e47]
+- Updated dependencies [9b9c962]
+- Updated dependencies [51cb7c8]
+  - @statewalker/vcs-utils@0.12.0
+  - @statewalker/vcs-core@0.14.0
+
 ## 0.14.0
 
 ### Minor Changes
