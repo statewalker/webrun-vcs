@@ -9,7 +9,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -224,6 +224,44 @@ describeGit("index-only plumbing in a bare repository against native git", () =>
     expect(tenAndMore[1]?.stderr).toContain("\n...\n");
   });
 
+  it("diff --cached, :path revisions and fsck see the index", async () => {
+    const blob = "78981922613b2afb6025042ff6bd878ac1994e85";
+    const outcomes = await twins(
+      [
+        { args: ["read-tree", "HEAD"], ours: readTree("HEAD") },
+        {
+          args: ["update-index", "--add", "--cacheinfo", `100644,${blob},onlyidx`],
+          ours: cacheInfo(0o100644, blob, "onlyidx"),
+        },
+        {
+          args: ["diff", "--cached", "--name-status", "HEAD"],
+          ours: async (git) => ({
+            status: 0,
+            stdout: await git.diff().setCached(true).callText("name-status"),
+            stderr: "",
+          }),
+        },
+        {
+          args: ["rev-parse", ":onlyidx"],
+          ours: async (git) => {
+            const r = await git.revParse().addArgument(":onlyidx").call();
+            return { status: 0, stdout: r.lines.map((l) => `${l}\n`).join(""), stderr: "" };
+          },
+        },
+        {
+          args: ["fsck"],
+          ours: async (git) => {
+            const r = await git.fsck().call();
+            return { status: r.exitCode, stdout: r.output, stderr: r.errorOutput };
+          },
+        },
+      ],
+      "my.index",
+    );
+    expect(outcomes[2]?.stdout).toBe("A\tonlyidx\n");
+    expect(outcomes[3]?.stdout).toBe(`${blob}\n`);
+  });
+
   it("an unreadable index breaks only the commands that read it", async () => {
     const outcomes = await twins(
       [
@@ -244,9 +282,16 @@ describeGit("index-only plumbing in a bare repository against native git", () =>
     const dir = fixture();
     const bare = join(dir, "bare.git");
     writeFileSync(join(bare, "index"), "garbage\n");
-    expect(run(bare, ["ls-files"]).status).toBe(128);
+    const native = run(bare, ["ls-files"]);
+    expect(native.status).toBe(128);
+    expect(native.stderr).toContain("index file smaller than expected");
     const { git } = await openOursFromEnvironment(root, bare, {});
-    await expect(git.lsFiles().call()).rejects.toThrow();
+    await expect(git.lsFiles().call()).rejects.toThrow(/index file too small/i);
+    // repaired (removed), the same instance reads it, as a new git process would
+    rmSync(join(bare, "index"));
+    expect(run(bare, ["ls-files"])).toEqual({ status: 0, stdout: "", stderr: "" });
+    const listed = await git.lsFiles().callOutput();
+    expect(listed.exitCode).toBe(0);
   });
 
   it("commands needing a working tree still die with git's line", async () => {

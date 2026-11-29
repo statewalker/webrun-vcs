@@ -65,11 +65,15 @@ export interface WorktreeAdmin {
    * A bare repository's index (`$GIT_INDEX_FILE`, else `<git dir>/index`), which git's
    * index-only plumbing reads and writes there (`ls-files -s`, `read-tree` without `-u`,
    * `write-tree`, `update-index --cacheinfo`, `merge-index`); every other part of a working
-   * tree stays refused. Absent for a backend that cannot give one. Not read yet: commands
-   * read it when they first use it (`readStaging`), as git reads no index for a command that
-   * does not need one, so an unreadable index file breaks only those.
+   * tree stays refused. Absent for a backend that cannot give one.
    */
   readonly staging?: Staging;
+  /**
+   * Why `staging` could not be read when the repository was opened (an unreadable index
+   * file; the staging is then empty). git reads no index for a command that does not use
+   * it, so only commands reading the index refuse with it.
+   */
+  readonly stagingReadError?: unknown;
 }
 
 /** A worktree as git's `get_worktrees` describes it. */
