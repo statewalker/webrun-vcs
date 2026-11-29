@@ -90,8 +90,68 @@ export function historySigns(native: NativeGit): boolean {
   return /gpg-sign/.test(r.stdout + r.stderr);
 }
 
-/** The scenarios of t3450, t3451 and t3452 against `native`. */
-export function historyTwins(title: string, native: NativeGit | undefined): void {
+/** Whether `binary` has `git history squash` (git master only). */
+export function hasHistorySquash(native: NativeGit): boolean {
+  const r = spawnSync(native.binary, ["history", "squash", "-h"], {
+    env: native.env(tmpdir()),
+    encoding: "utf8",
+  });
+  return /usage: git history squash/.test(r.stdout + r.stderr);
+}
+
+/** What the scenarios of another file get from {@link historyTwins}'s harness. */
+export interface HistoryHarness {
+  /** The suite's temporary root */
+  root(): string;
+  /** A fresh number, for names under the root */
+  next(): number;
+  git(
+    cwd: string,
+    args: string[],
+    options?: { env?: Record<string, string>; input?: string },
+  ): Outcome;
+  ok(cwd: string, ...args: string[]): string;
+  /** test_tick */
+  tick(): void;
+  /** A new repository on `main` */
+  repository(): string;
+  /** Twin copies of a fixture */
+  twins(fixture: string): { native: string; ours: string };
+  /** A fixture is a bare repository (git runs there with `GIT_DIR=.`) */
+  markBare(dir: string): void;
+  /** `git history <argv>` in both twins, compared; the native outcome */
+  step(
+    t: { native: string; ours: string },
+    argv: string[],
+    options?: HistoryStepOptions,
+  ): Promise<Outcome>;
+  /** A deterministic `gpg.program` */
+  fakeGpg(): string;
+}
+
+/** The options of {@link HistoryHarness.step}. */
+export interface HistoryStepOptions {
+  /** The messages the editor writes, one per launch (none: the editor is `true`) */
+  messages?: string[];
+  /** The editor fails (`false`) */
+  failingEditor?: boolean;
+  /** git's stdin: the answers to split's prompts */
+  answers?: string[];
+  /** A bare repository: the git directory is the twin itself */
+  bare?: boolean;
+  /** `-c key=value` of the native run (ours: the config written in both twins first) */
+  config?: Record<string, string>;
+}
+
+/**
+ * The scenarios of t3450 to t3454 against `native`; `more` adds scenarios of other files
+ * (`squash`, git master only) over the same harness.
+ */
+export function historyTwins(
+  title: string,
+  native: NativeGit | undefined,
+  more?: (h: HistoryHarness) => void,
+): void {
   const describeGit = native && process.platform !== "win32" ? describe : describe.skip;
   // the signing twins need a git whose `git history` signs (git master)
   const itSigning = native && historySigns(native) ? it : it.skip;
@@ -192,18 +252,7 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
         : Git.fromWorkingCopy(await worktrees.openCurrent());
     }
 
-    interface StepOptions {
-      /** The messages the editor writes, one per launch (none: the editor is `true`) */
-      messages?: string[];
-      /** The editor fails (`false`) */
-      failingEditor?: boolean;
-      /** git's stdin: the answers to split's prompts */
-      answers?: string[];
-      /** A bare repository: the git directory is the twin itself */
-      bare?: boolean;
-      /** `-c key=value` of the native run (ours: the config written in both twins first) */
-      config?: Record<string, string>;
-    }
+    type StepOptions = HistoryStepOptions;
 
     /**
      * `git history <argv>` in both twins, compared with the repositories' state after; the
@@ -1533,6 +1582,19 @@ export function historyTwins(title: string, native: NativeGit | undefined): void
         answers: ["?", "y", "q"],
       });
     });
+
+    more?.({
+      root: () => root,
+      next: () => counter++,
+      git,
+      ok,
+      tick,
+      repository,
+      twins,
+      markBare: (dir) => bareDirs.add(dir),
+      step,
+      fakeGpg,
+    });
   });
 }
 
@@ -1546,7 +1608,9 @@ function historyArgs(git: Git, argv: string[]) {
         ? git.historyDrop()
         : sub === "fixup"
           ? git.historyFixup()
-          : git.historyReword();
+          : sub === "squash"
+            ? git.historySquash()
+            : git.historyReword();
   let options = true;
   for (const arg of rest) {
     if (options && arg === "--") {
@@ -1565,6 +1629,14 @@ function historyArgs(git: Git, argv: string[]) {
         command.setEmpty(arg.slice("--empty=".length));
       } else if (arg.startsWith("--update-refs=")) {
         command.setUpdateRefs(arg.slice("--update-refs=".length) as "branches" | "head");
+      } else if (
+        (arg === "--no-edit" || arg === "--edit" || arg === "-e") &&
+        "setEdit" in command
+      ) {
+        command.setEdit(arg !== "--no-edit");
+      } else if (sub === "squash") {
+        // squash's rev-list options (PARSE_OPT_KEEP_UNKNOWN_OPT) go to the revision walk
+        command.addArgument(arg);
       } else throw new Error(`unmapped option ${arg}`);
       continue;
     }

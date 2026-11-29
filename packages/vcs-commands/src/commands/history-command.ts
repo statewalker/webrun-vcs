@@ -19,17 +19,19 @@
  * Commands report as git's process does: {@link HistoryResult} holds the exit status (255
  * after git's `error:` lines), stdout (the ref updates of `--dry-run`, split's hunk
  * selection) and stderr. `git history fixup` (2.55) is {@link HistoryFixupCommand}, `drop`
- * (2.56) {@link HistoryDropCommand}; `squash` is not here yet.
+ * (2.56) {@link HistoryDropCommand}, `squash` (git master) {@link HistorySquashCommand}.
  */
 
 import type { Commit, ObjectId } from "@statewalker/vcs-core";
 import { EMPTY_TREE_ID, FileMode } from "@statewalker/vcs-core";
+import { parseGitBool } from "@statewalker/vcs-utils";
 import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { tryReadFile } from "@statewalker/vcs-utils/files";
 import type { Worktree, WorktreeAdmin } from "@statewalker/vcs-working-tree";
-
+import { RevisionError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { ChangeType } from "../results/diff-entry.js";
+import { RebaseAction } from "../results/rebase-result.js";
 import type { Status, StatusFileEntry } from "../results/status-result.js";
 import {
   PATCH_MODES,
@@ -42,7 +44,7 @@ import type { CommitEditor } from "./commit-command.js";
 import { coreBool } from "./core-config.js";
 import { DiffCommand } from "./diff-command.js";
 import type { LogResult } from "./log-command.js";
-import { conflictStyleOf } from "./merge-config.js";
+import { configValue, conflictStyleOf } from "./merge-config.js";
 import { ortConfigOptions } from "./merge-drivers.js";
 import {
   flatTree,
@@ -50,12 +52,22 @@ import {
   readIndex,
   storeFlatTree,
   storeFlatTreeOver,
+  subjectOf,
   switchTrees,
   treeDelta,
 } from "./merge-support.js";
 import { commentPrefixOf, stripspace } from "./message-cleanup.js";
 import { ortResultEntries } from "./ort-merge.js";
 import { mergeStoredTrees, storedBase } from "./ort-recursive.js";
+import {
+  combinedMessage,
+  commentLines,
+  messageBody,
+  rearrangeSquash,
+  squashTexts,
+  subjectLength,
+  type TodoItem,
+} from "./rebase-todo.js";
 import { RevListCommand } from "./rev-list-command.js";
 import { SigningFailedError, signRequestOf } from "./signing.js";
 import { formatStatusText } from "./status-format.js";
@@ -261,7 +273,8 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
 
   /**
    * commit_tree_ext: a commit of `tree` over `parents` with `original`'s author and the
-   * message given (default: `original`'s), edited first (unless `edit` is false) for `action`;
+   * message given (`template`, default: `original`'s), edited first (unless `edit` is false)
+   * for `action`;
    * undefined when the editor failed or the message came back empty (git's lines are in
    * stderr).
    */
@@ -272,8 +285,9 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     tree: ObjectId,
     action: string,
     edit = true,
+    template?: string,
   ): Promise<ObjectId | undefined> {
-    const body = original.message.replace(/^(?:[ \t\r]*\n)+/, "");
+    const body = template ?? original.message.replace(/^(?:[ \t\r]*\n)+/, "");
     const message = edit ? await this.editMessage(body, oldTree, tree, action) : body;
     if (message === undefined) return undefined;
     return this.writeCommit({
@@ -494,6 +508,11 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
   /** Whether `--dry-run` was given. */
   protected get isDryRun(): boolean {
     return this.dryRun;
+  }
+
+  /** `--update-refs`'s mode. */
+  protected get refsMode(): HistoryUpdateRefs {
+    return this.updateRefs;
   }
 
   /**
@@ -1041,5 +1060,490 @@ export class HistoryFixupCommand extends HistoryCommandBase {
       ],
       134,
     );
+  }
+}
+
+/** builtin/history.c's flags of the commits a squash walks (SQUASH_SEEN, SQUASH_AMEND_TARGET). */
+const SQUASH_SEEN = 1;
+const SQUASH_AMEND_TARGET = 4;
+
+/** The autosquash prefixes (is_autosquash_subject). */
+const isAutosquashSubject = (s: string) =>
+  s.startsWith("amend!") || s.startsWith("fixup!") || s.startsWith("squash!");
+
+/** skip_one_autosquash_prefix: the text after one prefix and its spaces, else undefined. */
+function skipOneAutosquashPrefix(s: string): string | undefined {
+  for (const prefix of ["amend!", "fixup!", "squash!"]) {
+    if (s.startsWith(prefix)) return s.slice(prefix.length).replace(/^ +/, "");
+  }
+  return undefined;
+}
+
+/** truncate_message_to_subject: the text up to its first blank line, its newline kept. */
+function truncateToSubject(message: string): string {
+  const eos = message.indexOf("\n\n");
+  return eos >= 0 ? message.slice(0, eos + 1) : message;
+}
+
+/** strbuf_complete_line */
+const completeLine = (text: string) => (text && !text.endsWith("\n") ? `${text}\n` : text);
+
+/** Byte order of git paths and ref names. */
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const d = (a[i] as number) - (b[i] as number);
+    if (d !== 0) return d;
+  }
+  return a.length - b.length;
+}
+
+/** git's isspace, from the start. */
+const trimStart = (text: string) => text.replace(/^[ \t\n\v\f\r]+/, "");
+
+/** git's 32-bit FNV-1 `strhash` over the UTF-8 bytes. */
+function strhash(text: string): number {
+  let hash = 0x811c9dc5;
+  for (const c of encodeGitPath(text)) hash = (Math.imul(hash, 0x01000193) ^ c) >>> 0;
+  return hash;
+}
+
+/**
+ * The keys of a strmap (hashmap.c keyed by `strhash`: 64 buckets growing fourfold past 80%
+ * load, each new entry first in its bucket) in the order its iteration visits them, the keys
+ * added in this order.
+ */
+function strmapOrder(keys: Iterable<string>): string[] {
+  let table: { hash: number; key: string }[][] = Array.from({ length: 64 }, () => []);
+  let count = 0;
+  for (const key of keys) {
+    const hash = strhash(key);
+    table[hash & (table.length - 1)]?.unshift({ hash, key });
+    count++;
+    if (count > Math.floor((table.length * 80) / 100)) {
+      const size = table.length * 4;
+      const old = table;
+      table = Array.from({ length: size }, () => []);
+      for (const bucket of old) for (const x of bucket) table[x.hash & (size - 1)]?.unshift(x);
+    }
+  }
+  return table.flat().map((x) => x.key);
+}
+
+/** The walk options setup_squash_revisions resets (with its warning) or takes as they are. */
+const WALK_REF_OPTIONS =
+  /^--(?:all|branches|tags|remotes|not|glob=.*|exclude=.*|(?:branches|tags|remotes)=.*)$/;
+
+/** builtin/history.c's subject_data: what the subjects of the walked commits decide. */
+interface SquashSubjects {
+  /** subject (the base's without one autosquash prefix) → flags, in insertion order */
+  subjects: Map<string, number>;
+  subject: string;
+  /** the message from its subject on (find_commit_subject) */
+  message: string;
+  squashMessage: string;
+  edit: boolean;
+}
+
+/**
+ * `git history squash <revision-range>` (git master): the commits of the range (a `<base>..<tip>`
+ * walked as `--reverse --topo-order --full-history --ancestry-path`, other walk options
+ * ignored with git's warning) folded into one commit over the oldest commit's parents, with
+ * the tip's tree, the oldest commit's author and a message built from theirs: with
+ * {@link setEdit} (the default) every message goes through the editor as `rebase -i` lists
+ * a squash chain (`fixup!`/`squash!`/`amend!` commits grouped under their targets); with
+ * `setEdit(false)` the oldest commit's message, `amend!` and `squash!` commits aimed at it
+ * replacing or extending it. The descendants of the tip are replayed onto the result and
+ * the branches on them moved; trees do not change, so neither do the index and worktree.
+ * Merges inside the range fold when their other parents are in the range (or are parents
+ * of the oldest commit); a branch pointing into the range refuses the squash unless
+ * `--update-refs=head`.
+ *
+ * @example
+ * ```typescript
+ * const result = await git.historySquash().addArgument("main~3..main").setEdit(false).call();
+ * // result.exitCode 0; result.updates: the refs moved
+ * ```
+ */
+export class HistorySquashCommand extends HistoryCommandBase {
+  private edit = true;
+  private readonly flags = new Map<ObjectId, number>();
+
+  /** `--[no-]edit` (default on): the combined message goes through the editor. */
+  setEdit(edit = true): this {
+    this.checkCallable();
+    this.edit = edit;
+    return this;
+  }
+
+  protected async run(): Promise<HistoryRefUpdate[]> {
+    if (this.args.length === 0) fail("error: command expects a revision range");
+    const reflogMessage = `squash: updating ${this.args.join(" ")}`;
+    const { oldest, tip, message } = await this.resolveSquashRange();
+    const descendants = await this.descendants(tip.id);
+    const baseTree = (await this.loadCommit(oldest.parents[0] as ObjectId)).tree;
+    const rewritten = await this.rewriteCommit(
+      oldest,
+      oldest.parents,
+      baseTree,
+      tip.tree,
+      "squash",
+      this.edit,
+      message,
+    );
+    if (!rewritten) fail("error: failed writing squashed commit");
+    return this.updateReferences(tip.id, rewritten as ObjectId, descendants, reflogMessage);
+  }
+
+  /**
+   * setup_squash_revisions: the walk of the range; git's warning when an option would change
+   * how it walks (the option then ignored).
+   */
+  private async squashRevisions(): Promise<RevListCommand> {
+    const revs = new RevListCommand(this.workingCopy)
+      .setReverse(true)
+      .setOrder("topo")
+      .setFullHistory(true)
+      .setAncestryPath(true);
+    let reverse = true;
+    let sort = "graph";
+    let boundary = false;
+    const unknown: string[] = [];
+    // RevListCommand reads its ref-option list apart from its mixed list, so with `--not` or
+    // a ref option every revision goes to the ordered one (setup_revisions reads one argv)
+    const ordered = this.args.some((arg) => WALK_REF_OPTIONS.test(arg));
+    for (const arg of this.args) {
+      if (arg === "--reverse") reverse = !reverse;
+      else if (arg === "--topo-order") sort = "graph";
+      else if (arg === "--date-order") sort = "date";
+      else if (arg === "--author-date-order") sort = "author";
+      else if (arg === "--boundary") boundary = true;
+      else if (arg === "--full-history" || arg === "--ancestry-path") {
+        // what the walk already does
+      } else if (arg.startsWith("--ancestry-path=")) {
+        revs.addAncestryPath(arg.slice("--ancestry-path=".length));
+      } else if (WALK_REF_OPTIONS.test(arg)) revs.addRevision(arg);
+      else if (!arg.startsWith("-") || arg === "-" || arg === "--") {
+        if (ordered && arg !== "--") revs.addRevision(arg);
+        else revs.addArgument(arg);
+      } else unknown.push(arg);
+    }
+    let resolved: Awaited<ReturnType<RevListCommand["resolve"]>>;
+    try {
+      resolved = await revs.resolve();
+    } catch (error) {
+      if (error instanceof RevisionError) throw new HistoryFailure(error.message.split("\n"), 128);
+      throw error;
+    }
+    for (const warning of resolved.warnings) this.stderr += `${warning}\n`;
+    if (unknown.length > 0) fail(`error: unrecognized argument: ${unknown[0]}`);
+    if (!reverse || sort !== "graph" || boundary) {
+      this.stderr +=
+        "warning: ignoring rev-list options that would change how the range is walked\n";
+    }
+    // a squash needs a base to reparent onto
+    if (!resolved.entries.some((e) => e.exclude)) {
+      fail("error: not a '<base>..<tip>' revision range");
+    }
+    return revs;
+  }
+
+  /**
+   * resolve_squash_range: the oldest commit and the single tip of the range (every parent
+   * after the oldest commit selected, or a parent of the oldest commit), the subjects
+   * checked, branches pointing into the range refused, and the message to commit.
+   */
+  private async resolveSquashRange(): Promise<{
+    oldest: LogResult;
+    tip: LogResult;
+    message: string;
+  }> {
+    const revs = await this.squashRevisions();
+    const data: SquashSubjects = {
+      subjects: new Map(),
+      subject: "",
+      message: "",
+      squashMessage: "",
+      edit: this.edit,
+    };
+    const todo: ObjectId[] = [];
+    const withCommit: ObjectId[] = [];
+    const tips = new Set<ObjectId>();
+    let oldest: LogResult | undefined;
+    let tip: LogResult | undefined;
+    let tipCount = 0;
+    for await (const commit of await revs.call()) {
+      if (this.edit) todo.push(commit.id);
+      if (commit.parents.length === 0) fail("error: cannot squash down to root commit");
+      if (oldest) {
+        for (const parent of commit.parents) {
+          let seen = ((this.flags.get(parent) ?? 0) & SQUASH_SEEN) !== 0;
+          // parents that match the parents of the squashed commit
+          for (const q of oldest.parents) {
+            if (seen) break;
+            if (parent === q) {
+              seen = true;
+              withCommit.push(commit.id);
+            }
+          }
+          if (!seen) {
+            fail(
+              `error: parent ${await this.abbreviateObjectId(parent)} of commit ` +
+                `${await this.abbreviateObjectId(commit.id)} is outside the revision range`,
+            );
+          }
+          if (tips.delete(parent)) tipCount--;
+        }
+      }
+      if (!oldest) {
+        withCommit.push(commit.id);
+        oldest = commit;
+      }
+      await this.checkSubject(commit, data);
+      tip = commit;
+      this.flags.set(commit.id, (this.flags.get(commit.id) ?? 0) | SQUASH_SEEN);
+      tips.add(commit.id);
+      tipCount++;
+    }
+    if (tipCount === 0) fail("error: the revision range is empty");
+    else if (tipCount !== 1) fail("error: the revision range contains more than one tip commit");
+    else if (oldest === tip) {
+      fail("error: the revision range holds a single commit; nothing to squash");
+    }
+    const first = oldest as LogResult;
+    const last = tip as LogResult;
+    if (this.refsMode === "branches") await this.refuseBranchesInRange(withCommit, last.id);
+    let message = data.squashMessage;
+    if (this.edit) message = await this.buildSquashMessage(todo);
+    return { oldest: first, tip: last, message };
+  }
+
+  /**
+   * The branches that contain a commit of `withCommit` but not the tip (ref-filter's
+   * `--contains`/`--no-contains`) refuse the squash: they could not be rewritten.
+   */
+  private async refuseBranchesInRange(withCommit: ObjectId[], tip: ObjectId): Promise<void> {
+    const contains = async (id: ObjectId, c: ObjectId) =>
+      id === c || (await this.commits.isAncestor(c, id));
+    const names: string[] = [];
+    for await (const ref of this.refsStore.list("refs/heads/")) {
+      const id = (await this.refsStore.resolve(ref.name).catch(() => undefined))?.objectId;
+      if (!id) continue;
+      if (await contains(id, tip)) continue;
+      let hit = false;
+      for (const c of withCommit) {
+        if (await contains(id, c)) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) names.push(ref.name);
+    }
+    if (names.length === 0) return;
+    const keyed = names.map((n) => ({ n, key: encodeGitPath(n) }));
+    keyed.sort((a, b) => compareBytes(a.key, b.key));
+    const lines = [
+      "error: the following branches cannot be rewritten as descendants of the squashed commit:",
+      ...keyed.map(({ n }) => `  ${n.slice("refs/heads/".length)}`),
+    ];
+    const advice = configValue(this.workingCopy, "advice.historyUpdateRefs");
+    if (advice === undefined || (parseGitBool(advice) ?? true)) {
+      lines.push(
+        "hint: Use --update-refs=head to rewrite only the current branch and leave such branches untouched.",
+        'hint: Disable this message with "git config set --global advice.historyUpdateRefs false"',
+      );
+    }
+    fail(...lines);
+  }
+
+  /** squash_check_subject */
+  private async checkSubject(commit: LogResult, data: SquashSubjects): Promise<void> {
+    data.message = messageBody(commit.message);
+    const eol = data.message.indexOf("\n");
+    data.subject = eol < 0 ? data.message : data.message.slice(0, eol);
+    if (data.subjects.size === 0) {
+      data.squashMessage = completeLine(data.squashMessage + data.message);
+      // a single autosquash prefix stripped, to squash `fixup! base` and `amend! base`
+      const s = skipOneAutosquashPrefix(data.subject) ?? data.subject;
+      data.subjects.set(s, SQUASH_AMEND_TARGET | SQUASH_SEEN);
+      this.addFlags(commit.id, SQUASH_AMEND_TARGET);
+    } else if (isAutosquashSubject(data.subject)) {
+      await this.checkAutosquashSubject(commit, data);
+    } else {
+      data.subjects.set(data.subject, SQUASH_SEEN);
+    }
+  }
+
+  private addFlags(id: ObjectId, flags: number): void {
+    this.flags.set(id, (this.flags.get(id) ?? 0) | flags);
+  }
+
+  /** squash_check_autosquash_subject: the target of a `fixup!`/`squash!`/`amend!` commit. */
+  private async checkAutosquashSubject(commit: LogResult, data: SquashSubjects): Promise<void> {
+    // the prefixes skipped one at a time, to squash `a commit` with `fixup! fixup! a commit`
+    let s: string | undefined = data.subject;
+    for (let next = skipOneAutosquashPrefix(s); next !== undefined; ) {
+      s = next;
+      const flags = data.subjects.get(s) ?? 0;
+      if (flags) return this.canAutosquash(commit, data, flags);
+      next = skipOneAutosquashPrefix(s);
+    }
+    // `fixup! <hex object id>`, but not `fixup! HEAD^` or `fixup! main`
+    const target = await this.commitNamed(s);
+    if (target?.startsWith(s)) {
+      let flags = (this.flags.get(target) ?? 0) & (SQUASH_SEEN | SQUASH_AMEND_TARGET);
+      if (!flags) {
+        const body = messageBody((await this.loadCommit(target)).message);
+        const eol = body.indexOf("\n");
+        flags = data.subjects.get(eol < 0 ? body : body.slice(0, eol)) ?? 0;
+      }
+      if (flags) return this.canAutosquash(commit, data, flags);
+    }
+    // subject prefix matches, in the strmap's order
+    for (const key of strmapOrder(data.subjects.keys())) {
+      let rest: string | undefined = skipOneAutosquashPrefix(data.subject);
+      while (rest !== undefined) {
+        if (key.startsWith(rest)) {
+          return this.canAutosquash(commit, data, data.subjects.get(key) ?? 0);
+        }
+        rest = skipOneAutosquashPrefix(rest);
+      }
+    }
+    fail(
+      `error: cannot squash ${await this.abbreviateObjectId(commit.id)} (${data.subject}): ` +
+        "its target is not being squashed",
+    );
+  }
+
+  /** squash_check_can_autosquash */
+  private async canAutosquash(
+    commit: LogResult,
+    data: SquashSubjects,
+    flags: number,
+  ): Promise<void> {
+    this.addFlags(commit.id, flags & SQUASH_AMEND_TARGET);
+    if (data.subject.startsWith("amend!")) await this.amendMessage(commit, data, flags);
+    else if (data.subject.startsWith("squash!"))
+      await this.squashSquashMessage(commit, data, flags);
+  }
+
+  /** squash_amend_message: an `amend!` commit's body replaces the base's message. */
+  private async amendMessage(
+    commit: LogResult,
+    data: SquashSubjects,
+    flags: number,
+  ): Promise<void> {
+    const body = trimStart(data.message.slice(data.subject.length));
+    const name = await this.abbreviateObjectId(commit.id);
+    if (!body) {
+      this.stderr += `warning: ignoring ${name} (${data.subject}): message body is empty\n`;
+      return;
+    }
+    if (data.edit) return;
+    if (!(flags & SQUASH_AMEND_TARGET)) {
+      fail(
+        `error: cannot squash ${name} (${data.subject}) that does not target base commit ` +
+          "without '--edit'",
+      );
+    }
+    let sq = data.squashMessage;
+    if (sq.startsWith("squash!")) {
+      fail(
+        `error: squashing ${name} (${data.subject}) would overwrite 'squash!' message, ` +
+          "please combine them using '--edit'",
+      );
+    }
+    if (sq.startsWith("fixup!")) sq = `amend${sq.slice(5)}`;
+    sq = sq.startsWith("amend!") ? `${truncateToSubject(sq)}\n` : "";
+    data.squashMessage = completeLine(sq + body);
+  }
+
+  /** squash_squash_message: a `squash!` commit's body appended to a `squash!` message. */
+  private async squashSquashMessage(
+    commit: LogResult,
+    data: SquashSubjects,
+    flags: number,
+  ): Promise<void> {
+    const body = trimStart(data.message.slice(data.subject.length));
+    if (data.edit) return;
+    const name = await this.abbreviateObjectId(commit.id);
+    if (!(flags & SQUASH_AMEND_TARGET)) {
+      fail(
+        `error: cannot squash ${name} (${data.subject}) that does not target base commit ` +
+          "without '--edit'",
+      );
+    }
+    let sq = data.squashMessage;
+    if (sq.startsWith("fixup!")) sq = `squash${truncateToSubject(sq).slice(5)}`;
+    if (!sq.startsWith("squash!")) {
+      fail(
+        `error: squashing ${name} (${data.subject}) would discard its message, please ` +
+          "combine them using '--edit'",
+      );
+    }
+    data.squashMessage = completeLine(`${sq}\n${body}`);
+  }
+
+  /**
+   * build_squash_message: the walked commits as a todo list rearranged as `--autosquash`
+   * does, their messages under sequencer.c's headers (`# This is a combination of N
+   * commits.`), a skipped message commented out, a squashing one's autosquash subject too.
+   */
+  private async buildSquashMessage(todo: ObjectId[]): Promise<string> {
+    const comment = commentPrefixOf(this.workingCopy);
+    const messages = new Map<ObjectId, string>();
+    const messageOf = async (id: ObjectId) => {
+      let m = messages.get(id);
+      if (m === undefined) {
+        m = (await this.loadCommit(id)).message;
+        messages.set(id, m);
+      }
+      return m;
+    };
+    // todo_list_rearrange_squash takes a named target only when the list has it before
+    const items = await rearrangeSquash(
+      todo.map((id): TodoItem => ({ action: RebaseAction.PICK, id })),
+      async (id) => subjectOf(await messageOf(id)),
+      (name) => this.commitNamed(name),
+    );
+    if (!items) fail("error: could not prepare the squash message");
+    const list = items as TodoItem[];
+    // amend_replaces_target
+    const amendReplacesTarget = (target: number) => {
+      for (let i = target + 1; i < list.length && list[i]?.action !== RebaseAction.PICK; i++) {
+        if (list[i]?.action === RebaseAction.SQUASH) return false;
+        if (list[i]?.replaceMessage) return true;
+      }
+      return false;
+    };
+    let out = "";
+    for (const [i, item] of list.entries()) {
+      const squashing = item.action === RebaseAction.SQUASH || item.replaceMessage === true;
+      const skip = item.action === RebaseAction.PICK ? amendReplacesTarget(i) : !squashing;
+      const body = messageBody(await messageOf(item.id));
+      let commented = 0;
+      if (skip) commented = body.length;
+      else if (squashing) {
+        // squash_subject_comment_len
+        if (body.startsWith("amend!") || body.startsWith("squash!") || body.startsWith("fixup!")) {
+          commented = subjectLength(body);
+        }
+      }
+      if (i === 0) out += `${comment} ${combinedMessage(list.length)}`;
+      out += `\n${comment} `;
+      const n = i + 1;
+      out +=
+        n === 1
+          ? skip
+            ? squashTexts.skipFirstMessage
+            : squashTexts.firstMessage
+          : skip
+            ? squashTexts.skipNthMessage(n)
+            : squashTexts.nthMessage(n);
+      out += "\n\n";
+      out = commentLines(out, body.slice(0, commented), comment);
+      out = completeLine(out + body.slice(commented));
+    }
+    return out;
   }
 }
