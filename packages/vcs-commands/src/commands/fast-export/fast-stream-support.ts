@@ -126,12 +126,29 @@ export function signatureStartOf(message: string, compatibility: "2.43" | "2.56"
  * git.fastImport().setMarksFiles(marksFilesOf(files, { gitDir: ".git" })).setExportMarks("marks");
  * ```
  */
+/** `.` and `..` components resolved, as the host resolves a path git opens. */
+function normalizePath(path: string): string {
+  const out: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "." || (part === "" && out.length > 0)) continue;
+    if (
+      part === ".." &&
+      out.length > 0 &&
+      out[out.length - 1] !== ".." &&
+      out[out.length - 1] !== ""
+    ) {
+      out.pop();
+    } else out.push(part);
+  }
+  return out.join("/") || ".";
+}
+
 export function marksFilesOf(
   files: FilesApi,
   options: { cwd?: string; gitDir?: string } = {},
 ): FastMarksFiles {
   const join = (dir: string | undefined, path: string) =>
-    path.startsWith("/") || !dir ? path : `${dir.replace(/\/+$/, "")}/${path}`;
+    normalizePath(path.startsWith("/") || !dir ? path : `${dir.replace(/\/+$/, "")}/${path}`);
   const resolve = (path: string, relative?: boolean) =>
     relative ? join(`${options.gitDir ?? ".git"}/info/fast-import`, path) : join(options.cwd, path);
   return {
