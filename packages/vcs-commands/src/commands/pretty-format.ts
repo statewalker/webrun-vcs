@@ -1393,6 +1393,13 @@ function formatPersonPart(
   part: string | undefined,
   options: PrettyFormatOptions,
 ): string | undefined {
+  if (ident.malformed) {
+    // split_ident_line failed (no `<...>`), or found no date: format_person_part's `skip`
+    // consumes these parts as empty and leaves the others as they are written
+    const parts = ident.malformed === "ident" ? "netdDri" : "tdDri";
+    if (part !== undefined && parts.includes(part)) return "";
+    if (ident.malformed === "ident" || !"nNeElL".includes(part ?? "_")) return undefined;
+  }
   let { name, email } = ident;
   if ((part === "N" || part === "E" || part === "L") && options.mailmap) {
     ({ name, email } = options.mailmap(name, email));
