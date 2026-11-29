@@ -101,8 +101,11 @@ class FastImportDeath extends Error {}
  * notes the branch holds, the tree re-fanned when a commit crosses a level (as
  * `do_change_note_fanout`), so trees and commits are native git's.
  *
- * Not supported: submodule rewriting (`rewrite-submodules-*`), the statistics
- * report (`--stats`; ours prints none, as `--quiet`), the crash report file, and pack
+ * `rewrite-submodules-from`/`-to` ({@link addRewriteSubmodulesFrom}) rewrite every hex
+ * dataref (`M`, `N`, `ls`, `cat-blob`) one of a submodule's `from` marks names to the id of
+ * the same mark in its `to` marks, the files read through {@link setMarksFiles}.
+ *
+ * Not supported: the statistics report (`--stats`; ours prints none, as `--quiet`), the crash report file, and pack
  * options (`--max-pack-size`, `--depth`, `--big-file-threshold`, accepted and ignored).
  *
  * Version differences (`setCompatibility("2.43")`): no `gpgsig` commands and no signature
@@ -123,6 +126,7 @@ export class FastImportCommand extends PlumbingCommand {
   private allowUnsafe = false;
   private cliSignedTags?: SignMode;
   private cliSignedCommits?: SignMode;
+  private readonly cliRewriteSubmodules: { from: boolean; spec: string }[] = [];
 
   // effective settings
   private force = false;
@@ -144,6 +148,11 @@ export class FastImportCommand extends PlumbingCommand {
 
   // the import's state
   private readonly marks = new Map<number, MarkedObject>();
+  /** `rewrite-submodules-from`/`-to`: each submodule's marks, by name */
+  private readonly subMarksFrom = new Map<string, Map<number, ObjectId>>();
+  private readonly subMarksTo = new Map<string, Map<number, ObjectId>>();
+  /** the ids gitlinks (and every other hex dataref) are rewritten to */
+  private readonly subOidMap = new Map<ObjectId, ObjectId>();
   private readonly objectTypes = new Map<ObjectId, string>();
   private readonly branchTable: (Branch[] | undefined)[] = new Array(BRANCH_TABLE_SIZE);
   private readonly branches = new Map<string, Branch>();
@@ -268,6 +277,24 @@ export class FastImportCommand extends PlumbingCommand {
     return this;
   }
 
+  /**
+   * `--rewrite-submodules-from=<name>:<file>`: the marks file the submodule `<name>` was
+   * exported with; with the `to` file of the same name, every hex dataref (gitlinks first of
+   * all) that one of its ids names is rewritten to the id of the same mark in the `to` file.
+   */
+  addRewriteSubmodulesFrom(spec: string): this {
+    this.checkCallable();
+    this.cliRewriteSubmodules.push({ from: true, spec });
+    return this;
+  }
+
+  /** `--rewrite-submodules-to=<name>:<file>`: the marks file the submodule was imported with. */
+  addRewriteSubmodulesTo(spec: string): this {
+    this.checkCallable();
+    this.cliRewriteSubmodules.push({ from: false, spec });
+    return this;
+  }
+
   /** `--signed-tags=<mode>` (git 2.50+, default `verbatim`). */
   setSignedTags(mode: SignMode): this {
     this.checkCallable();
@@ -322,7 +349,7 @@ export class FastImportCommand extends PlumbingCommand {
         else if (cmd.startsWith("progress ")) {
           await this.write(latin1Bytes(`${cmd}\n`));
           await this.skipOptionalLf();
-        } else if (cmd.startsWith("feature ")) this.parseFeature(cmd.slice(8));
+        } else if (cmd.startsWith("feature ")) await this.parseFeature(cmd.slice(8));
         else if (cmd.startsWith("option git ")) this.parseOption(cmd.slice(11));
         else if (cmd.startsWith("option ")) {
           // non-git options are ignored
@@ -456,8 +483,12 @@ export class FastImportCommand extends PlumbingCommand {
     if (this.cliExportMarks !== undefined) {
       this.exportMarksFile = { path: this.cliExportMarks, relative: this.relativeMarks };
     }
+    for (const { from, spec } of this.cliRewriteSubmodules) {
+      await this.optionRewriteSubmodules(spec, from ? this.subMarksFrom : this.subMarksTo);
+    }
     this.seenDataCommand = true;
     if (this.importMarksFile) await this.readMarks();
+    this.buildMarkMap();
   }
 
   private checkUnsafe(feature: string, kind: "feature" | "option" = "feature"): void {
@@ -466,7 +497,7 @@ export class FastImportCommand extends PlumbingCommand {
     }
   }
 
-  private parseFeature(feature: string): void {
+  private async parseFeature(feature: string): Promise<void> {
     if (this.seenDataCommand) this.die(`got feature command '${feature}' after data command`);
     const value = (prefix: string) =>
       feature.startsWith(prefix) ? feature.slice(prefix.length) : undefined;
@@ -474,6 +505,8 @@ export class FastImportCommand extends PlumbingCommand {
     const importMarks = value("import-marks=");
     const importMarksIfExists = value("import-marks-if-exists=");
     const exportMarks = value("export-marks=");
+    const rewriteTo = value("rewrite-submodules-to=");
+    const rewriteFrom = value("rewrite-submodules-from=");
     if (dateFormat !== undefined) {
       this.dateFormat = parseDateFormat(dateFormat, (m) => this.die(m));
     } else if (importMarks !== undefined) {
@@ -485,6 +518,15 @@ export class FastImportCommand extends PlumbingCommand {
     } else if (exportMarks !== undefined) {
       this.checkUnsafe(feature);
       this.exportMarksFile = { path: exportMarks, relative: this.relativeMarks };
+    } else if (rewriteTo !== undefined) {
+      // git 2.43 let a stream name these files without --allow-unsafe-features; ours refuses
+      // under 2.43 compatibility too (a deliberate divergence: a stream never reads a file
+      // the caller did not allow)
+      this.checkUnsafe("rewrite-submodules-to");
+      await this.optionRewriteSubmodules(rewriteTo, this.subMarksTo);
+    } else if (rewriteFrom !== undefined) {
+      this.checkUnsafe("rewrite-submodules-from");
+      await this.optionRewriteSubmodules(rewriteFrom, this.subMarksFrom);
     } else if (feature === "relative-marks") this.relativeMarks = true;
     else if (feature === "no-relative-marks") this.relativeMarks = false;
     else if (feature === "done") this.requireDone = true;
@@ -558,16 +600,7 @@ export class FastImportCommand extends PlumbingCommand {
       }
       this.die(`cannot read '${file.path}': No such file or directory`);
     }
-    const text = latin1(bytes as Uint8Array);
-    let at = 0;
-    while (at < text.length) {
-      const nl = text.indexOf("\n", at);
-      const line = nl < 0 ? text.slice(at) : text.slice(at, nl);
-      at = nl < 0 ? text.length : nl + 1;
-      const m = /^:(\d+) ([0-9a-fA-F]{40}|[0-9a-fA-F]{64})/.exec(line);
-      if (!m || nl < 0 || Number(m[1]) === 0) this.die(`corrupt mark line: ${line}`);
-      const mark = Number((m as RegExpExecArray)[1]);
-      const id = ((m as RegExpExecArray)[2] as string).toLowerCase();
+    for (const [mark, id] of this.readMarkFile(bytes as Uint8Array)) {
       let type = this.objectTypes.get(id);
       if (!type) {
         type = await this.odbType(id);
@@ -577,6 +610,73 @@ export class FastImportCommand extends PlumbingCommand {
       this.marks.set(mark, { id, type: type as string });
     }
     this.importMarksDone = true;
+  }
+
+  /** read_mark_file: each `:<mark> <id>` line in order (an id of either hash). */
+  private *readMarkFile(bytes: Uint8Array): Generator<[number, ObjectId]> {
+    const text = latin1(bytes);
+    let at = 0;
+    while (at < text.length) {
+      const nl = text.indexOf("\n", at);
+      // fgets: the line keeps its newline while git has not cut it
+      const raw = nl < 0 ? text.slice(at) : text.slice(at, nl + 1);
+      at = nl < 0 ? text.length : nl + 1;
+      if (raw[0] !== ":" || nl < 0) this.die(`corrupt mark line: ${raw}`);
+      const line = raw.slice(0, -1);
+      const m = /^:(\d+) /.exec(line);
+      const hex = m ? hexIdAt(line, m[0].length) : undefined;
+      if (!m || Number(m[1]) === 0 || !hex) this.die(`corrupt mark line: ${line}`);
+      yield [Number((m as RegExpExecArray)[1]), (hex as string).toLowerCase()];
+    }
+  }
+
+  /** option_rewrite_submodules: `<name>:<file>`, the file read now. */
+  private async optionRewriteSubmodules(
+    arg: string,
+    list: Map<string, Map<number, ObjectId>>,
+  ): Promise<void> {
+    const colon = arg.indexOf(":");
+    if (colon < 0) this.die("expected format name:filename for submodule rewrite option");
+    const name = arg.slice(0, colon);
+    const file = arg.slice(colon + 1);
+    const bytes = await this.marksFilesOrDie().read(file, { relative: false });
+    if (bytes === undefined) this.die(`cannot read '${file}': No such file or directory`);
+    const marks = new Map<number, ObjectId>();
+    for (const [mark, id] of this.readMarkFile(bytes as Uint8Array)) marks.set(mark, id);
+    list.set(name, marks);
+  }
+
+  /** build_mark_map: each `from` id to the id of its mark in the submodule's `to` file. */
+  private buildMarkMap(): void {
+    this.subOidMap.clear();
+    const names = [...this.subMarksFrom.keys()].sort(compareBinary);
+    for (const name of names) {
+      const to = this.subMarksTo.get(name);
+      if (!to) this.die(`missing to marks for submodule '${name}'`);
+      const from = this.subMarksFrom.get(name) as Map<number, ObjectId>;
+      for (const mark of [...from.keys()].sort((a, b) => a - b)) {
+        const toId = (to as Map<number, ObjectId>).get(mark);
+        if (toId === undefined)
+          this.die(`mark :${mark} not declared`, `mark :${mark} not declared`);
+        const fromId = from.get(mark) as ObjectId;
+        if (!this.subOidMap.has(fromId)) this.subOidMap.set(fromId, toId as ObjectId);
+      }
+    }
+  }
+
+  /**
+   * parse_mapped_oid_hex: an id of either hash at the start of `text` (SHA-256's tried
+   * first), through the submodule rewrite map; one of another hash than the repository's
+   * that nothing maps is no id.
+   */
+  private parseMappedOidHex(text: string): { id: ObjectId; rest: string } | undefined {
+    const hex = hexIdAt(text, 0);
+    if (!hex) return undefined;
+    const rest = text.slice(hex.length);
+    const mapped = this.subOidMap.get(hex.toLowerCase());
+    if (mapped !== undefined) return { id: mapped, rest };
+    if (hex.length !== this.objectFormat.hexLength) return undefined;
+    return { id: hex.toLowerCase(), rest };
   }
 
   private async dumpMarks(): Promise<void> {
@@ -948,15 +1048,12 @@ export class FastImportCommand extends PlumbingCommand {
       inline = true;
       p = p.slice(7);
     } else {
-      const hex = this.objectFormat.hexLength;
-      const candidate = p.slice(0, hex);
-      if (!/^[0-9a-fA-F]+$/.test(candidate) || candidate.length !== hex) {
-        this.die(`invalid dataref: ${this.line}`);
-      }
-      id = candidate.toLowerCase();
+      const parsed = this.parseMappedOidHex(p);
+      if (!parsed) this.die(`invalid dataref: ${this.line}`);
+      ({ id, rest: p } = parsed as { id: ObjectId; rest: string });
       knownType = this.objectTypes.get(id);
-      if (p[hex] !== " ") this.die(`missing space after SHA1: ${this.line}`);
-      p = p.slice(hex + 1);
+      if (p[0] !== " ") this.die(`missing space after SHA1: ${this.line}`);
+      p = p.slice(1);
     }
     const path = this.parsePathEol(p, "path");
 
@@ -1101,15 +1198,12 @@ export class FastImportCommand extends PlumbingCommand {
       inline = true;
       p = p.slice(7);
     } else {
-      const hex = this.objectFormat.hexLength;
-      const candidate = p.slice(0, hex);
-      if (candidate.length !== hex || !/^[0-9a-fA-F]+$/.test(candidate)) {
-        this.die(`invalid dataref: ${this.line}`);
-      }
-      id = candidate.toLowerCase();
+      const parsed = this.parseMappedOidHex(p);
+      if (!parsed) this.die(`invalid dataref: ${this.line}`);
+      ({ id, rest: p } = parsed as { id: ObjectId; rest: string });
       knownType = this.objectTypes.get(id);
-      if (p[hex] !== " ") this.die(`missing space after SHA1: ${this.line}`);
-      p = p.slice(hex + 1);
+      if (p[0] !== " ") this.die(`missing space after SHA1: ${this.line}`);
+      p = p.slice(1);
     }
 
     let commit: ObjectId;
@@ -1441,13 +1535,11 @@ export class FastImportCommand extends PlumbingCommand {
     let id: ObjectId;
     if (p.startsWith(":")) id = this.findMark(this.parseMarkRefEol(p)).id;
     else {
-      const hex = this.objectFormat.hexLength;
-      const candidate = p.slice(0, hex);
-      if (candidate.length !== hex || !/^[0-9a-fA-F]+$/.test(candidate)) {
-        this.die(`invalid dataref: ${this.line}`);
-      }
-      if (p.length > hex) this.die(`garbage after SHA1: ${this.line}`);
-      id = candidate.toLowerCase();
+      const parsed = this.parseMappedOidHex(p);
+      if (!parsed) this.die(`invalid dataref: ${this.line}`);
+      const { id: named, rest } = parsed as { id: ObjectId; rest: string };
+      if (rest !== "") this.die(`garbage after SHA1: ${this.line}`);
+      id = named;
     }
     const raw = await readObjectBytes(this.objects, id);
     if (!raw) {
@@ -1473,14 +1565,11 @@ export class FastImportCommand extends PlumbingCommand {
         id = this.findMark(mark).id;
         rest = r;
       } else {
-        const hex = this.objectFormat.hexLength;
-        const candidate = p.slice(0, hex);
-        if (candidate.length !== hex || !/^[0-9a-fA-F]+$/.test(candidate)) {
-          this.die(`invalid dataref: ${this.line}`);
-        }
-        id = candidate.toLowerCase();
-        if (p[hex] !== " ") this.die(`missing space after tree-ish: ${this.line}`);
-        rest = p.slice(hex + 1);
+        const parsed = this.parseMappedOidHex(p);
+        if (!parsed) this.die(`invalid dataref: ${this.line}`);
+        ({ id, rest } = parsed as { id: ObjectId; rest: string });
+        if (rest[0] !== " ") this.die(`missing space after tree-ish: ${this.line}`);
+        rest = rest.slice(1);
       }
       // dereference: commits to their trees, tags to what they tag
       for (let depth = 0; depth < 64; depth++) {
@@ -1622,6 +1711,15 @@ function capitalized243(message: string): string {
 /** A JavaScript string's UTF-8 bytes as a binary string. */
 function utf8Binary(text: string): string {
   return latin1(new TextEncoder().encode(text));
+}
+
+/** get_oid_hex_any: the hex digits of an id of either hash at `at` (SHA-256's tried first). */
+function hexIdAt(text: string, at: number): string | undefined {
+  for (const length of [64, 40]) {
+    const hex = text.slice(at, at + length);
+    if (hex.length === length && /^[0-9a-fA-F]+$/.test(hex)) return hex;
+  }
+  return undefined;
 }
 
 function compareBinary(a: string, b: string): number {
