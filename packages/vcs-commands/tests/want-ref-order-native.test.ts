@@ -339,6 +339,53 @@ describeGit("want-ref request corners, as native git", () => {
     }
   });
 
+  // review of #665: a tag the remote added on a commit here is in the ref map
+  // (find_non_local_tags) with no local ref, so never up to date: a deepening fetch seeks it,
+  // and it alone when no ref moved
+  it("a fetch --deepen with a new tag on a commit here seeks the tag", async () => {
+    const deepSrv = join(base, "srv", `deeptag-${counter++}`);
+    git(base, "clone", "-q", "--bare", up, deepSrv);
+    const nativeDir = join(base, `native-${counter++}`);
+    const r = await gitAsync(base, base, [
+      "-c",
+      "protocol.version=2",
+      "clone",
+      "-q",
+      "--depth",
+      "1",
+      "--no-single-branch",
+      `file://${deepSrv}`,
+      nativeDir,
+    ]);
+    expect(r.status, r.stderr).toBe(0);
+    const mine = await emptyAt("ours-deeptag");
+    await mine.ours
+      .clone()
+      .setURI(`git://localhost/${deepSrv.slice(join(base, "srv").length + 1)}`)
+      .setDepth(1)
+      .setSingleBranch(false)
+      .setTransports(transports(join(base, `trace-${counter++}`)))
+      .call();
+    git(deepSrv, "tag", "-a", "-m", "t2", "t2", "main");
+    git(deepSrv, "config", "uploadpack.allowRefInWant", "true");
+
+    const nativeTrace = join(base, `trace-${counter++}`);
+    const d = await gitAsync(
+      base,
+      nativeDir,
+      ["-c", "protocol.version=2", "fetch", "-q", "--deepen=1"],
+      { GIT_TRACE_PACKET: nativeTrace },
+    );
+    if (d.status !== 0) {
+      expect(d.stderr).toContain("fatal: expected 'packfile', received 'shallow-info'");
+    }
+    const ourTrace = join(base, `trace-${counter++}`);
+    await (await oursAt(mine.dir)).fetch().setDeepen(1).setTransports(transports(ourTrace)).call();
+    const lines = requestLines(nativeTrace);
+    expect(lines.filter((l) => l.startsWith("want"))).toEqual(["want-ref refs/tags/t2"]);
+    expect(requestLines(ourTrace)).toEqual(lines);
+  });
+
   it("a tag backfill seeks the tags by name", async () => {
     // a server whose pack leaves the followed tag out: the second round fetches it
     const tagSrv = join(base, "srv", `tags-${counter++}`);

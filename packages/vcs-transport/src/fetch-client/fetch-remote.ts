@@ -603,6 +603,8 @@ export async function fetchFromConnection(
   let packFetched = false;
   /** The commits git has parsed (the skipping negotiator's dates), across fetch-pack rounds */
   let parsedCommits: Set<string> | undefined;
+  // the ids the server's wanted-refs sections gave the refs asked for by name
+  const answeredRefs = new Map<string, string>();
   const runFetchPack = async (wants: string[], request: Partial<FetchPackRequest>) => {
     if (connection.dumb) {
       // remote-curl's fetch_dumb: http-walker over the remote's files, objects stored as they
@@ -875,6 +877,7 @@ export async function fetchFromConnection(
     // receive_wanted_refs: a ref asked for by name takes the id the server sent (it may have
     // moved since it was listed)
     for (const [name, oid] of fetched.wantedRefs ?? []) {
+      answeredRefs.set(name, oid);
       for (const p of planned) if (p.remoteRef === name) p.oid = oid;
       for (const f of result.fetched) if (f.remoteRef === name) f.oid = oid;
       complete.addTip(oid);
@@ -926,10 +929,27 @@ export async function fetchFromConnection(
   // the refs fetch-pack is asked for (transport_fetch_refs): those not up to date here, all
   // of them when none is left (a deepening fetch whose refs did not move)
   const sought: PlannedRef[] = [];
+  const upToDate = async (p: PlannedRef) =>
+    p.localRef !== undefined && (await refStore.get(p.localRef)) === p.oid;
   for (const p of planned) {
-    if (!p.localRef || (await refStore.get(p.localRef)) !== p.oid) sought.push(p);
+    // an entry for FETCH_HEAD alone (a merge ref) of a ref the refspecs also map is git's one
+    // ref map entry marked for merge (add_merge_config): up to date with that entry
+    const mapped = p.localRef
+      ? undefined
+      : planned.find((q) => q.localRef && q.remoteRef === p.remoteRef && q.oid === p.oid);
+    if (!(await upToDate(mapped ?? p))) sought.push(p);
   }
-  const askedFor = new Set(sought.length > 0 ? sought : planned);
+  // find_non_local_tags' tags in the ref map: no local ref, so never up to date
+  const mapTags: RemoteRef[] = [];
+  if (autoTags) {
+    const mapped = new Set(planned.map((p) => p.localRef));
+    for (const ref of remoteRefs) {
+      if (!ref.oid || !tagsOfTips.has(ref.name) || mapped.has(ref.name)) continue;
+      if (await refStore.get(ref.name)) continue;
+      mapTags.push(ref);
+    }
+  }
+  const askedFor = new Set(sought.length > 0 || mapTags.length > 0 ? sought : planned);
   for (const p of planned) {
     if (wanted.has(p.oid)) {
       if (askedFor.has(p) || !deepen) seek(p);
@@ -944,20 +964,15 @@ export async function fetchFromConnection(
   // find_non_local_tags puts the tags of objects fetched or already here into the ref map
   // before the fetch: their tag objects come in the same round (a tag of a commit here is
   // not sent by include-tag), not in a second one
-  if (autoTags) {
-    const mapped = new Set(planned.map((p) => p.localRef));
-    for (const ref of remoteRefs) {
-      const oid = ref.oid;
-      if (!oid || !tagsOfTips.has(ref.name) || mapped.has(ref.name) || wanted.has(oid)) {
-        continue;
-      }
-      if (await refStore.get(ref.name)) continue;
-      if (!(await complete.isComplete(oid))) {
-        wants.push(oid);
-        wanted.add(oid);
-        // in the ref map, so sought by name too
-        soughtByName.push({ name: ref.name, oid });
-      }
+  // (when deepening every one is wanted: add_wants skips nothing marked complete then)
+  for (const ref of mapTags) {
+    const oid = ref.oid as string;
+    if (wanted.has(oid)) continue;
+    if (deepen || !(await complete.isComplete(oid))) {
+      wants.push(oid);
+      wanted.add(oid);
+      // in the ref map, so sought by name too
+      soughtByName.push({ name: ref.name, oid });
     }
   }
   // do_fetch_pack sorts the remote's refs by name (HEAD first; a clone seeks the remote HEAD
@@ -1101,11 +1116,13 @@ export async function fetchFromConnection(
         .sort((x, y) => compareRefNames(x.name, y.name));
       await runFetchPack(backfillWants, { wantRefs });
       for (const ref of backfill) {
-        if (await complete.isComplete(ref.oid as string)) {
+        // a tag that moved since it was listed takes the id the server sent (update_wanted_refs)
+        const oid = answeredRefs.get(ref.name) ?? (ref.oid as string);
+        if (await complete.isComplete(oid)) {
           followed.push({
             remoteRef: ref.name,
             localRef: ref.name,
-            oid: ref.oid as string,
+            oid,
             force: false,
           });
         }
