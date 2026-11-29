@@ -9,11 +9,14 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { FastForwardMode, MergeStrategy, type PullCommand } from "../src/index.js";
+import { openOurs } from "./merge-native-helpers.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
 import { nativeAtLeast, PullTwins } from "./pull-native-support.js";
+import { testEnv } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const describeGit = nativeGitAvailable() && process.platform === "linux" ? describe : describe.skip;
@@ -698,6 +701,101 @@ describeGit(
         expect(t.git(dirs.o, "log", "--format=%H %s%n%b", "-3")).toBe(
           t.git(dirs.n, "log", "--format=%H %s%n%b", "-3"),
         );
+      });
+    }
+  },
+);
+
+/** git 2.52 brought `core.commentChar=auto`'s warning; 2.44 to 2.51 have none and no compatibility of ours */
+const COMMENT_CHAR_COMPATIBILITY: "2.43" | "2.56" | undefined = nativeAtLeast(2, 52)
+  ? "2.56"
+  : nativeAtLeast(2, 44)
+    ? undefined
+    : "2.43";
+
+/** The warning of an `auto` comment character and the `hint:` lines after it. */
+function autoCommentCharLines(lines: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^warning: Support for 'core\.commentChar=auto'/.test(lines[i] as string)) continue;
+    out.push(lines[i] as string);
+    while (i + 1 < lines.length && (lines[i + 1] as string).startsWith("hint:"))
+      out.push(lines[++i] as string);
+  }
+  return out;
+}
+
+describeGit(
+  "git pull's merge follows the pull's compatibility (statewalker/webrun-vcs#595)",
+  { timeout: 120_000 },
+  () => {
+    beforeAll(() => {
+      root = mkdtempSync(join(tmpdir(), "pull-compat-native-"));
+      t = new PullTwins(root);
+    });
+    afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+    /** main and topic diverged on separate files; `core.commentChar=auto` set afterwards */
+    const diverged = (dir: string) => {
+      t.git(dir, "init", "-q", "-b", "main");
+      put(dir, "f", "base\n");
+      t.git(dir, "add", "f");
+      t.git(dir, "commit", "-q", "-m", "base");
+      t.git(dir, "checkout", "-q", "-b", "topic");
+      put(dir, "g", "topic\n");
+      t.git(dir, "add", "g");
+      t.git(dir, "commit", "-q", "-m", "topic");
+      t.git(dir, "checkout", "-q", "main");
+      put(dir, "f", "main\n");
+      t.git(dir, "commit", "-q", "-a", "-m", "main");
+      t.git(dir, "config", "core.commentChar", "auto");
+    };
+
+    /** Ours without a hook runner: only the pull's own compatibility says which git it is. */
+    const oursWithoutHooks = (dir: string) =>
+      openOurs(
+        root,
+        createNodeGitHostEnvironment({ env: testEnv(root) }),
+        undefined,
+        dir.slice(root.length + 1),
+      );
+
+    it.skipIf(COMMENT_CHAR_COMPATIBILITY === undefined)(
+      "pull --no-rebase . topic with core.commentChar=auto: the merge's warning as native git's",
+      async () => {
+        const dirs = t.pair(diverged);
+        const native = t.run(dirs.n, ["pull", "--no-rebase", ".", "topic"]);
+        const g = await oursWithoutHooks(dirs.o);
+        const ours = await t.outcome(() =>
+          g
+            .pull()
+            .setRemote(".")
+            .setRefSpecs("topic")
+            .setRebase(false)
+            .setCompatibility(COMMENT_CHAR_COMPATIBILITY as "2.43" | "2.56")
+            .call(),
+        );
+        t.expectSame("pull --no-rebase . topic", dirs, native, ours);
+        expect(autoCommentCharLines(ours.result?.mergeResult?.warnings ?? [])).toEqual(
+          autoCommentCharLines(native.stderr.split("\n")),
+        );
+      },
+    );
+
+    for (const compatibility of ["2.43", "2.56"] as const) {
+      it(`setCompatibility("${compatibility}") reaches the merge with no hook runner`, async () => {
+        const dirs = t.pair(diverged);
+        const result = await (await oursWithoutHooks(dirs.o))
+          .pull()
+          .setRemote(".")
+          .setRefSpecs("topic")
+          .setRebase(false)
+          .setCompatibility(compatibility)
+          .call();
+        expect(result.successful).toBe(true);
+        const lines = autoCommentCharLines(result.mergeResult?.warnings ?? []);
+        if (compatibility === "2.43") expect(lines).toEqual([]);
+        else expect(lines[0]).toMatch(/^warning: Support for 'core\.commentChar=auto'/);
       });
     }
   },
