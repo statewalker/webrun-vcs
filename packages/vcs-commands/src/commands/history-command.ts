@@ -1209,6 +1209,9 @@ export class HistorySquashCommand extends HistoryCommandBase {
     let sort = "graph";
     let boundary = false;
     const unknown: string[] = [];
+    // RevListCommand reads its ref-option list apart from its mixed list, so with `--not` or
+    // a ref option every revision goes to the ordered one (setup_revisions reads one argv)
+    const ordered = this.args.some((arg) => WALK_REF_OPTIONS.test(arg));
     for (const arg of this.args) {
       if (arg === "--reverse") reverse = !reverse;
       else if (arg === "--topo-order") sort = "graph";
@@ -1220,8 +1223,10 @@ export class HistorySquashCommand extends HistoryCommandBase {
       } else if (arg.startsWith("--ancestry-path=")) {
         revs.addAncestryPath(arg.slice("--ancestry-path=".length));
       } else if (WALK_REF_OPTIONS.test(arg)) revs.addRevision(arg);
-      else if (!arg.startsWith("-") || arg === "-" || arg === "--") revs.addArgument(arg);
-      else unknown.push(arg);
+      else if (!arg.startsWith("-") || arg === "-" || arg === "--") {
+        if (ordered && arg !== "--") revs.addRevision(arg);
+        else revs.addArgument(arg);
+      } else unknown.push(arg);
     }
     let resolved: Awaited<ReturnType<RevListCommand["resolve"]>>;
     try {

@@ -600,6 +600,15 @@ export function historySquashTwins(h: HistoryHarness, enabled: boolean, signing:
     expect((await squash(t, ["start.."], { failingEditor: true })).status).not.toBe(0);
   });
 
+  itSquash("squash: --not flips the revisions after it, in argument order", async () => {
+    let t = h.twins(linear());
+    expect((await squash(t, ["--no-edit", "main~3..main", "--not", "main~1"])).status).toBe(255);
+    t = h.twins(linear());
+    expect((await squash(t, ["--no-edit", "main", "--not", "main~2"])).status).toBe(0);
+    t = h.twins(linear());
+    expect((await squash(t, ["--no-edit", "--not", "main~3", "--not", "main"])).status).toBe(0);
+  });
+
   itSquash("squash: an unknown revision and an unknown option", async () => {
     const t = h.twins(linear());
     expect((await squash(t, ["nowhere..HEAD"])).status).not.toBe(0);
