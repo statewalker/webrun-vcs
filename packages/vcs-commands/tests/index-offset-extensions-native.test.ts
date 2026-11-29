@@ -413,15 +413,15 @@ function garbleIeot(dir: string, how: "version" | "empty", rawLength = 20): void
   let out = Buffer.concat([
     bytes.subarray(0, at),
     ext,
-    bytes.subarray(at + 8 + size, bytes.length - 20),
+    bytes.subarray(at + 8 + size, bytes.length - rawLength),
   ]);
   const eoie = out.lastIndexOf(Buffer.from("EOIE", "latin1"));
   const start = out.readUInt32BE(eoie + 8);
-  const hash = createHash("sha1");
+  const hash = createHash(hashName);
   for (let p = start; p < eoie; p += 8 + out.readUInt32BE(p + 4))
     hash.update(out.subarray(p, p + 8));
   hash.digest().copy(out, eoie + 12);
-  out = Buffer.concat([out, createHash("sha1").update(out).digest()]);
+  out = Buffer.concat([out, createHash(hashName).update(out).digest()]);
   writeFileSync(index, out);
 }
 
