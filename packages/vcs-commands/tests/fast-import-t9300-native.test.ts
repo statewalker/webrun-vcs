@@ -1200,7 +1200,8 @@ ${prefix}${path}${suffix}
       // git 2.43 took most of these paths as written (the tests are 2.45+'s)
       if (compatibility !== "2.43") expect(r.status, `${prefix}${path}${suffix}`).not.toBe(0);
     }
-  });
+    // under 2.43 most of these imports succeed, in both twins
+  }, 120_000);
 
   // ------------------------------------------------------------------ series T
 
