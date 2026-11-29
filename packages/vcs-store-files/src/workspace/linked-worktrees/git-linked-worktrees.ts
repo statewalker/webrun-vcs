@@ -1126,7 +1126,18 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
         await this.files.write(path, [new TextEncoder().encode(`${before}${content}`)]);
       },
     };
-    return { history: this.history, config, worktrees: this, bareRepository };
+    // $GIT_INDEX_FILE (else <git dir>/index): the index git's index-only plumbing uses here
+    const indexFile =
+      this.options.indexFile !== undefined
+        ? normalizePath(this.options.indexFile)
+        : `${this.commonDir}/index`;
+    const staging = new FileStagingStore(this.files, indexFile, {
+      defaultTrees: this.history.trees,
+      gitDir: this.commonDir,
+      objectFormat: objectFormatOf(this.history.objects),
+    });
+    await staging.read();
+    return { history: this.history, config, worktrees: this, bareRepository, staging };
   }
 
   async updateHead(

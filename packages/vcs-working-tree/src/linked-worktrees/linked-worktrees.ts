@@ -28,6 +28,7 @@
 import type { History, ObjectId, Refs } from "@statewalker/vcs-core";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import type { Checkout } from "../checkout/index.js";
+import type { Staging } from "../staging/index.js";
 import type { WorkingCopy, WorkingCopyConfig } from "../working-copy.js";
 import type { Worktree } from "../worktree/index.js";
 
@@ -60,6 +61,13 @@ export interface WorktreeAdmin {
     "openRepository" | "readLocalFile" | "getFiles" | "getGitDir" | "getRoot"
   > &
     Pick<Checkout, "readFetchHead" | "writeFetchHead">;
+  /**
+   * A bare repository's index (`$GIT_INDEX_FILE`, else `<git dir>/index`), which git's
+   * index-only plumbing reads and writes there (`ls-files -s`, `read-tree` without `-u`,
+   * `write-tree`, `update-index --cacheinfo`, `merge-index`); every other part of a working
+   * tree stays refused. Absent for a backend that cannot give one.
+   */
+  readonly staging?: Staging;
 }
 
 /** A worktree as git's `get_worktrees` describes it. */

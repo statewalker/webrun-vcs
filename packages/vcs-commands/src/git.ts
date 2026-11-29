@@ -182,6 +182,7 @@ import {
   WorktreeRemoveCommand,
   WorktreeRepairCommand,
   WorktreeUnlockCommand,
+  WriteTreeCommand,
 } from "./commands/index.js";
 import { worktreeAdminWorkingCopy } from "./commands/worktree-support.js";
 
@@ -969,6 +970,19 @@ export class Git implements Disposable {
   readTree(): ReadTreeCommand {
     this.checkClosed();
     return new ReadTreeCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a WriteTreeCommand storing the index as trees (`git write-tree`).
+   *
+   * @example
+   * ```typescript
+   * const { stdout } = await git.writeTree().call(); // "<tree id>\n"
+   * ```
+   */
+  writeTree(): WriteTreeCommand {
+    this.checkClosed();
+    return new WriteTreeCommand(this._workingCopy);
   }
 
   /**

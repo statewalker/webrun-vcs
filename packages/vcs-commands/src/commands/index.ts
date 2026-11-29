@@ -213,3 +213,4 @@ export {
   parseExpiry,
   type WorktreeExpiry,
 } from "./worktree-support.js";
+export * from "./write-tree-command.js";

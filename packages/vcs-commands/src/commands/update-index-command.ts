@@ -475,7 +475,8 @@ export class UpdateIndexCommand extends GitCommand<UpdateIndexResult> {
   }
 
   private context(fsmonitor: FsmonitorState | undefined): RunContext {
-    const worktree = this.worktreeAccess;
+    // none in a bare repository: only the steps touching files need it (setup_work_tree)
+    const worktree = this.optionalWorktree;
     return {
       fsmonitor,
       staging: this.staging,
@@ -488,6 +489,7 @@ export class UpdateIndexCommand extends GitCommand<UpdateIndexResult> {
       nullId: this.objectFormat.nullId,
       ignoreStat: configBool(this.workingCopy, "core.ignoreStat", false),
       hexLength: this.objectFormat.hexLength,
+      bare: !("worktree" in this.workingCopy),
     };
   }
 }
@@ -504,6 +506,8 @@ interface RunContext {
   /** `core.ignoreStat` (git's `assume_unchanged`) */
   ignoreStat: boolean;
   hexLength: number;
+  /** A bare repository's working copy: the steps touching files die (`setup_work_tree`) */
+  bare: boolean;
 }
 
 /** One run of `update-index` over the index read at its start (git's `the_index`). */
@@ -704,8 +708,14 @@ class UpdateIndexRun {
   // ------------------------------------------------------------------------------------------
   // update_one and its helpers
 
+  /** git's `setup_work_tree`, before a path is read or the index refreshed. */
+  private setupWorkTree(): void {
+    if (this.ctx.bare) throw new Death("this operation must be run in a work tree");
+  }
+
   /** git's `update_one`. */
   async updateOne(path: string): Promise<void> {
+    this.setupWorkTree();
     await this.load();
     const s = this.state;
     const markOnly =
@@ -1023,6 +1033,7 @@ class UpdateIndexRun {
 
   /** `refresh_index` over the entries (read-cache.c), then `has_racy_timestamp`. */
   private async refresh(really: boolean): Promise<void> {
+    this.setupWorkTree();
     const s = this.state;
     const worktree = this.ctx.worktree;
     if (!worktree) return;
