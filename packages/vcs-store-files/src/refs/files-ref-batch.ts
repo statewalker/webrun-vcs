@@ -934,17 +934,34 @@ export function createFilesRefOps(
     };
     const read = onceEach();
     const refused = new Map(plan.rejected.map((r) => [r.name, r.reason]));
+    // a symbolic ref updated through (split_symref_update): its referent's update is
+    // appended to the transaction, so its refusal comes after every queued deletion
+    let throughSymref = false;
     for (const [i, c] of commands.entries()) {
+      const target = c.noDeref ? c.name : await deref(c.name, read).catch(() => c.name);
+      if (target !== c.name) {
+        if (refused.has(c.name)) throughSymref = true;
+        else if (c.old !== undefined) {
+          const ref = await readRefOrOutside(target, packed, read).catch(() => undefined);
+          if (mismatch(c.old, ref && "objectId" in ref ? ref.objectId : undefined)) {
+            throughSymref = true;
+          }
+        }
+        continue;
+      }
       const early = async (): Promise<boolean> => {
         if (refused.get(c.name) === "locked") return true;
         for (const a of ancestorsOf(c.name)) if (await isLooseFile(a)) return true;
-        if ((firstBelow.get(c.name) ?? i) < i) return true;
-        if (await hasLooseChildren(c.name)) return true;
+        // (a packed ref is read through a directory a lock made: files_read_raw_ref falls
+        // back to packed-refs, and the conflict is found later)
+        if (!packed.has(c.name)) {
+          if ((firstBelow.get(c.name) ?? i) < i) return true;
+          if (await hasLooseChildren(c.name)) return true;
+        }
         if (c.old === undefined) return false;
         if (refused.get(c.name) === "mismatch") return true;
         // (an old value planRefBatch did not get to: it stops at name conflicts)
-        const target = await deref(c.name, read).catch(() => c.name);
-        const ref = await readRefOrOutside(target, packed, read).catch(() => undefined);
+        const ref = await readRefOrOutside(c.name, packed, read).catch(() => undefined);
         return mismatch(c.old, ref && "objectId" in ref ? ref.objectId : undefined);
       };
       if (await early()) {
@@ -952,8 +969,10 @@ export function createFilesRefOps(
         current = i;
         break;
       }
-      // a ref that does not exist yet: 2.43 checks its name while locking it
-      if (legacy === Number.POSITIVE_INFINITY && c.new !== null && !packed.has(c.name)) {
+      // a ref that does not exist (unless it must: an old value given): 2.43 checks its
+      // name while locking it, a deletion's too
+      const mustExist = c.old !== undefined && c.old !== null;
+      if (legacy === Number.POSITIVE_INFINITY && !mustExist && !packed.has(c.name)) {
         if (await isLooseFile(c.name)) continue;
         const clash =
           ancestorsOf(c.name).some((a) => packed.has(a) || names.has(a)) ||
@@ -962,6 +981,7 @@ export function createFilesRefOps(
         if (clash) legacy = i;
       }
     }
+    if (throughSymref) legacy = Math.min(legacy, commands.length);
     if (legacy === Number.POSITIVE_INFINITY) {
       // (none recognised: git's first refused update)
       const first = commands.findIndex((c) => refused.has(c.name));

@@ -113,6 +113,31 @@ const CASES: Record<string, Step[]> = {
     del("refs/heads/pc/y"),
     del("refs/heads/d3"),
   ],
+  "a packed parent updated after its new child": [
+    del("refs/heads/d1"),
+    create("refs/heads/p/x"),
+    del("refs/heads/d2"),
+    { kind: "update", name: "refs/heads/p", value: "B", old: "A" },
+    del("refs/heads/d3"),
+  ],
+  "a packed parent deleted after its new child": [
+    del("refs/heads/d1"),
+    create("refs/heads/p/x"),
+    del("refs/heads/d2"),
+    del("refs/heads/p"),
+    del("refs/heads/d3"),
+  ],
+  "a missing ref deleted under a packed ref, then a mismatch": [
+    del("refs/heads/d1"),
+    del("refs/heads/p/x"),
+    del("refs/heads/d2"),
+    { kind: "update", name: "refs/heads/z", value: "B", old: "B" },
+  ],
+  "HEAD updated through to its branch with a wrong old value": [
+    { kind: "update", name: "HEAD", value: "B", old: "A" },
+    del("refs/heads/d1"),
+    del("refs/heads/d2"),
+  ],
   "deletions, then a packed conflict": [
     del("refs/heads/d1"),
     del("refs/heads/d2"),
