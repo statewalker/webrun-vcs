@@ -283,7 +283,7 @@ export async function openDuplexConnection(
   const pkts = new PktStream(duplex, wait);
   let greeting: ServerGreeting;
   try {
-    greeting = await readServerGreeting(pkts, await pkts.read());
+    greeting = await readServerGreeting(pkts, await pkts.read(), true);
   } catch (error) {
     release();
     throw error;
@@ -323,6 +323,14 @@ export async function openDuplexConnection(
   };
 }
 
+/**
+ * connect.c's `die_initial_contact`: what git prints when a native remote (an ssh command, a
+ * git-daemon, an `ext::` command) ends its stream before its first packet.
+ */
+export const INITIAL_CONTACT_LOST =
+  "fatal: Could not read from remote repository.\n\n" +
+  "Please make sure you have the correct access rights\nand the repository exists.";
+
 /** A server's first answer: its protocol, capabilities and (v0) refs. */
 export interface ServerGreeting {
   version: 0 | 2;
@@ -340,8 +348,14 @@ export interface ServerGreeting {
 export async function readServerGreeting(
   pkts: PktStream,
   first: Pkt | undefined,
+  /** A native stream (ssh, git://, `ext::`): its end before any packet is connect.c's death */
+  native = false,
 ): Promise<ServerGreeting> {
-  if (!first) throw new TransportError("The server closed the connection without an answer");
+  if (!first) {
+    throw new TransportError(
+      native ? INITIAL_CONTACT_LOST : "The server closed the connection without an answer",
+    );
+  }
   if (first.type === "data" && first.text.startsWith("ERR ")) {
     throw new ServerError(first.text.slice(4));
   }

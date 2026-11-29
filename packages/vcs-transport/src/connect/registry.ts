@@ -3,6 +3,7 @@
  */
 
 import type { GitTransportConnector } from "./connector.js";
+import { createExtConnector, type ExtConnectorOptions } from "./ext-connector.js";
 import { type GitUrl, parseGitUrl } from "./git-url.js";
 import {
   createGitDaemonConnector,
@@ -128,6 +129,11 @@ export interface DefaultTransportsOptions extends HttpConnectorOptions {
   openSocket?: GitDaemonConnectorOptions["openSocket"];
   /** With it, ssh URLs (`ssh://`, `host:path`) run git's command through it ({@link createSshConnector}) */
   exec?: SshConnectorOptions["exec"];
+  /**
+   * With it, `ext::<command>` URLs run the expanded command through it ({@link createExtConnector});
+   * without it an allowed `ext::` remote fails with git's "unable to find remote helper for 'ext'"
+   */
+  extExec?: ExtConnectorOptions["exec"];
 }
 
 /**
@@ -151,5 +157,6 @@ export function createDefaultTransports(
   if (options.openSocket)
     registry.register(createGitDaemonConnector({ openSocket: options.openSocket }));
   if (options.exec) registry.register(createSshConnector({ exec: options.exec }));
+  if (options.extExec) registry.register(createExtConnector({ exec: options.extExec }));
   return registry;
 }
