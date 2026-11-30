@@ -59,7 +59,7 @@ import {
   type ObjectFormat,
   SHA1_OBJECT_FORMAT,
 } from "@statewalker/vcs-utils/hash";
-import { assertPackedRefsTerminated } from "./packed-refs-reader.js";
+import { verifyPackedRefs } from "./packed-refs-reader.js";
 import { parseReflogLine } from "./reflog-reader.js";
 
 /** `chunks` as one buffer. */
@@ -235,11 +235,12 @@ function log2u(n: number): number {
   return l;
 }
 
-function parsePacked(text: string | undefined): Map<string, PackedEntry> {
+function parsePacked(text: string | undefined, hexLength?: number): Map<string, PackedEntry> {
   const out = new Map<string, PackedEntry>();
   if (!text) return out;
-  // git refuses the whole file when its last line has no newline (verify_buffer_safe)
-  assertPackedRefsTerminated(text, PACKED);
+  // git refuses the whole file before reading a ref (create_snapshot): an unterminated last
+  // line, a bad header, a line too short to be a ref
+  verifyPackedRefs(text, PACKED, hexLength);
   // the header's traits say which entries without a peel line are known not to peel
   // (packed-backend.c create_snapshot / next_record): every one under `fully-peeled`, those
   // under refs/tags/ under `peeled`; a `^` line makes its entry known whatever the traits
@@ -523,7 +524,8 @@ export function createFilesRefOps(
     if (!m) throw new Error(`${name} is broken: ${JSON.stringify(text.slice(0, 50))}`);
     return { id: (m[1] as string).toLowerCase() };
   }
-  const readPacked = async () => parsePacked(await readText(PACKED));
+  const readPacked = async () =>
+    parsePacked(await readText(PACKED), options.objectFormat?.hexLength);
   /** The names packed-refs lists, kept with the stat data they were read at. */
   let packedNames: { size?: number; lastModified?: number; names: Set<string> } | undefined;
   /**

@@ -26,7 +26,7 @@ import {
   type FilesRefBatchOptions,
   type FilesRefOps,
 } from "./files-ref-batch.js";
-import { assertPackedRefsTerminated, parsePackedRefs } from "./packed-refs-reader.js";
+import { parsePackedRefs, verifyPackedRefs } from "./packed-refs-reader.js";
 
 /** Lock options of the packed-refs writers. */
 export interface PackedRefsWriteOptions extends FilesRefBatchOptions {
@@ -41,9 +41,9 @@ const opsFor = (files: FilesApi, gitDir: string, options: PackedRefsWriteOptions
   createFilesRefOps(options.atomicFiles ?? atomicFilesOver(files, gitDir), options);
 
 /** The refs and peeled flag of packed-refs text (empty if absent). */
-const parse = (text: string | undefined) => {
+const parse = (text: string | undefined, options: PackedRefsWriteOptions) => {
   if (text === undefined) return { refs: [] as Ref[], peeled: false };
-  assertPackedRefsTerminated(text, PACKED_REFS);
+  verifyPackedRefs(text, PACKED_REFS, options.objectFormat?.hexLength);
   return parsePackedRefs(text);
 };
 
@@ -119,7 +119,7 @@ export async function addPackedRef(
   options: PackedRefsWriteOptions = {},
 ): Promise<void> {
   await opsFor(files, gitDir, options).updatePackedRefs((text) => {
-    const { refs, peeled } = parse(text);
+    const { refs, peeled } = parse(text, options);
     const index = refs.findIndex((r) => r.name === ref.name);
     if (index >= 0) refs[index] = ref;
     else refs.push(ref);
@@ -150,7 +150,7 @@ export async function removePackedRef(
 ): Promise<boolean> {
   let removed = false;
   await opsFor(files, gitDir, options).updatePackedRefs((text) => {
-    const { refs, peeled } = parse(text);
+    const { refs, peeled } = parse(text, options);
     const index = refs.findIndex((r) => r.name === refName);
     if (index < 0) return undefined;
     refs.splice(index, 1);
