@@ -722,6 +722,30 @@ exec git "$@"
         );
       });
 
+      // review of #727: a host environment's $GIT_DIR (a submodule shares the superproject's,
+      // a library host passes `env` beside another discovery directory) applies only to the
+      // repository it names, resolved from where the process started; elsewhere the
+      // repository's own values stay (native git clears local_repo_env for submodules)
+      for (const [name, gitDirOf] of [
+        ["another repository's absolute $GIT_DIR", (d: string) => join(d, "b.git")],
+        ["a relative $GIT_DIR that names nothing from the process's directory", () => "../.git"],
+      ] as const) {
+        it(`${name}: the repository's own GIT_DIR and directory`, async () => {
+          const dirs = bases();
+          const log = `${dirs.o}.log`;
+          const g = await ours(rel(join(dirs.o, "w")), { GIT_DIR: gitDirOf(dirs.o) });
+          const transports = createDefaultTransports({
+            extExec: (c) =>
+              extExec(root, { calls: [], stderr: [] })({
+                ...c,
+                env: { ...c.env, REC_ENV_LOG: log },
+              }),
+          });
+          await g.lsRemote().setRemote(`ext::rec-env %s ${other}`).setTransports(transports).call();
+          expect(read(log)).toBe(`GIT_DIR=.git PWD=${realpathSync(join(dirs.o, "w"))}\n`);
+        });
+      }
+
       it("a linked worktree: its real git directory, in the worktree", async () => {
         expect(await twin("lw")).toBe("GIT_DIR=<base>/w/.git/worktrees/lw PWD=<base>/lw\n");
       });
