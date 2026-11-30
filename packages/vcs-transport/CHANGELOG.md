@@ -1,5 +1,38 @@
 # @statewalker/vcs-transport
 
+## 0.15.1
+
+### Patch Changes
+
+- 0296a15: `ext::` commands get git's `GIT_DIR` and working directory (statewalker/webrun-vcs#642): `GitConnectRequest.localRepository` (`LocalRepositoryContext`) carries them from the transport commands (`HookSession.helperRepository`: `.git` from the worktree top, `.` when bare, a linked worktree's real git directory; the worktree top as cwd; a clone the new git directory and no cwd), and the ext connector hands them to the host as `ExtCommand.env.GIT_DIR` and `ExtCommand.cwd`, so relative paths and `$GIT_DIR` in the command resolve as with native git.
+- 814cc9d: `ext::` remotes given `--upload-pack`/`--receive-pack` (or `remote.<name>.uploadpack`/`receivepack`) naming another program warn as git's transport-helper does, `warning: setting remote service path not supported by protocol` (statewalker/webrun-vcs#639): the connector tells `GitConnectRequest.onWarning` (also `RemoteSessionOptions.onWarning`), and the line reaches `LsRemoteResult.warnings` (new), `FetchResult.messages`, `CloneResult.messages` and `PushResult.warnings`.
+- cecb5ca: `git fetch` under git 2.43 compatibility (one transaction per ref) writes the refs for merge first, then the rest, each group in ref-map order, as 2.43's `store_updated_refs` does in its two passes (`fetchFromConnection`'s new `writeFirst`), so a refusing reference-transaction hook stops at the same ref and leaves the same FETCH_HEAD lines and refs as native git.
+- 33d94f1: Refs are no longer written to objects the repository lacks, nor non-commits to branches, where git refuses them. git 2.5x checks in refs.c's `ref_transaction_update`, git 2.43 in `write_ref_to_lockfile`. The new vcs-commands helper `verifyRefTargets`/`verifyRefTarget` gives git's words for each version: `trying to write ref '<ref>' with nonexistent object <id>`, and `trying to write non-commit object <id> to branch '<ref>'` (`HEAD` counts as a branch). 2.5x checks the name as asked, when the update is queued; 2.43 checks the ref written, while preparing, behind `cannot update ref '<ref>': `.
+  
+  `git fetch` now uses it through vcs-transport's new `FetchClientOptions.verifyRefTarget`/`verifyRefTargetAt`. A refused ref reads `! ... (unable to update local ref)` and fetch exits 1. Its `error:` line is placed per version and appears in the new `FetchResult.refErrors`:
+  
+  - **2.5x:** the error line comes first, and the fetch ends as for a refused update (no tag backfill, summary column unpadded; `--atomic` writes nothing).
+  - **2.43:** the error line comes right before the ref's own line, and the fetch goes on. With `--atomic` the transaction fails after the ref lines, with exit 254 (`FetchResult.exitCode`).
+  
+  `remote rename` and clone's initial transaction stay unverified, as in git's `REF_SKIP_OID_VERIFICATION`.
+- 8a38574: Served upload-pack's lazy-fetch view is made per connection and only for upload-pack (statewalker/webrun-vcs#609): `ServedRepository.openUploadPackRepository` (vcs-transport, with `repositoryForService`) is asked once per upload-pack request, so `servedRepositoryOf` no longer lists promisor packs or opens the admin working copy for a push, and a refusing view warns `lazy fetching disabled` once per connection instead of growing a shared list. `historyWithPromisorFetcher`'s view carries the store's `objects.compat`.
+- d1eecf2: A v2 fetch answer keeps `shallow-info` before `wanted-refs` under every compatibility (git master's order, which every client accepts; released upload-pack writes `wanted-refs` first and its own fetch-pack then dies). The client keeps accepting either order. Native twins and unit tests pin both.
+- 1334bf0: v2 fetch requests now match git's in three more corners:
+  
+  - A `clone --single-branch --branch <b>` (and `--revision`) does not seek the remote HEAD (clone.c's `wants_head`; `fetchFromConnection`'s new `cloneWithoutHead`).
+  - A deepening fetch follows transport.c's `transport_fetch_refs`:
+    - It asks only for the refs that are not up to date, or all of them when none is left.
+    - It counts the tags `find_non_local_tags` adds as never up to date.
+    - A merge ref that `add_merge_config` marks on a configured entry is up to date with that entry (the new `mergeRefspecs` option).
+    - No remote ref is told as common (`mark_complete_and_common_ref` marks nothing complete when deepening), so the want and have lines follow git's.
+  - A tag backfill round seeks the tags by name (`want-ref refs/tags/<t>`, builtin/fetch.c's `backfill_tags`) and takes the ids the server's `wanted-refs` section gives.
+- Updated dependencies [8f2c5bf]
+- Updated dependencies [ea6bf8e]
+- Updated dependencies [ec03cd1]
+- Updated dependencies [a0af226]
+- Updated dependencies [8a38574]
+  - @statewalker/vcs-core@0.14.1
+
 ## 0.15.0
 
 ### Minor Changes

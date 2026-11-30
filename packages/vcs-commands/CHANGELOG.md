@@ -1,5 +1,77 @@
 # @statewalker/vcs-commands
 
+## 0.15.1
+
+### Patch Changes
+
+- aa52b91: A bare repository's working copy (`Git.fromWorktreeAdmin`) reads and writes the index `$GIT_INDEX_FILE` names (`WorktreeAdmin.staging`), so index-only plumbing works there as in git: `ls-files -s`, `read-tree <tree>`, `write-tree` (new `WriteTreeCommand`, `git.writeTree()`), `update-index --cacheinfo`/`--index-info` and `merge-index` (t6060 "merge-one-file fails without a work tree"), while commands needing a working tree still die `this operation must be run in a work tree`.
+- 2c1571e: `checkout -b <new>` without a start point gives a long-running filter no `ref=` (git's `switch_branches` names the target `HEAD` without `setup_branch_path`), while `checkout -b <new> HEAD` still sends HEAD's branch; files a switch writes back into a sparse checkout now carry the switch's `treeish=` (and `ref=`) as git's `check_updates` gives every write.
+- 4e9b056: `git commit` dies on a bad `column.ui`/`column.status`, and `git clean` (every mode) on a bad `column.ui`/`column.clean`, before doing anything, with git's lines (exit 128). `clean -i` takes its layout from git's own `column.*` reading (`CleanInteractiveOptions.colopts`; `parseColumnLayout` is deprecated) and its width from the host's `$COLUMNS` when `setColumns` is not called. When its layout dies (`size_t overflow`), the `ColumnOptionError` carries what was printed before it in `output`.
+- 94e3b8c: `git commit --no-edit` with no message source (a `rebase -i` edit stop) and nothing to commit is refused as git refuses it, with the status on stdout and exit status 1, instead of throwing `NoMessageError`; with something staged it is still aborted for the empty message.
+- 0296a15: `ext::` commands get git's `GIT_DIR` and working directory (statewalker/webrun-vcs#642): `GitConnectRequest.localRepository` (`LocalRepositoryContext`) carries them from the transport commands (`HookSession.helperRepository`: `.git` from the worktree top, `.` when bare, a linked worktree's real git directory; the worktree top as cwd; a clone the new git directory and no cwd), and the ext connector hands them to the host as `ExtCommand.env.GIT_DIR` and `ExtCommand.cwd`, so relative paths and `$GIT_DIR` in the command resolve as with native git.
+- 814cc9d: `ext::` remotes given `--upload-pack`/`--receive-pack` (or `remote.<name>.uploadpack`/`receivepack`) naming another program warn as git's transport-helper does, `warning: setting remote service path not supported by protocol` (statewalker/webrun-vcs#639): the connector tells `GitConnectRequest.onWarning` (also `RemoteSessionOptions.onWarning`), and the line reaches `LsRemoteResult.warnings` (new), `FetchResult.messages`, `CloneResult.messages` and `PushResult.warnings`.
+- b665f92: `git fast-export` takes more of setup_revisions' walk options as native git applies them: `--simplify-by-decoration`, `--dense`/`--sparse`, `--show-pulls`, `--author`/`--committer`/`--grep` (with `--all-match`, `--invert-grep`, `-i`, `-E`, `-F`, `-P`, `--basic-regexp`), `--cherry-pick`/`--cherry-mark`/`--cherry`/`--left-only`/`--right-only`, `--merges`/`--min-parents`/`--max-parents`/`--no-min-parents`/`--no-max-parents`, `--remove-empty` without paths, `--do-walk`, and `--stdin` (new `FastExportCommand.setStdin`). Options git takes that the walk cannot apply yet (`--reflog`, `--no-walk`, `--remove-empty` with paths, diff options) fail with `fatal: fast-export option '<option>' is not supported by webrun-vcs` (exit 128) instead of git's usage line, which stays for options setup_revisions does not know.
+- 54c1011: fast-import keeps a removed tree entry as a tombstone until the tree is stored, as fast-import.c does: a later set of the name revives it in place, and a notes re-fan no longer visits (and counts) a note moved into such a revived slot, so later note trees and commit ids match native git.
+- 4740f84: fast-import's `--signed-commits=sign-if-invalid` dies on a commit signed only in the other hash's header instead of signing an empty payload; marks, signing and submodule options apply in the order given (as git's argv), a bare `sign-if-invalid` keeps the key an earlier `sign-if-invalid=<keyid>` named, and the invalid-signature warning finds the subject with git's `isspace` and shows control characters as `?`.
+- cecb5ca: `git fetch` under git 2.43 compatibility (one transaction per ref) writes the refs for merge first, then the rest, each group in ref-map order, as 2.43's `store_updated_refs` does in its two passes (`fetchFromConnection`'s new `writeFirst`), so a refusing reference-transaction hook stops at the same ref and leaves the same FETCH_HEAD lines and refs as native git.
+- 8956212: `git history drop` over an unfinished merge reads the index as git's `repo_read_index_unmerged` does: a conflicted path takes the new HEAD tree's entry, with its file rewritten, where the old and new HEAD trees agree on it, and is refused with checkout's "would be overwritten" lines where they differ, in the dry run too. Before, the conflict stages were kept. `switchTrees` gains the `unmergedToStage0` option for this.
+- 27fd60f: `git history squash` applies the rev-list options git master's `setup_squash_revisions` leaves to `setup_revisions`: `--first-parent`, `--merges`/`--no-merges`, `--min-parents`/`--max-parents` (and their `--no-` forms), `-<n>`/`-n<n>`/`--max-count`, `--skip`, `--since`/`--after`/`--max-age`/`--until`/`--before`/`--min-age`, `--author`/`--committer`/`--grep` with their pattern options, `--simplify-merges`, `--simplify-by-decoration`, `--dense`/`--sparse`, `--show-pulls`, `--cherry-pick`/`--cherry-mark`/`--left-only`/`--right-only` and `--do-walk`, in both value forms and with revision.c's integer and age checks. Other options git takes fail with `fatal: history squash option '<option>' is not supported by webrun-vcs` (exit 128); options git does not know stay `error: unrecognized argument`. The branches a squash refuses to rewrite are named as `%(refname:short)` names them (`heads/x` beside a tag `x`).
+- 7f12db7: Index reads print git's `error: invalid IEOT version <n>` / `invalid number of IEOT entries 0` for a garbled IEOT under `index.threads` (status, ls-files, add, update-index), and a bad `index.threads` dies on index reads and writes, a bad `index.recordOffsetTable` / `index.recordEndOfIndexEntries` on writes, with git's lines and exit 128.
+- 13de6f7: A partial clone's lazy fetch asks the configured `credential.helper` (through the host's hook runner) when no helper was given in code, as git's child `fetch` reads it: a `clone --filter=blob:none` behind authentication checks out, and later commands fetch missing blobs, with the helper's credentials (statewalker/webrun-vcs#635).
+- 8f2c5bf: Commits and tags whose ident lines git's `split_ident_line` reads only in part (no email, no date or zone, an extra `>`, a date that is no number) are read instead of refused: `parsePersonIdent` follows ident.c, marking such idents `malformed: "ident" | "date"` (writers still refuse them), so `rev-list`, `log` (its formats and `pretty.c`'s placeholders), `show` and `fast-export` (with `--anonymize`'s `Malformed Ident`) walk and print them as native git does. Reflog lines are still read strictly (`parseStrictPersonIdent`), as git's reflog readers take such a line for corrupt.
+- de38b5e: A local path's upload-pack reads its `uploadpack.packObjectsHook` from the protected configuration without the client's command-line config at all, as git's `git-upload-pack '<path>'` (connect.c's `local_repo_env`): the client's `-c remote.<name>.url` no longer satisfies a `hasconfig:remote.*.url:` include of the system or global files.
+- b9c036d: `MergeCommand.setCompatibility("2.43" | "2.56")` chooses which git's behaviour the merge follows (the `core.commentChar=auto` warning, merge-ort's messages under `merge.verbosity`); default the hook runner's. `git pull` passes its own compatibility to the merge it runs, as it already did to its rebase.
+- 3106e08: A packed-refs file whose last line has no newline is refused as git refuses it (packed-backend.c `verify_buffer_safe`): every packed-refs read of the files ref store (listings, lookups, batches, `packRefs`) throws `PackedRefsUnterminatedLineError` instead of reading the line as a ref, and commands die with git's `fatal: unterminated line in .git/packed-refs: <line>` (exit 128; `./packed-refs` in a bare repository, the common directory's absolute path from a linked worktree), leaving the file unchanged.
+- 6508146: Under git 2.43 compatibility, a `rebase --rebase-merges` `merge` step is logged with the reflog action git 2.43 gives it, its stale `opts->reflog_message`: that of the previous pick-family step (`rebase (pick)`, `rebase (reword)`, ...), or a later `reset`'s `rebase (reset): '<label>'`, which rewrites the same buffer, or the bare action before any pick of the run (the first command, or after `--continue`). 2.5x keeps `rebase (merge)`.
+- 33d94f1: Refs are no longer written to objects the repository lacks, nor non-commits to branches, where git refuses them. git 2.5x checks in refs.c's `ref_transaction_update`, git 2.43 in `write_ref_to_lockfile`. The new vcs-commands helper `verifyRefTargets`/`verifyRefTarget` gives git's words for each version: `trying to write ref '<ref>' with nonexistent object <id>`, and `trying to write non-commit object <id> to branch '<ref>'` (`HEAD` counts as a branch). 2.5x checks the name as asked, when the update is queued; 2.43 checks the ref written, while preparing, behind `cannot update ref '<ref>': `.
+  
+  `git fetch` now uses it through vcs-transport's new `FetchClientOptions.verifyRefTarget`/`verifyRefTargetAt`. A refused ref reads `! ... (unable to update local ref)` and fetch exits 1. Its `error:` line is placed per version and appears in the new `FetchResult.refErrors`:
+  
+  - **2.5x:** the error line comes first, and the fetch ends as for a refused update (no tag backfill, summary column unpadded; `--atomic` writes nothing).
+  - **2.43:** the error line comes right before the ref's own line, and the fetch goes on. With `--atomic` the transaction fails after the ref lines, with exit 254 (`FetchResult.exitCode`).
+  
+  `remote rename` and clone's initial transaction stay unverified, as in git's `REF_SKIP_OID_VERIFICATION`.
+- ea6bf8e: `git repack --max-pack-size` and `pack.packSizeLimit`: `writePackSplit` splits pack-objects' output as git's write_one does, and every repack run (main, promisor, filtered, geometric, cruft) honours the limit; geometric repacks list each pack's objects in pack order, as `--stdin-packs` does. Geometric repacks now write the rolled-up objects in pack order with or without a limit, so their packs (and names) can differ from before.
+- ec03cd1: repack and gc follow git on `repack.midx*` settings and cruft packs in a non-geometric `--write-midx`:
+  - `git gc` dies as git 2.55+'s repack child does on `repack.midxSplitFactor` below 2, `repack.midxNewLayerThreshold` below 1, or a value that is no number (`in file <f>` named).
+  - A non-geometric `repack --write-midx` leaves the cruft packs out under `repack.midxMustContainCruft=false` (2.5x). Under `setCompatibility("2.57")` (git master) it keeps them when kept packs exist or when the repack is an incremental one.
+  - A midx write that fails (a bitmap it cannot close) stops the repack before `-d`, with git's lines and exit 255 (`RepackMidxError`).
+  - A multi-pack bitmap selects only the commits the ref walk lists (`onlyListedCommits`), as git's `find_commits_for_midx_bitmap` does.
+  - Incremental multi-pack-index layers written with a bitmap (`multi-pack-index write --incremental --bitmap`, `compact --bitmap`, `repack --write-midx=incremental --write-bitmap-index`) get git's `multi-pack-index.d/multi-pack-index-<hash>.bitmap`, byte for byte (`writePackBitmap({ base })`, `multiPackIndexLayerBitmap`). `compact` writes the hash cache only when `pack.writeBitmapHashCache` says true, as git does.
+- a0af226: `git rev-list --objects` lists objects as native git does (list-objects.c's traverse_commit_list over the revision walk): the walk's commits (with `--parents`, `--boundary` marks...), then the tags, trees and blobs given in git's pending order and each shown commit's tree depth first, as `<id> <name>` (a tag's `tag` name, `<rev>:<path>`'s path, a space alone for a root tree, names cut at a newline), pruned by the pathspec as git's non-recursive `diffopt.pathspec` prunes them, without what the uninteresting parents' trees hold. Every walk option applies (`--max-count`, `--first-parent`, `--since`, paths...), `--count` counts the objects, and `--disk-usage --objects` counts this listing. vcs-core's `listObjects` takes the walk's commits (`commits`) and a pathspec (`entryInteresting`); `RevisionArgEntry.path` keeps a name's path; `TreePathspec.recursive` turns off wildcard matching of directories.
+- 8a38574: Served upload-pack's lazy-fetch view is made per connection and only for upload-pack (statewalker/webrun-vcs#609): `ServedRepository.openUploadPackRepository` (vcs-transport, with `repositoryForService`) is asked once per upload-pack request, so `servedRepositoryOf` no longer lists promisor packs or opens the admin working copy for a push, and a refusing view warns `lazy fetching disabled` once per connection instead of growing a shared list. `historyWithPromisorFetcher`'s view carries the store's `objects.compat`.
+- 1334bf0: v2 fetch requests now match git's in three more corners:
+  
+  - A `clone --single-branch --branch <b>` (and `--revision`) does not seek the remote HEAD (clone.c's `wants_head`; `fetchFromConnection`'s new `cloneWithoutHead`).
+  - A deepening fetch follows transport.c's `transport_fetch_refs`:
+    - It asks only for the refs that are not up to date, or all of them when none is left.
+    - It counts the tags `find_non_local_tags` adds as never up to date.
+    - A merge ref that `add_merge_config` marks on a configured entry is up to date with that entry (the new `mergeRefspecs` option).
+    - No remote ref is told as common (`mark_complete_and_common_ref` marks nothing complete when deepening), so the want and have lines follow git's.
+  - A tag backfill round seeks the tags by name (`want-ref refs/tags/<t>`, builtin/fetch.c's `backfill_tags`) and takes the ids the server's `wanted-refs` section gives.
+- Updated dependencies [aa52b91]
+- Updated dependencies [9faf987]
+- Updated dependencies [0296a15]
+- Updated dependencies [814cc9d]
+- Updated dependencies [cecb5ca]
+- Updated dependencies [7f12db7]
+- Updated dependencies [8f2c5bf]
+- Updated dependencies [3106e08]
+- Updated dependencies [33d94f1]
+- Updated dependencies [70df9f5]
+- Updated dependencies [ea6bf8e]
+- Updated dependencies [ec03cd1]
+- Updated dependencies [d63b124]
+- Updated dependencies [a0af226]
+- Updated dependencies [3fac26b]
+- Updated dependencies [8a38574]
+- Updated dependencies [d1eecf2]
+- Updated dependencies [1334bf0]
+  - @statewalker/vcs-working-tree@0.14.1
+  - @statewalker/vcs-store-files@0.14.1
+  - @statewalker/vcs-transport@0.15.1
+  - @statewalker/vcs-core@0.14.1
+
 ## 0.15.0
 
 ### Minor Changes
