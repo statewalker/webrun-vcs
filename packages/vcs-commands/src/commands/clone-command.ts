@@ -2099,6 +2099,11 @@ export class CloneCommand extends TransportCommand<CloneResult> {
             });
           })()
         : undefined;
+    // clone's checkout(): HEAD's branch (none when detached) and its commit
+    const metadata = {
+      ...(await this.headBranchRef().then((ref) => (ref ? { ref } : {}))),
+      treeish: commitId,
+    };
     const collided = await checkoutFreshTree(
       {
         trees: this.trees,
@@ -2110,22 +2115,17 @@ export class CloneCommand extends TransportCommand<CloneResult> {
         pathRules: worktreePathRules(this.workingCopy, worktree),
         ...(sparse ? { writes: (path: string) => sparse.writes(path) } : {}),
         ...(this.progress ? { progress: this.progress } : {}),
-        // clone's checkout(): HEAD's branch (none when detached) and its commit
-        metadata: {
-          ...(await this.headBranchRef().then((ref) => (ref ? { ref } : {}))),
-          treeish: commitId,
-        },
+        metadata,
       },
       commit.tree,
       CLONE,
     );
-    // loop #2 of unpack-trees: the entries outside the patterns are skip-worktree
-    await sparse?.finish({
-      workingCopy: this.workingCopy,
-      worktree,
-      staging: this.staging,
-      blobs: this.blobs,
-    });
+    // loop #2 of unpack-trees: the entries outside the patterns are skip-worktree (one
+    // coming back would carry the checkout's metadata, as check_updates hands every write)
+    await sparse?.finish(
+      { workingCopy: this.workingCopy, worktree, staging: this.staging, blobs: this.blobs },
+      { metadata },
+    );
     return collided;
   }
 
