@@ -43,6 +43,7 @@ import {
   readIndexFileEntries,
   type Staging,
 } from "@statewalker/vcs-working-tree";
+import { IndexUnreadableError } from "../../errors/index.js";
 import { GitCommand } from "../../git-command.js";
 import { RemoteConfigStore } from "../../remote-config/index.js";
 import { hostEnvironmentOf } from "../git-ident.js";
@@ -2811,7 +2812,16 @@ class FsckRun {
   private async processIndexes(): Promise<readonly string[] | undefined> {
     const files = this.files;
     if (!files) {
-      await this.storeIndex();
+      try {
+        await this.storeIndex();
+      } catch (error) {
+        // a bare repository's index that cannot be read (worktreeAdminWorkingCopy): git's
+        // death, the file named as fsck names it there (worktree_git_path: `index`)
+        if (error instanceof IndexUnreadableError && error.cause instanceof IndexCorruptError) {
+          return error.cause.linesAt("index");
+        }
+        throw error;
+      }
       return undefined;
     }
     for (const wt of await this.worktrees()) {
