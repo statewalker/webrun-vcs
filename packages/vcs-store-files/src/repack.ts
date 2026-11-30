@@ -641,6 +641,39 @@ export async function repack(options: RepackOptions): Promise<RepackResult | nul
   return result && errors.length > 0 ? { ...result, errors } : result;
 }
 
+/**
+ * The order repack-promisor.c hands the promisor objects to pack-objects
+ * (`odb_for_each_object(..., ODB_FOR_EACH_OBJECT_PROMISOR_ONLY)`): pack by pack, the newest
+ * first (git's pack list), each in index order (by id), every object once; pack-objects then
+ * writes them as given, so the new promisor pack is never an old one rewritten under its name.
+ */
+async function promisorObjectOrder(
+  files: FilesApi,
+  packDir: string,
+  packs: readonly Pack[],
+  inPromisorPacks: ReadonlySet<ObjectId>,
+): Promise<ObjectId[]> {
+  const dated: { pack: Pack; mtime: number }[] = [];
+  for (const pack of packs) {
+    if (!(await files.exists(joinPath(packDir, `${packNameOf(pack)}.promisor`)))) continue;
+    const mtime = (await files.stats(joinPath(packDir, `${packNameOf(pack)}.pack`)))?.lastModified;
+    dated.push({ pack, mtime: mtime ?? 0 });
+  }
+  dated.sort((a, b) => b.mtime - a.mtime);
+  const seen = new Set<ObjectId>();
+  const out: ObjectId[] = [];
+  for (const { pack } of dated) {
+    for (const id of pack.ids()) {
+      if (!inPromisorPacks.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  // promisor packs installed after the snapshot
+  for (const id of [...inPromisorPacks].sort()) if (!seen.has(id)) out.push(id);
+  return out;
+}
+
 /** The filter of a repack, parsed and resolved (a `sparse:oid` one must come resolved). */
 async function repackFilterOf(options: RepackOptions): Promise<ResolvedObjectFilter | undefined> {
   if (options.filter === undefined) return undefined;
@@ -710,9 +743,21 @@ export async function repackListed(
     }
     return false;
   };
+  // repack_promisor_objects (-a) runs whether or not the repository has a promisor remote
+  // (`repo_has_promisor_remote` decides only --exclude-promisor-objects): every object of the
+  // promisor packs goes into a new promisor pack, which the main pack leaves out
+  // (`--keep-pack`) only with -d, without --cruft and when non-kept packs exist
+  const inPromisorPacks = all
+    ? (exclusions?.inPacks ?? (await objects.promisor?.promisorPackObjects()))
+    : undefined;
+  const leftToPromisorPack =
+    inPromisorPacks && deleteRedundant && !options.cruft && replaced.length > 0
+      ? inPromisorPacks
+      : undefined;
   const ids: ListedObject[] = [];
   for (const o of reachable) {
     if (skip.some((p) => p.has(o.id))) continue;
+    if (leftToPromisorPack?.has(o.id)) continue;
     if (alternates.length > 0 && (await borrowed(o.id))) continue;
     ids.push(o);
   }
@@ -727,7 +772,7 @@ export async function repackListed(
       if (seen.has(id)) return;
       seen.add(id);
       // a partial clone's promisor objects went into the promisor pack (git's --keep-pack of it)
-      if (exclusions?.excluded.has(id)) return;
+      if (exclusions?.excluded.has(id) || leftToPromisorPack?.has(id)) return;
       if (keptOnDisk.some((p) => p.has(id))) return;
       if (options.local) for (const alt of alternates) if (await alt.objects.has(id)) return;
       const o = await objects.get(id);
@@ -754,11 +799,10 @@ export async function repackListed(
       if (off) (o as ListedObject & { noDelta?: boolean }).noDelta = true;
     }
   }
-  // repack_promisor_objects (-a): every object of the promisor packs goes into a new promisor
-  // pack, which the main pack then leaves out (`--keep-pack`)
+  // repack_promisor_objects (-a): every object of the promisor packs into a new promisor pack
   const promised: ListedObject[] = [];
-  if (all && exclusions) {
-    for (const id of exclusions.inPacks) {
+  if (inPromisorPacks) {
+    for (const id of await promisorObjectOrder(files, packDir, before, inPromisorPacks)) {
       if (skip.some((p) => p.has(id))) continue;
       const o = await objects.get(id);
       if (!o) continue;
