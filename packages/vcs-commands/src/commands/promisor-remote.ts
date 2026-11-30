@@ -238,6 +238,7 @@ export function createPromisorFetcher(
       const { localLazyFetchOf, prepareRemote, protocolVersionOf, withRemoteUploadPack } =
         await import("./remote-transport.js");
       const { remoteHookSession } = await import("./local-transport.js");
+      const { HookSession } = await import("./git-hooks.js");
       const credentialHelper =
         options.credentialHelper ??
         (options.configuredCredentialHelper === false ? undefined : await configuredHelper());
@@ -265,6 +266,9 @@ export function createPromisorFetcher(
           ...(credentialHelper ? { credentialHelper } : {}),
           // a local promisor's upload-pack runs the protected uploadpack.packObjectsHook
           localHooks: (remote) => remoteHookSession(workingCopy, remote, { localPush: true }),
+          // a remote helper (ext::) of the child fetch: git's exported GIT_DIR, in git's
+          // directory (the worktree top), as any fetch's get_helper
+          localRepository: () => new HookSession(workingCopy).helperRepository(),
           // the child fetch's local upload-pack inherits GIT_NAMESPACE
           ...(environment?.namespace ? { namespace: environment.namespace } : {}),
           // and its GIT_NO_LAZY_FETCH=0: a local promisor's upload-pack fetches what it lacks

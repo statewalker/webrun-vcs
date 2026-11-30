@@ -39,6 +39,7 @@ export {
   matchDestination,
   matchSource,
   parseRefSpec,
+  refnameMatch,
 } from "./refspec.js";
 export {
   formatGitUrl,
