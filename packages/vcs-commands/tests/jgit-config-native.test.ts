@@ -748,13 +748,13 @@ function configure(git: Git, args: string[], compatibility: "2.43" | "2.56"): Co
   }
 }
 
-/** One twin's environment: no command-line config, its own HOME and global file. */
 /**
  * The "now" `--expiry-date` steps read, in seconds, pinned on both sides: native git through
  * `GIT_TEST_DATE_NOW` (date.c's `get_time`), ours through a fake `Date` (statewalker/webrun-vcs#772).
  */
 const EXPIRY_NOW = 1_700_000_000;
 
+/** One twin's environment: no command-line config, its own HOME and global file. */
 function envOf(dir: string): Record<string, string> {
   const e: Record<string, string> = {
     ...nativeGitEnv(join(dir, "home")),
@@ -838,9 +838,12 @@ describeGit("JGit ConfigTest twins (git config -f)", () => {
           } else {
             const git = await openOurs(dir, env);
             if (pinNow) vi.useFakeTimers({ toFake: ["Date"], now: EXPIRY_NOW * 1000 });
-            const result = await configure(git, argv, compatibility)
-              .call()
-              .finally(() => vi.useRealTimers());
+            let result: Awaited<ReturnType<ConfigCommand["call"]>>;
+            try {
+              result = await configure(git, argv, compatibility).call();
+            } finally {
+              vi.useRealTimers();
+            }
             outcome[name] = {
               exitCode: result.exitCode,
               stdout: normalize(Buffer.from(result.stdout, "utf8").toString("latin1")),
