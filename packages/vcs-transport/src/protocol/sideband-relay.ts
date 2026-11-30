@@ -8,8 +8,8 @@
  *
  * git 2.5x masks control characters in the messages (`strbuf_add_sanitized`: `^G` for BEL,
  * `^?` for DEL, ANSI color sequences kept by default, `sideband.allowControlCharacters`
- * changing what is kept); git 2.43 writes them as they come. A NUL ends a packet's text, as
- * git reads it as a C string.
+ * changing what is kept); git 2.43 writes them as they come. A NUL ends a band-2 packet's
+ * text, as git reads it as a C string, and ends a sanitized band-3 message.
  *
  * @example
  * ```ts
@@ -66,7 +66,9 @@ function maybeBool(value: string): number {
   const lower = value.toLowerCase();
   if (value === "" || lower === "false" || lower === "no" || lower === "off") return 0;
   if (lower === "true" || lower === "yes" || lower === "on") return 1;
-  if (/^[+-]?\d+$/.test(value)) return Number(value) !== 0 ? 1 : 0;
+  // git_parse_int: a number with an optional k/m/g unit
+  const n = /^[+-]?(\d+)[kmg]?$/i.exec(value);
+  if (n) return Number(n[1]) !== 0 ? 1 : 0;
   return -1;
 }
 
@@ -175,10 +177,13 @@ export class SidebandRelay {
       case 2:
         this.progress(text);
         return "progress";
-      case 3:
+      case 3: {
+        // the whole payload: only the sanitizing path stops at a NUL (band 2 is a C string)
+        const message = data.subarray(1);
         this.addText(`${this.scratch.length ? "\n" : ""}${DISPLAY_PREFIX}`);
-        this.colorize(text, 0, text.length);
+        this.colorize(message, 0, message.length);
         return this.cleanup("remote-error");
+      }
       default:
         this.addText(
           `${this.scratch.length ? "\n" : ""}${this.me}: protocol error: bad band #${band}`,

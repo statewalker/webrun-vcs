@@ -123,6 +123,7 @@ const GIT_CASES: Record<string, Pkt[]> = {
   "an empty packet": [p("held"), { raw: "0004" }, FLUSH],
   "the end of the stream with a held line": [p("held")],
   "a NUL ends a packet's text": [p("before\u0000after\n"), FLUSH],
+  "a NUL in band 3": [p("held"), [3, "a\u0000b"], FLUSH],
   "control characters": [p("x\u001b[31mred\u001b[m\u0007bell\u007fdel\tab\u001b[2Jclear\n"), FLUSH],
   "an unfinished escape sequence": [p("\u001b["), p("\u001b[12"), p("\u001b[1;2Xz\n"), FLUSH],
   "high bytes": [p("café ÿ\n"), FLUSH],
@@ -349,9 +350,20 @@ describeGit("side-band relays against native git", () => {
 
   // sideband.allowControlCharacters (2.5x; 2.43 reads no such key and writes them raw). An
   // unknown word is left out: git 2.55's parser warns without moving past it, forever
-  for (const value of ["true", "false", "color,erase", "cursor", "color,cursor,erase"]) {
+  for (const value of [
+    "true",
+    "false",
+    "1k",
+    "0m",
+    "color,erase",
+    "cursor",
+    "color,cursor,erase",
+  ]) {
     it(`sideband.c: sideband.allowControlCharacters=${value}`, () => {
-      const pkts: Pkt[] = [p("a\u001b[31mred\u001b[m b\u001b[2J c\u001b[3A d\u0007\n"), FLUSH];
+      const pkts: Pkt[] = [
+        p("a\u001b[31mred\u001b[m b\u001b[2J c\u001b[3A d\u0007\n"),
+        [3, "e\u0007\u0000f"],
+      ];
       const native = nativeArchive(archiveAnswer(pkts), [
         `sideband.allowControlCharacters=${value}`,
       ]);
@@ -362,7 +374,7 @@ describeGit("side-band relays against native git", () => {
       let stderr = "";
       for (const packet of [
         { type: "data", data: encode(pkts[0] as Pkt).subarray(4) },
-        { type: "flush" },
+        { type: "data", data: encode(pkts[1] as Pkt).subarray(4) },
       ] as SidebandPacket[]) {
         relay.demultiplex(packet);
         stderr += Buffer.from(relay.take()).toString("latin1");
