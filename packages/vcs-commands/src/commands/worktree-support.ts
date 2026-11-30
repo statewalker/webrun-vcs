@@ -7,14 +7,17 @@
  */
 
 import { parseGitBool } from "@statewalker/vcs-utils";
-import type {
-  LinkedWorktrees,
-  WorkingCopy,
-  WorktreeAdmin,
-  WorktreeInfo,
+import {
+  IndexCorruptError,
+  type LinkedWorktrees,
+  type Staging,
+  type WorkingCopy,
+  type WorktreeAdmin,
+  type WorktreeInfo,
 } from "@statewalker/vcs-working-tree";
 import {
   BranchUsedByWorktreeError,
+  IndexUnreadableError,
   WorktreeError,
   WorktreesUnsupportedError,
 } from "../errors/index.js";
@@ -55,8 +58,36 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
   };
   // a bare repository's directory (`repositoryPlaceOf`): not a `worktree`, which commands
   // test for to tell a bare repository
-  const staging = admin.staging;
+  const adminStaging = admin.staging;
   let readError = admin.stagingReadError;
+  // git's death for the kept error, the index file named as git's repo->index_file names it
+  // in a bare repository (`./index`; `$GIT_INDEX_FILE` as given otherwise)
+  const death = (error: unknown): unknown =>
+    error instanceof IndexCorruptError
+      ? new IndexUnreadableError(error.linesAt(indexDisplayPath(admin)), { cause: error })
+      : error;
+  const ensureRead = async (): Promise<void> => {
+    if (readError === undefined || !adminStaging) return;
+    try {
+      await adminStaging.read();
+    } catch (error) {
+      throw death(error);
+    }
+    readError = undefined;
+  };
+  const staging = adminStaging
+    ? unreadableIndexGuard(adminStaging, {
+        failed: () => readError !== undefined,
+        ensureRead,
+        refuse: () => death(readError),
+        replaced: () => {
+          readError = undefined;
+        },
+        failedAgain: (error) => {
+          if (error instanceof IndexCorruptError) readError = error;
+        },
+      })
+    : undefined;
   const base = {
     history: admin.history,
     config: admin.config,
@@ -70,11 +101,7 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
     ...(staging
       ? {
           staging,
-          readStaging: async (): Promise<void> => {
-            if (readError === undefined) return;
-            await staging.read();
-            readError = undefined;
-          },
+          readStaging: ensureRead,
         }
       : {}),
   };
@@ -86,6 +113,97 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
     },
     has: (target, key) => key in target,
   }) as unknown as WorkingCopy;
+}
+
+/** How git names a bare repository's index file in its messages (repo->index_file). */
+function indexDisplayPath(admin: WorktreeAdmin): string {
+  const location = admin.staging?.indexLocation?.()?.path;
+  const gitDir = admin.bareRepository?.getGitDir?.();
+  if (location === undefined || gitDir === undefined) return "./index";
+  const normalize = (p: string) => p.replace(/^\/+/, "").replace(/\/+$/, "");
+  return normalize(location) === `${normalize(gitDir)}/index`.replace(/^\//, "")
+    ? "./index"
+    : location;
+}
+
+/** The index reads {@link unreadableIndexGuard} refuses while the file cannot be read. */
+const GUARDED_READS = new Set<PropertyKey>([
+  "getEntryCount",
+  "hasEntry",
+  "getEntry",
+  "getEntries",
+  "hasConflicts",
+  "getConflictedPaths",
+  "writeTree",
+  "setEntry",
+  "removeEntry",
+  "resolveConflict",
+]);
+
+/**
+ * A bare repository's staging whose index file could not be read when it was opened (it is
+ * then empty): every read of its entries reads the file again first and dies with git's
+ * lines while that fails (`ensureRead`), as git dies in do_read_index whoever reads the
+ * index, instead of seeing an empty index. Replacing the whole index (`readTree`, `clear`:
+ * `read-tree <tree>`, `read-tree --empty`, which git runs without reading it) ends the
+ * refusal.
+ */
+function unreadableIndexGuard(
+  staging: Staging,
+  guard: {
+    failed: () => boolean;
+    ensureRead: () => Promise<void>;
+    refuse: () => unknown;
+    replaced: () => void;
+    /** A read of the file failed: the refusal holds again (git reads it per process). */
+    failedAgain: (error: unknown) => void;
+  },
+): Staging {
+  return new Proxy(staging, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      const method = value as (...args: unknown[]) => unknown;
+      if (GUARDED_READS.has(key)) {
+        return async (...args: unknown[]) => {
+          if (guard.failed()) await guard.ensureRead();
+          return method.apply(target, args);
+        };
+      }
+      if (key === "entries") {
+        return (...args: unknown[]) =>
+          (async function* () {
+            if (guard.failed()) await guard.ensureRead();
+            yield* method.apply(target, args) as AsyncIterable<unknown>;
+          })();
+      }
+      if (key === "entryList" || key === "createEditor") {
+        return (...args: unknown[]) => {
+          if (guard.failed()) throw guard.refuse();
+          return method.apply(target, args);
+        };
+      }
+      if (key === "readTree" || key === "clear") {
+        return async (...args: unknown[]) => {
+          const result = await method.apply(target, args);
+          guard.replaced();
+          return result;
+        };
+      }
+      if (key === "read") {
+        return async () => {
+          try {
+            await method.apply(target, []);
+          } catch (error) {
+            guard.failedAgain(error);
+            throw error;
+          }
+          guard.replaced();
+        };
+      }
+      return method.bind(target);
+    },
+  });
 }
 
 /**

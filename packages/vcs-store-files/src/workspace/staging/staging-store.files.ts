@@ -317,6 +317,8 @@ export class FileStagingStore implements Staging {
   }
 
   async clear(): Promise<void> {
+    // a whole new index: an index file the last read refused is replaced by the next write
+    await this.indexFile.forgetUnreadable();
     this.unwritten = true;
     this._entries = [];
   }

@@ -44,6 +44,12 @@ export class ProtocolState {
    */
   advertisedCapabilities = new Set<string>();
 
+  /**
+   * upload-pack advertised no ref (`capabilities^{}`): git's send_ref marked the null id as
+   * one of its refs, so its reachability check (`rev-list --stdin` given `^0000...`) fails
+   */
+  advertisedNoRef = false;
+
   // Protocol V2 specific state
 
   /**
@@ -295,6 +301,7 @@ export class ProtocolState {
     this.commonBase.clear();
     this.capabilities.clear();
     this.advertisedCapabilities.clear();
+    this.advertisedNoRef = false;
     this.protocolVersion = undefined;
     this.capabilityValues = undefined;
     this.symrefs = undefined;

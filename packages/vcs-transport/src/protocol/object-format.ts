@@ -93,3 +93,67 @@ export function isNullId(id: string | undefined): boolean {
 export function mismatchedAlgorithms(client: ObjectFormat, server: string): string {
   return `mismatched algorithms: client ${client.name}; server ${server}`;
 }
+
+/** The agent our servers name (`agent=` of the v0 and v2 advertisements). */
+export const SERVER_AGENT = "statewalker-vcs/1.0";
+
+/**
+ * git's upload-pack capability string (upload-pack.c's `capabilities`), the order its v0
+ * advertisement starts with.
+ */
+const UPLOAD_PACK_V0_ORDER = [
+  "multi_ack",
+  "thin-pack",
+  "side-band",
+  "side-band-64k",
+  "ofs-delta",
+  "shallow",
+  "deepen-since",
+  "deepen-not",
+  "deepen-relative",
+  "no-progress",
+  "include-tag",
+  "multi_ack_detailed",
+  "allow-tip-sha1-in-want",
+  "allow-reachable-sha1-in-want",
+  "no-done",
+  "symref",
+  "filter",
+  "session-id",
+];
+
+/**
+ * upload-pack's v0 capabilities as git's `send_ref` writes them on the first ref line: its
+ * fixed list, the `allow-*-sha1-in-want` of the want policy, `no-done` (stateless RPC),
+ * `symref=`, `filter`, `session-id=`, then `object-format=<hash>` and `agent=` (always, a
+ * SHA-1 repository's too). Capabilities git does not know keep their order before
+ * `object-format=`.
+ *
+ * @example
+ * ```ts
+ * uploadPackV0Capabilities(["multi_ack_detailed", "multi_ack", "symref=HEAD:refs/heads/main"], SHA1);
+ * // ["multi_ack", "multi_ack_detailed", "symref=HEAD:refs/heads/main",
+ * //  "object-format=sha1", "agent=statewalker-vcs/1.0"]
+ * ```
+ */
+export function uploadPackV0Capabilities(
+  capabilities: readonly string[],
+  format: ObjectFormat,
+): string[] {
+  const rank = (c: string) => {
+    const at = UPLOAD_PACK_V0_ORDER.indexOf(c.split("=")[0] as string);
+    return at < 0 ? UPLOAD_PACK_V0_ORDER.length : at;
+  };
+  const list = capabilities
+    .filter((c) => !c.startsWith(`${OBJECT_FORMAT_CAPABILITY}=`) && !c.startsWith("agent="))
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i)
+    .map(({ c }) => c);
+  const named = capabilities.find((c) => c.startsWith(`${OBJECT_FORMAT_CAPABILITY}=`));
+  const agent = capabilities.find((c) => c.startsWith("agent="));
+  list.push(
+    named ?? `${OBJECT_FORMAT_CAPABILITY}=${format.name}`,
+    agent ?? `agent=${SERVER_AGENT}`,
+  );
+  return list;
+}
