@@ -286,7 +286,9 @@ describeGit("index-only plumbing in a bare repository against native git", () =>
     expect(native.status).toBe(128);
     expect(native.stderr).toContain("index file smaller than expected");
     const { git } = await openOursFromEnvironment(root, bare, {});
-    await expect(git.lsFiles().call()).rejects.toThrow(/index file too small/i);
+    await expect(git.lsFiles().call()).rejects.toThrow(
+      "fatal: ./index: index file smaller than expected",
+    );
     // repaired (removed), the same instance reads it, as a new git process would
     rmSync(join(bare, "index"));
     expect(run(bare, ["ls-files"])).toEqual({ status: 0, stdout: "", stderr: "" });
@@ -381,5 +383,74 @@ describeGit("index-only plumbing in a bare repository against native git", () =>
       ],
       "my.index",
     );
+  });
+});
+
+/** Our outcome of a command that throws on a death (git's lines as its message). */
+const caught = async (fn: () => Promise<string>): Promise<Outcome> => {
+  try {
+    return { status: 0, stdout: await fn(), stderr: "" };
+  } catch (error) {
+    return died(error);
+  }
+};
+
+// statewalker/webrun-vcs#668: every reader of a bare repository's index dies while it
+// cannot be read, as git dies in do_read_index whoever reads it (the path as each command
+// names it: `./index` from repo->index_file, fsck's `index` from worktree_git_path)
+describeGit("a corrupt index in a bare repository against native git", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "bare-corrupt-index-native-"));
+  });
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  const readers: { args: string[]; ours: Ours }[] = [
+    {
+      args: ["diff", "--cached", "--name-status", "HEAD"],
+      ours: (git) =>
+        caught(() => git.diff().setCached(true).setOldTree("HEAD").callText("name-status")),
+    },
+    {
+      args: ["fsck"],
+      ours: async (git) => {
+        const r = await git.fsck().call();
+        return { status: r.exitCode, stdout: r.output, stderr: r.errorOutput };
+      },
+    },
+    {
+      args: ["rev-parse", ":a"],
+      ours: (git) =>
+        caught(async () => `${(await git.revParse().setRevision(":a").call()).objectId}\n`),
+    },
+    {
+      args: ["merge-index", "-a", "git-merge-one-file"],
+      ours: async (git) => {
+        const r = await git.mergeIndex().setArguments(["-a", "git-merge-one-file"]).call();
+        return { status: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+      },
+    },
+    { args: ["ls-files", "-s"], ours: lsFilesStage },
+  ];
+  const corruptions: [string, string | Uint8Array][] = [
+    ["smaller than the header and trailer (`garbage`)", "garbage\n"],
+    ["a bad signature", new Uint8Array(64).fill(0x41)],
+  ];
+  for (const [label, bytes] of corruptions) {
+    it(`each reader dies as git does: ${label}`, async () => {
+      for (const reader of readers) {
+        const [outcome] = await twins([reader], undefined, (bare) =>
+          writeFileSync(join(bare, "index"), bytes),
+        );
+        expect(outcome?.status, reader.args.join(" ")).toBe(128);
+      }
+    });
+  }
+
+  it("without an index file, the readers see an empty index", async () => {
+    // (rev-parse's own printing of a missing path is not this case's)
+    for (const reader of readers.filter((r) => r.args[0] !== "rev-parse")) {
+      const [outcome] = await twins([reader], undefined);
+      expect(outcome, reader.args.join(" ")).toBeDefined();
+    }
   });
 });

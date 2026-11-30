@@ -44,7 +44,7 @@ import { compilePosixRegex, isNullObjectId, parseGitBool } from "@statewalker/vc
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { Staging, WorkingCopy } from "@statewalker/vcs-working-tree";
 
-import { RevisionError } from "../errors/index.js";
+import { IndexUnreadableError, RevisionError } from "../errors/index.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import { applyRefspecs } from "./branch-tracking.js";
 import { configLoadError } from "./core-config.js";
@@ -1516,12 +1516,16 @@ function formatSubject(message: string): string {
   return out.join(" ");
 }
 
-/** `fn`'s value, or undefined when it fails; a packed-refs file git dies on still throws. */
+/**
+ * `fn`'s value, or undefined when it fails; a packed-refs file or an index file git dies on
+ * still throws.
+ */
 async function safe<T>(fn: () => Promise<T>): Promise<T | undefined> {
   try {
     return await fn();
   } catch (error) {
     if (error instanceof PackedRefsUnterminatedLineError) throw error;
+    if (error instanceof IndexUnreadableError) throw error;
     return undefined;
   }
 }
