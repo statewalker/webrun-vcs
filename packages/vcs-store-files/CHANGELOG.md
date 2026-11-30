@@ -1,5 +1,41 @@
 # @statewalker/vcs-store-files
 
+## 0.15.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+
+### Patch Changes
+
+- f207675: A bare repository's index that cannot be read now makes every command reading it die as git does (`diff --cached`, `rev-parse :<path>`, `fsck`, `merge-index`, `ls-files`), instead of reading as an empty index. An index file smaller than its header and trailer is `IndexTooSmallError`, whose `linesAt(path)` gives git's `fatal: <path>: index file smaller than expected`; commands throw `IndexUnreadableError` with git's lines.
+  
+  A plain `read-tree <tree>` replaces such an index without reading it, as git does: `IndexFile.forgetUnreadable()` (called by `FileStagingStore.clear()`) lets the next write replace an index file that the last read refused. `write-tree` returns the death in its output.
+  
+  `read-tree` of a tree naming a subtree the repository lacks dies as git does (`fatal: unable to read tree (<id>)`, 2.43 without the parentheses: `ReadTreeCommand.setCompatibility`) instead of reading it as empty.
+- 9f2f735: `GitWorkingCopyConfig` on lines holding several headers: a line whose inline variable changes is still split after the header that gets new lines (`[a] [b] z = 2` with `a.x` and `b.z` set writes `[a]`, `x`, ` [b]`, `z`, as git), and `unsetSection` of a line's first header drops the variables of the other headers on that line too, as git's `remove_section` (statewalker/webrun-vcs#657)
+- ce737c0: Config reads follow git where JGit's `ConfigTest` cases showed differences (statewalker/webrun-vcs#706). An `include.path` (or a true `includeIf.<cond>.path`) without a value fails the including file as git's `config_error_nonbool` does: `error: missing value for 'include.path'`, then `bad config line <n>`. An include naming a directory, such as an empty `path=` inside an included file, fails the including file with git's `warning: unable to access '<dir>/': Is a directory` line. `ConfigParseError` gains `details` (`messages`, `included`) and `entriesBefore`. `git config --list` with `--file`/a scope prints the entries git read before such a death, and the include-depth death is an exit-128 result instead of a thrown `ConfigIncludeDepthError`. Under 2.43 compatibility, `--int` refuses `-9223372036854775808`: git 2.43 bounds the magnitude of a number.
+- 003dedd: `--max-pack-size`/`pack.packSizeLimit` follow-ups: `writePackSplit` takes a `spool` and streams each part through a temporary pack file instead of holding it (a blob over `bigFileThreshold` or a long reused entry is never held whole; packed entries give their `rawLength`); `multi-pack-index repack` and maintenance's loose-objects task split their packs at `pack.packSizeLimit` as git's pack-objects children do (`installPackParts`, `packSizeLimitOf`), the midx repack now with pack-objects' delta search and `pack.*` settings; `PackSet.packs()` gives `PackFile`s.
+- 951ffc2: Multi-pack-index bitmaps follow git more closely: an incremental layer's bitmap takes a base commit's stored bitmap from the base layers instead of walking the base history (same bytes, much less work); the commit walk that selects a midx bitmap's commits leaves out promisor-pack objects, as git's `find_commits_for_midx_bitmap` does, so a partial clone's midx bitmap equals git's; and `multi-pack-index write`/`compact` die as git on a `pack.writeBitmapHashCache` or `pack.writeBitmapLookupTable` that is no boolean.
+- 001972d: Refuse a packed-refs file as git's `create_snapshot` does before reading any ref: a first `#` line that is no `# pack-refs with:` header, a last record shorter than the hex width plus 2, or (in a file not claiming `sorted`) any such line. Commands die with git's `fatal: unexpected line in <path>: <line>` (exit 128), the hex width following the repository's object format.
+- 2f42cfd: A ref batch refused while preparing now tells the reference-transaction hook's nested packed-refs `aborted` call what git queued for a deletion through a symbolic ref: never the symref itself (split_symref_update makes its update log-only), and its referent last, only when the refusal comes after every update was locked.
+- 1ad01c5: `repack -a` repacks the objects of `.promisor` packs into a new promisor pack whether or not the repository has a promisor remote, as git's `repack_promisor_objects`. The main pack leaves those objects out only with `-d` and without `--cruft`. The promisor objects are handed over in index order, so a new promisor pack is never an old pack rewritten under the same name (statewalker/webrun-vcs#653).
+- da98aad: `historyWithPromisorFetcher`'s view rebuilds the store's `compat` over the view's objects (`CompatObjects.withObjects`), so a compat read through upload-pack's lazy-fetch view fetches with the view's fetcher, never the store's; a compat that cannot be rebound is not offered through the view (#700).
+- Updated dependencies
+- Updated dependencies [f207675]
+- Updated dependencies [faed455]
+- Updated dependencies [1a80819]
+- Updated dependencies [692f262]
+- Updated dependencies [003dedd]
+- Updated dependencies [951ffc2]
+- Updated dependencies [62f3296]
+- Updated dependencies [da98aad]
+  - @statewalker/vcs-working-tree@0.15.0
+  - @statewalker/vcs-utils@0.12.1
+  - @statewalker/vcs-core@0.15.0
+
 ## 0.14.1
 
 ### Patch Changes

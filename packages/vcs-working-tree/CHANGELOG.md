@@ -1,5 +1,30 @@
 # @statewalker/vcs-working-tree
 
+## 0.15.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+
+### Patch Changes
+
+- f207675: A bare repository's index that cannot be read now makes every command reading it die as git does (`diff --cached`, `rev-parse :<path>`, `fsck`, `merge-index`, `ls-files`), instead of reading as an empty index. An index file smaller than its header and trailer is `IndexTooSmallError`, whose `linesAt(path)` gives git's `fatal: <path>: index file smaller than expected`; commands throw `IndexUnreadableError` with git's lines.
+  
+  A plain `read-tree <tree>` replaces such an index without reading it, as git does: `IndexFile.forgetUnreadable()` (called by `FileStagingStore.clear()`) lets the next write replace an index file that the last read refused. `write-tree` returns the death in its output.
+  
+  `read-tree` of a tree naming a subtree the repository lacks dies as git does (`fatal: unable to read tree (<id>)`, 2.43 without the parentheses: `ReadTreeCommand.setCompatibility`) instead of reading it as empty.
+- faed455: `ext::` commands get the `GIT_DIR` and directory native git gives them in more setups. A lazy fetch from an `ext::` promisor remote now passes the working copy's repository like any fetch. An explicit `$GIT_DIR` without a worktree setting passes the value as given and keeps the starting directory. A bare repository discovered from a subdirectory gets its absolute path and stays in that subdirectory. To support this, the new `GitHostEnvironment.currentDirectory` gives the directory git started in, and `createNodeGitHostEnvironment({ currentDirectory })` sets it (default `process.cwd()`).
+- Updated dependencies [1a80819]
+- Updated dependencies [692f262]
+- Updated dependencies [003dedd]
+- Updated dependencies [951ffc2]
+- Updated dependencies [62f3296]
+- Updated dependencies [da98aad]
+  - @statewalker/vcs-utils@0.12.1
+  - @statewalker/vcs-core@0.15.0
+
 ## 0.14.1
 
 ### Patch Changes

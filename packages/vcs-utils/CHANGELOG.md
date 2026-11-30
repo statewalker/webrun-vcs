@@ -1,5 +1,11 @@
 # @statewalker/vcs-utils
 
+## 0.12.1
+
+### Patch Changes
+
+- 1a80819: numeric config values whose digits overflow `intmax_t`/`uintmax_t` die `out of range` whatever suffix follows, as git's `strtoimax`/`strtoumax` set ERANGE before `get_unit_factor` looks at the unit; new `parseGitIntWithReason` (statewalker/webrun-vcs#661)
+
 ## 0.12.0
 
 ### Minor Changes

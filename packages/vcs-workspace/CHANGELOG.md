@@ -1,5 +1,38 @@
 # @statewalker/vcs-workspace
 
+## 0.16.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-working-tree crosses a breaking line
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-transport crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [953b50d]
+- Updated dependencies [f207675]
+- Updated dependencies [faed455]
+- Updated dependencies [14a30ca]
+- Updated dependencies [1a80819]
+- Updated dependencies [692f262]
+- Updated dependencies [003dedd]
+- Updated dependencies [951ffc2]
+- Updated dependencies [6fa8486]
+- Updated dependencies [4e143be]
+- Updated dependencies [62f3296]
+- Updated dependencies [efaf86d]
+- Updated dependencies [da98aad]
+- Updated dependencies [93ddd89]
+  - @statewalker/vcs-transport@0.16.0
+  - @statewalker/vcs-working-tree@0.15.0
+  - @statewalker/vcs-utils@0.12.1
+  - @statewalker/vcs-core@0.15.0
+
 ## 0.15.1
 
 ### Patch Changes
