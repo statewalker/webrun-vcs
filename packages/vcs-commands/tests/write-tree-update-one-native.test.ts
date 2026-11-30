@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { openOursGc } from "./gc-native-twins-support.js";
+import { nativeIs25x, openOursGc } from "./gc-native-twins-support.js";
 import { nativeGitEnv } from "./native-git-http-backend.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
@@ -35,13 +35,13 @@ function sh(cwd: string, script: string): string {
 }
 
 /** native `git write-tree` in `dir` and ours in a copy of it, as process outcomes. */
-async function twins(dir: string, nativeEnv: Record<string, string> = {}) {
+async function twins(dir: string, nativeEnv: Record<string, string> = {}, oursEnv = nativeEnv) {
   const name = dir.split("/").pop() as string;
   const copy = `${name}-ours`;
   execFileSync("cp", ["-a", dir, join(root, copy)]);
   const r = spawnSync("git", ["write-tree"], { cwd: dir, env: env(nativeEnv), encoding: "utf8" });
   const native = { exitCode: r.status, stdout: r.stdout, stderr: r.stderr };
-  const git = await openOursGc(root, root, copy, env());
+  const git = await openOursGc(root, root, copy, env(oursEnv));
   const ours = await git.writeTree().call();
   return { native, ours };
 }
@@ -71,7 +71,7 @@ git update-index --add --cacheinfo 100644,$nb,d/new`,
     expect(spawnSync("git", ["cat-file", "-e", absent], { cwd: join(root, "c") }).status).not.toBe(
       0,
     );
-    const { native, ours } = await twins(join(root, "c"), { GIT_NO_LAZY_FETCH: "1" });
+    const { native, ours } = await twins(join(root, "c"), { GIT_NO_LAZY_FETCH: "1" }, {});
     expect(ours).toEqual(native);
     expect(native.exitCode).toBe(0);
   });
@@ -90,9 +90,7 @@ git config uploadpack.allowFilter true
 cd ..
 git clone -q --filter=blob:none --no-checkout "file://${root}/src" p
 cd p
-git read-tree HEAD
-nb=$(echo new | git hash-object -w --stdin)
-git update-index --add --cacheinfo 100644,$nb,d/new`,
+git read-tree HEAD`,
     );
     const absent = sh(join(root, "p"), "git rev-parse :d/x").trim();
     const missing = (dir: string) =>
@@ -101,12 +99,50 @@ git update-index --add --cacheinfo 100644,$nb,d/new`,
         env: env({ GIT_NO_LAZY_FETCH: "1" }),
       }).status !== 0;
     expect(missing("p")).toBe(true);
+    // a fully valid cache-tree: write_index_as_tree checks its trees and fetches no blob
+    const valid = await twins(join(root, "p"));
+    expect(valid.ours).toEqual(valid.native);
+    expect(valid.native.exitCode).toBe(0);
+    expect(missing("p")).toBe(true);
+    expect(missing("p-ours")).toBe(true);
+    rmSync(join(root, "p-ours"), { recursive: true });
+
+    sh(
+      join(root, "p"),
+      "git update-index --add --cacheinfo 100644,$(echo new | git hash-object -w --stdin),d/new",
+    );
     const { native, ours } = await twins(join(root, "p"));
     expect(ours).toEqual(native);
     expect(native.exitCode).toBe(0);
     expect(missing("p")).toBe(false);
     expect(missing("p-ours")).toBe(false);
   });
+
+  // GIT_NO_LAZY_FETCH is 2.45+ (ours ignores it under 2.43, though Ubuntu's 2.43 backports it)
+  it.runIf(nativeIs25x)(
+    "a promisor blob GIT_NO_LAZY_FETCH keeps out is git's fetch death",
+    async () => {
+      sh(
+        root,
+        `git init -q -b main src
+cd src
+mkdir d
+echo x >d/x
+git add .
+git commit -q -m one
+git config uploadpack.allowFilter true
+cd ..
+git clone -q --filter=blob:none --no-checkout "file://${root}/src" n
+cd n
+git read-tree HEAD
+git update-index --add --cacheinfo 100644,$(echo new | git hash-object -w --stdin),d/new`,
+      );
+      const { native, ours } = await twins(join(root, "n"), { GIT_NO_LAZY_FETCH: "1" });
+      expect(ours).toEqual(native);
+      expect(native.exitCode).toBe(128);
+      expect(native.stderr).toContain("from promisor remote");
+    },
+  );
 
   it("a missing object under a valid cache-tree node is not reported, one under an invalidated node is", async () => {
     sh(

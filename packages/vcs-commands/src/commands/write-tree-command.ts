@@ -9,8 +9,8 @@
  * ```
  */
 
-import { FileMode } from "@statewalker/vcs-core";
-import type { CacheTree } from "@statewalker/vcs-working-tree";
+import { FileMode, PromisorFetchError } from "@statewalker/vcs-core";
+import type { CacheTree, StagingEntry } from "@statewalker/vcs-working-tree";
 import { GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import type { PlumbingTextOutput } from "./check-ref-format-command.js";
@@ -46,13 +46,6 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
     await this.readCurrentIndex(false);
     const entries = [];
     for await (const e of this.staging.entries()) entries.push(e);
-    const die = (lines: string[]): PlumbingTextOutput => ({
-      exitCode: 128,
-      stdout: "",
-      stderr: [...lines, "fatal: git-write-tree: error building trees"]
-        .map((l) => `${l}\n`)
-        .join(""),
-    });
     // verify_cache: the first ten conflict stages named, then `...`
     const unmerged = entries
       .filter((e) => e.stage !== 0)
@@ -67,15 +60,6 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
     const promisor = hasPromisorRemote(RemoteConfigStore.from(this.workingCopy));
     const lazy = promisorOf(this.workingCopy);
     const fetching = lazy?.hasPromisorRemote() ? lazy : undefined;
-    if (fetching && objects) {
-      // cache_tree_update's prefetch_cache_entries, before update_one looks at anything
-      await fetching.prefetch(
-        entries
-          .filter((e) => e.mode !== FileMode.GITLINK && !(promisor && e.skipWorktree))
-          .map((e) => e.objectId)
-          .filter((id) => id !== nullId),
-      );
-    }
     // has_object_file: an absent object is fetched from the promisor remotes first
     const has = async (id: string): Promise<boolean> => {
       if (!stored) return false;
@@ -84,12 +68,40 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
       await fetching.fetchObjects([id]);
       return stored.has(id);
     };
+    const cacheTree = this.staging.getCacheTree?.();
+    try {
+      // write_index_as_tree updates the cache-tree (and prefetches) only when not fully valid
+      if (fetching && objects && !(cacheTree && (await fullyValid(cacheTree, has)))) {
+        // cache_tree_update's prefetch_cache_entries, before update_one looks at anything
+        await fetching.prefetch(
+          entries
+            .filter((e) => e.mode !== FileMode.GITLINK && !(promisor && e.skipWorktree))
+            .map((e) => e.objectId)
+            .filter((id) => id !== nullId),
+        );
+      }
+      return await this.checkAndWrite(entries, cacheTree, has, objects !== undefined, promisor);
+    } catch (error) {
+      // promisor_remote_get_direct dies for a promisor object no remote sent
+      if (!(error instanceof PromisorFetchError)) throw error;
+      return dies([...error.warnings, `fatal: ${error.message}`]);
+    }
+  }
+
+  private async checkAndWrite(
+    entries: readonly StagingEntry[],
+    cacheTree: CacheTree | undefined,
+    has: (id: string) => Promise<boolean>,
+    checkObjects: boolean,
+    promisor: boolean,
+  ): Promise<PlumbingTextOutput> {
+    const nullId = this.objectFormat.nullId;
     // the directories update_one reuses without looking at their entries
-    const reused = await reusedDirectories(this.staging.getCacheTree?.(), has);
+    const reused = await reusedDirectories(cacheTree, has);
     for (const e of entries) {
       if (e.intentToAdd || e.mode === FileMode.GITLINK) continue;
       if (reused.some((dir) => dir === "" || e.path.startsWith(dir))) continue;
-      const checked = objects && !(promisor && e.skipWorktree);
+      const checked = checkObjects && !(promisor && e.skipWorktree);
       if (e.objectId === nullId || (checked && !(await has(e.objectId)))) {
         const mode = e.mode.toString(8).padStart(6, "0");
         return die([`error: invalid object ${mode} ${e.objectId} for '${e.path}'`]);
@@ -98,6 +110,27 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
     const treeId = await writeIndexAsTree(this.staging, this.trees, this.objectFormat);
     return { exitCode: 0, stdout: `${treeId}\n`, stderr: "" };
   }
+}
+
+/** A death: git's lines on stderr, exit 128. */
+const dies = (lines: string[]): PlumbingTextOutput => ({
+  exitCode: 128,
+  stdout: "",
+  stderr: lines.map((l) => `${l}\n`).join(""),
+});
+
+/** write-tree's own death (`git-write-tree: error building trees`) after git's lines. */
+const die = (lines: string[]): PlumbingTextOutput =>
+  dies([...lines, "fatal: git-write-tree: error building trees"]);
+
+/** cache_tree_fully_valid: every node valid, its tree stored (fetched when promised). */
+async function fullyValid(
+  node: CacheTree,
+  has: (id: string) => Promise<boolean>,
+): Promise<boolean> {
+  if (node.entryCount < 0 || node.id === undefined || !(await has(node.id))) return false;
+  for (const sub of node.subtrees) if (!(await fullyValid(sub.tree, has))) return false;
+  return true;
 }
 
 /**
