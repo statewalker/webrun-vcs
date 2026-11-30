@@ -2332,11 +2332,10 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const merged = pickedMessage.endsWith("\n") ? pickedMessage : `${pickedMessage}\n`;
     if (conflicts.length > 0 || !merge.clean) {
       const paths = [...new Set(conflicts.map((c) => c.stagePath))].sort(compareGitPaths);
-      // do_recursive_merge adds the conflicts hint; another strategy's MERGE_MSG has none
-      await state.write(
-        "MERGE_MSG",
-        merge.external ? merged : `${merged}${conflictsComment(paths, true)}`,
-      );
+      // do_recursive_merge adds the conflicts hint (append_conflicts_hint, commented with
+      // core.commentChar); another strategy's MERGE_MSG has none
+      const hint = conflictsComment(paths, true, commentPrefixOf(this.workingCopy));
+      await state.write("MERGE_MSG", merge.external ? merged : `${merged}${hint}`);
       if (!fixup) {
         // do_pick_commit writes CHERRY_PICK_HEAD after a conflicted merge too; the rebase
         // stopping there deletes it again (REBASE_HEAD names the commit instead)
@@ -2345,12 +2344,15 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       return {
         kind: "conflicts",
         conflicts: [...new Set(merge.conflictPaths)].sort(),
-        // git 2.43 writes the message and a blank line (2.5x the conflict list after it, which
-        // another strategy than merge-ort does not add)
+        // git 2.43 writes the message and a blank line (make_patch); 2.5x error_with_patch's
+        // ctx->message, with the conflict list merge-ort's do_recursive_merge appended
+        // (another strategy adds none)
         message:
-          !merge.external || (this.compatibility ?? this.hooks.compatibility) === "2.43"
+          (this.compatibility ?? this.hooks.compatibility) === "2.43"
             ? `${merged}\n`
-            : merged,
+            : merge.external
+              ? merged
+              : `${merged}${hint}`,
         lines: [
           `error: could not apply ${short}... ${subject}`,
           ...this.mergeConflictAdvice(),
@@ -2561,8 +2563,10 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const edited = this.interactiveHandler?.modifyCommitMessage
       ? this.interactiveHandler.modifyCommitMessage(text)
       : text;
-    // git commit -e: the comments stripped (commit.cleanup aside)
-    return cleanupMessage(edited, commentPrefixOf(this.workingCopy));
+    // git commit -e: the comments stripped (commit.cleanup aside); `core.commentChar=auto`
+    // is resolved from the text given to the editor (prepare_to_commit's
+    // adjust_comment_line_char)
+    return cleanupMessage(edited, commentPrefixOf(this.workingCopy, text));
   }
 
   /**
@@ -3528,16 +3532,21 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
         continue;
       }
       // a label from the message: `Merge branch 'x'`, `Merge pull request #1 from x`
+      // (git 2.43's onelines have no `# ` before the subject)
       let fromMessage = oneline;
-      const quoted = /^# Merge [^']*'([^']*)'/.exec(oneline);
+      const quoted = /^(?:# )?Merge [^']*'([^']*)'/.exec(oneline);
+      const pull = /^(?:# )?Merge pull request /.exec(oneline);
       if (quoted) fromMessage = quoted[1] as string;
-      else if (oneline.startsWith("# Merge pull request ")) {
-        const at = oneline.indexOf(" from ", "# Merge pull request ".length);
+      else if (pull) {
+        const at = oneline.indexOf(" from ", pull[0].length);
         if (at >= 0) fromMessage = oneline.slice(at + " from ".length);
       }
+      // git 2.5x labels a merged branch's tip by the branch decorating it; 2.43 always by the
+      // message
+      const byBranch = this.gitCompatibility() !== "2.43";
       let line = `merge -C ${id}`;
       for (const parent of toMerge) {
-        const label = branchOf.get(parent) ?? fromMessage;
+        const label = (byBranch ? branchOf.get(parent) : undefined) ?? fromMessage;
         if (!interesting.has(parent)) {
           line += ` ${await labelOid(parent)}`;
           continue;
@@ -4266,7 +4275,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const apply = await this.applyInProgress(state);
     if (apply === "am")
       throw new GitApiError("fatal: It looks like 'git am' is in progress. Cannot rebase.");
-    if (!apply && !(await this.inProgress(state))) return { status: RebaseStatus.ABORTED };
+    // builtin/rebase.c dies before any action when no rebase is in progress
+    if (!apply && !(await this.inProgress(state))) throw new NoRebaseInProgressError();
     const stateDir = apply ? APPLY_DIR : DIR;
     await this.rerereClear();
     const origHead = (await state.read(`${stateDir}/orig-head`))?.trim();
