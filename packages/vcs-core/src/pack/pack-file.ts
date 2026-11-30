@@ -75,6 +75,12 @@ export interface PackedEntry {
   /** CRC-32 of the whole entry (header and compressed data), from the idx. */
   crc32: number;
   /**
+   * The length of the bytes `raw()` yields (the compressed data after the entry header), when
+   * the pack knows it: what a size-limited writer measures a reused entry by before copying it
+   * (git's write_reuse_object, `datalen` from the reverse index).
+   */
+  rawLength?: number;
+  /**
    * The entry's compressed data (its zlib stream, without the entry header). The CRC of the
    * whole entry is checked in a first pass, before any byte is yielded (a mismatch throws
    * `PackError` from the first `next()`), and again while streaming, in case the file changed.
@@ -2024,6 +2030,7 @@ export async function openPack(
         size: e.size,
         ...(baseId ? { baseId } : {}),
         crc32,
+        rawLength: e.end - e.dataStart,
         ...(span <= WINDOWED_MAX
           ? {
               data(): Uint8Array | Promise<Uint8Array> {
