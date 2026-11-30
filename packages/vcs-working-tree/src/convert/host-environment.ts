@@ -385,6 +385,13 @@ export interface GitHostEnvironment {
    */
   implicitWorkTree?: boolean;
   /**
+   * The host directory the process started in (git's first `getcwd`), absolute. git's setup
+   * stays there where it does not move to the worktree top (an explicit `$GIT_DIR` without a
+   * worktree setting, a bare repository discovered from a subdirectory), and its children
+   * (remote helpers: `ext::`) run there; absent, the worktree top (the git directory when bare)
+   */
+  currentDirectory?: string;
+  /**
    * `$GIT_OPTIONAL_LOCKS` as a boolean (git's `git_env_bool`, default true; `git
    * --no-optional-locks` sets it to 0): false makes commands skip the writes they take a lock
    * for only as an optimisation, status's refresh of the index above all

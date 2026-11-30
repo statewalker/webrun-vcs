@@ -15,18 +15,25 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openRepositoryFromEnvironment } from "@statewalker/vcs-store-files";
 import { createDefaultTransports, type ExtCommand } from "@statewalker/vcs-transport";
-import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
+import {
+  createNodeFilesApi,
+  createNodeGitHostEnvironment,
+  createNodeHookRunner,
+} from "@statewalker/vcs-utils-node/files";
+import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-
+import { installPromisorFetcher } from "../src/commands/promisor-remote.js";
 import {
   fetchOutputText,
-  type Git,
+  Git,
   type LsRemoteResult,
   pushOutputText,
   pushSucceeded,
@@ -108,6 +115,19 @@ async function ours(rel: string, extra: Record<string, string> = {}): Promise<Gi
   return openOurs(
     root,
     createNodeGitHostEnvironment({ env: testEnv(root, nativeEnv(extra)) }),
+    undefined,
+    rel,
+  );
+}
+
+/** {@link ours}, its hook runner following the native git's version where versions differ. */
+async function oursCompat(rel: string): Promise<Git> {
+  return openOurs(
+    root,
+    createNodeGitHostEnvironment({
+      env: testEnv(root, nativeEnv()),
+      hookRunner: createNodeHookRunner({ compatibility }),
+    }),
     undefined,
     rel,
   );
@@ -582,9 +602,9 @@ exec git "$@"
         .setRemote("origin")
         .setTransports(transportsFor(join(dirs.o, "sub"), { calls: [], stderr: [] }))
         .call();
-      expect(fetchOutputText(result).replaceAll("Bad command\n", "")).toBe(
-        native.stderr.replaceAll("Bad command", ""),
-      );
+      // remote-ext's stray "Bad command" from the tag backfill's second helper: a deliberate
+      // divergence (CLAUDE.md, `ext::` remotes; statewalker/webrun-vcs#692)
+      expect(fetchOutputText(result)).toBe(native.stderr.replaceAll("Bad command", ""));
       expect(git(dirs.o, "for-each-ref")).toBe(git(dirs.n, "for-each-ref"));
     });
 
@@ -616,6 +636,206 @@ exec git "$@"
         read(logs.n).replaceAll(dirs.n, "<dst>"),
       );
       expect(cloneStateOf(root, dirs.o).refs).toBe(cloneStateOf(root, dirs.n).refs);
+    });
+
+    /**
+     * statewalker/webrun-vcs#704: the setups git's setup.c leaves in other states. Each side
+     * gets a base directory of its own (a bare repository, a repository with `sub/`, a linked
+     * worktree of it, a `--separate-git-dir` one); logs are compared with the base written as
+     * `<base>`.
+     */
+    describe("the setups git exports GIT_DIR from (setup.c)", () => {
+      /** Two bases, `<k>-n` and `<k>-o`, each holding the repositories of the setups. */
+      function bases(): { n: string; o: string } {
+        const k = counter++;
+        const dirs = { n: join(root, `setup${k}-n`), o: join(root, `setup${k}-o`) };
+        for (const d of Object.values(dirs)) {
+          mkdirSync(d);
+          git(d, "init", "-q", "--bare", "b.git");
+          git(d, "init", "-q", "-b", "main", "w");
+          mkdirSync(join(d, "w", "sub"));
+          ticked(join(d, "w"), "commit", "-q", "--allow-empty", "-m", "one");
+          git(join(d, "w"), "worktree", "add", "-q", "../lw");
+          git(d, "init", "-q", "-b", "main", `--separate-git-dir=${join(d, "sep.git")}`, "sw");
+        }
+        return dirs;
+      }
+
+      /**
+       * Native `ls-remote` from `<base>/<at>` and ours, opened as git's setup opens it there
+       * (`openRepositoryFromEnvironment`, the host's current directory that one), each command's
+       * `GIT_DIR` and directory recorded; `env` holds `GIT_DIR` and the like.
+       */
+      async function twin(at: string, env: Record<string, string> = {}) {
+        const dirs = bases();
+        const logs = { n: `${dirs.n}.log`, o: `${dirs.o}.log` };
+        const url = `ext::rec-env %s ${other}`;
+        const native = gitRun(
+          root,
+          join(dirs.n, at),
+          ["ls-remote", url],
+          nativeEnv({ ...env, REC_ENV_LOG: logs.n }),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const cwd = realpathSync(join(dirs.o, at));
+        const environment = createNodeGitHostEnvironment({
+          env: testEnv(root, nativeEnv(env)),
+          currentDirectory: cwd,
+        });
+        const { admin, setup } = await openRepositoryFromEnvironment({
+          files: createNodeFilesApi({ rootDir: "/" }),
+          cwd: cwd.slice(1),
+          environment,
+        });
+        const g =
+          setup.workTree === undefined
+            ? Git.fromWorktreeAdmin(admin)
+            : Git.fromWorkingCopy(admin as WorkingCopy);
+        // the host runs a command git gives no directory in its own: <root>
+        const transports = createDefaultTransports({
+          extExec: (c) =>
+            extExec(root, { calls: [], stderr: [] })({
+              ...c,
+              env: { ...c.env, REC_ENV_LOG: logs.o },
+            }),
+        });
+        const result = await g.lsRemote().setRemote(url).setTransports(transports).call();
+        expect(lsRemoteText(result)).toBe(native.stdout);
+        const real = { n: realpathSync(dirs.n), o: realpathSync(dirs.o) };
+        expect(read(logs.o).replaceAll(real.o, "<base>")).toBe(
+          read(logs.n).replaceAll(real.n, "<base>"),
+        );
+        return read(logs.n).replaceAll(real.n, "<base>");
+      }
+
+      it("a bare repository discovered from its top: GIT_DIR=., in the git directory", async () => {
+        expect(await twin("b.git")).toBe("GIT_DIR=. PWD=<base>/b.git\n");
+      });
+
+      it("a bare repository discovered from a subdirectory: absolute, where git started", async () => {
+        expect(await twin("b.git/refs")).toBe("GIT_DIR=<base>/b.git PWD=<base>/b.git/refs\n");
+      });
+
+      it("GIT_DIR without GIT_WORK_TREE: as given, where git started", async () => {
+        expect(await twin("w/sub", { GIT_DIR: "../.git" })).toBe(
+          "GIT_DIR=../.git PWD=<base>/w/sub\n",
+        );
+      });
+
+      // review of #727: a host environment's $GIT_DIR (a submodule shares the superproject's,
+      // a library host passes `env` beside another discovery directory) applies only to the
+      // repository it names, resolved from where the process started; elsewhere the
+      // repository's own values stay (native git clears local_repo_env for submodules)
+      for (const [name, gitDirOf] of [
+        ["another repository's absolute $GIT_DIR", (d: string) => join(d, "b.git")],
+        ["a relative $GIT_DIR that names nothing from the process's directory", () => "../.git"],
+      ] as const) {
+        it(`${name}: the repository's own GIT_DIR and directory`, async () => {
+          const dirs = bases();
+          const log = `${dirs.o}.log`;
+          const g = await ours(rel(join(dirs.o, "w")), { GIT_DIR: gitDirOf(dirs.o) });
+          const transports = createDefaultTransports({
+            extExec: (c) =>
+              extExec(root, { calls: [], stderr: [] })({
+                ...c,
+                env: { ...c.env, REC_ENV_LOG: log },
+              }),
+          });
+          await g.lsRemote().setRemote(`ext::rec-env %s ${other}`).setTransports(transports).call();
+          expect(read(log)).toBe(`GIT_DIR=.git PWD=${realpathSync(join(dirs.o, "w"))}\n`);
+        });
+      }
+
+      it("a linked worktree: its real git directory, in the worktree", async () => {
+        expect(await twin("lw")).toBe("GIT_DIR=<base>/w/.git/worktrees/lw PWD=<base>/lw\n");
+      });
+
+      it("--separate-git-dir: the real git directory, in the worktree", async () => {
+        expect(await twin("sw")).toBe("GIT_DIR=<base>/sep.git PWD=<base>/sw\n");
+      });
+
+      it("clone --bare: the new repository's real path, where clone ran", async () => {
+        const k = counter++;
+        const dirs = { n: join(root, `envbare${k}-n`), o: join(root, `envbare${k}-o`) };
+        const logs = { n: `${dirs.n}.log`, o: `${dirs.o}.log` };
+        const url = `ext::rec-env %s ${other}`;
+        const native = gitRun(
+          root,
+          root,
+          ["clone", "-q", "--bare", url, dirs.n],
+          nativeEnv({ REC_ENV_LOG: logs.n }),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const transports = createDefaultTransports({
+          extExec: (c) =>
+            extExec(root, { calls: [], stderr: [] })({
+              ...c,
+              env: { ...c.env, REC_ENV_LOG: logs.o },
+            }),
+        });
+        await ourClone(root, dirs.o, (c) => c.setURI(url).setBare(true).setTransports(transports), {
+          bare: true,
+          extraEnv: nativeEnv(),
+        });
+        expect(read(logs.n)).toBe(`GIT_DIR=${dirs.n} PWD=${root}\n`);
+        expect(read(logs.o).replaceAll(dirs.o, "<dst>")).toBe(
+          read(logs.n).replaceAll(dirs.n, "<dst>"),
+        );
+        expect(cloneStateOf(root, dirs.o).refs).toBe(cloneStateOf(root, dirs.n).refs);
+      });
+
+      // promisor-remote.c fetch_objects: a child `git fetch` in git's directory (the worktree
+      // top), GIT_DIR inherited, so a relative path in the command is the top's
+      it("a lazy fetch from an ext:: promisor remote: GIT_DIR=.git, in the worktree top", async () => {
+        const k = counter++;
+        // a server with a blob to promise; ext:: sessions are v0: unadvertised wants allowed
+        const server = join(root, `lazy${k}.git`);
+        const work = join(root, `lazy${k}-work`);
+        git(root, "init", "-q", "-b", "main", work);
+        writeFileSync(join(work, "a.txt"), "a\n");
+        git(work, "add", "a.txt");
+        ticked(work, "commit", "-q", "-m", "a");
+        git(root, "clone", "-q", "--bare", work, server);
+        git(server, "config", "uploadpack.allowFilter", "true");
+        git(server, "config", "uploadpack.allowAnySHA1InWant", "true");
+        const dirs = { n: join(root, `envlazy${k}-n`), o: join(root, `envlazy${k}-o`) };
+        const logs = { n: `${dirs.n}.log`, o: `${dirs.o}.log` };
+        for (const d of Object.values(dirs)) {
+          const run = gitRun(
+            root,
+            root,
+            ["clone", "-q", "--no-checkout", "--filter=blob:none", `ext::git %s ${server}`, d],
+            nativeEnv(),
+          );
+          expect(run.status, run.stderr).toBe(0);
+          // ../lazy<k>.git from the top names the server; from sub/ it would name nothing
+          git(d, "config", "remote.origin.url", `ext::rec-env %s ../lazy${k}.git`);
+          mkdirSync(join(d, "sub"));
+        }
+        const native = gitRun(
+          root,
+          join(dirs.n, "sub"),
+          ["checkout", "-q", "main"],
+          nativeEnv({ REC_ENV_LOG: logs.n }),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const g = await ours(rel(dirs.o));
+        installPromisorFetcher(g.workingCopy, {
+          transports: createDefaultTransports({
+            extExec: (c) =>
+              extExec(join(dirs.o, "sub"), { calls: [], stderr: [] })({
+                ...c,
+                env: { ...c.env, REC_ENV_LOG: logs.o },
+              }),
+          }),
+        });
+        await g.checkout().setName("main").call();
+        expect(read(logs.n)).toBe(`GIT_DIR=.git PWD=${dirs.n}\n`);
+        expect(read(logs.o).replaceAll(dirs.o, "<repo>")).toBe(
+          read(logs.n).replaceAll(dirs.n, "<repo>"),
+        );
+        expect(git(dirs.o, "ls-files")).toBe(git(dirs.n, "ls-files"));
+      });
     });
   });
 
@@ -683,8 +903,9 @@ exec git "$@"
         const result = await command.call();
         // the tag backfill starts a second remote-ext helper that git disconnects before any
         // `connect`: remote-ext's "Bad command" on its stderr, with or without a program (a
-        // helper ours never starts); it has no newline of its own, so it may run into the next
-        // line git writes ("Bad commandFrom ext::...")
+        // helper ours never starts: a deliberate divergence, CLAUDE.md's `ext::` remotes,
+        // statewalker/webrun-vcs#692); it has no newline of its own, so it may run into the
+        // next line git writes ("Bad commandFrom ext::...")
         const theirs = native.stderr.replaceAll("Bad command", "").split("\n").filter(Boolean);
         // git's first line, before the ref lines
         expect(theirs[0]).toBe(WARNING);
@@ -789,6 +1010,70 @@ exec git "$@"
       expect(text).toBe(native.stdout);
       expect(command.getMessages()).toEqual([WARNING]);
       expect(command.getMessages().join("\n")).toBe(native.stderr.trimEnd());
+    });
+
+    // builtin/remote.c set_head -> get_remote_ref_states -> transport_get with remote->uploadpack
+    it("remote set-head -a with remote.<name>.uploadpack", async () => {
+      const dirs = pair("sethead");
+      for (const d of Object.values(dirs)) {
+        git(d, "remote", "add", "origin", url());
+        git(d, "config", "remote.origin.uploadpack", "foo");
+        gitRun(root, d, ["fetch", "-q", "origin"], nativeEnv());
+      }
+      const native = gitRun(root, dirs.n, ["remote", "set-head", "origin", "-a"], nativeEnv());
+      expect(native.status, native.stderr).toBe(0);
+      // the hooks' compatibility picks set-head's report: 2.43's "origin/HEAD set to main"
+      const g = await oursCompat(rel(dirs.o));
+      const command = g
+        .remoteSetHead()
+        .setRemoteName("origin")
+        .setAuto(true)
+        .setTransports(transportsFor(dirs.o, { calls: [], stderr: [] }));
+      expect(await command.call()).toBe("refs/remotes/origin/main");
+      expect(
+        command
+          .getMessages()
+          .map((l) => `${l}\n`)
+          .join(""),
+      ).toBe(native.stdout);
+      expect(command.getWarnings()).toEqual([WARNING]);
+      expect(command.getWarnings().join("\n")).toBe(native.stderr.trimEnd());
+      expect(git(dirs.o, "symbolic-ref", "refs/remotes/origin/HEAD")).toBe(
+        git(dirs.n, "symbolic-ref", "refs/remotes/origin/HEAD"),
+      );
+    });
+
+    // builtin/remote.c show: per remote, get_remote_ref_states' remote_get (2.5x's legacy
+    // warning) then its transport_get (the program's warning); 2.43 has no legacy warning
+    it("remote show a b: two legacy remotes files, each with remote.<name>.uploadpack", async () => {
+      const dirs = pair("legacy");
+      for (const d of Object.values(dirs)) {
+        mkdirSync(join(d, ".git", "remotes"));
+        for (const name of ["a", "b"]) {
+          writeFileSync(
+            join(d, ".git", "remotes", name),
+            `URL: ${url()}\nPull: refs/heads/main:refs/remotes/${name}/main\n`,
+          );
+          git(d, "config", `remote.${name}.uploadpack`, "foo");
+        }
+      }
+      const native = gitRun(root, dirs.n, ["remote", "show", "a", "b"], nativeEnv());
+      expect(native.status, native.stderr).toBe(0);
+      const g = await oursCompat(rel(dirs.o));
+      const command = g
+        .remoteShow()
+        .setRemoteNames("a", "b")
+        .setTransports(transportsFor(dirs.o, { calls: [], stderr: [] }));
+      expect(await command.callText()).toBe(native.stdout);
+      expect(command.getMessages().join("\n")).toBe(native.stderr.trimEnd());
+      const legacy = (name: string) =>
+        command.getMessages().findIndex((m) => m.includes(`"remotes/${name}"`));
+      const warnings = command.getMessages().flatMap((m, i) => (m === WARNING ? [i] : []));
+      expect(warnings).toHaveLength(2);
+      if (compatibility !== "2.43") {
+        // legacy(a), warn(a), legacy(b), warn(b)
+        expect([legacy("a"), warnings[0], legacy("b"), warnings[1]]).toEqual([0, 1, 2, 3]);
+      }
     });
   });
 });
