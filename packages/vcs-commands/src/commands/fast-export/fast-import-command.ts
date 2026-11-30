@@ -346,8 +346,8 @@ export class FastImportCommand extends PlumbingCommand {
       this.reader = this.inputStream.getReader();
       this.input = new Uint8Array(0);
     }
-    this.catBlobWriter = this.catBlobStream?.getWriter();
     try {
+      this.catBlobWriter = this.catBlobStream?.getWriter();
       if (!this.outputStream) return await super.call();
       const { sink, release } = writableSink(this.outputStream);
       this.setStdout(sink);
