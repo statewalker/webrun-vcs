@@ -1049,12 +1049,21 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
     if (this.editsLines()) {
       // git's remove_section: from each header naming the section to the next header,
       // every line goes (comments and blank lines too)
+      // (a header line goes whole when its first header names the section: the other
+      // headers on it, and the variables under them, go too)
       let removing = false;
+      const affected = new Set([canonical]);
       this.lines = this.lines.filter((line) => {
         if (line.kind === "section") removing = headerNames(line.text, canonical) > 0;
+        if (removing) {
+          const section = sectionOfLine(line);
+          if (section !== undefined) affected.add(section);
+          if (line.kind === "section")
+            for (const prior of line.priorSections ?? []) affected.add(prior);
+        }
         return !removing;
       });
-      this.reparseSections([canonical]);
+      this.reparseSections([...affected]);
       return;
     }
     this.removedSections.add(canonical);
@@ -1607,10 +1616,9 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
     this.lines.forEach((line, index) => {
       if (removed[index] || droppedLine(line)) return;
       if (line.kind === "section") {
-        const asRead =
-          !kept.has(index) &&
-          !keptSection.has(index) &&
-          !(line.inlineKey !== undefined && this.dirtyKeys.has(line.inlineKey));
+        // a header line whose inline variable changes is still split after its headers (git
+        // copies the file up to the header's end whatever it then writes for the variable)
+        const asRead = !kept.has(index) && !keptSection.has(index);
         if (asRead) {
           line.priorSections?.forEach((prior, at) => {
             insertionPoint.set(prior, index);
@@ -1642,6 +1650,27 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
     };
     // whether the last line written is one git writes anew (it ends it with a newline)
     let rewroteLast = false;
+    // A header line (`text`, the line at `index` as written), split after each of its headers
+    // that gets new lines there (splitAt keeps a section only while its insertion point is a
+    // header of this line)
+    const emitHeaderText = (text: string, index: number): void => {
+      const splits = [...splitAt]
+        .filter(([s2]) => insertionPoint.get(s2) === index && pendingBySection.has(s2))
+        .sort((x, y) => x[1] - y[1]);
+      if (splits.length === 0) {
+        out.push(text);
+        return;
+      }
+      const ends = headerEnds(text);
+      let from = 0;
+      for (const [s2, at] of splits) {
+        out.push(text.slice(from, ends[at]));
+        out.push(...pendingLines(s2));
+        filledSections.add(s2);
+        from = ends[at] ?? text.length;
+      }
+      out.push(text.slice(from));
+    };
 
     this.lines.forEach((line, index) => {
       const section = sectionOfLine(line);
@@ -1673,31 +1702,15 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
           const key = line.inlineKey;
           const slot = slotOf(key, line);
           if (slot?.kind === "keep") {
-            out.push(text);
+            emitHeaderText(text, index);
           } else {
-            out.push(headerOnly(text));
+            emitHeaderText(headerOnly(text), index);
             if (slot?.kind === "write") out.push(formatEntry(nameOf(key), slot.value));
             else if (!slot && !this.relocated.has(key)) emitValues(key);
             rewroteLast = true;
           }
         } else {
-          // splitAt keeps a section only while its insertion point is a header of this line
-          const splits = [...splitAt]
-            .filter(([s2]) => insertionPoint.get(s2) === index && pendingBySection.has(s2))
-            .sort((x, y) => x[1] - y[1]);
-          if (splits.length > 0) {
-            const ends = headerEnds(text);
-            let from = 0;
-            for (const [s2, at] of splits) {
-              out.push(text.slice(from, ends[at]));
-              out.push(...pendingLines(s2));
-              filledSections.add(s2);
-              from = ends[at] ?? text.length;
-            }
-            out.push(text.slice(from));
-          } else {
-            out.push(text);
-          }
+          emitHeaderText(text, index);
           rewroteLast = keptSection.has(index);
         }
       }
