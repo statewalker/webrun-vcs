@@ -19,6 +19,10 @@ import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
 import { openOursFromEnvironment } from "./repo-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
+/** Our compatibility: the native git's version (2.43, else 2.5x). */
+const nativeCompatibility = (): "2.43" | "2.56" =>
+  /^git version 2\.4\d\b/.test(execFileSync("git", ["--version"]).toString()) ? "2.43" : "2.56";
+
 const describeGit = nativeGitAvailable() && process.platform !== "win32" ? describe : describe.skip;
 
 let root: string;
@@ -515,6 +519,90 @@ describeGit("a corrupt index in a bare repository against native git", () => {
       true,
     );
     expect(outcomes.map((o) => o.status)).toEqual([0, 128]);
+  });
+
+  it("a read-tree whose tree cannot be read leaves the corrupt index refused", async () => {
+    // a tree naming a subtree the repository lacks: read-tree dies once its arguments passed
+    const blob = run(join(fixture(), "bare.git"), ["rev-parse", "HEAD:a"]).stdout.trim();
+    const listing = `040000 tree ${"1".repeat(40)}\tsub\n100644 blob ${blob}\ta\n`;
+    const top = run(
+      join(fixture(), "bare.git"),
+      ["mktree", "--missing"],
+      {},
+      listing,
+    ).stdout.trim();
+    const setup = (bare: string) => {
+      writeFileSync(join(bare, "index"), "garbage\n");
+      run(bare, ["mktree", "--missing"], {}, listing);
+    };
+    const dryRun: Ours = async (git) => {
+      try {
+        await git
+          .readTree()
+          .setCompatibility(nativeCompatibility())
+          .addTree(top)
+          .setDryRun(true)
+          .call();
+        return { status: 0, stdout: "", stderr: "" };
+      } catch (error) {
+        return died(error);
+      }
+    };
+    const after = [
+      { args: ["ls-files", "-s"], ours: lsFilesStage },
+      {
+        args: ["update-index", "--add", "--cacheinfo", `100644,${blob},g`],
+        ours: cacheInfo(0o100644, blob, "g"),
+      },
+    ];
+    const plain = await twins(
+      [
+        {
+          args: ["read-tree", top],
+          ours: async (git) => {
+            try {
+              await git.readTree().setCompatibility(nativeCompatibility()).addTree(top).call();
+              return { status: 0, stdout: "", stderr: "" };
+            } catch (error) {
+              return died(error);
+            }
+          },
+        },
+        ...after,
+      ],
+      undefined,
+      setup,
+      true,
+    );
+    expect(plain.map((o) => o.status)).toEqual([128, 128, 128]);
+    const dry = await twins(
+      [{ args: ["read-tree", "-n", top], ours: dryRun }, ...after],
+      undefined,
+      setup,
+      true,
+    );
+    expect(dry.map((o) => o.status)).toEqual([128, 128, 128]);
+  });
+
+  it("read-tree -n -m dies with git's line on a corrupt index", async () => {
+    const dryMerge: Ours = async (git) => {
+      try {
+        await git.readTree().addTree("HEAD").setMerge(true).setDryRun(true).call();
+        return { status: 0, stdout: "", stderr: "" };
+      } catch (error) {
+        return died(error);
+      }
+    };
+    const [outcome] = await twins(
+      [
+        { args: ["read-tree", "-n", "-m", "HEAD"], ours: dryMerge },
+        { args: ["ls-files", "-s"], ours: lsFilesStage },
+      ],
+      undefined,
+      (bare) => writeFileSync(join(bare, "index"), "garbage\n"),
+      true,
+    );
+    expect(outcome?.status).toBe(128);
   });
 
   it("without an index file, the readers see an empty index", async () => {

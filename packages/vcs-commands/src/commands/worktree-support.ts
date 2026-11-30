@@ -83,6 +83,9 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
         replaced: () => {
           readError = undefined;
         },
+        failedAgain: (error) => {
+          if (error instanceof IndexCorruptError) readError = error;
+        },
       })
     : undefined;
   const base = {
@@ -152,6 +155,8 @@ function unreadableIndexGuard(
     ensureRead: () => Promise<void>;
     refuse: () => unknown;
     replaced: () => void;
+    /** A read of the file failed: the refusal holds again (git reads it per process). */
+    failedAgain: (error: unknown) => void;
   },
 ): Staging {
   return new Proxy(staging, {
@@ -187,7 +192,12 @@ function unreadableIndexGuard(
       }
       if (key === "read") {
         return async () => {
-          await method.apply(target, []);
+          try {
+            await method.apply(target, []);
+          } catch (error) {
+            guard.failedAgain(error);
+            throw error;
+          }
           guard.replaced();
         };
       }
