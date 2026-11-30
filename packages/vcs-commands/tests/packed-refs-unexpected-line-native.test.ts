@@ -76,13 +76,7 @@ async function outcome(
 /** The native commands and our counterparts, compared by stdout, stderr and exit status. */
 async function expectSame(theirs: string, open: () => Promise<Git>, id: string) {
   const cases: [string[], (git: Git) => Promise<string>][] = [
-    [
-      ["for-each-ref"],
-      async (ours) => {
-        const refs = await ours.forEachRef().call();
-        return refs.map((r) => `${r.objectId} commit\t${r.name}\n`).join("");
-      },
-    ],
+    [["for-each-ref"], async (ours) => (await ours.forEachRef().call()).output],
     [["rev-parse", "x"], async (ours) => `${await ours.revParse().setRevision("x").call()}\n`],
     // (no update-ref command of ours: a branch creation is the same ref transaction)
     [
