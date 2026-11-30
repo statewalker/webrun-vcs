@@ -460,6 +460,11 @@ export function checkPickaxeOptions(o: DiffTextOptions): void {
   }
 }
 
+/** diff_populate_filespec's death on a blob the repository does not have */
+function unreadableBlob(id: string): GitApiError {
+  return new GitApiError(`fatal: unable to read ${id}`).withExitCode(128);
+}
+
 /** git's status letters `--diff-filter` takes (`diff_status_letters`) */
 const FILTER_LETTERS = "ACDMRTXU*B";
 
@@ -3592,16 +3597,24 @@ export class DiffCommand extends GitCommand<DiffEntry[]> {
         size: async (c, role) => {
           const e = byPath.get(`${role === "source" ? "s" : "d"}:${c.path}`);
           if (role === "destination" && e?.readNew) return (await e.readNew()).length;
+          let size: number | undefined;
           try {
-            return await this.blobs.size(c.id);
+            size = await this.blobs.size(c.id);
           } catch {
-            return undefined;
+            size = undefined;
           }
+          // diff_populate_filespec dies on an object it cannot read (size -1: none, or no blob)
+          if ((size === undefined || size < 0) && !(await this.blobs.has(c.id))) {
+            throw unreadableBlob(c.id);
+          }
+          return size !== undefined && size >= 0 ? size : undefined;
         },
         load: async (c, role) => {
           const e = byPath.get(`${role === "source" ? "s" : "d"}:${c.path}`);
           if (role === "destination" && e?.readNew) return e.readNew();
-          return collectChunks((await this.blobs.load(c.id)) ?? []);
+          const content = await this.blobs.load(c.id);
+          if (!content) throw unreadableBlob(c.id);
+          return collectChunks(content);
         },
       },
     );

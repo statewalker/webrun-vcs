@@ -33,6 +33,7 @@ export abstract class DiffPlumbingCommand extends GitCommand<Uint8Array> {
   protected textOptions: DiffTextOptions = {};
   protected pathspec: string[] = [];
   private abbrevGiven = false;
+  private renameLimit?: number;
 
   /**
    * The outputs, as their options ask (`--raw`, `-p`, `--stat`, `--name-only`...; the raw
@@ -67,6 +68,13 @@ export abstract class DiffPlumbingCommand extends GitCommand<Uint8Array> {
     this.checkCallable();
     this.abbrevGiven = true;
     if (length !== undefined) this.textOptions = { ...this.textOptions, abbrev: length };
+    return this;
+  }
+
+  /** `-l<n>`: the rename/copy detection's limit (default `diff.renameLimit`, 1000) */
+  setRenameLimit(limit: number): this {
+    this.checkCallable();
+    this.renameLimit = limit;
     return this;
   }
 
@@ -111,6 +119,7 @@ export abstract class DiffPlumbingCommand extends GitCommand<Uint8Array> {
   protected diffCommand(): DiffCommand {
     const diff = new DiffCommand(this.workingCopy).shareReadsOf(this);
     diff.setRenames(false).setOptions(this.plumbingOptions());
+    if (this.renameLimit !== undefined) diff.setRenameLimit(this.renameLimit);
     if (this.pathspec.length > 0) diff.setPathspec(this.pathspec);
     return diff;
   }

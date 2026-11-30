@@ -36,9 +36,15 @@ export function runNative(
 }
 
 /** Ours for the same argv: stdout as latin1 (git's bytes), or the error's exit status */
-export async function runOurs(git: Git, args: string[], input?: string): Promise<NativeRun> {
+export async function runOurs(
+  git: Git,
+  args: string[],
+  input?: string,
+  /** Options argv cannot give (a native git version's behaviour) */
+  extra: DiffTextOptions = {},
+): Promise<NativeRun> {
   try {
-    const bytes = await oursCommand(git, args, input);
+    const bytes = await oursCommand(git, args, input, extra);
     return { stdout: Buffer.from(bytes).toString("latin1"), stderr: "", status: 0 };
   } catch (e) {
     const err = e as { message?: string; exitCode?: number };
@@ -46,10 +52,15 @@ export async function runOurs(git: Git, args: string[], input?: string): Promise
   }
 }
 
-function oursCommand(git: Git, argv: string[], input?: string): Promise<Uint8Array> {
+function oursCommand(
+  git: Git,
+  argv: string[],
+  input?: string,
+  extra: DiffTextOptions = {},
+): Promise<Uint8Array> {
   const [name, ...args] = argv;
   const formats: DiffOutputFormat[] = [];
-  const options: DiffTextOptions = {};
+  const options: DiffTextOptions = { ...extra };
   const positional: string[] = [];
   const paths: string[] = [];
   let abbrev: number | true | undefined;
@@ -62,6 +73,7 @@ function oursCommand(git: Git, argv: string[], input?: string): Promise<Uint8Arr
   let cached = false;
   let noCommitId = false;
   let pretty: string | undefined;
+  let renameLimit: number | undefined;
   let dashdash = false;
   for (const arg of args) {
     if (dashdash) {
@@ -93,10 +105,16 @@ function oursCommand(git: Git, argv: string[], input?: string): Promise<Uint8Arr
     else if (arg === "--full-index") options.fullIndex = true;
     else if (arg === "--find-copies-harder") options.findCopiesHarder = true;
     else if (arg === "-M") options.findRenames = true;
+    else if (arg.startsWith("-M")) options.findRenames = arg.slice(2);
     else if (arg === "-C") {
       if (options.findCopies) options.findCopiesHarder = true;
       options.findCopies = true;
+    } else if (arg.startsWith("-C")) {
+      if (options.findCopies) options.findCopiesHarder = true;
+      options.findCopies = arg.slice(2);
     } else if (arg === "-B") options.breakRewrites = true;
+    else if (arg.startsWith("-B")) options.breakRewrites = arg.slice(2);
+    else if (/^-l\d+$/.test(arg)) renameLimit = Number(arg.slice(2));
     else if (arg.startsWith("--diff-filter=")) options.diffFilter = arg.slice(14);
     else if (arg === "--cached") cached = true;
     else if (arg === "--no-commit-id") noCommitId = true;
@@ -113,6 +131,7 @@ function oursCommand(git: Git, argv: string[], input?: string): Promise<Uint8Arr
       setPathspec(p: string[]): T;
       setAbbrev(n?: number): T;
       setNullTerminated(z: boolean): T;
+      setRenameLimit(n: number): T;
     },
   >(
     command: T,
@@ -122,6 +141,7 @@ function oursCommand(git: Git, argv: string[], input?: string): Promise<Uint8Arr
     if (paths.length > 0) command.setPathspec(paths);
     if (abbrev !== undefined) command.setAbbrev(abbrev === true ? undefined : abbrev);
     if (z) command.setNullTerminated(true);
+    if (renameLimit !== undefined) command.setRenameLimit(renameLimit);
     return command;
   };
   if (name === "diff-tree") {
