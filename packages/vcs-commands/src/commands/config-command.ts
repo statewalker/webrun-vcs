@@ -37,8 +37,10 @@
 import {
   CONFIG_REGEX_NONE,
   type ConfigFileLocation,
+  ConfigIncludeDepthError,
   ConfigParseError,
   type ConfigScope,
+  type ConfigValueOrigin,
   GitWorkingCopyConfig,
   parseConfigKey,
   prepareConfigComment,
@@ -131,6 +133,8 @@ class Refusal {
   constructor(
     readonly exitCode: number,
     readonly lines: string[],
+    /** The entries git's `--list` printed before it died */
+    readonly listed?: QueryEntry[],
   ) {}
 }
 
@@ -850,7 +854,16 @@ export class ConfigCommand extends GitCommand<ConfigCommandResult> {
 
   /** `list` / `--list`: builtin/config.c's `show_all_config` over the whole read. */
   private async runList(): Promise<ConfigCommandResult> {
-    const entries = await this.readEntries(true);
+    let entries: QueryEntry[];
+    let death: Refusal | undefined;
+    try {
+      entries = await this.readEntries(true);
+    } catch (error) {
+      // git prints each entry as it reads it: those before its death are on stdout
+      if (!(error instanceof Refusal) || !error.listed) throw error;
+      death = error;
+      entries = error.listed;
+    }
     const display = this.display(true);
     const errors: string[] = [];
     let stdout = "";
@@ -866,6 +879,7 @@ export class ConfigCommand extends GitCommand<ConfigCommandResult> {
       if ("text" in formatted) stdout += formatted.text;
       else if ("error" in formatted) errors.push(...formatted.error);
     }
+    if (death) return { ...result(death.exitCode, [...errors, ...death.lines]), stdout };
     return { ...result(0, [...this.warnings, ...errors]), stdout };
   }
 
@@ -1000,6 +1014,18 @@ export class ConfigCommand extends GitCommand<ConfigCommandResult> {
             ? "system"
             : "local";
     let failure: string | undefined;
+    const toQuery = (e: ConfigValueOrigin & { key: string }): QueryEntry => {
+      const bare = (path: string) => path.replace(/^\/+/, "");
+      const own = e.file === undefined || bare(e.file) === bare(location.path);
+      return {
+        key: e.key,
+        text: e.text,
+        origin: "file",
+        name: own ? (scope === "local" ? bare(location.name) : location.name) : (e.file as string),
+        scope,
+        ...(e.line !== undefined ? { line: e.line } : {}),
+      };
+    };
     const reader = new GitWorkingCopyConfig(
       {
         read: async (path) => {
@@ -1032,8 +1058,18 @@ export class ConfigCommand extends GitCommand<ConfigCommandResult> {
     try {
       await reader.load();
     } catch (error) {
+      const listed = (error as ConfigParseError).entriesBefore?.map(toQuery);
       if (error instanceof ConfigParseError) {
-        throw fatal(`bad config line ${error.line} in file ${location.name}`);
+        // an included file is named as git names it; the file read, as given
+        const name = error.details.included ? error.file : location.name;
+        throw new Refusal(
+          128,
+          [...error.messages, `fatal: bad config line ${error.line} in file ${name}`],
+          listed,
+        );
+      }
+      if (error instanceof ConfigIncludeDepthError) {
+        throw new Refusal(128, error.message.split("\n"), listed);
       }
       throw error;
     }
@@ -1047,22 +1083,7 @@ export class ConfigCommand extends GitCommand<ConfigCommandResult> {
     return reader
       .listWithOrigin()
       .filter((e) => e.scope !== "worktree")
-      .map((e) => {
-        const bare = (path: string) => path.replace(/^\/+/, "");
-        const own = e.file === undefined || bare(e.file) === bare(location.path);
-        return {
-          key: e.key,
-          text: e.text,
-          origin: "file",
-          name: own
-            ? scope === "local"
-              ? bare(location.name)
-              : location.name
-            : (e.file as string),
-          scope,
-          ...(e.line !== undefined ? { line: e.line } : {}),
-        };
-      });
+      .map(toQuery);
   }
 
   /** `--blob=<blob-ish>`: git's `git_config_from_blob_ref`. */
