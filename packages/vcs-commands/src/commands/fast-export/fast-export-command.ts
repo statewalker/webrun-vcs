@@ -37,7 +37,9 @@ import {
   treePathspec,
 } from "../pathspec.js";
 import { PlumbingCommand, PlumbingError } from "../plumbing-command.js";
+import { CommitFilters } from "../rev-filter/index.js";
 import { RevListCommand } from "../rev-list-command.js";
+import { isRevisionOption } from "../revision-options.js";
 import {
   type FastMarksFiles,
   latin1,
@@ -334,6 +336,27 @@ export class FastExportCommand extends PlumbingCommand {
     return this;
   }
 
+  /**
+   * What the command's standard input holds, read by a `--stdin` argument as git's
+   * setup_revisions reads it (revisions, `--not`, `--` then paths; see
+   * `RevListCommand.addStdin`). Without it `--stdin` reads nothing.
+   *
+   * @example
+   * ```typescript
+   * // printf 'main\n^v1\n' | git fast-export --stdin
+   * await git.fastExport().addArgument("--stdin").setStdin("main\n^v1\n").callOutput();
+   * ```
+   */
+  setStdin(input: string | Uint8Array): this {
+    this.checkCallable();
+    this.stdin = input;
+    return this;
+  }
+
+  private stdin?: string | Uint8Array;
+  /** A `--remove-empty` among the arguments (refused with paths) */
+  private removeEmpty?: string;
+
   /** `--progress=<n>`: a `progress <n> objects` line after every n objects. */
   setProgressEvery(every: number): this {
     this.checkCallable();
@@ -504,6 +527,8 @@ export class FastExportCommand extends PlumbingCommand {
     // the command line's entries (rev_cmdline_info), objects as named
     const parsed = await this.revList().setCommittish(false).resolve();
     const paths = [...this.paths, ...parsed.paths];
+    // remove_empty_trees prunes only a pathspec-limited history
+    if (paths.length > 0 && this.removeEmpty !== undefined) this.notSupported(this.removeEmpty);
     if (paths.length > 0) {
       const items = paths.map((p) => parsePathspecItem(p));
       // parse_pathspec: only exclusions match everything else
@@ -669,8 +694,10 @@ export class FastExportCommand extends PlumbingCommand {
   /**
    * The walk options setup_revisions reads among fast-export's arguments, before its own `--`
    * and `--end-of-options`: by position, how each changes the walk (a sort order returned).
-   * Ref options (`--all`, `--glob <pattern>`...) stay revisions. Any other option is one
-   * setup_revisions leaves in argv, or one the walk cannot take yet: fast-export's usage.
+   * Ref options (`--all`, `--glob <pattern>`...) stay revisions. An option setup_revisions
+   * takes that the walk cannot apply yet (`--reflog`, `--no-walk`, `--remove-empty` with
+   * paths, diff options...) is refused as not supported; any other option is one
+   * setup_revisions leaves in argv: fast-export's usage.
    * `--reverse` changes nothing: the walk is reversed after setup_revisions (`revs.reverse = 1`).
    */
   private walkOptions(
@@ -687,6 +714,12 @@ export class FastExportCommand extends PlumbingCommand {
       return Number.parseInt(value, 10);
     };
     const date = (value: string) => approxidateCareful(value).timestamp;
+    /** `--min-parents`/`--max-parents` as the options left them, and the last one's place */
+    const parents = { min: 0, max: -1, at: -1 };
+    let noWalk: string | undefined;
+    /** the last count given: get_revision takes a negative one for no limit */
+    let lastCount: { at: number; n: number } | undefined;
+    let removeEmpty: string | undefined;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i] as string;
       if (arg === "--" || arg === "--end-of-options") break;
@@ -715,9 +748,6 @@ export class FastExportCommand extends PlumbingCommand {
         case "--full-history":
           set(i, (cmd) => cmd.setFullHistory(true));
           continue;
-        case "--no-merges":
-          set(i, (cmd) => cmd.setNoMerges(true));
-          continue;
         case "--simplify-merges":
           set(i, (cmd) => cmd.setSimplifyMerges(true));
           continue;
@@ -726,12 +756,125 @@ export class FastExportCommand extends PlumbingCommand {
           continue;
         case "-n":
         case "--max-count": {
-          const n = count(args[i + 1]);
-          set(i, (cmd) => cmd.setMaxCount(n));
+          lastCount = { at: i, n: count(args[i + 1]) };
+          set(i, () => undefined);
           options.set(i + 1, () => undefined);
           i++;
           continue;
         }
+        case "--simplify-by-decoration":
+          set(i, (cmd) => cmd.setSimplifyByDecoration(true));
+          continue;
+        case "--dense":
+        case "--sparse":
+          set(i, (cmd) => cmd.setDense(arg === "--dense"));
+          continue;
+        case "--show-pulls":
+          set(i, (cmd) => cmd.setShowPulls(true));
+          continue;
+        case "--cherry-pick":
+          set(i, (cmd) => cmd.setCherryPick(true));
+          continue;
+        case "--cherry-mark":
+          set(i, (cmd) => cmd.setCherryMark(true));
+          continue;
+        case "--cherry":
+          set(i, (cmd) => cmd.setCherry(true));
+          continue;
+        case "--left-only":
+          set(i, (cmd) => cmd.setLeftOnly(true));
+          continue;
+        case "--right-only":
+          set(i, (cmd) => cmd.setRightOnly(true));
+          continue;
+        case "--all-match":
+          set(i, (cmd) => cmd.setAllMatch(true));
+          continue;
+        case "--invert-grep":
+          set(i, (cmd) => cmd.setInvertGrep(true));
+          continue;
+        case "-i":
+        case "--regexp-ignore-case":
+          set(i, (cmd) => cmd.setRegexpIgnoreCase(true));
+          continue;
+        case "--basic-regexp":
+          set(i, (cmd) => cmd.setPatternType("basic"));
+          continue;
+        case "-E":
+        case "--extended-regexp":
+          set(i, (cmd) => cmd.setPatternType("extended"));
+          continue;
+        case "-F":
+        case "--fixed-strings":
+          set(i, (cmd) => cmd.setPatternType("fixed"));
+          continue;
+        case "-P":
+        case "--perl-regexp":
+          set(i, (cmd) => cmd.setPatternType("perl"));
+          continue;
+        case "--stdin":
+          set(i, (cmd) => cmd.addStdin(this.stdinText()));
+          continue;
+        case "--remove-empty":
+          // remove_empty_trees: it only prunes a pathspec-limited history
+          removeEmpty = arg;
+          set(i, () => undefined);
+          continue;
+        case "--do-walk":
+          noWalk = undefined;
+          set(i, () => undefined);
+          continue;
+        case "--merges":
+        case "--no-merges":
+        case "--no-min-parents":
+        case "--no-max-parents":
+          if (arg === "--merges") parents.min = 2;
+          else if (arg === "--no-merges") parents.max = 1;
+          else if (arg === "--no-min-parents") parents.min = 0;
+          else parents.max = -1;
+          parents.at = i;
+          set(i, () => undefined);
+          continue;
+      }
+      const grep = /^--(author|committer|grep)(?:=(.*))?$/s.exec(arg);
+      const parentLimit = /^--(min|max)-parents=(.*)$/s.exec(arg);
+      if (grep) {
+        let value = grep[2];
+        if (value === undefined) {
+          // parse_long_opt: the pattern is the next argument
+          value = args[i + 1];
+          if (value === undefined) this.usage();
+          options.set(i + 1, () => undefined);
+        }
+        const pattern = value;
+        const kind = grep[1];
+        set(i, (cmd) =>
+          kind === "author"
+            ? cmd.addAuthor(pattern)
+            : kind === "committer"
+              ? cmd.addCommitter(pattern)
+              : cmd.addGrep(pattern),
+        );
+        if (grep[2] === undefined) i++;
+        continue;
+      }
+      if (parentLimit) {
+        // revision.c: atoi in 2.43, parse_count (git dies on what is no integer) in 2.5x
+        const text = parentLimit[2] as string;
+        if (this.compatibility !== "2.43" && !/^\s*[+-]?\d+$/.test(text)) {
+          throw new PlumbingError(`fatal: '${text}': not an integer`, 128);
+        }
+        const n = Number.parseInt(/^\s*[+-]?\d+/.exec(text)?.[0] ?? "0", 10);
+        if (parentLimit[1] === "min") parents.min = n;
+        else parents.max = n;
+        parents.at = i;
+        set(i, () => undefined);
+        continue;
+      }
+      if (/^--no-walk(=.*)?$/s.test(arg)) {
+        noWalk = arg;
+        set(i, () => undefined);
+        continue;
       }
       const ancestry = /^--ancestry-path=(.*)$/s.exec(arg);
       const maxCount = /^(?:--max-count=|-n)(.*)$/s.exec(arg) ?? /^-(\d+)$/.exec(arg);
@@ -741,8 +884,8 @@ export class FastExportCommand extends PlumbingCommand {
         const c = ancestry[1] as string;
         set(i, (cmd) => cmd.addAncestryPath(c));
       } else if (maxCount) {
-        const n = count(maxCount[1]);
-        set(i, (cmd) => cmd.setMaxCount(n));
+        lastCount = { at: i, n: count(maxCount[1]) };
+        set(i, () => undefined);
       } else if (skip) {
         const n = count(skip[1]);
         set(i, (cmd) => cmd.setSkip(n));
@@ -759,11 +902,42 @@ export class FastExportCommand extends PlumbingCommand {
         if (m[1] === "since" || m[1] === "after" || m[1] === "max-age") {
           set(at, (cmd) => cmd.setSince(t));
         } else set(at, (cmd) => cmd.setUntil(t));
+      } else if (isRevisionOption(arg)) {
+        this.notSupported(arg);
       } else {
         this.usage();
       }
     }
+    if (lastCount !== undefined && lastCount.n >= 0) {
+      const n = lastCount.n;
+      set(lastCount.at, (cmd) => cmd.setMaxCount(n));
+    }
+    if (noWalk !== undefined) this.notSupported(noWalk);
+    this.removeEmpty = removeEmpty;
+    if (parents.at >= 0) {
+      const { min, max } = parents;
+      set(parents.at, (cmd) => cmd.addCommitFilter(CommitFilters.parents(min, max)));
+    }
     return options;
+  }
+
+  /**
+   * An option setup_revisions takes that this walk cannot apply yet: refused rather than
+   * ignored (it would change what git exports).
+   */
+  private notSupported(arg: string): never {
+    const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+    throw new PlumbingError(
+      `fatal: fast-export option '${name}' is not supported by webrun-vcs`,
+      128,
+    );
+  }
+
+  /** What `--stdin` reads: {@link setStdin}'s input, else nothing */
+  private stdinText(): string {
+    const input = this.stdin;
+    if (input === undefined) return "";
+    return typeof input === "string" ? input : decodeGitPath(input);
   }
 
   private marksFilesOrDie(): FastMarksFiles {

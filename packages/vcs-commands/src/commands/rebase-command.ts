@@ -98,6 +98,7 @@ import {
   cleanupMessage,
   createAutostash,
   moveHeadAsReset,
+  refuseMalformedAuthor,
   removeBranchState,
   resetMerge,
   saveAutostash,
@@ -2160,6 +2161,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
   ): Promise<PickOutcome> {
     const commit = await this.commits.load(item.id);
     if (!commit) throw new CommitNotFoundError(item.id);
+    refuseMalformedAuthor(item.id, commit.author);
     const headId = await this.resolveHead();
     const signoff = await state.exists(`${DIR}/signoff`);
     const fixup = isFixup(item.action);

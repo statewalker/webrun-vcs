@@ -2,7 +2,7 @@
  * A `ReflogReader` over reflog lines kept in memory (or loaded from a store).
  */
 import { nullObjectIdLike } from "@statewalker/vcs-utils/hash";
-import { parsePersonIdent } from "../format/person-ident.js";
+import { parseStrictPersonIdent } from "../format/person-ident.js";
 import type { ReflogLine } from "./ref-batch.js";
 import type { ReflogEntry, ReflogReader } from "./reflog-types.js";
 
@@ -64,7 +64,7 @@ export function reflogEntryOf(line: ReflogLine): ReflogEntry {
   return {
     oldId: line.oldId,
     newId: line.newId,
-    who: parsePersonIdent(line.ident),
+    who: parseStrictPersonIdent(line.ident),
     comment: line.message,
   };
 }
