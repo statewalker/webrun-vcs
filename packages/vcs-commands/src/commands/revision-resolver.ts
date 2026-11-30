@@ -39,7 +39,7 @@ import {
   MINIMUM_ABBREV_LENGTH,
   objectFormatOf,
 } from "@statewalker/vcs-core";
-import { PackedRefsUnterminatedLineError } from "@statewalker/vcs-store-files";
+import { PackedRefsInvalidLineError } from "@statewalker/vcs-store-files";
 import { compilePosixRegex, isNullObjectId, parseGitBool } from "@statewalker/vcs-utils";
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { Staging, WorkingCopy } from "@statewalker/vcs-working-tree";
@@ -1521,7 +1521,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<T | undefined> {
   try {
     return await fn();
   } catch (error) {
-    if (error instanceof PackedRefsUnterminatedLineError) throw error;
+    if (error instanceof PackedRefsInvalidLineError) throw error;
     return undefined;
   }
 }

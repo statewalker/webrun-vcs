@@ -31,30 +31,74 @@ import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { isBeyondSymlinkError } from "@statewalker/vcs-utils/files";
 
 /**
- * A packed-refs file git refuses to read (packed-backend.c `verify_buffer_safe`): its last
- * line has no newline. git dies `unterminated line in <path>: <line>` wherever it reads
- * packed-refs (a listing, a lookup the loose refs do not answer, a transaction, pack-refs),
- * the line cut to 75 characters and `...` when it has 80 or more. {@link message} names the
- * file by the store's path; commands name it as git does (`.git/packed-refs`).
+ * A packed-refs file git refuses to read (packed-backend.c `create_snapshot`): git dies
+ * through `die_invalid_line` wherever it reads packed-refs (a listing, a lookup the loose
+ * refs do not answer, a transaction, pack-refs). {@link message} names the file by the
+ * store's path; commands name it as git does (`.git/packed-refs`) through
+ * {@link packedRefsLineMessage}.
  */
-export class PackedRefsUnterminatedLineError extends Error {
+export abstract class PackedRefsInvalidLineError extends Error {
+  /** git's word for the refusal: `unterminated` or `unexpected` */
+  abstract readonly kind: "unterminated" | "unexpected";
+
   constructor(
     /** The packed-refs file as the store's FilesApi names it */
     readonly path: string,
-    /** The unterminated last line */
+    /** The refused line, without its newline */
     readonly line: string,
+    message: string,
   ) {
-    super(unterminatedLineMessage(path, line));
+    super(message);
+  }
+}
+
+/**
+ * The last line of packed-refs has no newline (`verify_buffer_safe`, `die_unterminated_line`):
+ * `unterminated line in <path>: <line>`.
+ */
+export class PackedRefsUnterminatedLineError extends PackedRefsInvalidLineError {
+  readonly kind = "unterminated";
+
+  constructor(path: string, line: string) {
+    super(path, line, unterminatedLineMessage(path, line));
     this.name = "PackedRefsUnterminatedLineError";
   }
 }
 
-/** packed-backend.c `die_unterminated_line`'s message for `path` (without `fatal: `). */
-export function unterminatedLineMessage(path: string, line: string): string {
+/**
+ * A line of packed-refs git refuses before reading any ref (`die_invalid_line`: `unexpected
+ * line in <path>: <line>`): a first line starting with `#` that is not `# pack-refs with:`,
+ * a last record shorter than the hex width plus 2 with its newline (`verify_buffer_safe`),
+ * or, in a file whose header does not claim `sorted`, a record's first line shorter than the
+ * hex width plus 2 (`sort_snapshot`).
+ */
+export class PackedRefsUnexpectedLineError extends PackedRefsInvalidLineError {
+  readonly kind = "unexpected";
+
+  constructor(path: string, line: string) {
+    super(path, line, packedRefsLineMessage("unexpected", path, line));
+    this.name = "PackedRefsUnexpectedLineError";
+  }
+}
+
+/**
+ * packed-backend.c's `die_invalid_line`/`die_unterminated_line` message for `path` (without
+ * `fatal: `): the line cut to 75 bytes and `...` when it has 80 or more.
+ */
+export function packedRefsLineMessage(
+  kind: "unterminated" | "unexpected",
+  path: string,
+  line: string,
+): string {
   // (git counts bytes: a cut inside a UTF-8 sequence keeps its bytes as escapes)
   const bytes = encodeGitPath(line);
   const shown = bytes.length < 80 ? line : `${decodeGitPath(bytes.subarray(0, 75))}...`;
-  return `unterminated line in ${path}: ${shown}`;
+  return `${kind} line in ${path}: ${shown}`;
+}
+
+/** packed-backend.c `die_unterminated_line`'s message for `path` (without `fatal: `). */
+export function unterminatedLineMessage(path: string, line: string): string {
+  return packedRefsLineMessage("unterminated", path, line);
 }
 
 /**
@@ -66,6 +110,59 @@ export function unterminatedLineMessage(path: string, line: string): string {
 export function assertPackedRefsTerminated(text: string, path: string): void {
   if (text.length === 0 || text.endsWith("\n")) return;
   throw new PackedRefsUnterminatedLineError(path, text.slice(text.lastIndexOf("\n") + 1));
+}
+
+/** The length in bytes of `text` (decoded with `decodeGitPath`) when under `limit`. */
+function byteLengthBelow(text: string, limit: number): boolean {
+  // a character is at least one byte
+  return text.length < limit && encodeGitPath(text).length < limit;
+}
+
+/**
+ * Refuses packed-refs text as packed-backend.c's `create_snapshot` does before reading any
+ * ref (git 2.43, 2.5x and master alike): the header (`# pack-refs with:` when the first line
+ * starts with `#`), `verify_buffer_safe` (the last line terminated, the last record, a ref
+ * line and the `^` line after it, at least `hexLength + 2` bytes with its newline) and, when
+ * the header does not claim `sorted`, `sort_snapshot` (every record's first line at least
+ * `hexLength + 2` bytes). An empty file is no refs.
+ *
+ * @param hexLength The repository's object id width in hex digits (40, or 64 for SHA-256)
+ * @throws PackedRefsUnterminatedLineError
+ * @throws PackedRefsUnexpectedLineError
+ */
+export function verifyPackedRefs(text: string, path: string, hexLength = 40): void {
+  if (text.length === 0) return;
+  let start = 0;
+  let sorted = false;
+  if (text.startsWith("#")) {
+    const eol = text.indexOf("\n");
+    if (eol < 0) throw new PackedRefsUnterminatedLineError(path, text);
+    const header = text.slice(0, eol);
+    if (!header.startsWith("# pack-refs with:")) {
+      throw new PackedRefsUnexpectedLineError(path, header);
+    }
+    sorted = header.slice("# pack-refs with:".length).split(" ").includes("sorted");
+    start = eol + 1;
+  }
+  if (start === text.length) return;
+  assertPackedRefsTerminated(text, path);
+  // verify_buffer_safe: find_start_of_record backs over a `^` line to its ref line
+  const lineStart = (at: number) => (at <= 0 ? 0 : text.lastIndexOf("\n", at - 1) + 1);
+  let last = Math.max(start, lineStart(text.length - 1));
+  while (last > start && text[last] === "^") last = Math.max(start, lineStart(last - 1));
+  if (byteLengthBelow(text.slice(last), hexLength + 2)) {
+    throw new PackedRefsUnexpectedLineError(path, text.slice(last, text.indexOf("\n", last)));
+  }
+  if (sorted) return;
+  // sort_snapshot: each record's first line, its `^` line kept with it
+  let pos = start;
+  while (pos < text.length) {
+    const eol = text.indexOf("\n", pos);
+    const line = text.slice(pos, eol);
+    if (byteLengthBelow(line, hexLength + 2)) throw new PackedRefsUnexpectedLineError(path, line);
+    pos = eol + 1;
+    if (text[pos] === "^") pos = text.indexOf("\n", pos) + 1;
+  }
 }
 
 /**
@@ -88,7 +185,11 @@ export interface PackedRefs {
 export async function readPackedRefs(
   files: FilesApi,
   gitDir: string,
-  options: { strict?: boolean } = {},
+  options: {
+    strict?: boolean;
+    /** The repository's object id width in hex digits (40, or 64 for SHA-256) */
+    hexLength?: number;
+  } = {},
 ): Promise<PackedRefs> {
   const packedRefsPath = joinPath(gitDir, PACKED_REFS);
 
@@ -97,7 +198,7 @@ export async function readPackedRefs(
     // Only a missing file is no packed refs: a failed read or a bad line throws
     if ((await files.stats(packedRefsPath))?.kind !== "file") return { refs: [], peeled: false };
     const text = decodeGitPath(await readFile(files, packedRefsPath));
-    assertPackedRefsTerminated(text, packedRefsPath);
+    verifyPackedRefs(text, packedRefsPath, options.hexLength);
     const parsed = parsePackedRefs(text);
     for (const r of parsed.refs) {
       if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(r.objectId ?? "") || !r.name) {
@@ -116,7 +217,7 @@ export async function readPackedRefs(
     return { refs: [], peeled: false };
   }
 
-  assertPackedRefsTerminated(content, packedRefsPath);
+  verifyPackedRefs(content, packedRefsPath, options.hexLength);
   return parsePackedRefs(content);
 }
 
@@ -210,8 +311,9 @@ export async function findPackedRef(
   files: FilesApi,
   gitDir: string,
   refName: string,
+  options: { hexLength?: number } = {},
 ): Promise<Ref | undefined> {
-  const { refs } = await readPackedRefs(files, gitDir);
+  const { refs } = await readPackedRefs(files, gitDir, options);
   return refs.find((r) => r.name === refName);
 }
 

@@ -71,6 +71,11 @@ export class FileRefStore implements Refs {
 
   private transactionHook?: RefTransactionHook;
 
+  /** How refs are read: packed-refs lines measured by the repository's id width */
+  private get readOptions(): { hexLength?: number } {
+    return this.objectFormat ? { hexLength: this.objectFormat.hexLength } : {};
+  }
+
   constructor(
     private readonly files: FilesApi,
     private readonly gitDir: string,
@@ -189,14 +194,14 @@ export class FileRefStore implements Refs {
    * Read a ref by exact name
    */
   async get(refName: string): Promise<Ref | SymbolicRef | undefined> {
-    return readRef(this.files, this.gitDir, refName);
+    return readRef(this.files, this.gitDir, refName, this.readOptions);
   }
 
   /**
    * Resolve a ref to its final object ID (follows symbolic refs)
    */
   async resolve(refName: string): Promise<Ref | undefined> {
-    return resolveRef(this.files, this.gitDir, refName);
+    return resolveRef(this.files, this.gitDir, refName, this.readOptions);
   }
 
   /**
@@ -211,7 +216,7 @@ export class FileRefStore implements Refs {
    * List all refs matching a prefix
    */
   async *list(prefix?: string): AsyncIterable<Ref | SymbolicRef> {
-    const allRefs = await readAllRefs(this.files, this.gitDir, prefix ?? "");
+    const allRefs = await readAllRefs(this.files, this.gitDir, prefix ?? "", this.readOptions);
     for (const ref of allRefs) {
       yield ref;
     }
