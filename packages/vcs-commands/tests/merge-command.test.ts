@@ -1,8 +1,8 @@
 /**
- * Tests for MergeCommand
- *
- * Based on JGit's MergeCommandTest.java
- * Tests run against all storage backends (Memory, SQL).
+ * Tests for MergeCommand against every storage backend (Memory, SQL): the API's statuses and
+ * results whatever the store. Their scenarios come from JGit's MergeCommandTest, whose
+ * expected values native git does not always share; JGit's cases with native git deciding
+ * the results are the twins in merge-command-jgit-native.test.ts.
  */
 
 import { afterEach, describe, expect, it } from "vitest";

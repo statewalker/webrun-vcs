@@ -15,4 +15,5 @@ export * from "./report-status.js";
 export * from "./session-id.js";
 export * from "./sideband.js";
 export * from "./sideband-pack-stream.js";
+export * from "./sideband-relay.js";
 export * from "./types.js";

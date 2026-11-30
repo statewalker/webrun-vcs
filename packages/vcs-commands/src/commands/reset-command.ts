@@ -549,7 +549,7 @@ export class ResetCommand extends GitCommand<Ref> {
             staging: this.staging,
             blobs: this.blobs,
           },
-          { written, overwrite: true },
+          { written, overwrite: true, metadata: await this.hardResetMetadata(targetId) },
         );
         pushSparseWarnings(this.warnings, sparse, outcome, false);
       }
@@ -851,9 +851,16 @@ export class ResetCommand extends GitCommand<Ref> {
       sparse,
       submodules,
       unchanged,
-      // reset_index's init_checkout_metadata: a ref only when the name dwims under refs/
-      await this.checkoutRefOf(this.ref ?? "HEAD", targetId, { fullRefsOnly: true }),
+      await this.hardResetMetadata(targetId),
     );
+  }
+
+  /**
+   * reset_index's init_checkout_metadata, which check_updates hands every write (files coming
+   * back into a sparse checkout too): a ref only when the name dwims under refs/.
+   */
+  private hardResetMetadata(targetId: ObjectId): Promise<CheckoutRef> {
+    return this.checkoutRefOf(this.ref ?? "HEAD", targetId, { fullRefsOnly: true });
   }
 
   /**
