@@ -1110,6 +1110,18 @@ describeGit("git archive streaming, host files and settings, native (#349)", () 
     }
   });
 
+  it("core.bigFileThreshold digits past uintmax_t: strtoumax's ERANGE before the unit (#661)", async () => {
+    for (const value of [
+      "99999999999999999999x",
+      "0xFFFFFFFFFFFFFFFFFz",
+      "10000000000000000000x",
+    ]) {
+      await withConfig(repo, [["core.bigFileThreshold", value]], async () => {
+        await twins(repo, ["HEAD"]);
+      });
+    }
+  });
+
   it("--worktree-attributes in a bare repository: 2.43 reads HEAD's attributes, 2.5x none", async () => {
     const attrs = join(root, "attrs");
     mkdirSync(attrs);

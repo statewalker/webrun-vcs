@@ -486,6 +486,8 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
       upstream?: boolean;
       /** main moves on upstream after the first fetch (a fast-forward to fetch) */
       advanceMain?: boolean;
+      /** `treetag`, a tag of main's tree, added upstream after the first fetch */
+      treeTag?: boolean;
     },
   ): string {
     const dir = join(root, name);
@@ -510,11 +512,16 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     }
     for (const b of extra.branches ?? []) git(join(dir, "up.git"), "branch", b, "main");
     for (const t of extra.tags ?? []) git(join(dir, "up.git"), "tag", t, "main");
+    if (extra.treeTag) git(join(dir, "up.git"), "tag", "treetag", "main^{tree}");
     installHooks(join(dir, ".git/hooks"), ["reference-transaction"]);
     return dir;
   }
 
-  async function expectHookTwins(dir: string, args: string[], refuse = false): Promise<void> {
+  async function expectHookTwins(
+    dir: string,
+    args: string[],
+    refuse = false,
+  ): Promise<{ native: { stderr: string }; result?: FetchResult }> {
     const [theirs, mine] = hookTwins(root, dir);
     if (refuse) {
       hookExit(theirs, "reference-transaction", 1);
@@ -526,6 +533,7 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     if (args.includes("--tags")) fetch.setTagOpt(TagOption.FETCH_TAGS);
     if (args.includes("--prune")) fetch.setRemoveDeletedRefs(true);
     if (args.includes("--dry-run")) fetch.setDryRun(true);
+    if (args.includes("--no-write-fetch-head")) fetch.setWriteFetchHead(false);
     // the refspecs after the remote's name
     const refspecs = args.slice(args.indexOf("origin") + 1);
     if (refspecs.length > 0) fetch.setRefSpecs(...refspecs);
@@ -554,12 +562,13 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
       expect(error).toBeInstanceOf(RefTransactionAbortedError);
       expect(native.status).toBe(128);
       expect(native.stderr).toContain(`fatal: ${error.message}`);
-      return;
+      return { native };
     }
     if (!result) throw new Error("no result");
     expect(oursFailed(result), native.stderr).toBe(native.status !== 0);
     const errors = (result.errors ?? []).map((e) => `error: ${e}`);
     expect(errors).toEqual(native.stderr.split("\n").filter((l) => l.startsWith("error: ")));
+    return { native, result };
   }
 
   it('t5510-fetch.sh: "fetch --atomic executes a single reference transaction only"', async () => {
@@ -640,6 +649,29 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     const dir = repository(`refusing-${counter++}`, { branches: ["a-new"], advanceMain: true });
     await expectHookTwins(dir, ["origin"], true);
   });
+
+  // statewalker/webrun-vcs#658: store_updated_refs demotes a merge entry that is no commit
+  // (a tag of a tree) to not-for-merge only while FETCH_HEAD is open, so with
+  // --no-write-fetch-head or --dry-run it stays in the first pass: git 2.43 writes (and its
+  // hook refuses) treetag before main's x, and both versions print it first
+  for (const flags of [[], ["--no-write-fetch-head"], ["--dry-run"]]) {
+    for (const refuse of [true, false]) {
+      it(`a merge entry that is no commit: fetch ${flags.join(" ")} (${refuse ? "refusing hook" : "accepting hook"})`, async () => {
+        const dir = repository(`treetag-${counter++}`, { treeTag: true, advanceMain: true });
+        const args = [
+          ...flags,
+          "origin",
+          "refs/tags/treetag:refs/tags/treetag",
+          "main:refs/heads/x",
+        ];
+        const { native, result } = await expectHookTwins(dir, args, refuse);
+        const shown = displayOf(native.stderr).filter((l) => !l.startsWith("hook "));
+        // (a dry run's display repeats the explicitly fetched tag, its backfill_tags finding it
+        // still missing: statewalker/webrun-vcs#724)
+        if (result && !flags.includes("--dry-run")) expect(result.display ?? []).toEqual(shown);
+      });
+    }
+  }
 
   /**
    * statewalker/webrun-vcs#500: an update refused before the transaction (a non-fast-forward

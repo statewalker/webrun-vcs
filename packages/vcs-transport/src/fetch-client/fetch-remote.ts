@@ -17,7 +17,7 @@ import {
 } from "../protocol/promisor-remote.js";
 import { validSessionId } from "../protocol/session-id.js";
 import { type AbbrevLengths, abbrevLengthsOf, transportSummaryWidth } from "../summary/index.js";
-import { parseRefSpec } from "../utils/index.js";
+import { parseRefSpec, refnameMatch } from "../utils/index.js";
 import { Completeness } from "./completeness.js";
 import type { RemoteRef, UploadPackConnection } from "./connection.js";
 import { walkDumbHttp } from "./dumb-http.js";
@@ -209,10 +209,10 @@ export interface FetchClientOptions {
    */
   batchNonAtomic?: boolean;
   /**
-   * The local refs written first when each ref gets its own transaction (no `atomic`, no
-   * `batchNonAtomic`): git 2.43's store_updated_refs writes the refs for merge (FETCH_HEAD's
+   * The local refs written first: store_updated_refs handles the refs for merge (FETCH_HEAD's
    * lines without not-for-merge) in a first pass, the rest in a second, each pass in ref-map
-   * order. Asked once the ref updates are planned.
+   * order, so git 2.43 writes their own transactions in that order and 2.5x (or `--atomic`)
+   * queues its one transaction so. Asked once the ref updates are planned.
    */
   writeFirst?: (result: FetchClientResult) => Promise<ReadonlySet<string>> | ReadonlySet<string>;
   /**
@@ -638,7 +638,16 @@ export async function fetchFromConnection(
   let parsedCommits: Set<string> | undefined;
   // the ids the server's wanted-refs sections gave the refs asked for by name
   const answeredRefs = new Map<string, string>();
-  const runFetchPack = async (wants: string[], request: Partial<FetchPackRequest>) => {
+  const runFetchPack = async (
+    wants: string[],
+    request: Partial<FetchPackRequest>,
+    /** The local ref tips this round sees (a tag backfill's), else those before the fetch */
+    roundTips?: ReadonlySet<string>,
+    /** The remote refs this round lists (a tag backfill's), else the fetch's */
+    roundRefs?: readonly RemoteRef[],
+  ) => {
+    const tips = roundTips ?? localTips;
+    const roundComplete = roundTips ? new Completeness(repository, roundTips) : complete;
     if (connection.dumb) {
       // remote-curl's fetch_dumb: http-walker over the remote's files, objects stored as they
       // come (no quarantine, no index-pack checks); the refs are checked as any fetch's
@@ -671,8 +680,8 @@ export async function fetchFromConnection(
       request.deepenSince !== undefined ||
       (request.deepenNot?.length ?? 0) > 0;
     const knownCommon: string[] = [];
-    for (const ref of options.refetch || deepeningRequest ? [] : remoteRefs) {
-      if (ref.oid && !knownCommon.includes(ref.oid) && (await complete.isComplete(ref.oid))) {
+    for (const ref of options.refetch || deepeningRequest ? [] : (roundRefs ?? remoteRefs)) {
+      if (ref.oid && !knownCommon.includes(ref.oid) && (await roundComplete.isComplete(ref.oid))) {
         knownCommon.push(ref.oid);
       }
     }
@@ -715,7 +724,7 @@ export async function fetchFromConnection(
     const fetched = await fetchPack(connection, source, {
       wants,
       ...(repository.objectFormat ? { objectFormat: repository.objectFormat } : {}),
-      localTips: options.refetch ? [] : (options.negotiationTips ?? localTips),
+      localTips: options.refetch ? [] : (options.negotiationTips ?? tips),
       ...(options.negotiationIncludes?.length
         ? { negotiationIncludes: options.negotiationIncludes }
         : {}),
@@ -972,18 +981,18 @@ export async function fetchFromConnection(
   // the refs fetch-pack is asked for (transport_fetch_refs): those not up to date here, all
   // of them when none is left (a deepening fetch whose refs did not move)
   const sought: PlannedRef[] = [];
-  const mergeRefspecs = new Set(
-    (options.mergeRefspecs ?? []).flatMap((r) =>
-      r.startsWith("refs/") ? [r] : [r, `refs/heads/${r}`],
-    ),
-  );
+  // branch_merge_matches: a `branch.<name>.merge` value names a ref by refname_match's rules
+  // (`v1` names `refs/tags/v1` as well as `refs/heads/v1`)
+  const mergeValues = options.mergeRefspecs ?? [];
+  const mergeMatches = (remoteRef: string) =>
+    mergeValues.some((value) => refnameMatch(value, remoteRef));
   const upToDate = async (p: PlannedRef) =>
     p.localRef !== undefined && (await refStore.get(p.localRef)) === p.oid;
   for (const p of planned) {
     // an entry for FETCH_HEAD alone (a merge ref) of a ref the refspecs also map is git's one
     // ref map entry marked for merge (add_merge_config): up to date with that entry
     const mapped =
-      p.localRef || !mergeRefspecs.has(p.remoteRef)
+      p.localRef || !mergeMatches(p.remoteRef)
         ? undefined
         : planned.find((q) => q.localRef && q.remoteRef === p.remoteRef && q.oid === p.oid);
     if (!(await upToDate(mapped ?? p))) sought.push(p);
@@ -1016,7 +1025,12 @@ export async function fetchFromConnection(
   // (when deepening every one is wanted: add_wants skips nothing marked complete then)
   for (const ref of mapTags) {
     const oid = ref.oid as string;
-    if (wanted.has(oid)) continue;
+    if (wanted.has(oid)) {
+      // add_wants writes a line per sought ref: a tag of a commit already wanted (a branch tip
+      // that moved) is still sought by name
+      soughtByName.push({ name: ref.name, oid });
+      continue;
+    }
     if (deepen || !(await complete.isComplete(oid))) {
       wants.push(oid);
       wanted.add(oid);
@@ -1048,8 +1062,11 @@ export async function fetchFromConnection(
   }
   const shallowRejected = new Set<PlannedRef>();
   if (wants.length > 0) {
-    // clone's mapped refs start with the remote HEAD (wanted_peer_refs)
-    const soughtNames = new Set([...sought, ...opportunistic].map((p) => p.remoteRef));
+    // the refs transport_fetch_refs passes to fetch-pack: those not up to date (every ref of
+    // the map when none is left), the find_non_local_tags tags (never up to date); a clone's
+    // mapped refs start with the remote HEAD (wanted_peer_refs)
+    const soughtNames = new Set([...askedFor, ...opportunistic].map((p) => p.remoteRef));
+    for (const ref of mapTags) soughtNames.add(ref.name);
     if (seeksHead) soughtNames.add("HEAD");
     promisorSought = remoteRefs.filter((r) => r.oid && soughtNames.has(r.name));
     // add_wants' order: one pass over the sought refs sorted by name (do_fetch_pack, a clone's
@@ -1203,7 +1220,27 @@ export async function fetchFromConnection(
       const wantRefs: WantEntry[] = asked
         .map((r) => ({ name: r.name, oid: r.oid as string }))
         .sort((x, y) => compareRefNames(x.name, y.name));
-      await runFetchPack(backfillWants, { wantRefs });
+      // the backfill's fetch-pack (the same process) marks COMPLETE from the refs stored by
+      // then: git 2.43 has written each ref of the first round in its own transaction, so the
+      // remote refs they reach are told as known common; with one transaction (git 2.51+'s
+      // batched updates, 0e358de64a "fetch: use batched reference updates", or --atomic)
+      // committed after the backfill, or a dry run, only the refs from before the fetch count
+      const written =
+        !options.atomic && !options.batchNonAtomic && !options.dryRun
+          ? [
+              ...planned,
+              ...opportunistic,
+              ...followed.filter((p) => tagsOfTips.has(p.remoteRef)),
+            ].flatMap((p) => (p.localRef !== undefined ? [p.oid] : []))
+          : [];
+      // backfill_tags fetches over a new connection (a secondary transport, or the closed one
+      // reopened: fetch_refs_via_pack's handshake), whose v2 ls-refs names no prefix: every
+      // remote ref complete here is told as known common, not only those the fetch listed
+      const listed =
+        connection.version === 2
+          ? await lsRefs(connection, [], options.serverOptions, options.promisorRemote)
+          : undefined;
+      await runFetchPack(backfillWants, { wantRefs }, new Set([...localTips, ...written]), listed);
       for (const ref of backfill) {
         // a tag that moved since it was listed takes the id the server sent (update_wanted_refs)
         const oid = answeredRefs.get(ref.name) ?? (ref.oid as string);
@@ -1325,10 +1362,7 @@ export async function fetchFromConnection(
     if (lines) throw new FetchCheckError("refs", lines, options.cloning ? 128 : 1);
   }
   if (!options.dryRun) {
-    const writeFirst =
-      options.writeFirst && !options.atomic && !options.batchNonAtomic
-        ? await options.writeFirst(result)
-        : undefined;
+    const writeFirst = options.writeFirst ? await options.writeFirst(result) : undefined;
     const failure = await applyRefUpdates(result.refUpdates, refStore, {
       atomic: options.atomic,
       ...(options.batchNonAtomic ? { batchNonAtomic: true } : {}),
