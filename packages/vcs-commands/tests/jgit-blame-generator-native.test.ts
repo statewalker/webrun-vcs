@@ -49,6 +49,10 @@ function history() {
   const git = (args: string[], input?: string, env?: Record<string, string>) =>
     nativeGit(tmp(), dir, args, input, env);
   git(["init", "-q", "-b", "master"]);
+  // Marked lines make an ignored revision visible in the output (`?`/`*` before the id), so a
+  // twin whose blame is the same with and without `--ignore-rev` still checks the option.
+  git(["config", "blame.markUnblamableLines", "true"]);
+  git(["config", "blame.markIgnoredLines", "true"]);
   let tick = 0;
   const env = () => tickEnv("A U Thor", ++tick);
   return {
