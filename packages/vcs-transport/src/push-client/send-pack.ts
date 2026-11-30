@@ -24,6 +24,7 @@ import { formatOf, isNullId } from "../protocol/object-format.js";
 import { buildPushCertificate, isValidPushCertNonce } from "../protocol/push-cert.js";
 import { validSessionId } from "../protocol/session-id.js";
 import { type AbbrevLengths, abbrevLengthsOf, transportSummaryWidth } from "../summary/index.js";
+import { refnameMatch } from "../utils/index.js";
 import type { ReceivePackConnection } from "./connection.js";
 import {
   type FollowTagsSource,
@@ -35,7 +36,6 @@ import {
   PushRefspecError,
   type PushRefUpdate,
   pushSummary,
-  refnameMatch,
   setPushStatus,
 } from "./push-refs.js";
 import { pushSummaryIds } from "./push-status.js";
