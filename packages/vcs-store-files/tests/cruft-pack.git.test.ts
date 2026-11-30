@@ -306,7 +306,11 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
    */
   async function twins(
     mark: (dir: string, name: string, ours: boolean) => void | Promise<void>,
-    { config = [], rounds = 1 }: { config?: string[]; rounds?: number } = {},
+    {
+      config = [],
+      rounds = 1,
+      bitmaps = false,
+    }: { config?: string[]; rounds?: number; bitmaps?: boolean } = {},
   ) {
     const native = join(tmp(), "repo");
     git(join(native, ".."), ["init", "-q", "--initial-branch=main", "repo"]);
@@ -340,8 +344,8 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
     const steps: string[][] = [];
     const ourSteps: string[][] = [];
     for (let r = 0; r < rounds; r++) {
-      git(native, ["repack", "-adq"]);
-      await ourRepack(ours);
+      git(native, [...(bitmaps ? ["-c", "repack.writeBitmaps=true"] : []), "repack", "-adq"]);
+      await ourRepack(ours, bitmaps ? { writeBitmaps: true } : {});
       steps.push(seen(native));
       ourSteps.push(seen(ours));
       expect(anyName(ourSteps[r] as string[])).toEqual(anyName(steps[r] as string[]));
@@ -439,5 +443,147 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
     }
     expect(seen.ours).toEqual(seen.native);
     expect(seen.native?.[1]?.filter((f) => f.endsWith(".mtimes"))).toHaveLength(1);
+  });
+
+  /** A `.mtimes` for every object of pack `name`, as a cruft pack has. */
+  const markCruft = (dir: string, name: string) =>
+    writeFileSync(
+      join(packDirOf(dir), `${name}.mtimes`),
+      encodePackMtimes(new Array(countOf(dir, name)).fill(1700000000), name.slice("pack-".length)),
+    );
+
+  it("-b: a stale .mtimes goes, the .bitmap written for the pack stays (statewalker/webrun-vcs#659)", async () => {
+    const { before, steps, ourSteps } = await twins(markCruft, { bitmaps: true });
+    expect(before).toEqual(["<name>.idx", "<name>.mtimes", "<name>.pack", "<name>.rev"]);
+    expect(steps).toEqual([["<name>.bitmap", "<name>.idx", "<name>.pack", "<name>.rev"]]);
+    expect(ourSteps).toEqual(steps);
+  });
+
+  // pseudo-merge groups are 2.46+ (2.43 ignores bitmapPseudoMerge.*: ours under "2.43" too)
+  const [gitMajor = 0, gitMinor = 0] = (
+    /(\d+)\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8" })) ?? []
+  )
+    .slice(1)
+    .map(Number);
+  const pseudoMerges = gitMajor > 2 || (gitMajor === 2 && gitMinor >= 46);
+
+  it("a bitmap that cannot be written leaves the pack already there with its files: a same-named pack keeps its .mtimes (statewalker/webrun-vcs#659)", async () => {
+    const native = join(tmp(), "repo");
+    git(join(native, ".."), ["init", "-q", "--initial-branch=main", "repo"]);
+    for (let c = 0; c < 3; c++) {
+      writeFileSync(join(native, "file.txt"), `${"content ".repeat(50)}${c}\n`);
+      git(native, ["add", "-A"]);
+      git(native, ["commit", "-q", "-m", `commit ${c}`]);
+    }
+    const ours = join(tmp(), "repo");
+    execFileSync("cp", ["-a", `${native}/.`, ours]);
+    git(native, ["repack", "-adq"]);
+    await ourRepack(ours);
+    const before = new Map<string, string[]>();
+    for (const dir of [native, ours]) {
+      markCruft(dir, packNameOf(dir));
+      // a pseudo-merge group without a pattern: pack-objects dies writing the bitmap
+      git(dir, ["config", "bitmapPseudoMerge.bad.threshold", "1.week.ago"]);
+      before.set(dir, packFilesOf(dir));
+    }
+    if (pseudoMerges) {
+      let died = false;
+      try {
+        git(native, ["-c", "repack.writeBitmaps=true", "repack", "-adq"]);
+      } catch {
+        died = true;
+      }
+      expect(died).toBe(true);
+      // the dying pack-objects leaves its temporary pack behind
+      expect(packFilesOf(native).filter((f) => !f.startsWith("tmp_"))).toEqual(before.get(native));
+    }
+    // ours writes the same pack under its name, then fails on the bitmap: the pack's
+    // `.mtimes` goes only once a bitmap was written
+    await expect(ourRepack(ours, { writeBitmaps: true })).rejects.toThrow(
+      "pseudo-merge group 'bad' missing required pattern",
+    );
+    expect(packFilesOf(ours)).toEqual(before.get(ours));
+  });
+
+  /**
+   * Runs `run` in two copies of `dir`: the first shows which packs it writes; in the second,
+   * `stale` files are put under those names first (a state git does not reach by itself:
+   * native git gives none of these packs such a file), and `run` must remove them, as
+   * generated_pack_install unlinks the extensions a new pack lacks.
+   */
+  async function plantedTwins(dir: string, run: (dir: string) => Promise<void>, stale: string[]) {
+    const first = join(tmp(), "repo");
+    const second = join(tmp(), "repo");
+    execFileSync("cp", ["-a", `${dir}/.`, first]);
+    execFileSync("cp", ["-a", `${dir}/.`, second]);
+    const old = new Set(packFilesOf(first));
+    await run(first);
+    const written = packFilesOf(first).filter((f) => !old.has(f));
+    const names = [...new Set(written.map((f) => f.replace(/\.[a-z]+$/, "")))];
+    expect(names.length).toBeGreaterThan(0);
+    for (const name of names)
+      for (const ext of stale) writeFileSync(join(packDirOf(second), `${name}.${ext}`), "stale");
+    await run(second);
+    expect(packFilesOf(second)).toEqual(packFilesOf(first));
+    git(second, ["fsck", "--strict", "--no-progress"]);
+    return written;
+  }
+
+  it("--cruft writing a cruft pack under a name with a stale .promisor and .bitmap removes them (statewalker/webrun-vcs#659)", async () => {
+    const dir = join(tmp(), "repo");
+    git(join(dir, ".."), ["init", "-q", "--initial-branch=main", "repo"]);
+    writeFileSync(join(dir, "kept.txt"), "kept\n");
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-q", "-m", "kept"]);
+    git(dir, ["checkout", "-q", "-b", "side"]);
+    for (let c = 0; c < 3; c++) {
+      writeFileSync(join(dir, "file.txt"), `${"content ".repeat(50)}${c}\n`);
+      git(dir, ["add", "-A"]);
+      git(dir, ["commit", "-q", "-m", `side ${c}`]);
+    }
+    git(dir, ["checkout", "-q", "main"]);
+    git(dir, ["branch", "-qD", "side"]);
+    git(dir, ["reflog", "expire", "--all", "--expire=all"]);
+    const written = await plantedTwins(
+      dir,
+      async (d) => {
+        await repack({
+          ...(await createGitFilesBackend({ files: createNodeFilesApi({ rootDir: d }) })),
+          cruft: true,
+        });
+      },
+      ["promisor", "bitmap"],
+    );
+    expect(written.filter((f) => f.endsWith(".mtimes"))).toHaveLength(1);
+  });
+
+  it("--geometric writing a pack under a name with a stale .mtimes, .bitmap, .promisor and .rev removes them (pack.writeReverseIndex=false; statewalker/webrun-vcs#659)", async () => {
+    const dir = join(tmp(), "repo");
+    git(join(dir, ".."), ["init", "-q", "--initial-branch=main", "repo"]);
+    for (let c = 0; c < 10; c++) {
+      writeFileSync(join(dir, `f${c}.txt`), `${"content ".repeat(50)}${c}\n`);
+      git(dir, ["add", "-A"]);
+      git(dir, ["commit", "-q", "-m", `commit ${c}`]);
+    }
+    git(dir, ["repack", "-adq"]);
+    writeFileSync(join(dir, "new.txt"), "new\n");
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-q", "-m", "new"]);
+    git(dir, ["config", "pack.writeReverseIndex", "false"]);
+    const written = await plantedTwins(
+      dir,
+      async (d) => {
+        await repack({
+          ...(await createGitFilesBackend({ files: createNodeFilesApi({ rootDir: d }) })),
+          geometric: 2,
+        });
+      },
+      ["mtimes", "bitmap", "promisor", "rev"],
+    );
+    // the loose objects rolled into a pack of their own, the big pack above the split
+    expect(written.map((f) => f.replace(/^pack-[0-9a-f]{40}/, "<pack>"))).toEqual([
+      "<pack>.idx",
+      "<pack>.pack",
+    ]);
   });
 });
