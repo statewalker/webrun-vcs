@@ -197,6 +197,9 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
     return this;
   }
 
+  /** The index file could not be read (a bare repository's): a plain read replaces it. */
+  private indexUnreadable = false;
+
   async call(): Promise<ReadTreeResult> {
     // a tree entry the decoder refuses (`..`, `/` in a name, an empty name): git's message
     const trees: ObjectId[] = [];
@@ -205,7 +208,9 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       try {
         return await this.callChecked(trees);
       } finally {
-        await this.staging.read();
+        // an index the run could not read was never touched: reading it again would only
+        // fail again (and the refusal stays as it was)
+        if (!this.indexUnreadable) await this.staging.read();
       }
     }
     return this.callChecked(trees);
@@ -245,15 +250,17 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       if (!(error instanceof IndexUnreadableError) || this.merge || this.reset || prefixSet) {
         throw error;
       }
-      await this.staging.clear();
+      this.indexUnreadable = true;
     }
 
     let merge = this.merge;
     let unmergedIndex = false;
-    for await (const e of this.staging.entries()) {
-      if (e.stage !== 0) {
-        unmergedIndex = true;
-        break;
+    if (!this.indexUnreadable) {
+      for await (const e of this.staging.entries()) {
+        if (e.stage !== 0) {
+          unmergedIndex = true;
+          break;
+        }
       }
     }
     if (this.reset || merge || prefixSet) {
@@ -287,6 +294,12 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       fatal(`${this.update ? "-u" : "-i"} is meaningless without -m, --reset, or --prefix`);
     }
     if (merge && treeIds.length === 0) fatal("you must specify at least one tree to merge");
+    if (this.indexUnreadable) {
+      // every argument checked: the unreadable file is replaced (a dry run leaves it alone,
+      // and its refusal with it, as git's `read-tree -n` writes nothing)
+      if (this.dryRun) return result;
+      await this.staging.clear();
+    }
 
     // the worktree checked (none with -i) and updated (-u): a merge without -i needs one
     // (setup_work_tree: a bare repository dies), a plain read none

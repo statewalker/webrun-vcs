@@ -116,6 +116,8 @@ async function twins(
   steps: { args: string[]; ours: Ours; input?: string }[],
   indexFile: string | undefined,
   setup?: (bare: string) => void,
+  /** Our steps run on one instance (a library user's), not one per process as git's. */
+  oneInstance = false,
 ): Promise<Outcome[]> {
   const fixtureDir = fixture();
   const sides: Record<string, { outcomes: Outcome[]; indexes: (string | undefined)[] }> = {};
@@ -129,10 +131,14 @@ async function twins(
     const index = join(bare, indexFile ?? "index");
     const outcomes: Outcome[] = [];
     const indexes: (string | undefined)[] = [];
+    let shared: Awaited<ReturnType<typeof openOursFromEnvironment>>["git"] | undefined;
     for (const step of steps) {
       if (side === "native") outcomes.push(run(bare, step.args, vars, step.input));
       else {
-        const { git } = await openOursFromEnvironment(root, bare, vars);
+        const git =
+          (oneInstance ? shared : undefined) ??
+          (await openOursFromEnvironment(root, bare, vars)).git;
+        shared = git;
         outcomes.push(await step.ours(git));
       }
       indexes.push(existsSync(index) ? readFileSync(index).toString("hex") : undefined);
@@ -469,6 +475,46 @@ describeGit("a corrupt index in a bare repository against native git", () => {
       corrupt,
     );
     expect(outcomes[0]?.status).toBe(0);
+  });
+
+  it("a read-tree that dies leaves the corrupt index refused", async () => {
+    const corrupt = (bare: string) => writeFileSync(join(bare, "index"), "garbage\n");
+    const blob = run(join(fixture(), "bare.git"), ["rev-parse", "HEAD:a"]).stdout.trim();
+    const outcomes = await twins(
+      [
+        { args: ["read-tree", "nosuch"], ours: readTree("nosuch") },
+        { args: ["ls-files", "-s"], ours: lsFilesStage },
+        {
+          args: ["update-index", "--add", "--cacheinfo", `100644,${blob},g`],
+          ours: cacheInfo(0o100644, blob, "g"),
+        },
+      ],
+      undefined,
+      corrupt,
+      true,
+    );
+    expect(outcomes.map((o) => o.status)).toEqual([128, 128, 128]);
+  });
+
+  it("read-tree -n leaves the corrupt index alone", async () => {
+    const dryRun: Ours = async (git) => {
+      try {
+        const r = await git.readTree().addTree("HEAD").setDryRun(true).call();
+        return { status: 0, stdout: "", stderr: r.warnings.map((w) => `${w}\n`).join("") };
+      } catch (error) {
+        return died(error);
+      }
+    };
+    const outcomes = await twins(
+      [
+        { args: ["read-tree", "-n", "HEAD"], ours: dryRun },
+        { args: ["ls-files", "-s"], ours: lsFilesStage },
+      ],
+      undefined,
+      (bare) => writeFileSync(join(bare, "index"), "garbage\n"),
+      true,
+    );
+    expect(outcomes.map((o) => o.status)).toEqual([0, 128]);
   });
 
   it("without an index file, the readers see an empty index", async () => {
