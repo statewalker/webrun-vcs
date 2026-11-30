@@ -31,8 +31,11 @@
  *   git 2.45+'s; under 2.43 they are skipped, while the failing-path cases still run (2.43
  *   takes most of those paths as written, and ours does under 2.43 compatibility).
  * - `I: export-pack-edges`, `I: export-pack-edges via stdin`: the edges file names the packs
- *   native git wrote and the last commit of each; ours writes no pack and no edges file. The
- *   imports are twinned (refs, objects, output), the edges file is not compared.
+ *   native git wrote and the last commit of each; ours writes no pack, so its edges file stays
+ *   empty. The imports are twinned (refs, objects, output), the edges file is not compared.
+ * - `R: cat-blob-fd must be a nonnegative integer`: ours takes the answers' Web Stream
+ *   (`setCatBlobOutput`), not a descriptor number. Every `--cat-blob-fd=<n>` twin compares
+ *   what native git wrote to descriptor <n> with that stream, and stdout with the output.
  */
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -78,9 +81,17 @@ function env(): Record<string, string> {
   };
 }
 
-function gitIn(cwd: string, args: string[], input?: Uint8Array | string) {
-  const r = spawnSync("git", args, { cwd, env: env(), input, encoding: "latin1" });
-  return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+/** `git <args>`; with `fd`, what git wrote to that extra descriptor too (`answers`). */
+function gitIn(cwd: string, args: string[], input?: Uint8Array | string, fd?: number) {
+  const stdio =
+    fd === undefined ? undefined : Array.from({ length: fd + 1 }, () => "pipe" as const);
+  const r = spawnSync("git", args, { cwd, env: env(), input, encoding: "latin1", stdio });
+  return {
+    status: r.status ?? 1,
+    stdout: r.stdout ?? "",
+    stderr: r.stderr ?? "",
+    answers: fd === undefined ? "" : String(r.output[fd] ?? ""),
+  };
 }
 
 /** Refs with their reflogs, and every object. */
@@ -114,19 +125,36 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
       ? given
       : [...given, "--export-marks=marks.out"];
     const input = Buffer.from(stream, "latin1");
+    // --cat-blob-fd=<n>: native git's answers read from that descriptor, ours from its stream
+    const fdArg = args.find((a) => a.startsWith("--cat-blob-fd="));
+    const fd = fdArg ? Number(fdArg.slice("--cat-blob-fd=".length)) : undefined;
     // ours prints no statistics: native git runs --quiet
-    const expected = gitIn(nativeDir, ["fast-import", "--quiet", ...args], input);
+    const expected = gitIn(nativeDir, ["fast-import", "--quiet", ...args], input, fd);
     const git = await openOurs(oursDir, createNodeGitHostEnvironment({ env: env() }));
     const cmd = git
       .fastImport()
       .setInput(new Uint8Array(input))
       .setCompatibility(compatibility)
       .setMarksFiles(marksFilesOf(createNodeFilesApi({ rootDir: oursDir })));
+    const answers: Uint8Array[] = [];
     for (const arg of args) {
       const at = arg.indexOf("=");
       const [opt, value] = at < 0 ? [arg, ""] : [arg.slice(0, at), arg.slice(at + 1)];
-      if (opt === "--quiet" || opt === "--export-pack-edges") continue;
-      if (opt === "--force") cmd.setForce(true);
+      if (opt === "--quiet") continue;
+      if (opt === "--cat-blob-fd") {
+        cmd.setCatBlobOutput(
+          new WritableStream<Uint8Array>({
+            write(chunk) {
+              answers.push(chunk);
+            },
+          }),
+        );
+      } else if (opt === "--max-pack-size") cmd.setMaxPackSize(value);
+      else if (opt === "--depth") cmd.setDepth(value);
+      else if (opt === "--big-file-threshold") cmd.setBigFileThreshold(value);
+      else if (opt === "--active-branches") cmd.setActiveBranches(value);
+      else if (opt === "--export-pack-edges") cmd.setExportPackEdges(value);
+      else if (opt === "--force") cmd.setForce(true);
       else if (opt === "--date-format") cmd.setDateFormat(value as "raw");
       else if (opt === "--export-marks") cmd.setExportMarks(value);
       else if (opt === "--import-marks") cmd.setImportMarks(value);
@@ -135,6 +163,9 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
     }
     const out = await cmd.callOutput();
     expect(Buffer.from(out.stdout).toString("latin1")).toBe(expected.stdout);
+    if (fd !== undefined) {
+      expect(Buffer.concat(answers).toString("latin1")).toBe(expected.answers);
+    }
     // ours writes no crash report
     expect(out.stderr).toBe(
       expected.stderr
@@ -164,14 +195,16 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
 
   /**
    * A frontend that reads fast-import's answers (`--cat-blob-fd`) before it writes on, run
-   * against native git (answers on fd 3) and ours (answers on its output stream); the
-   * answers it read and everything else are compared.
+   * against native git (answers on fd 3) and ours (answers on `setCatBlobOutput`'s stream,
+   * the rest on `setOutput`'s); the answers it read, the main output and everything else
+   * are compared. With `stdout`, the answers are read from the main output in both.
    */
   async function interactive(
     frontend: (
       send: (text: string) => void,
       readLine: () => Promise<string>,
       dir: string,
+      readBytes: (size: number) => Promise<string>,
     ) => Promise<void>,
     options: { stdout?: boolean; exportMarks?: string } = {},
   ) {
@@ -179,7 +212,7 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
       dir: string,
       start: (input: ReadableStream<Uint8Array>) => {
         answers: ReadableStream<Uint8Array>;
-        done: Promise<{ status: number; stderr: string }>;
+        done: Promise<{ status: number; stderr: string; stdout: string }>;
       },
     ) => {
       const input = new TransformStream<Uint8Array, Uint8Array>();
@@ -202,8 +235,24 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
           buffered += Buffer.from(value).toString("latin1");
         }
       };
+      const readBytes = async (size: number) => {
+        while (buffered.length < size) {
+          const { done: end, value } = await reader.read();
+          if (end) break;
+          buffered += Buffer.from(value).toString("latin1");
+        }
+        const bytes = buffered.slice(0, size);
+        buffered = buffered.slice(size);
+        lines.push(bytes);
+        return bytes;
+      };
       const sent: Promise<void>[] = [];
-      await frontend((text) => sent.push(writer.write(Buffer.from(text, "latin1"))), readLine, dir);
+      await frontend(
+        (text) => sent.push(writer.write(Buffer.from(text, "latin1"))),
+        readLine,
+        dir,
+        readBytes,
+      );
       await Promise.all(sent);
       await writer.close();
       const result = await done;
@@ -218,9 +267,15 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
         stdio: ["pipe", "pipe", "pipe", "pipe"],
       });
       let stderr = "";
+      let stdout = "";
       child.stderr?.on("data", (d) => {
         stderr += d.toString("latin1");
       });
+      if (!options.stdout) {
+        child.stdout?.on("data", (d) => {
+          stdout += d.toString("latin1");
+        });
+      }
       (async () => {
         for await (const chunk of input) child.stdin?.write(chunk);
         child.stdin?.end();
@@ -232,15 +287,25 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
           fd.on("end", () => controller.close());
         },
       });
-      const done = new Promise<{ status: number; stderr: string }>((resolve) =>
-        child.on("close", (code) => resolve({ status: code ?? 1, stderr })),
+      const done = new Promise<{ status: number; stderr: string; stdout: string }>((resolve) =>
+        child.on("close", (code) => resolve({ status: code ?? 1, stderr, stdout })),
       );
       return { answers, done };
     });
     const git = await openOurs(oursDir, createNodeGitHostEnvironment({ env: env() }));
     const ours = await run(oursDir, (input) => {
       const output = new TransformStream<Uint8Array, Uint8Array>();
+      const main: Uint8Array[] = [];
       const cmd = git.fastImport();
+      if (!options.stdout) {
+        cmd.setCatBlobOutput(output.writable).setOutput(
+          new WritableStream<Uint8Array>({
+            write(chunk) {
+              main.push(chunk);
+            },
+          }),
+        );
+      } else cmd.setOutput(output.writable);
       if (options.exportMarks) {
         cmd
           .setExportMarks(options.exportMarks)
@@ -248,16 +313,20 @@ describeGit("t9300-fast-import.sh replayed against native git", () => {
       }
       const done = cmd
         .setInput(input)
-        .setOutput(output.writable)
         .setCompatibility(compatibility)
         .callOutput()
         .then(async (out) => {
           await output.writable.close();
-          return { status: out.exitCode, stderr: out.stderr };
+          return {
+            status: out.exitCode,
+            stderr: out.stderr,
+            stdout: Buffer.concat(main).toString("latin1"),
+          };
         });
       return { answers: output.readable, done };
     });
     expect(ours.lines).toEqual(native.lines);
+    expect(ours.stdout).toBe(native.stdout);
     expect(ours.stderr).toBe(
       native.stderr
         .split("\n")
@@ -1601,6 +1670,169 @@ get-mark :2
       );
     });
   });
+  it('t9300-fast-import.sh: "R: feature cat-blob supported", "R: print old blob"', async () => {
+    await fastImport("feature cat-blob\n");
+    const blob = gitIn(nativeDir, ["hash-object", "-w", "--stdin"], "yes it can\n").stdout.trim();
+    gitIn(oursDir, ["hash-object", "-w", "--stdin"], "yes it can\n");
+    const r = await fastImport(`cat-blob ${blob}\n`, ["--cat-blob-fd=6"]);
+    expect(r.answers).toBe(`${blob} blob 11\nyes it can\n\n`);
+    expect(r.stdout).toBe("");
+  });
+
+  it('t9300-fast-import.sh: "R: in-stream cat-blob-fd not respected"', async () => {
+    const blob = gitIn(nativeDir, ["hash-object", "-w", "--stdin"], "hello\n").stdout.trim();
+    gitIn(oursDir, ["hash-object", "-w", "--stdin"], "hello\n");
+    const r = await fastImport(`cat-blob ${blob}\n`, ["--cat-blob-fd=3"]);
+    expect(r.answers).toBe(`${blob} blob 6\nhello\n\n`);
+    expect(r.stdout).toBe("");
+    // another tool's option: ignored, the answer stays on stdout
+    const s = await fastImport(`option cat-blob-fd=3\ncat-blob ${blob}\n`, ["--cat-blob-fd=3"]);
+    expect(s.answers).toBe(`${blob} blob 6\nhello\n\n`);
+    const t = await fastImport(`option cat-blob-fd=3\ncat-blob ${blob}\n`);
+    expect(t.stdout).toBe(`${blob} blob 6\nhello\n\n`);
+    // neither an option nor a feature of fast-import's own
+    await fastImport(`option git cat-blob-fd=3\ncat-blob ${blob}\n`, ["--cat-blob-fd=3"]);
+    await fastImport(`feature cat-blob-fd=3\ncat-blob ${blob}\n`, ["--cat-blob-fd=3"]);
+  });
+
+  it('t9300-fast-import.sh: "R: print mark for new blob", "R: print new blob", "R: print new blob by sha1"', async () => {
+    const mark = await fastImport(
+      "blob\nmark :1\ndata <<BLOB_END\neffluentish\nBLOB_END\nget-mark :1\n",
+      ["--cat-blob-fd=6"],
+    );
+    expect(mark.answers).toMatch(/^[0-9a-f]{40}\n$/);
+    const blob = await fastImport(
+      "blob\nmark :1\ndata <<BLOB_END\nyep yep yep\nBLOB_END\ncat-blob :1\n",
+      ["--cat-blob-fd=6"],
+    );
+    expect(blob.answers).toMatch(/^[0-9a-f]{40} blob 12\nyep yep yep\n\n$/);
+    const id = gitIn(
+      nativeDir,
+      ["hash-object", "--stdin"],
+      "a new blob named by sha1\n",
+    ).stdout.trim();
+    const bySha = await fastImport(
+      `blob\ndata <<BLOB_END\na new blob named by sha1\nBLOB_END\ncat-blob ${id}\n`,
+      ["--cat-blob-fd=6"],
+    );
+    expect(bySha.answers).toBe(`${id} blob 25\na new blob named by sha1\n\n`);
+    // ls and get-mark answers go there too, progress stays on stdout
+    const mixed = await fastImport(
+      `blob\nmark :7\ndata 3\nhi\n\nprogress one\nget-mark :7\nls ${both("rev-parse", "main^{tree}").trim()} file2\nprogress two\ncat-blob :7\n`,
+      ["--cat-blob-fd=4"],
+    );
+    expect(mixed.stdout).toBe("progress one\nprogress two\n");
+  });
+
+  /** setup: big file (t9300's 4^6 copies of the fox line) */
+  const big = "the quick brown fox jumps over the lazy dog\n".repeat(4 ** 6);
+
+  it('t9300-fast-import.sh: "setup: big file", "R: print two blobs to stdout"', async () => {
+    const blob1 = gitIn(nativeDir, ["hash-object", "--stdin"], big).stdout.trim();
+    const blob2 = gitIn(nativeDir, ["hash-object", "--stdin"], "hello\n").stdout.trim();
+    const r = await fastImport(
+      `blob\nmark :1\ndata <<data_end\n${big}data_end\nblob\nmark :2\ndata <<data_end\nhello\ndata_end\ncat-blob :1\ncat-blob :2\n`,
+    );
+    expect(r.stdout).toBe(`${blob1} blob ${big.length}\n${big}\n${blob2} blob 6\nhello\n\n`);
+  });
+
+  it('t9300-fast-import.sh: "R: copy using cat-file"', async () => {
+    const blob = gitIn(nativeDir, ["hash-object", "--stdin"], big).stdout.trim();
+    await interactive(async (send, readLine, _dir, readBytes) => {
+      send(`feature cat-blob\nblob\nmark :1\ndata <<BLOB\n${big}BLOB\ncat-blob :1\n`);
+      const [id, , size] = (await readLine()).split(" ");
+      expect(id).toBe(blob);
+      const bytes = await readBytes(Number(size));
+      expect(bytes).toBe(big);
+      expect(await readLine()).toBe("");
+      send(`commit refs/heads/copied
+${committerNow()}
+data <<COMMIT
+copy big file as file3
+COMMIT
+M 644 inline file3
+data <<BLOB
+${bytes}BLOB
+`);
+    });
+    expect(both("show", "copied:file3")).toBe(big);
+  });
+
+  it('t9300-fast-import.sh: "R: print blob mid-commit"', async () => {
+    await interactive(async (send, readLine, _dir, readBytes) => {
+      send(`feature cat-blob
+blob
+mark :1
+data <<BLOB
+A blob from _before_ the commit.
+BLOB
+commit refs/heads/temporary
+${committerNow()}
+data <<COMMIT
+Empty commit
+COMMIT
+cat-blob :1
+`);
+      const [, , size] = (await readLine()).split(" ");
+      expect(await readBytes(Number(size))).toBe("A blob from _before_ the commit.\n");
+      await readLine();
+      send("\n");
+    });
+  });
+
+  it('t9300-fast-import.sh: "R: print staged blob within commit"', async () => {
+    await interactive(async (send, readLine, dir, readBytes) => {
+      send(`feature cat-blob
+commit refs/heads/within
+${committerNow()}
+data <<COMMIT
+Empty commit
+COMMIT
+M 644 inline within
+data <<BLOB
+A blob from _within_ the commit.
+BLOB
+`);
+      const toGet = gitIn(dir, ["hash-object", "--stdin"], "A blob from _within_ the commit.\n");
+      send(`cat-blob ${toGet.stdout.trim()}\n`);
+      const [, , size] = (await readLine()).split(" ");
+      expect(await readBytes(Number(size))).toBe("A blob from _within_ the commit.\n");
+      await readLine();
+      send("deleteall\n");
+    });
+  });
+
+  it("pack options on the command line (--max-pack-size, --depth, --big-file-threshold, --active-branches, --export-pack-edges): accepted, the objects and refs native git's", async () => {
+    const stream = `blob
+mark :1
+data ${big.length}
+${big}
+commit refs/heads/pack-options
+${committerNow()}
+data <<COMMIT
+pack options
+COMMIT
+M 644 :1 big
+M 644 inline small
+data 6
+small
+
+`;
+    // packs are not compared: ours writes loose objects and an empty edges file
+    await fastImport(stream, [
+      "--max-pack-size=2m",
+      "--depth=5",
+      "--big-file-threshold=1k",
+      "--active-branches=3",
+      "--export-pack-edges=pack-edges.list",
+    ]);
+    expect(existsSync(join(oursDir, "pack-edges.list"))).toBe(true);
+    expect(readFileSync(join(oursDir, "pack-edges.list"), "latin1")).toBe("");
+    // the warnings of small sizes, as from the stream
+    await fastImport("blob\ndata 0\n", ["--max-pack-size=100"]);
+    await fastImport("blob\ndata 0\n", ["--max-pack-size=100k"]);
+  });
+
   it('t9300-fast-import.sh: "R: die on invalid option argument"', async () => {
     for (const option of [
       "active-branches=-5",
