@@ -24,18 +24,29 @@
  * @module
  */
 
-const INTEGER = /^[ \t\n\v\f\r]*[+-]?(?:0[xX]([0-9a-fA-F]+)|([0-9]+))([kKmMgG]?)$/;
-
 /** git's `int` limit: `git_parse_int` refuses a magnitude above it (ERANGE). */
 const INT_MAX = 2147483647;
 const INT_MIN = -2147483648;
 
-const UNIT_FACTOR: Record<string, bigint> = {
-  "": 1n,
-  k: 1024n,
-  m: 1024n * 1024n,
-  g: 1024n * 1024n * 1024n,
-};
+/** `get_unit_factor`: the unit's factor, undefined for anything but `k`/`m`/`g` or nothing. */
+function unitFactor(unit: string): bigint | undefined {
+  // strcasecmp folds ASCII only (the Kelvin sign is no `k`)
+  switch (unit) {
+    case "":
+      return 1n;
+    case "k":
+    case "K":
+      return 1024n;
+    case "m":
+    case "M":
+      return 1024n * 1024n;
+    case "g":
+    case "G":
+      return 1024n * 1024n * 1024n;
+    default:
+      return undefined;
+  }
+}
 
 /**
  * A git boolean config value (`git_parse_maybe_bool`): `true` for a key with no `=`
@@ -81,19 +92,61 @@ export function parseGitInt(value: unknown): number | undefined {
     return Number.isInteger(value) && value >= INT_MIN && value <= INT_MAX ? value : undefined;
   }
   if (typeof value !== "string") return undefined;
-  const m = INTEGER.exec(value);
+  const n = parseGitIntWithReason(value);
+  return typeof n === "number" ? n : undefined;
+}
+
+/** git's `intmax_t` limit: `strtoimax` sets ERANGE past it, before the unit is looked at. */
+const INTMAX_MAX = (1n << 63n) - 1n;
+
+/** git's `uintmax_t` limit: `strtoumax` sets ERANGE past it, before the unit is looked at. */
+const UINTMAX_MAX = (1n << 64n) - 1n;
+
+/**
+ * `strtoimax`/`strtoumax` with base 0 over `value`: leading whitespace, a sign, then `0x` hex,
+ * `0` octal or decimal digits, as far as they go (`089` reads `0`, leaving `89`; `0x` without
+ * hex digits reads `0`, leaving `x`). Undefined when no digit starts the value (`end ==
+ * value`).
+ */
+function scanGitNumber(
+  value: string,
+): { negative: boolean; magnitude: bigint; rest: string } | undefined {
+  const m = /^[ \t\n\v\f\r]*([+-]?)(?:0[xX]([0-9a-fA-F]+)|0([0-7]*)|([1-9][0-9]*))/.exec(value);
   if (!m) return undefined;
-  const digits = m[1] ?? m[2];
-  const octal = m[1] === undefined && digits.length > 1 && digits[0] === "0";
-  if (octal && /[89]/.test(digits)) {
-    return undefined; // not an octal number: strtoimax stops at the 8 or 9
-  }
   const magnitude =
-    BigInt(m[1] !== undefined ? `0x${digits}` : octal ? `0o${digits.slice(1)}` : digits) *
-    UNIT_FACTOR[m[3].toLowerCase()];
-  const negative = value.trimStart().startsWith("-");
-  if (magnitude > (negative ? -BigInt(INT_MIN) : BigInt(INT_MAX))) return undefined; // ERANGE
-  return Number(negative ? -magnitude : magnitude);
+    m[2] !== undefined
+      ? BigInt(`0x${m[2]}`)
+      : m[3] !== undefined
+        ? m[3] === ""
+          ? 0n
+          : BigInt(`0o${m[3]}`)
+        : BigInt(m[4] as string);
+  return { negative: m[1] === "-", magnitude, rest: value.slice(m[0].length) };
+}
+
+/**
+ * A git `int` config value with git's reason for refusing it (`git_parse_int` through
+ * `git_parse_signed`, `die_bad_number`): the number, else `out of range` when the digits
+ * overflow `intmax_t` (checked first, whatever follows them) or the value with its unit
+ * leaves the `int`, else `invalid unit` (no digits, or a suffix other than `k`/`m`/`g`).
+ *
+ * @example
+ * ```typescript
+ * parseGitIntWithReason("2k"); // 2048
+ * parseGitIntWithReason("9999999999x"); // "invalid unit"
+ * parseGitIntWithReason("99999999999999999999x"); // "out of range": strtoimax's ERANGE
+ * ```
+ */
+export function parseGitIntWithReason(value: string): number | "invalid unit" | "out of range" {
+  const scanned = scanGitNumber(value);
+  if (!scanned) return "invalid unit";
+  const { negative, magnitude, rest } = scanned;
+  if (magnitude > (negative ? INTMAX_MAX + 1n : INTMAX_MAX)) return "out of range";
+  const factor = unitFactor(rest);
+  if (factor === undefined) return "invalid unit";
+  const product = magnitude * factor;
+  if (product > (negative ? -BigInt(INT_MIN) : BigInt(INT_MAX))) return "out of range";
+  return product === 0n ? 0 : Number(negative ? -product : product);
 }
 
 /** git's `unsigned long` limit on 64-bit hosts. */
@@ -103,8 +156,9 @@ const ULONG_MAX = (1n << 64n) - 1n;
  * A git `unsigned long` config value (`git_config_ulong`, through `git_parse_ulong`): as
  * {@link parseGitInt}, but up to 2^64 - 1 and without a sign (a `-` anywhere is refused).
  * Gives git's reason for a value it refuses, `bad numeric config value '<v>' for '<key>':
- * <reason>`: `invalid unit` (not such a number, a key without `=` included, given as
- * undefined) or `out of range`. Values past 2^53 lose precision.
+ * <reason>`: `out of range` when the digits overflow `uintmax_t` (`strtoumax`'s ERANGE, checked
+ * before the unit) or the value with its unit passes the limit, else `invalid unit` (not such a
+ * number, a suffix other than `k`/`m`/`g`, a key without `=`, given as undefined). Values past 2^53 lose precision.
  *
  * @example
  * ```typescript
@@ -115,14 +169,12 @@ const ULONG_MAX = (1n << 64n) - 1n;
  */
 export function parseGitUlong(value: string | undefined): number | "invalid unit" | "out of range" {
   if (value === undefined || value.includes("-")) return "invalid unit";
-  const m = INTEGER.exec(value);
-  if (!m) return "invalid unit";
-  const digits = (m[1] ?? m[2]) as string;
-  const octal = m[1] === undefined && digits.length > 1 && digits[0] === "0";
-  if (octal && /[89]/.test(digits)) return "invalid unit";
-  const magnitude =
-    BigInt(m[1] !== undefined ? `0x${digits}` : octal ? `0o${digits.slice(1)}` : digits) *
-    (UNIT_FACTOR[(m[3] as string).toLowerCase()] as bigint);
+  const scanned = scanGitNumber(value);
+  if (!scanned) return "invalid unit";
+  if (scanned.magnitude > UINTMAX_MAX) return "out of range"; // strtoumax's ERANGE first
+  const factor = unitFactor(scanned.rest);
+  if (factor === undefined) return "invalid unit";
+  const magnitude = scanned.magnitude * factor;
   if (magnitude > ULONG_MAX) return "out of range";
   return Number(magnitude);
 }
