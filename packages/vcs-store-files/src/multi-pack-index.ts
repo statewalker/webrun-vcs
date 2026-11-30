@@ -52,7 +52,6 @@ import {
   openPack,
   type PackFile,
   parseMultiPackIndex,
-  writePack,
   writePackBitmap,
 } from "@statewalker/vcs-core";
 import { parseGitBool } from "@statewalker/vcs-utils/encoding";
@@ -60,6 +59,8 @@ import { atomicFilesOver } from "@statewalker/vcs-utils/files";
 import { type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import type { GitHostEnvironment } from "@statewalker/vcs-working-tree";
 import { createGitFilesBackend } from "./create-git-files-backend.js";
+import { packDeltaSearch, readPackWriteSettings } from "./pack/pack-write-settings.js";
+import { installPackParts, packSizeLimitOf } from "./pack/write-pack-parts.js";
 import {
   type BitmapSettings,
   isPreferredBitmapTip,
@@ -1258,6 +1259,27 @@ export async function multiPackIndexRepack(
     if (!o.bytes) await o.content[Symbol.asyncIterator]().return?.();
     ids.push({ id, type: o.type });
   }
-  await backend.packs.install(writePack(objects, ids, { packs: backend.packs }));
+  // midx_repack runs pack-objects, which splits its pack at pack.packSizeLimit
+  const settings = await readPackWriteSettings(c.files, c.gitDir, {
+    ...(c.environment ? { environment: c.environment } : {}),
+  });
+  const packs = backend.packs;
+  await installPackParts({
+    objects,
+    list: ids,
+    // pack-objects' defaults and pack.* settings: reused entries, the delta search
+    packOptions: {
+      packs,
+      reuseObjects: true,
+      reuseDeltas: true,
+      deltaSearch: packDeltaSearch(settings, undefined),
+      ...(settings.compression !== undefined ? { compression: settings.compression } : {}),
+    },
+    limit: packSizeLimitOf(settings.packSizeLimit, c.stderr),
+    install: (source) => packs.install(source),
+    files: c.files,
+    packDir: c.packDir,
+    existing: new Set(infos.flatMap((p) => (p && "pack" in p ? [p.pack.packId] : []))),
+  });
   return writeInternal(c, options);
 }

@@ -8,7 +8,7 @@
  * native fsck and `multi-pack-index verify` fail with "failed to load pack in position N".
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -607,6 +607,53 @@ describe("midx verify, expire and repack as native's", () => {
     expect(packNames(dir, ".pack").length).toBe(packNames(twin, ".pack").length);
     expect(packNames(dir, ".pack").length).toBe(1);
     expectNativeReadsAll(dir, objects);
+  });
+
+  it("repack --batch-size=0 splits its pack at pack.packSizeLimit as native", async () => {
+    // four packs of about 600 KiB of incompressible blobs each
+    const dir = mkdtempSync(join(tmpdir(), "midx-size-limit-"));
+    dirs.push(dir);
+    git(dir, ["init", "-q", "--initial-branch=main", "."]);
+    for (let c = 0; c < 4; c++) {
+      const date = `${1700000000 + c} +0000`;
+      writeFileSync(join(dir, `big${c}.bin`), randomBytes(600 * 1024));
+      git(dir, ["add", "-A"]);
+      git(dir, ["commit", "-q", "-m", `c${c}`], {
+        GIT_AUTHOR_DATE: date,
+        GIT_COMMITTER_DATE: date,
+      });
+      git(dir, ["repack", "-dq"]);
+    }
+    git(dir, ["multi-pack-index", "write"]);
+    const objects = allObjects(dir);
+    /** each pack's object ids, sorted, the packs in the order of their first id */
+    const contents = (d: string) =>
+      packNames(d, ".idx")
+        .map((idx) =>
+          execFileSync("git", ["show-index"], { input: readFileSync(join(packDir(d), idx)) })
+            .toString()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => l.split(" ")[1] as string)
+            .sort(),
+        )
+        .sort((a, b) => ((a[0] as string) < (b[0] as string) ? -1 : 1));
+    for (const limit of ["1m", "100k"]) {
+      const ours = `${dir}-ours-${limit}`;
+      const twin = `${dir}-native-${limit}`;
+      dirs.push(ours, twin);
+      execFileSync("cp", ["-a", dir, ours]);
+      execFileSync("cp", ["-a", dir, twin]);
+      for (const d of [ours, twin]) git(d, ["config", "pack.packSizeLimit", limit]);
+      const n = gitRun(twin, ["multi-pack-index", "repack", "--batch-size=0"]);
+      const o = await multiPackIndexRepack({ files: files(ours), compatibility, batchSize: 0 });
+      // 100k: pack-objects' "minimum pack size limit is 1 MiB" warning
+      expect(o.stderr.join("\n")).toBe(n.err.trimEnd());
+      expect(o.exitCode).toBe(n.status);
+      expect(packNames(twin, ".pack").length).toBeGreaterThan(4 + 1);
+      expect(contents(ours)).toEqual(contents(twin));
+      expectNativeReadsAll(ours, objects);
+    }
   });
 
   it("an up-to-date midx is left alone; without --bitmap its bitmap goes", async () => {
