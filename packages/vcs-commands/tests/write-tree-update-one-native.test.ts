@@ -1,0 +1,105 @@
+/**
+ * Native twins of the objects `git write-tree` checks (statewalker/webrun-vcs#667).
+ *
+ * cache-tree.c's `update_one` reuses a cache-tree node that is valid and whose tree object
+ * exists without looking at the entries below it, and checks an entry's object only when
+ * `must_check_existence` holds: not for a skip-worktree entry in a repository with a
+ * promisor remote (a sparse partial clone leaves those blobs out). Neither check fetches.
+ * Same in git 2.43 and 2.5x.
+ */
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openOursGc } from "./gc-native-twins-support.js";
+import { nativeGitEnv } from "./native-git-http-backend.js";
+import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
+
+let root = "";
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "write-tree-update-one-"));
+});
+afterEach(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+const env = (extra: Record<string, string> = {}) => ({
+  ...nativeGitEnv(root),
+  GIT_AUTHOR_DATE: "1700000000 +0000",
+  GIT_COMMITTER_DATE: "1700000000 +0000",
+  ...extra,
+});
+
+function sh(cwd: string, script: string): string {
+  return execFileSync("sh", ["-ec", script], { cwd, env: env(), encoding: "utf8" });
+}
+
+/** native `git write-tree` in `dir` and ours in a copy of it, as process outcomes. */
+async function twins(dir: string, nativeEnv: Record<string, string> = {}) {
+  const name = dir.split("/").pop() as string;
+  const copy = `${name}-ours`;
+  execFileSync("cp", ["-a", dir, join(root, copy)]);
+  const r = spawnSync("git", ["write-tree"], { cwd: dir, env: env(nativeEnv), encoding: "utf8" });
+  const native = { exitCode: r.status, stdout: r.stdout, stderr: r.stderr };
+  const git = await openOursGc(root, root, copy, env());
+  const ours = await git.writeTree().call();
+  return { native, ours };
+}
+
+describe("write-tree checks the objects update_one checks", () => {
+  it("a skip-worktree entry's absent blob in a sparse partial clone is not checked", async () => {
+    sh(
+      root,
+      `git init -q -b main src
+cd src
+echo r >r
+mkdir d e
+echo x >d/x
+echo y >e/y
+git add .
+git commit -q -m one
+git config uploadpack.allowFilter true
+cd ..
+git clone -q --filter=blob:none --sparse "file://${root}/src" c
+cd c
+nb=$(echo new | git hash-object -w --stdin)
+git update-index --add --cacheinfo 100644,$nb,d/new`,
+    );
+    // no fetch can be made: the promisor remote is gone (a request would fail the command)
+    rmSync(join(root, "src"), { recursive: true });
+    const absent = sh(join(root, "c"), "git rev-parse :d/x").trim();
+    expect(spawnSync("git", ["cat-file", "-e", absent], { cwd: join(root, "c") }).status).not.toBe(
+      0,
+    );
+    const { native, ours } = await twins(join(root, "c"), { GIT_NO_LAZY_FETCH: "1" });
+    expect(ours).toEqual(native);
+    expect(native.exitCode).toBe(0);
+  });
+
+  it("a missing object under a valid cache-tree node is not reported, one under an invalidated node is", async () => {
+    sh(
+      root,
+      `git init -q -b main v
+cd v
+echo r >r
+mkdir d e
+echo x >d/x
+echo y >e/y
+git add .
+git commit -q -m one
+for p in d/x e/y; do
+  id=$(git rev-parse HEAD:$p)
+  rm -f .git/objects/$(echo $id | cut -c1-2)/$(echo $id | cut -c3-)
+done`,
+    );
+    const valid = await twins(join(root, "v"));
+    expect(valid.ours).toEqual(valid.native);
+    expect(valid.native.exitCode).toBe(0);
+
+    sh(join(root, "v"), "git update-index --add --cacheinfo 100644,$(git hash-object -w r),d/new");
+    rmSync(join(root, "v-ours"), { recursive: true });
+    const invalidated = await twins(join(root, "v"));
+    expect(invalidated.ours).toEqual(invalidated.native);
+    expect(invalidated.native.exitCode).toBe(128);
+    expect(invalidated.native.stderr).toContain("for 'd/x'");
+  });
+});
