@@ -4,7 +4,7 @@
  * receive-pack read from it.
  */
 
-import { historyWithoutLazyFetch } from "@statewalker/vcs-core";
+import { type History, historyWithoutLazyFetch } from "@statewalker/vcs-core";
 import { readProtectedConfig } from "@statewalker/vcs-store-files";
 import {
   createRepositoryFacade,
@@ -33,7 +33,7 @@ import {
   servedUseBitmaps,
   withReceiveTransactionHook,
 } from "./local-transport.js";
-import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
+import { type ServedLazyFetchOptions, uploadPackViews } from "./served-lazy-fetch.js";
 
 /** Options of {@link servedRepositoryOf}. */
 export interface ServedRepositoryOptions {
@@ -164,10 +164,24 @@ export async function servedRepositoryOf(
   const plain = historyWithoutLazyFetch(remote.history);
   // upload-pack: a view of its own refusing absent promisor objects as git's under its
   // GIT_NO_LAZY_FETCH, or fetching them when the operator opted in (`lazyFetch`)
-  const forUploadPack = await uploadPackHistory(remote, options.lazyFetch, hooks?.hostEnvironment);
+  // decided when upload-pack is first served (never for receive-pack), and a view of
+  // its own per upload-pack connection, as git's upload-pack is a process per connection
+  const repository = facadeOf(plain);
+  let views: Promise<(() => History) | undefined> | undefined;
+  const openUploadPackRepository = async () => {
+    // a failed decision is not kept: the next connection decides again
+    views ??= uploadPackViews(remote, options.lazyFetch, hooks?.hostEnvironment).catch(
+      (error: unknown) => {
+        views = undefined;
+        throw error;
+      },
+    );
+    const view = await views;
+    return view ? facadeOf(view()) : repository;
+  };
   return {
-    repository: facadeOf(plain),
-    ...(forUploadPack !== plain ? { uploadPackRepository: facadeOf(forUploadPack) } : {}),
+    repository,
+    openUploadPackRepository,
     refStore: createTransportRefStore(remote.history.refs),
     config: remote.config ?? EMPTY_CONFIG,
     settings: settings as GitServeSettings,
