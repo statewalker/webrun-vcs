@@ -84,7 +84,8 @@ type CliOption =
   | { kind: "export-marks"; path: string }
   | { kind: "relative-marks"; relative: boolean }
   | { kind: "rewrite-submodules"; from: boolean; spec: string }
-  | { kind: "signed"; which: "commits" | "tags"; value: string };
+  | { kind: "signed"; which: "commits" | "tags"; value: string }
+  | { kind: "option"; option: string };
 
 /** `--date-format=<fmt>` */
 export type FastImportDateFormat = "raw" | "raw-permissive" | "rfc2822" | "now";
@@ -175,8 +176,20 @@ class FastImportDeath extends Error {
  * dataref (`M`, `N`, `ls`, `cat-blob`) one of a submodule's `from` marks names to the id of
  * the same mark in its `to` marks, the files read through {@link setMarksFiles}.
  *
- * Not supported: the statistics report (`--stats`; ours prints none, as `--quiet`), the crash report file, and pack
- * options (`--max-pack-size`, `--depth`, `--big-file-threshold`, accepted and ignored).
+ * The answers to `cat-blob`, `ls` and `get-mark` go where git writes them: to
+ * `--cat-blob-fd`'s descriptor, here {@link setCatBlobOutput}'s Web Stream (each answer
+ * one chunk, awaited before the next command is read, so a frontend may read it before it
+ * writes on), else to the output with the rest (`progress` lines).
+ *
+ * Objects are written loose through the store, never into packs, so the pack options
+ * ({@link setMaxPackSize}, {@link setDepth}, {@link setBigFileThreshold},
+ * {@link setActiveBranches}, and `option git` in the stream) are checked as git checks
+ * them, warnings included, and otherwise ignored; `--export-pack-edges`
+ * ({@link setExportPackEdges}, or the stream's option) creates its file as git opens it
+ * (`a`), which stays empty: no pack, no edges.
+ *
+ * Not supported: the statistics report (`--stats`; ours prints none, as `--quiet`) and the
+ * crash report file.
  *
  * Signature modes ({@link setSignedCommits}, {@link setSignedTags}) include git 2.53+'s
  * verifying ones: each signature is checked through the host's verifier
@@ -243,6 +256,9 @@ export class FastImportCommand extends PlumbingCommand {
 
   private inputStream?: ReadableStream<Uint8Array>;
   private outputStream?: WritableStream<Uint8Array>;
+  private catBlobStream?: WritableStream<Uint8Array>;
+  /** `--cat-blob-fd`'s writer while the command runs */
+  private catBlobWriter?: WritableStreamDefaultWriter<Uint8Array>;
 
   /** The stream (git reads it from stdin): bytes, text (UTF-8), or a Web Stream. */
   setInput(input: string | Uint8Array | ReadableStream<Uint8Array>): this {
@@ -256,6 +272,51 @@ export class FastImportCommand extends PlumbingCommand {
   setOutput(stream: WritableStream<Uint8Array>): this {
     this.checkCallable();
     this.outputStream = stream;
+    return this;
+  }
+
+  /**
+   * `--cat-blob-fd=<fd>`: the answers to `cat-blob`, `ls` and `get-mark` go to this stream
+   * (exactly the bytes git writes to that descriptor) instead of the output; not closed
+   * here. Each answer is one chunk, awaited before the next command is read.
+   */
+  setCatBlobOutput(stream: WritableStream<Uint8Array>): this {
+    this.checkCallable();
+    this.catBlobStream = stream;
+    return this;
+  }
+
+  /** `--max-pack-size=<n>`: checked (and warned about) as git does; no pack is written. */
+  setMaxPackSize(value: string | number): this {
+    return this.addCliOption(`max-pack-size=${value}`);
+  }
+
+  /** `--depth=<n>`: checked as git does (at most 4095); objects are stored whole, loose. */
+  setDepth(value: string | number): this {
+    return this.addCliOption(`depth=${value}`);
+  }
+
+  /** `--big-file-threshold=<n>`: checked as git does; every blob is stored loose. */
+  setBigFileThreshold(value: string | number): this {
+    return this.addCliOption(`big-file-threshold=${value}`);
+  }
+
+  /** `--active-branches=<n>`: checked as git does; ours keeps every branch in memory. */
+  setActiveBranches(value: string | number): this {
+    return this.addCliOption(`active-branches=${value}`);
+  }
+
+  /**
+   * `--export-pack-edges=<file>`: the file is created (through {@link setMarksFiles}, as
+   * git opens it to append) and stays empty, since no pack is written.
+   */
+  setExportPackEdges(path: string): this {
+    return this.addCliOption(`export-pack-edges=${path}`);
+  }
+
+  private addCliOption(option: string): this {
+    this.checkCallable();
+    this.cliOptions.push({ kind: "option", option });
     return this;
   }
 
@@ -286,6 +347,7 @@ export class FastImportCommand extends PlumbingCommand {
       this.input = new Uint8Array(0);
     }
     try {
+      this.catBlobWriter = this.catBlobStream?.getWriter();
       if (!this.outputStream) return await super.call();
       const { sink, release } = writableSink(this.outputStream);
       this.setStdout(sink);
@@ -295,6 +357,8 @@ export class FastImportCommand extends PlumbingCommand {
         release();
       }
     } finally {
+      this.catBlobWriter?.releaseLock();
+      this.catBlobWriter = undefined;
       // git stops reading at `done` or a death: the rest of the stream stays the caller's
       this.reader?.releaseLock();
       this.reader = undefined;
@@ -440,7 +504,7 @@ export class FastImportCommand extends PlumbingCommand {
           await this.write(latin1Bytes(`${cmd}\n`));
           await this.skipOptionalLf();
         } else if (cmd.startsWith("feature ")) await this.parseFeature(cmd.slice(8));
-        else if (cmd.startsWith("option git ")) this.parseOption(cmd.slice(11));
+        else if (cmd.startsWith("option git ")) await this.parseOption(cmd.slice(11));
         else if (cmd.startsWith("option ")) {
           // non-git options are ignored
         } else this.die(`unsupported command: ${cmd}`);
@@ -570,6 +634,8 @@ export class FastImportCommand extends PlumbingCommand {
           ifExists: option.ifExists,
         };
         this.importMarksFromStream = false;
+      } else if (option.kind === "option") {
+        await this.parseOption(option.option, true);
       } else if (option.kind === "rewrite-submodules") {
         await this.optionRewriteSubmodules(
           option.spec,
@@ -671,7 +737,8 @@ export class FastImportCommand extends PlumbingCommand {
     this.importMarksFromStream = true;
   }
 
-  private parseOption(option: string): void {
+  /** parse_one_option, for the stream's `option git` (or the command line's, `fromCli`). */
+  private async parseOption(option: string, fromCli = false): Promise<void> {
     if (this.seenDataCommand) this.die(`got option command '${option}' after data command`);
     const value = (prefix: string) =>
       option.startsWith(prefix) ? option.slice(prefix.length) : undefined;
@@ -693,7 +760,12 @@ export class FastImportCommand extends PlumbingCommand {
       if (parsed === undefined) {
         // git 2.43 took a bad value for an unknown option
         if (this.compatibility === "2.43") {
-          this.die("", `This version of fast-import does not support option: ${option}`);
+          this.die(
+            "",
+            fromCli
+              ? `unknown option --${option}`
+              : `This version of fast-import does not support option: ${option}`,
+          );
         }
         this.die(`--${name}: argument must be a non-negative integer`);
       }
@@ -709,7 +781,10 @@ export class FastImportCommand extends PlumbingCommand {
     }
     if (option.startsWith("export-pack-edges=")) {
       // git 2.43 let a stream name this file without --allow-unsafe-features
-      if (this.compatibility !== "2.43") this.checkUnsafe("export-pack-edges", "option");
+      if (!fromCli && this.compatibility !== "2.43") {
+        this.checkUnsafe("export-pack-edges", "option");
+      }
+      await this.openPackEdges(option.slice("export-pack-edges=".length));
       return;
     }
     const mode = option.startsWith("signed-commits=")
@@ -725,6 +800,17 @@ export class FastImportCommand extends PlumbingCommand {
       `this version of fast-import does not support option: ${option}`,
       `This version of fast-import does not support option: ${option}`,
     );
+  }
+
+  /**
+   * option_export_pack_edges: git opens the file to append (`xfopen(fn, "a")`) and writes a
+   * line per pack it closes; ours writes no pack, so the file is only created.
+   */
+  private async openPackEdges(path: string): Promise<void> {
+    if (!this.marksFiles) return;
+    if ((await this.marksFiles.read(path)) === undefined) {
+      await this.marksFiles.write(path, new Uint8Array(0));
+    }
   }
 
   // ---------------------------------------------------------------- marks
@@ -1855,8 +1941,23 @@ export class FastImportCommand extends PlumbingCommand {
 
   // ---------------------------------------------------------------- queries
 
-  private async catBlobWrite(text: string | Uint8Array): Promise<void> {
-    await this.write(typeof text === "string" ? latin1Bytes(text) : text);
+  /**
+   * cat_blob_write: one answer, to `--cat-blob-fd`'s stream when set (one chunk, as git's
+   * single write or writev), else to the output.
+   */
+  private async catBlobWrite(...parts: (string | Uint8Array)[]): Promise<void> {
+    const chunks = parts.map((p) => (typeof p === "string" ? latin1Bytes(p) : p));
+    let bytes = chunks[0] as Uint8Array;
+    if (chunks.length > 1) {
+      bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+      let at = 0;
+      for (const c of chunks) {
+        bytes.set(c, at);
+        at += c.length;
+      }
+    }
+    if (this.catBlobWriter) await this.catBlobWriter.write(bytes);
+    else await this.write(bytes);
   }
 
   private async parseGetMark(p: string): Promise<void> {
@@ -1881,9 +1982,7 @@ export class FastImportCommand extends PlumbingCommand {
       return;
     }
     if (raw.type !== "blob") this.die(`object ${id} is a ${raw.type} but a blob was expected.`);
-    await this.catBlobWrite(`${id} blob ${raw.bytes.length}\n`);
-    await this.catBlobWrite(raw.bytes);
-    await this.catBlobWrite("\n");
+    await this.catBlobWrite(`${id} blob ${raw.bytes.length}\n`, raw.bytes, "\n");
   }
 
   private async parseLs(p: string, b: Branch | undefined): Promise<void> {
