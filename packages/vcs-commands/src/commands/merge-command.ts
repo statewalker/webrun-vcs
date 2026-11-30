@@ -149,6 +149,8 @@ export const UNMERGED_FILES_MESSAGE = (action: "Merging" | "Committing") =>
  */
 export class MergeCommand extends GitCommand<MergeResult> {
   private includes: string[] = [];
+  /** The names of the heads left after git's reduce_heads, when several were included */
+  private reflogNames?: string[];
   /**
    * The object each merged commit was named by (git's `merge_remote_desc.obj`, the first
    * name's): an annotated tag's own id, which `write_merge_heads` puts in MERGE_HEAD.
@@ -847,6 +849,8 @@ export class MergeCommand extends GitCommand<MergeResult> {
       }
       const headSubsumed = !independent.some((c) => c.id === headId);
       const remotes = independent.filter((c) => c.id !== headId);
+      // git sets GIT_REFLOG_ACTION from the heads collect_parents left (`merge <names>`)
+      if (remotes.length > 0) this.reflogNames = remotes.map((r) => r.name);
       if (this.verifiesSignatures()) {
         for (const remote of remotes) await this.verifyMergedCommit(remote.id);
       }
@@ -877,7 +881,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
           throw new NoMergeBaseError([headId, ...ids], UNRELATED_HISTORIES_MESSAGE);
         }
         if (this.ffMode() === FastForwardMode.FF_ONLY) {
-          throw new NotFastForwardError("fatal: Not possible to fast-forward, aborting.");
+          throw this.fastForwardImpossible();
         }
         return this.withAutostash(state, worktree, headId, () =>
           this.doOctopus(headId, head, remotes, headSubsumed, message, state, worktree),
@@ -931,7 +935,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
       throw new NoMergeBaseError([headId, srcId], UNRELATED_HISTORIES_MESSAGE);
     }
     if (!fastForward && this.ffMode() === FastForwardMode.FF_ONLY) {
-      throw new NotFastForwardError("fatal: Not possible to fast-forward, aborting.");
+      throw this.fastForwardImpossible();
     }
 
     return this.withAutostash(state, worktree, headId, () =>
@@ -1273,13 +1277,13 @@ export class MergeCommand extends GitCommand<MergeResult> {
           "SQUASH_MSG",
           await squashMessage(this.commits, headId, srcId, (id) => this.abbreviateObjectId(id)),
         );
-        await state.write("MERGE_MSG", conflictsComment(paths, true));
+        await state.write("MERGE_MSG", conflictsComment(paths, true, this.commentString()));
         output.push("Squash commit -- not updating HEAD");
       } else {
         await this.writeMergeState(
           state,
           srcId,
-          `${this.stateMessage(message)}${conflictsComment(paths, true)}`,
+          `${this.stateMessage(message)}${conflictsComment(paths, true, this.commentString())}`,
         );
       }
       output.push("Automatic merge failed; fix conflicts and then commit the result.");
@@ -1399,11 +1403,14 @@ export class MergeCommand extends GitCommand<MergeResult> {
       output.push("Trying really trivial in-index merge...");
       const base = await flatTree(this.trees, await this.commits.getTree(mergeBases[0]));
       const remote = await flatTree(this.trees, await this.commits.getTree(srcId));
-      const target = trivialMerge(base, headTree, remote);
+      const trivial = trivialMerge(base, headTree, remote);
+      const target = trivial.merged;
       if (target) {
+        // read_tree_trivial's unpack-trees has no porcelain messages
         const refused = await switchTrees(this.context(worktree), headTree, target, {
           action: "merge",
           operation: "merge",
+          plainErrors: true,
         });
         if (!refused) {
           output.push("Wonderful.");
@@ -1429,8 +1436,17 @@ export class MergeCommand extends GitCommand<MergeResult> {
         }
         refusedTrivial = `${refused.message}\n`;
       } else {
-        // unpack-trees' trivial_merges_only refusal
-        refusedTrivial = "error: Merge requires file-level merging\n";
+        // unpack-trees' trivial_merges_only refusal, unless a path it checked on the way
+        // refused first
+        const refused = await switchTrees(this.context(worktree), headTree, trivial.probe, {
+          action: "merge",
+          operation: "merge",
+          plainErrors: true,
+          checkOnly: true,
+        });
+        refusedTrivial = refused
+          ? `${refused.message}\n`
+          : "error: Merge requires file-level merging\n";
       }
       output.push("Nope.");
     }
@@ -1535,10 +1551,12 @@ export class MergeCommand extends GitCommand<MergeResult> {
     if (outcome.status === 2) return giveUp(outcome.errors, output);
     const target = new Map(outcome.index);
     for (const [path, entry] of outcome.worktree) target.set(path, entry);
+    // git-merge-resolve's and git-merge-octopus's `read-tree -u -m`: plumbing messages
     const refused = await switchTrees(this.context(worktree), headTree, target, {
       action: "merge",
       operation: "merge",
       conflicts: outcome.conflicts,
+      plainErrors: true,
     });
     if (refused) {
       // the script stopped at the first head whose read-tree met the local change
@@ -1560,10 +1578,12 @@ export class MergeCommand extends GitCommand<MergeResult> {
           "SQUASH_MSG",
           await squashMessage(this.commits, headId, remoteIds, (id) => this.abbreviateObjectId(id)),
         );
-        await state.write("MERGE_MSG", conflictsComment(paths, true));
+        await state.write("MERGE_MSG", conflictsComment(paths, true, this.commentString()));
         output.push("Squash commit -- not updating HEAD");
       } else {
-        await writeState(`${this.stateMessage(message)}${conflictsComment(paths, true)}`);
+        await writeState(
+          `${this.stateMessage(message)}${conflictsComment(paths, true, this.commentString())}`,
+        );
       }
       output.push("Automatic merge failed; fix conflicts and then commit the result.");
       return {
@@ -2016,6 +2036,38 @@ export class MergeCommand extends GitCommand<MergeResult> {
     );
   }
 
+  /**
+   * builtin/merge.c's die_ff_impossible: the `advice.diverging` hint (2.43: `hint: ` before an
+   * empty line, `git config advice.diverging false`), then the fatal line.
+   */
+  private fastForwardImpossible(): NotFastForwardError {
+    const fatal = "fatal: Not possible to fast-forward, aborting.";
+    if (!configBool(this.workingCopy, "advice.diverging", true)) {
+      return new NotFastForwardError(fatal);
+    }
+    const v243 = this.gitCompatibility() === "2.43";
+    const blank = v243 ? "hint: " : "hint:";
+    return new NotFastForwardError(
+      [
+        "hint: Diverging branches can't be fast-forwarded, you need to either:",
+        blank,
+        "hint: \tgit merge --no-ff",
+        blank,
+        "hint: or:",
+        blank,
+        "hint: \tgit rebase",
+        blank,
+        `hint: Disable this message with "git config${v243 ? "" : " set"} advice.diverging false"`,
+        fatal,
+      ].join("\n"),
+    );
+  }
+
+  /** `core.commentChar`/`core.commentString` as git's suggest_conflicts comments with them */
+  private commentString(): string {
+    return trailerConfigOf(this.workingCopy).commentString || "#";
+  }
+
   /** git's merge exports GIT_REFLOG_ACTION before it writes a ref (see reflogActionValue). */
   protected override refTransactionHookEnv(): Record<string, string> | undefined {
     return { GIT_REFLOG_ACTION: this.reflogActionValue() };
@@ -2023,7 +2075,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
 
   /** `GIT_REFLOG_ACTION` as git's merge exports it (`merge <names>`, `pull` for a pull). */
   private reflogActionValue(): string {
-    return this.reflogAction(reflogMessages.mergeAction(this.includes));
+    return this.reflogAction(reflogMessages.mergeAction(this.reflogNames ?? this.includes));
   }
 
   /**
@@ -2200,7 +2252,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
     outcome: string | undefined,
     message?: string,
   ): Promise<void> {
-    const action = this.reflogAction(reflogMessages.mergeAction(this.includes));
+    const action = this.reflogActionValue();
     const log = this.reflogLine(
       message ?? reflogMessages.merge(action, outcome ?? ""),
       this.committer,
@@ -2286,25 +2338,48 @@ export function favorOf(
 /**
  * builtin/merge.c's read_tree_trivial: the merge of `head` and `remote` against `base` when
  * every path is trivial (taken whole from a side: unpack-trees' threeway_merge without
- * `--aggressive`), else undefined. A path that is a file on one side and a directory on
- * another is never trivial.
+ * `--aggressive`), else no `merged`. A path that is a file on one side and a directory on
+ * another is never trivial. `probe` is what unpack-trees checks the worktree against on the
+ * way: the trivial paths' results, and for each other path HEAD has the remote's side (or
+ * none), since threeway_merge's "no merge" cases verify_uptodate the index entry before
+ * giving up ("Entry 'x' not uptodate. Cannot merge." wins over "Merge requires file-level
+ * merging").
  */
 function trivialMerge(
   base: Map<string, CheckedEntry>,
   head: Map<string, CheckedEntry>,
   remote: Map<string, CheckedEntry>,
-): Map<string, CheckedEntry> | undefined {
+): { merged?: Map<string, CheckedEntry>; probe: Map<string, CheckedEntry> } {
   const paths = new Set([...base.keys(), ...head.keys(), ...remote.keys()]);
   const dirs = new Set<string>();
   for (const p of paths) {
     for (let i = p.indexOf("/"); i >= 0; i = p.indexOf("/", i + 1)) dirs.add(p.slice(0, i));
   }
   const out = new Map<string, CheckedEntry>();
+  const probe = new Map<string, CheckedEntry>();
+  let trivial = true;
+  // a path that is a file in one tree and a directory in another, and the paths below it
+  const fileAndDirectory = [...paths].filter((p) => dirs.has(p));
+  const inConflict = (path: string) =>
+    fileAndDirectory.some((d) => path === d || path.startsWith(`${d}/`));
   for (const path of [...paths].sort(compareGitPaths)) {
-    if (dirs.has(path)) return undefined;
-    const r = threeway([base.get(path)], head.get(path), remote.get(path), false);
-    if (r.kind === "merged") out.set(path, r.entry);
-    else if (r.kind !== "removed") return undefined;
+    const h = head.get(path);
+    const theirs = remote.get(path);
+    if (inConflict(path)) {
+      // a directory/file conflict: left as HEAD has it, unchecked
+      trivial = false;
+      if (h) probe.set(path, h);
+      continue;
+    }
+    const r = threeway([base.get(path)], h, theirs, false);
+    if (r.kind === "merged") {
+      out.set(path, r.entry);
+      probe.set(path, r.entry);
+    } else if (r.kind !== "removed") {
+      trivial = false;
+      // (no index entry: nothing to verify)
+      if (h && theirs) probe.set(path, theirs);
+    }
   }
-  return out;
+  return trivial ? { merged: out, probe } : { probe };
 }
