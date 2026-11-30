@@ -20,7 +20,7 @@ import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
 } from "@statewalker/vcs-utils-node/files";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { type ConfigCommand, Git } from "../src/index.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
@@ -748,6 +748,12 @@ function configure(git: Git, args: string[], compatibility: "2.43" | "2.56"): Co
   }
 }
 
+/**
+ * The "now" `--expiry-date` steps read, in seconds, pinned on both sides: native git through
+ * `GIT_TEST_DATE_NOW` (date.c's `get_time`), ours through a fake `Date` (statewalker/webrun-vcs#772).
+ */
+const EXPIRY_NOW = 1_700_000_000;
+
 /** One twin's environment: no command-line config, its own HOME and global file. */
 function envOf(dir: string): Record<string, string> {
   const e: Record<string, string> = {
@@ -814,7 +820,10 @@ describeGit("JGit ConfigTest twins (git config -f)", () => {
         const outcome: Record<string, unknown> = {};
         for (const [name, dir] of Object.entries(twins)) {
           if (step.text !== undefined) writeFileSync(join(dir, "cfg"), step.text, "utf8");
-          const env = envOf(dir);
+          const pinNow = step.args.includes("--expiry-date");
+          const env = pinNow
+            ? { ...envOf(dir), GIT_TEST_DATE_NOW: String(EXPIRY_NOW) }
+            : envOf(dir);
           const argv = ["-f", "cfg", ...step.args];
           const normalize = (text: string) =>
             text.replaceAll(dir, "<dir>").replace(/usage: git config[\s\S]*$/, "");
@@ -828,7 +837,13 @@ describeGit("JGit ConfigTest twins (git config -f)", () => {
             };
           } else {
             const git = await openOurs(dir, env);
-            const result = await configure(git, argv, compatibility).call();
+            if (pinNow) vi.useFakeTimers({ toFake: ["Date"], now: EXPIRY_NOW * 1000 });
+            let result: Awaited<ReturnType<ConfigCommand["call"]>>;
+            try {
+              result = await configure(git, argv, compatibility).call();
+            } finally {
+              vi.useRealTimers();
+            }
             outcome[name] = {
               exitCode: result.exitCode,
               stdout: normalize(Buffer.from(result.stdout, "utf8").toString("latin1")),
