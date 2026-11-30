@@ -798,6 +798,58 @@ describeGit("repack twins", () => {
     });
   });
 
+  describe("promisor packs without a promisor remote (statewalker/webrun-vcs#653)", () => {
+    /**
+     * Three commits packed, the pack marked `.promisor` by hand, a fourth commit loose: git's
+     * `repack -a` runs `repack_promisor_objects` whether or not a promisor remote exists
+     * (`repo_has_promisor_remote` decides only `--exclude-promisor-objects`).
+     */
+    function promisorWithoutRemote(name: string, fourth = true) {
+      const caseDir = newCase(root, name);
+      const r = initRepo(root, caseDir);
+      r.commit("one", { "a.txt": "a\n" });
+      r.commit("two", { "b.txt": "b\n" });
+      r.commit("three", { "c.txt": "c\n" });
+      r.git(["repack", "-adq"]);
+      const packDir = join(r.gitDir, "objects/pack");
+      const pack = readdirSync(packDir).find((n) => n.endsWith(".pack")) as string;
+      writeFileSync(join(packDir, pack.replace(/pack$/, "promisor")), "");
+      if (fourth) r.commit("four", { "d.txt": "d\n" });
+      return { caseDir, r };
+    }
+
+    it("repack -ad writes the promisor pack's objects into a new promisor pack", async () => {
+      const { caseDir } = promisorWithoutRemote("promisor-no-remote-ad", false);
+      const { ours } = await repackTwins(caseDir, ["-a", "-d"], (c) =>
+        c.setAll(true).setDeleteRedundant(true),
+      );
+      expect(ours.packs.map((p) => p.kind)).toEqual(["promisor"]);
+    });
+
+    it("repack -ad with new objects: a promisor pack and a pack of the rest", async () => {
+      const { caseDir } = promisorWithoutRemote("promisor-no-remote-ad-new");
+      const { ours } = await repackTwins(caseDir, ["-a", "-d"], (c) =>
+        c.setAll(true).setDeleteRedundant(true),
+      );
+      expect(ours.packs.map((p) => p.kind).sort()).toEqual(["pack", "promisor"]);
+    });
+
+    it("repack -a (no -d): the main pack keeps the promisor objects too (no --keep-pack)", async () => {
+      const { caseDir } = promisorWithoutRemote("promisor-no-remote-a");
+      const { ours } = await repackTwins(caseDir, ["-a"], (c) => c.setAll(true));
+      expect(ours.packs.some((p) => p.kind === "promisor")).toBe(true);
+    });
+
+    it("repack -ad --cruft: the main pack keeps the promisor objects too (no --keep-pack)", async () => {
+      const { caseDir, r } = promisorWithoutRemote("promisor-no-remote-cruft");
+      r.blob("dangling\n");
+      const { ours } = await repackTwins(caseDir, ["-a", "-d", "--cruft"], (c) =>
+        c.setAll(true).setDeleteRedundant(true).setCruft(true),
+      );
+      expect(ours.packs.some((p) => p.kind === "promisor")).toBe(true);
+    });
+  });
+
   describe("--cruft", () => {
     /** t7704's setup: a reachable commit on main, an unreachable one from a deleted orphan. */
     function cruftRepo(name: string, packFirst: boolean) {
