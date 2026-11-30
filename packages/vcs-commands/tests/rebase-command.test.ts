@@ -1,8 +1,9 @@
 /**
  * Tests for RebaseCommand
  *
- * Ported from JGit's RebaseCommandTest.java
- * Tests run against all storage backends (Memory, SQL).
+ * The API against every storage backend (Memory, SQL). Scenarios from JGit's
+ * RebaseCommandTest; JGit's cases with native git deciding the results are the twins in
+ * rebase-command-jgit-native.test.ts.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,6 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   ContentMergeStrategy,
   MergeStrategy,
+  NoRebaseInProgressError,
   RebaseOperation,
   RebaseStatus,
   ResetMode,
@@ -129,19 +131,20 @@ describe.each(backends)("RebaseCommand ($name backend)", ({ factory }) => {
   });
 
   /**
-   * Test abort operation.
+   * An abort without a rebase in progress is refused as native git refuses it ("fatal: No
+   * rebase in progress?", exit 128; JGit's RebaseCommandTest#testRepositoryStateChecks, whose
+   * native twin is in rebase-command-jgit-native.test.ts).
    */
-  it("should abort rebase", async () => {
+  it("refuses to abort when no rebase is in progress", async () => {
     const { git, workingCopy } = await createInitializedGit();
 
     // Create initial commit
     await addFile(workingCopy, "file.txt", "v1");
     await git.commit().setMessage("initial").call();
 
-    // Abort without a rebase in progress should succeed
-    const result = await git.rebase().setOperation(RebaseOperation.ABORT).call();
-
-    expect(result.status).toBe(RebaseStatus.ABORTED);
+    await expect(git.rebase().setOperation(RebaseOperation.ABORT).call()).rejects.toThrow(
+      NoRebaseInProgressError,
+    );
   });
 
   /**
