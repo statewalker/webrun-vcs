@@ -602,9 +602,9 @@ exec git "$@"
         .setRemote("origin")
         .setTransports(transportsFor(join(dirs.o, "sub"), { calls: [], stderr: [] }))
         .call();
-      expect(fetchOutputText(result).replaceAll("Bad command\n", "")).toBe(
-        native.stderr.replaceAll("Bad command", ""),
-      );
+      // remote-ext's stray "Bad command" from the tag backfill's second helper: a deliberate
+      // divergence (CLAUDE.md, `ext::` remotes; statewalker/webrun-vcs#692)
+      expect(fetchOutputText(result)).toBe(native.stderr.replaceAll("Bad command", ""));
       expect(git(dirs.o, "for-each-ref")).toBe(git(dirs.n, "for-each-ref"));
     });
 
@@ -903,8 +903,9 @@ exec git "$@"
         const result = await command.call();
         // the tag backfill starts a second remote-ext helper that git disconnects before any
         // `connect`: remote-ext's "Bad command" on its stderr, with or without a program (a
-        // helper ours never starts); it has no newline of its own, so it may run into the next
-        // line git writes ("Bad commandFrom ext::...")
+        // helper ours never starts: a deliberate divergence, CLAUDE.md's `ext::` remotes,
+        // statewalker/webrun-vcs#692); it has no newline of its own, so it may run into the
+        // next line git writes ("Bad commandFrom ext::...")
         const theirs = native.stderr.replaceAll("Bad command", "").split("\n").filter(Boolean);
         // git's first line, before the ref lines
         expect(theirs[0]).toBe(WARNING);
