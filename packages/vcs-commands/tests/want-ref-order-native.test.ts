@@ -38,6 +38,12 @@ const describeGit = nativeGitAvailable() && process.platform === "linux" ? descr
 
 let root: string;
 let srv: string;
+/** The git on PATH's version, as our compatibility */
+const nativeCompatibility: "2.43" | "2.56" = (() => {
+  if (!nativeGitAvailable()) return "2.56";
+  const m = /git version (\d+)\.(\d+)/.exec(gitOut("/", "/", ["--version"]));
+  return m && (Number(m[1]) > 2 || Number(m[2]) >= 50) ? "2.56" : "2.43";
+})();
 let counter = 0;
 const git = (cwd: string, ...args: string[]) => gitOut(root, cwd, args);
 
@@ -436,14 +442,16 @@ describeGit("want-ref request corners, as native git", () => {
     await (await oursAt(mine.dir))
       .fetch()
       .setRemote("origin")
+      .setCompatibility(nativeCompatibility)
       .setTransports(transports(ourTrace, hookEnv))
       .call();
-    // the backfill round: the tag sought by name. Its haves are not compared: git's second
-    // fetch-pack carries the first one's object flags (2.43 sends two haves, 2.56 none), which
-    // ours does not follow yet (statewalker/webrun-vcs#655)
+    // the backfill round: the tag sought by name, and the haves of git's second fetch-pack
+    // (statewalker/webrun-vcs#655): 2.43 has written the first round's refs by then, so the
+    // remote refs they reach are known common (have c5, have c3); 2.51+ commits one
+    // transaction after the backfill (git 0e358de64a), so nothing is complete and no have goes
     const wantLines = (trace: string) => requestLines(trace).filter((l) => l.startsWith("want"));
     expect(wantLines(nativeTrace)).toEqual(["want-ref refs/heads/main", "want-ref refs/tags/t1"]);
-    expect(wantLines(ourTrace)).toEqual(wantLines(nativeTrace));
+    expect(requestLines(ourTrace)).toEqual(requestLines(nativeTrace));
     // the remote HEAD followed by 2.48+ only (set_head), which ours follows by default
     const refs = (d: string) =>
       git(d, "for-each-ref")
