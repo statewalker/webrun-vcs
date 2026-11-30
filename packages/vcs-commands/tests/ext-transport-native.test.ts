@@ -21,7 +21,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDefaultTransports, type ExtCommand } from "@statewalker/vcs-transport";
-import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
+import {
+  createNodeGitHostEnvironment,
+  createNodeHookRunner,
+} from "@statewalker/vcs-utils-node/files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
@@ -108,6 +111,19 @@ async function ours(rel: string, extra: Record<string, string> = {}): Promise<Gi
   return openOurs(
     root,
     createNodeGitHostEnvironment({ env: testEnv(root, nativeEnv(extra)) }),
+    undefined,
+    rel,
+  );
+}
+
+/** {@link ours}, its hook runner following the native git's version where versions differ. */
+async function oursCompat(rel: string): Promise<Git> {
+  return openOurs(
+    root,
+    createNodeGitHostEnvironment({
+      env: testEnv(root, nativeEnv()),
+      hookRunner: createNodeHookRunner({ compatibility }),
+    }),
     undefined,
     rel,
   );
@@ -790,6 +806,70 @@ exec git "$@"
       expect(text).toBe(native.stdout);
       expect(command.getMessages()).toEqual([WARNING]);
       expect(command.getMessages().join("\n")).toBe(native.stderr.trimEnd());
+    });
+
+    // builtin/remote.c set_head -> get_remote_ref_states -> transport_get with remote->uploadpack
+    it("remote set-head -a with remote.<name>.uploadpack", async () => {
+      const dirs = pair("sethead");
+      for (const d of Object.values(dirs)) {
+        git(d, "remote", "add", "origin", url());
+        git(d, "config", "remote.origin.uploadpack", "foo");
+        gitRun(root, d, ["fetch", "-q", "origin"], nativeEnv());
+      }
+      const native = gitRun(root, dirs.n, ["remote", "set-head", "origin", "-a"], nativeEnv());
+      expect(native.status, native.stderr).toBe(0);
+      // the hooks' compatibility picks set-head's report: 2.43's "origin/HEAD set to main"
+      const g = await oursCompat(rel(dirs.o));
+      const command = g
+        .remoteSetHead()
+        .setRemoteName("origin")
+        .setAuto(true)
+        .setTransports(transportsFor(dirs.o, { calls: [], stderr: [] }));
+      expect(await command.call()).toBe("refs/remotes/origin/main");
+      expect(
+        command
+          .getMessages()
+          .map((l) => `${l}\n`)
+          .join(""),
+      ).toBe(native.stdout);
+      expect(command.getWarnings()).toEqual([WARNING]);
+      expect(command.getWarnings().join("\n")).toBe(native.stderr.trimEnd());
+      expect(git(dirs.o, "symbolic-ref", "refs/remotes/origin/HEAD")).toBe(
+        git(dirs.n, "symbolic-ref", "refs/remotes/origin/HEAD"),
+      );
+    });
+
+    // builtin/remote.c show: per remote, get_remote_ref_states' remote_get (2.5x's legacy
+    // warning) then its transport_get (the program's warning); 2.43 has no legacy warning
+    it("remote show a b: two legacy remotes files, each with remote.<name>.uploadpack", async () => {
+      const dirs = pair("legacy");
+      for (const d of Object.values(dirs)) {
+        mkdirSync(join(d, ".git", "remotes"));
+        for (const name of ["a", "b"]) {
+          writeFileSync(
+            join(d, ".git", "remotes", name),
+            `URL: ${url()}\nPull: refs/heads/main:refs/remotes/${name}/main\n`,
+          );
+          git(d, "config", `remote.${name}.uploadpack`, "foo");
+        }
+      }
+      const native = gitRun(root, dirs.n, ["remote", "show", "a", "b"], nativeEnv());
+      expect(native.status, native.stderr).toBe(0);
+      const g = await oursCompat(rel(dirs.o));
+      const command = g
+        .remoteShow()
+        .setRemoteNames("a", "b")
+        .setTransports(transportsFor(dirs.o, { calls: [], stderr: [] }));
+      expect(await command.callText()).toBe(native.stdout);
+      expect(command.getMessages().join("\n")).toBe(native.stderr.trimEnd());
+      const legacy = (name: string) =>
+        command.getMessages().findIndex((m) => m.includes(`"remotes/${name}"`));
+      const warnings = command.getMessages().flatMap((m, i) => (m === WARNING ? [i] : []));
+      expect(warnings).toHaveLength(2);
+      if (compatibility !== "2.43") {
+        // legacy(a), warn(a), legacy(b), warn(b)
+        expect([legacy("a"), warnings[0], legacy("b"), warnings[1]]).toEqual([0, 1, 2, 3]);
+      }
     });
   });
 });
