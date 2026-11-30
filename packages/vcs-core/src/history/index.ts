@@ -8,4 +8,5 @@ export type { CollectReachableOptions, History, HistoryWithOperations } from "./
 export * from "./objects/index.js";
 export * from "./refs/index.js";
 export * from "./tags/index.js";
+export * from "./tree-files/index.js";
 export * from "./trees/index.js";

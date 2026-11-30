@@ -18,7 +18,7 @@ import {
 import { installContentFilter } from "@statewalker/vcs-working-tree";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { type Git, ResetMode } from "../src/index.js";
+import { FastForwardMode, type Git, ResetMode } from "../src/index.js";
 import { countedLog, logWithoutClean, writeRot13Filter } from "./filter-process-native-support.js";
 import { openOurs } from "./merge-native-helpers.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
@@ -544,5 +544,122 @@ describeGit("filter.<driver>.process against native git (t0021)", () => {
     expect(r.nativeLog).toContain("IN: smudge out/a.r ref=refs/heads/new treeish=");
     expect(logWithoutClean(r.oursLog)).toBe(logWithoutClean(r.nativeLog));
     expect(state(tw.ours)).toEqual(state(tw.native));
+  });
+
+  it("checkout --orphan <new> <start> names the start point (setup_branch_path) and its commit", async () => {
+    const config = PROTOCOL();
+    const tw = twins(
+      [
+        filesScript({ "in.r": "x\n" }),
+        "git add .",
+        "git commit -q -m one",
+        "git checkout -q -b start",
+        "printf 'y\\n' >b.r",
+        "touch -d '2 minutes ago' b.r",
+        "git add b.r",
+        "git commit -q -m two",
+        "git checkout -q main",
+        "rm -f debug.log",
+      ].join("\n"),
+      config,
+    );
+    const r = await both(tw, config, ["checkout", "-q", "--orphan", "new", "start"], (repo) =>
+      repo.checkout().setOrphan(true).setName("new").setStartPoint("start").call(),
+    );
+    expect(r.nativeLog).toContain("IN: smudge b.r ref=refs/heads/start treeish=");
+    expect(logWithoutClean(r.oursLog)).toBe(logWithoutClean(r.nativeLog));
+    expect(state(tw.ours)).toEqual(state(tw.native));
+  });
+
+  describe("files coming back into a sparse checkout carry the unpack's metadata", () => {
+    /**
+     * `out/a.r` outside the patterns (skip-worktree, no file), then the patterns widened
+     * without a reapply: the next unpack writes it through the filter. `side` diverges from
+     * main (`aside.r`, before `out/` in the index: ours writes the files coming back after
+     * the unpack's own), `ff` follows it (`f.r`), and a stash changes `in.r`.
+     */
+    const fixture = [
+      "mkdir out",
+      filesScript({ "out/a.r": "hello\n", "in.r": "x\n" }),
+      "git add .",
+      "git commit -q -m one",
+      "git checkout -q -b side",
+      "printf 's\\n' >aside.r",
+      "touch -d '2 minutes ago' aside.r",
+      "git add aside.r",
+      "git commit -q -m side",
+      "git checkout -q main",
+      "printf 'm\\n' >m.r",
+      "touch -d '2 minutes ago' m.r",
+      "git add m.r",
+      "git commit -q -m main",
+      "git checkout -q -b ff",
+      "printf 'f\\n' >f.r",
+      "touch -d '2 minutes ago' f.r",
+      "git add f.r",
+      "git commit -q -m ff",
+      "git checkout -q main",
+      "git sparse-checkout set --no-cone /.gitattributes /in.r /m.r 2>/dev/null",
+      "printf 'zz\\n' >in.r",
+      "git stash -q",
+      "rm -f debug.log",
+    ].join("\n");
+    /**
+     * The patterns widened: to everything, or (`reset --hard`, which rewrites every file it
+     * keeps where git leaves clean ones alone) to `out/` alone, so only `out/a.r` is written.
+     */
+    const widen = (all: boolean) =>
+      all
+        ? "echo '/*' >.git/info/sparse-checkout"
+        : "printf '/.gitattributes\\n/out/\\n' >.git/info/sparse-checkout";
+
+    const cases: Array<[string, string[], (repo: Git, main: string) => Promise<unknown>]> = [
+      [
+        "merge (merge-ort)",
+        ["merge", "-q", "--no-edit", "side"],
+        (repo) => repo.merge().include("side").call(),
+      ],
+      [
+        "merge --ff-only (checkout_fast_forward)",
+        ["merge", "-q", "--ff-only", "ff"],
+        (repo) => repo.merge().include("ff").setFastForwardMode(FastForwardMode.FF_ONLY).call(),
+      ],
+      [
+        "reset --hard <ref>",
+        ["reset", "-q", "--hard", "main"],
+        (repo) => repo.reset().setMode(ResetMode.HARD).setRef("main").call(),
+      ],
+      [
+        "reset --hard <id>",
+        ["reset", "-q", "--hard", "<main>"],
+        (repo, main) => repo.reset().setMode(ResetMode.HARD).setRef(main).call(),
+      ],
+      [
+        "read-tree -mu HEAD",
+        ["read-tree", "-mu", "HEAD"],
+        (repo) => repo.readTree().setMerge(true).setUpdate(true).addTree("HEAD").call(),
+      ],
+      ["stash apply", ["stash", "apply", "-q"], (repo) => repo.stashApply().call()],
+    ];
+    for (const [name, args, ours] of cases) {
+      it(name, async () => {
+        const config = PROTOCOL();
+        const tw = twins(`${fixture}\n${widen(!name.startsWith("reset"))}`, config);
+        const main = git(tw.native, ["rev-parse", "main"]).stdout.trim();
+        const argv = args.map((a) => (a === "<main>" ? main : a));
+        const r = await both(tw, config, argv, (repo) => ours(repo, main));
+        expect(r.nativeLog).toContain("IN: smudge out/a.r ");
+        if (name.startsWith("merge (")) {
+          // native git's merge also starts one filter session with no request before it
+          // writes (a separate follow-up): the smudges compared
+          const smudges = (log: string) =>
+            log.split("\n").filter((l) => l.startsWith("IN: smudge"));
+          expect(smudges(r.oursLog)).toEqual(smudges(r.nativeLog));
+        } else {
+          expect(logWithoutClean(r.oursLog)).toBe(logWithoutClean(r.nativeLog));
+        }
+        expect(state(tw.ours)).toEqual(state(tw.native));
+      });
+    }
   });
 });

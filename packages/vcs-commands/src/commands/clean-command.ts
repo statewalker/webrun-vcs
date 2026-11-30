@@ -12,7 +12,8 @@ import { GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import type { PatchSelector } from "./add-patch/index.js";
 import { type CleanInteractiveResult, runCleanInteractive } from "./clean-interactive.js";
-import { columnConfigOf, terminalColumnsOf } from "./column/index.js";
+import { columnCheck, columnConfigOf, terminalColumnsOf } from "./column/index.js";
+import { boolCheck, checkConfigInOrder, colorBoolCheck, colorSlotCheck } from "./config-checks.js";
 import { coreBool } from "./core-config.js";
 import {
   DO_MATCH_LEADING_PATHSPEC,
@@ -28,6 +29,8 @@ import { PathspecAttributes } from "./pathspec-attributes.js";
 import { strerror } from "./strerror.js";
 import { removeDirectoryIfEmpty } from "./worktree-overwrite-checks.js";
 
+/** builtin/clean.c's `color_interactive_slots` */
+const CLEAN_COLOR_SLOTS = ["error", "header", "help", "plain", "prompt", "reset"];
 /**
  * Result of a clean operation
  */
@@ -257,8 +260,20 @@ export class CleanCommand extends GitCommand<CleanResult> {
   async call(): Promise<CleanResult> {
     this.checkCallable();
     this.setCallable(false);
-    // git_clean_config: column.ui/column.clean, read before anything (a bad value dies in
-    // every mode)
+    // git_clean_config, read before anything (a bad value dies in every mode), in the
+    // configuration's order: column.ui/column.clean, color.interactive and its slots,
+    // clean.requireForce, color.ui
+    checkConfigInOrder(
+      this.workingCopy,
+      [
+        columnCheck("clean"),
+        colorBoolCheck("color.interactive"),
+        colorSlotCheck("color.interactive", CLEAN_COLOR_SLOTS),
+        boolCheck("clean.requireForce"),
+        colorBoolCheck("color.ui"),
+      ],
+      ["column.ui", "column.clean", "color.interactive", "clean.requireForce", "color.ui"],
+    );
     this.colopts = columnConfigOf(this.workingCopy, "clean");
     // the index as it is now (git reads it at its start); clean writes none, so unwritten
     // edits of this instance are kept and used as they are
