@@ -11,6 +11,10 @@
  *   git 2.5x checks names against the packed refs (and a new ref against a new one under it,
  *   the parent first) only after every update is locked (`refs_verify_refnames_available`),
  *   so such a conflict aborts it holding every deletion; 2.43 found those while locking.
+ * - A deletion through a symbolic ref (no `no-deref`) is split (`split_symref_update`): the
+ *   symref's own update is log-only, never queued, and its referent's deletion is appended
+ *   to the transaction, so it is queued only when the refusal comes after every update was
+ *   locked (statewalker/webrun-vcs#681).
  *
  * Batches run through `git update-ref --stdin` (one start/prepare/commit transaction) and
  * our files store's `batch`.
@@ -32,12 +36,17 @@ interface Step {
   name: string;
   value?: keyof Ids;
   old?: keyof Ids;
+  /** `option no-deref`: the symbolic ref itself */
+  noDeref?: boolean;
 }
 
 const del = (name: string): Step => ({ kind: "delete", name });
 const create = (name: string): Step => ({ kind: "create", name, value: "A" });
 
-/** Packed: b, d1, d2, p, pc/y, z (at A); loose: d3, q/y, refs/stash (at A), master (at B). */
+/**
+ * Packed: b, d1, d2, p, pc/y, z (at A); loose: d3, q/y, refs/stash (at A), master (at B),
+ * sym (`ref: refs/heads/d3`).
+ */
 function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile(
     "packed-refs",
@@ -49,6 +58,7 @@ function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile("refs/heads/q/y", `${ids.A}\n`);
   t.writeGitFile("refs/stash", `${ids.A}\n`);
   t.writeGitFile("refs/heads/master", `${ids.B}\n`);
+  t.writeGitFile("refs/heads/sym", "ref: refs/heads/d3\n");
 }
 
 const CASES: Record<string, Step[]> = {
@@ -138,6 +148,35 @@ const CASES: Record<string, Step[]> = {
     del("refs/heads/d1"),
     del("refs/heads/d2"),
   ],
+  "a deletion through a symbolic ref, then a mismatch": [
+    del("refs/heads/d1"),
+    del("refs/heads/sym"),
+    del("refs/heads/d2"),
+    { kind: "update", name: "refs/heads/z", value: "B", old: "B" },
+  ],
+  "a deletion through a symbolic ref, then a packed conflict": [
+    del("refs/heads/d1"),
+    del("refs/heads/sym"),
+    del("refs/heads/d2"),
+    create("refs/heads/p/x"),
+  ],
+  "a deletion through a symbolic ref with a wrong old value": [
+    del("refs/heads/d1"),
+    { kind: "delete", name: "refs/heads/sym", old: "B" },
+    del("refs/heads/d2"),
+  ],
+  "a no-deref deletion of a symbolic ref, then a mismatch": [
+    del("refs/heads/d1"),
+    { kind: "delete", name: "refs/heads/sym", noDeref: true },
+    del("refs/heads/d2"),
+    { kind: "update", name: "refs/heads/z", value: "B", old: "B" },
+  ],
+  "a no-deref deletion of a symbolic ref, then a packed conflict": [
+    del("refs/heads/d1"),
+    { kind: "delete", name: "refs/heads/sym", noDeref: true },
+    del("refs/heads/d2"),
+    create("refs/heads/p/x"),
+  ],
   "deletions, then a packed conflict": [
     del("refs/heads/d1"),
     del("refs/heads/d2"),
@@ -159,12 +198,13 @@ for (const git of gits) {
         const ids = twins.objects();
         setup(twins, ids);
         twins.split();
-        const line = (s: Step) =>
+        const command = (s: Step) =>
           s.kind === "delete"
-            ? `delete ${s.name}`
+            ? `delete ${s.name}${s.old ? ` ${ids[s.old]}` : ""}`
             : s.kind === "create"
               ? `create ${s.name} ${ids[s.value as keyof Ids]}`
               : `update ${s.name} ${ids[s.value as keyof Ids]} ${ids[s.old as keyof Ids]}`;
+        const line = (s: Step) => `${s.noDeref ? "option no-deref\n" : ""}${command(s)}`;
         const input = `start\n${steps.map(line).join("\n")}\nprepare\ncommit\n`;
         const theirs = twins.run(twins.theirs, ["update-ref", "--stdin"], input);
         const refs = await twins.oursRefs();
@@ -173,6 +213,7 @@ for (const git of gits) {
             name: s.name,
             new: s.kind === "delete" ? null : ids[s.value as keyof Ids],
             ...(s.old ? { old: ids[s.old] } : {}),
+            ...(s.noDeref ? { noDeref: true } : {}),
           })),
         );
         expect(theirs.status, theirs.stderr).toBe(128);
