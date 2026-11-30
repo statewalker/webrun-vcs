@@ -24,7 +24,7 @@ import {
   type ResolvedObjectFilter,
   resolveObjectFilter,
 } from "@statewalker/vcs-core";
-import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { sparseFilterMatcher } from "@statewalker/vcs-working-tree";
 
 import { GitApiError } from "../errors/index.js";
@@ -37,9 +37,11 @@ import {
   findBisection,
 } from "./bisect/index.js";
 import type { DiffTextOptions } from "./diff-command.js";
+import { readObjectBytes } from "./fast-export/fast-stream-support.js";
 import { LogCommand, type LogOrder, type LogResult, RevFilter } from "./log-command.js";
 import type { LogOutputOptions } from "./log-output.js";
 import { objectDiskInfoOf } from "./object-disk-info.js";
+import { parsePathspecItem, treeEntryInteresting, treePathspec } from "./pathspec.js";
 import { humaniseBytes } from "./range-diff/index.js";
 import type { CommitFilter, GrepPatternType } from "./rev-filter/index.js";
 import { revisionMergeBases } from "./rev-parse-command.js";
@@ -49,6 +51,7 @@ import {
   parseRevisionArgs,
   type RefTip,
   type RevisionArg,
+  type RevisionArgEntry,
 } from "./revision-range.js";
 
 /**
@@ -78,6 +81,8 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   private exitStatus = 0;
   /** What {@link prepare} gave the log: the commits and paths, for `--bisect` */
   private prepared?: { pending: BisectPending[]; paths: string[] };
+  /** The revisions {@link prepare} read, in git's pending order (for `--objects`) */
+  private resolvedEntries?: readonly RevisionArgEntry[];
   /** The log that walks for this command, once called */
   private log?: LogCommand;
   /** `-g`: the revisions name reflogs to walk */
@@ -303,9 +308,17 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   }
 
   /**
-   * `--objects`: the trees, blobs and tags the walk reaches count too. Supported with
-   * {@link setDiskUsage} only, and there with revisions alone (no paths or options limiting
-   * the commits): the listing itself refuses it.
+   * `--objects`: after the commits, {@link callText} lists the tags, trees and blobs the walk
+   * reaches as `<id> <name>` (list-objects.c's order: the objects given, then each shown
+   * commit's tree depth first, pruned by the paths; a root tree named ""), and
+   * {@link setCount}/{@link setDiskUsage} count them too.
+   *
+   * @example
+   * ```typescript
+   * // git rev-list --objects v1..main -- src
+   * await git.revList().addArgument("v1..main").addArgument("--").addArgument("src")
+   *   .setObjects(true).callText();
+   * ```
    */
   setObjects(objects: boolean): this {
     this.checkCallable();
@@ -631,8 +644,12 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       throw new GitApiError("fatal: object filtering requires --objects", { exitCode: 128 });
     }
     if (this.diskUsage !== false) return this.diskUsageText(human);
-    if (this.objects)
-      throw new GitApiError("rev-list --objects is supported with --disk-usage only");
+    if (this.objects) {
+      if (this.bisect) {
+        throw new GitApiError("rev-list --objects is not supported with --bisect");
+      }
+      return this.objectsText();
+    }
     let out = "";
     // git rev-list has no default revision: nothing given, nothing listed
     const log = await this.prepare(false);
@@ -684,7 +701,9 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       total += size;
     };
     if (this.objects) {
-      for (const id of await this.listedObjects()) await add(id);
+      const { commits, objects } = await this.objectListing();
+      for (const commit of commits) await add(commit.id);
+      for (const o of objects) await add(o.id);
     } else {
       const log = await this.prepare(false);
       if (log) for await (const commit of await log.call()) await add(commit.id);
@@ -693,40 +712,111 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   }
 
   /**
-   * `--objects`' walk (list-objects.c over the revisions: the commits shown, then the tags,
-   * trees and blobs), through the bitmap under {@link setUseBitmapIndex} where git's
-   * prepare_bitmap_walk would answer.
+   * `git rev-list --objects`'s output (builtin/rev-list.c's show_commit and show_object):
+   * the walk's commits as without `--objects`, then each tag, tree and blob as
+   * `show_object_with_name` prints it, `<id> <name>` (the name cut at its first newline:
+   * a tag's `tag` name, a tree or blob's path, empty for a root tree). With {@link setCount},
+   * how many commits and objects that lists.
    */
-  private async listedObjects(): Promise<ObjectId[]> {
-    this.checkCallable();
-    this.setCallable(false);
-    const objects = this._workingCopy.history.objects;
-    if (!objects) throw new GitApiError("rev-list --objects needs the object store");
-    if (this.walkLimited || this.mixed.length > 0 || this.walkReflogs) {
+  private async objectsText(): Promise<string> {
+    if (this.count && (this.leftRight || this.cherryMark)) {
       throw new GitApiError(
-        "rev-list --objects --disk-usage is supported with revisions alone (no paths or walk options)",
+        "rev-list --objects --count is supported without --left-right and --cherry-mark",
       );
     }
-    const { entries, warnings } = await this.resolve();
-    this.warnings = [...warnings];
+    const { commits, objects } = await this.objectListing();
+    if (this.count) return `${commits.length + objects.length}\n`;
+    let out = "";
+    for (const commit of commits) {
+      const parents = this.printParents ? commit.parents.map((p) => ` ${p}`).join("") : "";
+      out += `${this.revisionMark(commit)}${commit.id}${parents}\n`;
+    }
+    for (const { id, name } of objects) {
+      const nl = name.indexOf("\n");
+      out += `${id} ${nl < 0 ? name : name.slice(0, nl)}\n`;
+    }
+    return out;
+  }
+
+  /**
+   * `--objects`' walk (list-objects.c's traverse_commit_list over the revision walk): the
+   * commits the walk shows, then the tags, trees and blobs given (git's pending objects, in
+   * the order given) and each shown commit's tree, depth first in tree order, limited by the
+   * pathspec, without what the trees of the uninteresting parents hold
+   * (mark_edges_uninteresting); through the bitmap under {@link setUseBitmapIndex} where
+   * git's prepare_bitmap_walk would answer (revisions alone, no walk options).
+   */
+  private async objectListing(): Promise<{
+    commits: LogResult[];
+    objects: { id: ObjectId; name: string }[];
+  }> {
+    const store = this._workingCopy.history.objects;
+    if (!store) throw new GitApiError("rev-list --objects needs the object store");
+    if (this.walkReflogs) {
+      throw new GitApiError("rev-list --objects is not supported with --walk-reflogs");
+    }
+    const plain = !this.walkLimited && this.mixed.length === 0;
+    const log = await this.prepare(false);
+    const commits: LogResult[] = [];
+    if (log) for await (const commit of await log.call()) commits.push(commit);
+    const entries = this.resolvedEntries ?? [];
     const wants: ObjectId[] = [];
     const haves: ObjectId[] = [];
-    for (const entry of entries) (entry.exclude ? haves : wants).push(entry.id);
-    if (wants.length === 0) return [];
+    const tipPaths = new Map<ObjectId, string>();
+    // an object given twice is named by its first pending entry (the later one is SEEN)
+    const named = new Set<ObjectId>();
+    for (const entry of entries) {
+      (entry.exclude ? haves : wants).push(entry.id);
+      if (entry.exclude || named.has(entry.id)) continue;
+      named.add(entry.id);
+      if (entry.path !== undefined) tipPaths.set(entry.id, entry.path);
+    }
+    if (wants.length === 0) return { commits, objects: [] };
     const filter = await this.resolvedFilter();
-    const bitmap = this.useBitmapIndex
-      ? await this._workingCopy.history.packs?.bitmap?.().catch(() => undefined)
-      : undefined;
-    const ids: ObjectId[] = [];
-    for await (const o of listObjects(objects, {
+    const paths = this.prepared?.paths ?? [];
+    let entryInteresting: Parameters<typeof listObjects>[1]["entryInteresting"];
+    if (paths.length > 0) {
+      if (filter) {
+        throw new GitApiError("rev-list --objects --filter is not supported with paths");
+      }
+      const items = paths.map((p) => parsePathspecItem(p));
+      // parse_pathspec: only exclusions match everything else
+      if (items.every((i) => i.exclude)) items.push(parsePathspecItem("."));
+      // list-objects.c asks revs->diffopt.pathspec, which nothing made recursive
+      const ps = { ...treePathspec(items), recursive: false };
+      entryInteresting = (tree, start, end, mode, base) =>
+        treeEntryInteresting(ps, tree, start, end, mode, base);
+    }
+    const bitmap =
+      this.useBitmapIndex && plain
+        ? await this._workingCopy.history.packs?.bitmap?.().catch(() => undefined)
+        : undefined;
+    const objects: { id: ObjectId; name: string }[] = [];
+    for await (const o of listObjects(store, {
       wants,
       haves,
+      ...(tipPaths.size > 0 ? { tipPaths } : {}),
       ...(filter ? { filter } : {}),
-      ...(bitmap ? { bitmap } : {}),
+      ...(bitmap ? { bitmap } : { commits: commits.filter((c) => !c.boundary).map((c) => c.id) }),
+      ...(entryInteresting ? { entryInteresting } : {}),
     })) {
-      ids.push(o.id);
+      if (o.type === "commit") continue;
+      const name = o.type === "tag" ? await this.tagName(o.id) : (o.path ?? "");
+      objects.push({ id: o.id, name });
     }
-    return ids;
+    return { commits, objects };
+  }
+
+  /** An annotated tag's `tag` header (the name git's handle_commit gives the pending tag) */
+  private async tagName(id: ObjectId): Promise<string> {
+    const store = this._workingCopy.history.objects;
+    const raw = store ? await readObjectBytes(store, id) : undefined;
+    if (!raw) return "";
+    const text = decodeGitPath(raw.bytes);
+    const end = text.indexOf("\n\n");
+    const header = end < 0 ? text : text.slice(0, end);
+    for (const line of header.split("\n")) if (line.startsWith("tag ")) return line.slice(4);
+    return "";
   }
 
   /** `--filter=<spec>` parsed, a `sparse:oid` blob read (git dies on a bad one). */
@@ -886,6 +976,7 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
     if (this.revisions.length > 0 || named(this.mixed)) {
       const { entries, paths, inputGiven, warnings } = await this.resolve();
       this.warnings = [...warnings];
+      this.resolvedEntries = entries;
       for (const path of paths) log.addPath(path);
       if (this.walkReflogs) {
         // add_pending_object_with_path: a commit named is a reflog to walk, an excluded one
