@@ -319,6 +319,7 @@ function httpOptionsOf(
     allowRefInWant,
     allowSidebandAll,
     acknowledgeEveryHave,
+    uploadPackBefore245,
     blobPackfileUris,
     bundleUris,
     advertiseSID,
@@ -348,6 +349,7 @@ function httpOptionsOf(
   if (allowRefInWant !== undefined) out.allowRefInWant = allowRefInWant;
   if (allowSidebandAll !== undefined) out.allowSidebandAll = allowSidebandAll;
   if (acknowledgeEveryHave !== undefined) out.acknowledgeEveryHave = acknowledgeEveryHave;
+  if (uploadPackBefore245 !== undefined) out.uploadPackBefore245 = uploadPackBefore245;
   if (blobPackfileUris !== undefined) out.blobPackfileUris = blobPackfileUris;
   if (bundleUris !== undefined) out.bundleUris = bundleUris;
   if (advertiseSID !== undefined) out.advertiseSID = advertiseSID;
@@ -733,6 +735,7 @@ export function createServedHttpHandler(
       capabilities: defaultUploadPackCapabilities(
         serverOptions.requestPolicy ?? serverOptions.uploadPackRequestPolicy ?? "ADVERTISED",
         repository,
+        true,
       ),
     };
 

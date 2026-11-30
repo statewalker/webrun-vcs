@@ -30,6 +30,7 @@ import {
   peelFully,
   prepareServedShallow,
   resolveDeepenNot,
+  ShallowSelectionError,
   type ShallowUpdate,
   sendPackStream,
   UploadPackRequestError,
@@ -38,6 +39,7 @@ import {
 import { checkUploadPackFilter } from "../fetch/upload-pack-filter.js";
 import type { FsmStateHandler, FsmTransition } from "../types.js";
 import { type BlobPackfileUri, offloadedByUri, parseBlobPackfileUris } from "./packfile-uris.js";
+import { strmapOrder } from "./strmap-order.js";
 import {
   createEmptyFetchRequest,
   type FetchV2Request,
@@ -299,6 +301,10 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
           else if (line === "unborn") unborn = true;
           else if (line.startsWith("ref-prefix ")) {
             refPrefixes.push(line.slice(11));
+          } else {
+            // ls_refs dies on any other argument, with no ERR packet
+            ctx.output.error = `unexpected line: '${line}'`;
+            return "ERROR";
           }
         }
 
@@ -469,10 +475,19 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
             req.sidebandAll = true;
           } else if (line.startsWith("packfile-uris ")) {
             // only with an uploadpack.blobPackfileUri value (process_args): else an unexpected
-            // line; a second one is an ERR
-            if (!ctx.config.blobPackfileUris?.length) {
+            // line; a second one is an ERR. git before 2.45 takes any, a second one adding to
+            // the first (uploadPackBefore245)
+            const legacy = ctx.config.uploadPackBefore245 === true;
+            if (!legacy && !ctx.config.blobPackfileUris?.length) {
               ctx.output.error = `unexpected line: '${line}'`;
               return "ERROR";
+            }
+            if (legacy) {
+              req.packfileUriProtocols = [
+                ...(req.packfileUriProtocols ?? []),
+                ...line.slice("packfile-uris ".length).split(","),
+              ];
+              continue;
             }
             if (req.packfileUriProtocols?.length) {
               ctx.output.error = "multiple packfile-uris lines forbidden";
@@ -531,7 +546,7 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
             ctx.output.invalidWant = refName;
             return "INVALID_WANT";
           }
-          if (ctx.state.wantedRefs.has(refName)) {
+          if (ctx.state.wantedRefs.has(refName) && !ctx.config.uploadPackBefore245) {
             ctx.output.error = `duplicate want-ref ${refName}`;
             return "INVALID_WANT";
           }
@@ -792,6 +807,11 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
         } catch (e) {
           if (!(e instanceof UploadPackRequestError)) throw e;
           ctx.output.error = e.message;
+          if (e instanceof ShallowSelectionError) {
+            // send_shallow_info wrote its header before the rev-list walk died
+            await writeFetchLine(ctx, "shallow-info");
+            return "ERROR";
+          }
           return "INVALID_REQUEST";
         }
         (state as ServerV2State).shallowUpdate = update;
@@ -830,8 +850,12 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
 
         await writeFetchLine(ctx, "wanted-refs");
 
-        for (const [refName, oid] of ctx.state.wantedRefs ?? new Map()) {
-          await writeFetchLine(ctx, `${oid} ${refName}`);
+        // git 2.45+ iterates its strmap of want-refs (hash order); before, its string list
+        // (request order, a repeated want-ref listed again)
+        const wanted = ctx.state.wantedRefs ?? new Map<string, string>();
+        const names = ctx.config.uploadPackBefore245 ? req.wantRefs : strmapOrder(wanted.keys());
+        for (const refName of names) {
+          await writeFetchLine(ctx, `${wanted.get(refName)} ${refName}`);
         }
 
         await ctx.transport.writeDelimiter();
@@ -863,6 +887,9 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
         const shallow = state.shallowUpdate;
         const wants = new Set(ctx.state.wants);
         for (const oid of shallow?.extraWants ?? []) if (!common.has(oid)) wants.add(oid);
+        // ...and the unshallowed commits themselves, which the client has, are edges: after
+        // `--not` with the haves (send_unshallow's extra_edge_obj)
+        const haves = new Set([...common, ...(shallow?.unshallow ?? [])]);
         const packShallow =
           shallow?.packShallow ?? (req?.shallow.length ? new Set(req.shallow) : undefined);
         const hook = ctx.config.uploadPack?.packObjectsHook;
@@ -905,13 +932,14 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
                 },
                 packObjectsHookInput({
                   shallow: packShallow ?? [],
-                  wants: ctx.state.wants,
+                  // send_unshallow appends the parents to want_obj
+                  wants: [...ctx.state.wants, ...(shallow?.extraWants ?? [])],
                   haves: common,
-                  extraEdges: shallow?.extraWants ?? [],
+                  extraEdges: shallow?.unshallow ?? [],
                 }),
                 (chunk) => void ctx.transport.writeSideband(2, chunk).catch(() => {}),
               )
-            : ctx.repository.exportPack(wants, common, {
+            : ctx.repository.exportPack(wants, haves, {
                 thin,
                 ofsDelta: req?.ofsDeltas ?? false,
                 includeTag: req?.includeTags,

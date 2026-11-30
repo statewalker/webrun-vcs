@@ -70,7 +70,7 @@ export type FetchV2ResponseSection =
  * branch; `fetch=shallow` covers `deepen`, `deepen-relative`, `deepen-since` and `deepen-not`;
  * no `filter` (added with `uploadpack.allowFilter`: see `UploadPackFilterPolicy`). No `object-info`, as git (since 2.45) without
  * `transfer.advertiseObjectInfo`: the servers' `advertiseObjectInfo` option adds
- * {@link OBJECT_INFO_CAPABILITY}.
+ * {@link OBJECT_INFO_CAPABILITY}, its `"legacy"` value (git 2.43) a bare `object-info`.
  */
 export const SERVER_V2_CAPABILITIES = [
   "agent=statewalker-vcs/1.0",
@@ -98,7 +98,7 @@ export const OBJECT_INFO_CAPABILITY = "object-info=size type";
  */
 export function serverV2Capabilities(
   capabilities: readonly string[] = SERVER_V2_CAPABILITIES,
-  advertiseObjectInfo = false,
+  advertiseObjectInfo: boolean | "legacy" = false,
   repository?: Pick<RepositoryFacade, "getObjectSize" | "getObjectType" | "objectFormat">,
   uploadPackFilter?: UploadPackFilterPolicy,
   options: ServerV2CapabilityOptions = {},
@@ -126,7 +126,11 @@ export function serverV2Capabilities(
     list.splice(objectInfo >= 0 ? objectInfo : list.length, 0, `session-id=${options.sessionId}`);
   }
   const named = list.some((c) => c === "object-info" || c.startsWith("object-info="));
-  if (advertiseObjectInfo && !named) {
+  if (advertiseObjectInfo === "legacy" && !named) {
+    // git before 2.45 advertises a bare `object-info` whatever transfer.advertiseObjectInfo
+    // says (serve.c's always_advertise; its object-info knows `size` alone)
+    list.push("object-info");
+  } else if (advertiseObjectInfo && !named) {
     const attributes = objectInfoAttributes(repository);
     if (attributes.length > 0) list.push(`object-info=${attributes.join(" ")}`);
   }

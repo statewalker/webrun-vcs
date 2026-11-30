@@ -222,6 +222,14 @@ export interface ServeOverDuplexOptions {
    * request (`do_got_oid`'s `THEY_HAVE`, `send_acks` over `have_obj`)
    */
   acknowledgeEveryHave?: boolean;
+  /**
+   * Protocol v2 upload-pack as git before 2.45 (`process_args`, `parse_want_ref`): a
+   * `packfile-uris` argument taken whatever `uploadpack.blobPackfileUri` says (a second one
+   * adding to the first), `wanted-refs` listed in request order with repeated want-refs kept.
+   * Default false: git 2.45+ takes `packfile-uris` only with a configured URI and keeps
+   * want-refs in a strmap (hash order, a repeated one refused)
+   */
+  uploadPackBefore245?: boolean;
   /** Protocol v2 `packfile-uris` (git's `uploadpack.blobPackfileUri` values) */
   blobPackfileUris?: readonly string[];
   /**
@@ -254,7 +262,7 @@ export interface ServeOverDuplexOptions {
    * Protocol v2: advertise and serve `object-info` (`object-info=size type`, as git with
    * `transfer.advertiseObjectInfo`). Default false, as git: not advertised, and refused.
    */
-  advertiseObjectInfo?: boolean;
+  advertiseObjectInfo?: boolean | "legacy";
   /**
    * upload-pack's partial clone filters (git's `uploadpack.allowFilter` and
    * `uploadpackfilter.*`; see `UploadPackFilterPolicy`): with `allowFilter` the default
@@ -372,6 +380,7 @@ export async function serveOverDuplex(options: ServeOverDuplexOptions): Promise<
     ...(options.allowRefInWant ? { allowRefInWant: true } : {}),
     ...(options.allowSidebandAll ? { allowSidebandAll: true } : {}),
     ...(options.acknowledgeEveryHave ? { acknowledgeEveryHave: true } : {}),
+    ...(options.uploadPackBefore245 ? { uploadPackBefore245: true } : {}),
     ...(options.blobPackfileUris?.length ? { blobPackfileUris: options.blobPackfileUris } : {}),
     ...(options.bundleUris !== undefined && service !== "git-receive-pack"
       ? { bundleUris: options.bundleUris }
