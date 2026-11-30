@@ -34,7 +34,7 @@ import type { Commits } from "./commits/commits.js";
 import { HistoryImpl, HistoryWithOperationsImpl } from "./history.impl.js";
 import type { History, HistoryWithOperations } from "./history.js";
 import { createGitObjects } from "./objects/git-objects.impl.js";
-import type { GitObjects } from "./objects/git-objects.js";
+import type { CompatObjects, GitObjects } from "./objects/git-objects.js";
 import {
   type PromisorFetcher,
   promisorWithFetcher,
@@ -394,11 +394,19 @@ export function historyWithPromisorFetcher(
   const direct = stored.withoutLazyFetch ?? stored;
   const objects = withLazyFetch(direct, promisorWithFetcher(promisor, fetcher, direct));
   // the store's compatibility view (`extensions.compatObjectFormat`) is set on its own lazy
-  // objects, after the stores are built: the view reads it from there on each access
+  // objects, after the stores are built: the view reads it from there on each access, rebuilt
+  // over the view's objects so a compat read fetches through this view's fetcher, never the
+  // store's (statewalker/webrun-vcs#700); a compat that cannot be rebound is not offered
+  let rebound: { from: CompatObjects; to: CompatObjects | undefined } | undefined;
   Object.defineProperty(objects, "compat", {
     configurable: true,
     enumerable: true,
-    get: () => stored.compat,
+    get: (): CompatObjects | undefined => {
+      const from = stored.compat;
+      if (!from) return undefined;
+      if (rebound?.from !== from) rebound = { from, to: from.withObjects?.(objects) };
+      return rebound.to;
+    },
   });
   return createHistoryFromComponents({
     objects,
