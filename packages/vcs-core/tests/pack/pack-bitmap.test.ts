@@ -445,3 +445,74 @@ async function setOfTyped(it: AsyncIterable<{ id: string; type: string; path?: s
   for await (const o of it) out.push(o);
   return out;
 }
+
+describe("incremental midx layer bitmaps over a bitmapped base", () => {
+  it("take a base commit's stored bitmap instead of walking the base history (same bytes)", async () => {
+    const objects = memObjects();
+    // the base layers: a linear history, every object at a base position
+    const baseIds: string[] = [];
+    let parent: string | undefined;
+    for (let i = 0; i < 30; i++) {
+      const b = await blob(objects, `base ${i}\n`);
+      const t = await tree(objects, [["100644", `f${i}.txt`, b]]);
+      parent = await commit(objects, t, parent ? [parent] : [], 1_700_000_000 + i, `b${i}`);
+      baseIds.push(parent, t, b);
+    }
+    const baseTip = parent as string;
+    // the layer: one commit on the base tip
+    const lb = await blob(objects, "layer\n");
+    const lt = await tree(objects, [["100644", "layer.txt", lb]]);
+    const lc = await commit(objects, lt, [baseTip], 1_700_001_000, "layer");
+    const own = [lc, lt, lb];
+    const pack = {
+      packId: "a".repeat(40),
+      count: own.length,
+      packOrder: () => Uint32Array.from([0, 1, 2]),
+      idAt: (i: number) => own[i] as string,
+      indexOf: (id: string) => own.indexOf(id),
+    };
+    const base = {
+      objects: baseIds.length,
+      position: (id: string) => baseIds.indexOf(id),
+      idAt: (pos: number) => baseIds[pos] as string,
+    };
+    // the reads of base objects the writer makes
+    const reads = new Set<string>();
+    const counting = new Proxy(objects, {
+      get(target, prop, receiver) {
+        if (prop === "getNow") return undefined;
+        if (prop === "get")
+          return (id: string) => {
+            if (baseIds.includes(id)) reads.add(id);
+            return target.get(id);
+          };
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const write = (b: typeof base & { bitmapFor?: (pos: number) => EwahBitmap | undefined }) =>
+      writePackBitmap({
+        pack,
+        objects: counting,
+        listed: [{ id: lc, type: "commit", nameHash: 0 }],
+        base: b,
+        nameTags: false,
+        onlyListedCommits: true,
+      });
+
+    const walked = await write(base);
+    // every base commit and tree (blobs are known by position alone)
+    expect(reads.size).toBe((baseIds.length / 3) * 2);
+
+    // the base tip's stored bitmap: every base object (a linear history reaches them all)
+    const tipReach = new RawBitmap();
+    for (let p = 0; p < baseIds.length; p++) tipReach.set(p);
+    const tipPos = baseIds.indexOf(baseTip);
+    reads.clear();
+    const stopped = await write({
+      ...base,
+      bitmapFor: (pos) => (pos === tipPos ? tipReach.toEwah() : undefined),
+    });
+    expect([...reads]).toEqual([]);
+    expect(Buffer.from(stopped).equals(Buffer.from(walked))).toBe(true);
+  });
+});

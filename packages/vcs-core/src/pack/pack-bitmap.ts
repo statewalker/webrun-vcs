@@ -121,6 +121,16 @@ export interface PackBitmapIndex {
 }
 
 /**
+ * How a bitmap file is read. */
+export interface ParsePackBitmapOptions {
+  /**
+   * Objects below the pack (an incremental multi-pack-index layer: `multiPackIndexLayerBitmap`),
+   * whose bits come first: the bitmaps may span them and the pack's own objects. Default 0.
+   */
+  baseObjects?: number;
+}
+
+/**
  * Reads a `.bitmap` file of `pack`. Throws `PackBitmapError` (git's message) when it cannot be
  * used; `path` names the file in the checksum message.
  *
@@ -130,7 +140,12 @@ export interface PackBitmapIndex {
  * const reach = index.bitmapFor(tipCommit); // positions in pack order
  * ```
  */
-export function parsePackBitmap(bytes: Uint8Array, pack: BitmapPack, path = ""): PackBitmapIndex {
+export function parsePackBitmap(
+  bytes: Uint8Array,
+  pack: BitmapPack,
+  path = "",
+  readOptions: ParsePackBitmapOptions = {},
+): PackBitmapIndex {
   const format = pack.objectFormat ?? SHA1_OBJECT_FORMAT;
   const HASH_SIZE = format.rawLength;
   const HEADER_SIZE = HEADER_FIXED + HASH_SIZE;
@@ -201,7 +216,7 @@ export function parsePackBitmap(bytes: Uint8Array, pack: BitmapPack, path = ""):
   let pos = HEADER_SIZE;
   // no bitmap describes more objects than the pack has (git's never do; git does not check,
   // ours refuses a crafted one rather than expand its runs or size into memory)
-  const maxWords = Math.ceil(count / 64);
+  const maxWords = Math.ceil((count + (readOptions.baseObjects ?? 0)) / 64);
   const readEwah = (): EwahBitmap => {
     const r = EwahBitmap.read(bytes, pos, indexEnd);
     if (!r?.bitmap.isWellFormed())

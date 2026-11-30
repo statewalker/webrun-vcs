@@ -35,6 +35,7 @@ import {
   clearIncrementalMultiPackIndex,
   encodeMultiPackIndex,
   type FilesApi,
+  type GitObjects,
   joinPath,
   type ListedObject,
   listObjects,
@@ -50,8 +51,10 @@ import {
   type ObjectId,
   objectsWithoutLazyFetch,
   openPack,
+  type PackBitmapIndex,
   type PackFile,
   parseMultiPackIndex,
+  parsePackBitmap,
   writePack,
   writePackBitmap,
 } from "@statewalker/vcs-core";
@@ -60,6 +63,7 @@ import { atomicFilesOver } from "@statewalker/vcs-utils/files";
 import { type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import type { GitHostEnvironment } from "@statewalker/vcs-working-tree";
 import { createGitFilesBackend } from "./create-git-files-backend.js";
+import { promisorExclusions } from "./promisor-objects.js";
 import {
   type BitmapSettings,
   isPreferredBitmapTip,
@@ -323,6 +327,8 @@ export async function multiPackIndexWrite(
   options: MultiPackIndexWriteOptions,
 ): Promise<MultiPackIndexCommandResult> {
   const c = await ctxOf(options);
+  const bad = await badBitmapBool(c);
+  if (bad) return { exitCode: 128, stdout: "", stderr: [bad] };
   try {
     return await writeInternal(c, options);
   } catch (e) {
@@ -611,7 +617,7 @@ async function compactBitmapSettings(c: Ctx): Promise<Partial<BitmapSettings>> {
     let on = false;
     for (const e of config.getAllWithOrigin(key)) {
       const text = e.text;
-      // a valueless variable is true; git_config_bool dies on anything else unparsable
+      // a valueless variable is true (badBitmapBool died on anything unparsable)
       on = text === undefined ? true : (parseGitBool(text) ?? on);
     }
     return on;
@@ -620,6 +626,26 @@ async function compactBitmapSettings(c: Ctx): Promise<Partial<BitmapSettings>> {
     hashCache: flag("pack.writeBitmapHashCache"),
     lookupTable: flag("pack.writeBitmapLookupTable"),
   };
+}
+
+/**
+ * git_multi_pack_index_write_config, read by `write` and `compact` before their options: a
+ * `pack.writeBitmapHashCache` or `pack.writeBitmapLookupTable` that `git_config_bool` cannot
+ * parse dies (`fatal: bad boolean config value '<v>' for '<key>'`, exit 128), whether or not
+ * a bitmap is asked for. The first such value in config order, or undefined.
+ */
+async function badBitmapBool(c: Ctx): Promise<string | undefined> {
+  const config = await createWorkingCopyConfig(configFilesApiOf(c.files), c.gitDir, undefined, {
+    ...(c.environment ? { environment: c.environment } : {}),
+  });
+  for (const e of config.listWithOrigin()) {
+    const key = e.key.toLowerCase();
+    if (key !== "pack.writebitmaphashcache" && key !== "pack.writebitmaplookuptable") continue;
+    // a valueless variable is true
+    if (e.text !== undefined && parseGitBool(e.text) === undefined)
+      return `fatal: bad boolean config value '${e.text}' for '${key}'`;
+  }
+  return undefined;
 }
 
 /**
@@ -686,8 +712,19 @@ async function writeMidxBitmap(
   // an incremental layer (`midx.base`): its own commits are selected (bitmap_show_commit looks
   // them up among the layer's entries), its bits come after the base layers' objects
   const layer = midx.base ? multiPackIndexLayerBitmap(midx) : undefined;
+  if (layer?.base && midx.base) {
+    const stored = await baseLayerBitmaps(c, midx.base);
+    if (stored) layer.base.bitmapFor = stored;
+  }
+  // find_commits_for_midx_bitmap walks with `exclude_promisor_objects`: every object of a
+  // promisor pack is marked UNINTERESTING|SEEN (whatever the promisor remotes), a missing
+  // object a promisor object names is passed over
+  const excludeObjects = await midxBitmapExclusions(c, backend.objects);
   const listed: ListedObject[] = [];
-  for await (const o of listObjects(objects, { wants })) {
+  for await (const o of listObjects(objects, {
+    wants,
+    ...(excludeObjects ? { excludeObjects } : {}),
+  })) {
     if (o.type !== "commit") break; // commits come first
     if ((layer ? midx.findInLayer(o.id) : midx.find(o.id)) >= 0)
       listed.push({ id: o.id, type: "commit", nameHash: 0 });
@@ -717,6 +754,65 @@ async function writeMidxBitmap(
     await c.files.remove(tmp).catch(() => false);
     throw new Error(`unable to rename temporary bitmap file to '${target}'`);
   }
+}
+
+/**
+ * The base layers' stored bitmaps (git's `prepare_bitmap_git` over the base midx chain), as
+ * `BitmapBase.bitmapFor`: the bitmap of the base commit at a base position, read from its own
+ * layer's `multi-pack-index-<checksum>.bitmap` (the chain directory, or the pack directory for a
+ * plain midx linked as the first layer). A layer whose bitmap is missing or unreadable gives
+ * none: the writer walks there, and the bytes are the same. Undefined when no layer has one.
+ */
+async function baseLayerBitmaps(
+  c: Ctx,
+  first: MultiPackIndex,
+): Promise<((pos: number) => ReturnType<PackBitmapIndex["bitmapFor"]>) | undefined> {
+  const layers: { m: MultiPackIndex; index: PackBitmapIndex }[] = [];
+  for (let m: MultiPackIndex | undefined = first; m; m = m.base) {
+    const name = `multi-pack-index-${m.checksum}.bitmap`;
+    for (const path of [`${c.packDir}/${MIDX_CHAIN_DIR}/${name}`, `${c.packDir}/${name}`]) {
+      if ((await c.files.stats(path))?.kind !== "file") continue;
+      try {
+        const pack = multiPackIndexLayerBitmap(m).pack;
+        const bytes = await readAll(c.files, path);
+        layers.push({
+          m,
+          index: parsePackBitmap(bytes, pack, path, { baseObjects: m.numObjectsInBase }),
+        });
+      } catch {
+        // unusable: walked instead
+      }
+      break;
+    }
+  }
+  if (layers.length === 0) return undefined;
+  return (pos) => {
+    // the layers newest first: the first whose base lies below `pos` holds it
+    for (const { m, index } of layers) {
+      if (pos < m.numObjectsInBase) continue;
+      if (pos >= m.numObjectsInBase + m.numObjects) return undefined;
+      return index.bitmapFor(index.idAt(pos - m.numObjectsInBase));
+    }
+    return undefined;
+  };
+}
+
+/**
+ * What the midx bitmap's commit walk excludes (revision.c's `exclude_promisor_objects`):
+ * the objects of every promisor pack, plus, with a promisor remote, the absent objects
+ * promisor objects name (`promisorExclusions`). Undefined when there is nothing to exclude.
+ */
+async function midxBitmapExclusions(
+  c: Ctx,
+  objects: GitObjects,
+): Promise<ReadonlySet<ObjectId> | undefined> {
+  const promisor = objects.promisor;
+  if (!promisor) return undefined;
+  // `has` never fetches, nor do the promisor's own reads
+  const exclusions = await promisorExclusions(objects, c.files, c.gitDir);
+  const excluded = new Set<ObjectId>(exclusions?.excluded ?? []);
+  if (!exclusions) for (const id of await promisor.promisorPackObjects()) excluded.add(id);
+  return excluded.size > 0 ? excluded : undefined;
 }
 
 function cmpName(idxOrPackName: string, idxName: string): number {
@@ -796,6 +892,8 @@ export async function multiPackIndexCompact(
   options: MultiPackIndexCompactOptions,
 ): Promise<MultiPackIndexCommandResult> {
   const c = await ctxOf(options);
+  const bad = await badBitmapBool(c);
+  if (bad) return { exitCode: 128, stdout: "", stderr: [bad] };
   try {
     return await compactInternal(c, options);
   } catch (e) {

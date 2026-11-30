@@ -385,6 +385,20 @@ describe255("multi-pack-index compact (t5335)", () => {
     });
   });
 
+  it("dies on a bad pack.writeBitmapHashCache or pack.writeBitmapLookupTable, as native", async () => {
+    for (const config of ["pack.writeBitmapHashCache=maybe", "pack.writeBitmapLookupTable=2x"])
+      await compactTwins(
+        fixture((dir) => writePacks(dir, "A", "B")),
+        (dir) => ({
+          from: chainOf(dir)[0] as string,
+          to: chainOf(dir)[1] as string,
+          incremental: true,
+          bitmap: true,
+          config: [config],
+        }),
+      );
+  });
+
   it("refuses --no-write-chain-file without --incremental", async () => {
     const root = fixture((dir) => writePacks(dir, "A", "B"));
     await compactTwins(root, (dir) => ({
