@@ -21,10 +21,10 @@ import {
   setRepository,
 } from "../../context/context-adapters.js";
 import { visibleRefs } from "../../protocol/hidden-refs.js";
-import { formatOf, v0ObjectFormatCapabilities } from "../../protocol/object-format.js";
+import { formatOf, uploadPackV0Capabilities } from "../../protocol/object-format.js";
 import type { FsmStateHandler, FsmTransition } from "../types.js";
 import { packFromHook, packObjectsHookInput } from "./pack-objects-hook.js";
-import { sendPackStream } from "./send-pack-stream.js";
+import { SIDEBAND_MAX_PAYLOAD, sendPackStream } from "./send-pack-stream.js";
 import { checkUploadPackFilter, withFilterCapability } from "./upload-pack-filter.js";
 import {
   computeShallowUpdate,
@@ -52,7 +52,8 @@ export const serverFetchTransitions: FsmTransition[] = [
 
   // Send refs to client
   ["SEND_ADVERTISEMENT", "REFS_SENT", "READ_WANTS"],
-  ["SEND_ADVERTISEMENT", "EMPTY_REPO", ""], // Empty repo → exit (client will disconnect)
+  // no ref advertised (an empty repository, every ref hidden): upload-pack still reads wants
+  ["SEND_ADVERTISEMENT", "EMPTY_REPO", "READ_WANTS"],
   ["SEND_ADVERTISEMENT", "ERROR", ""],
 
   // Read wants from client
@@ -184,13 +185,16 @@ function uploadRequest(ctx: ProcessContext): UploadPackRequestParts {
 export function defaultUploadPackCapabilities(
   policy: string | undefined,
   repository: { getCommitInfo?: unknown },
+  /** Stateless RPC (smart HTTP): `no-done`, which git advertises there alone */
+  statelessRpc = false,
 ): string[] {
   const capabilities = [
     "multi_ack",
     "multi_ack_detailed",
+    "side-band",
     "side-band-64k",
     "thin-pack",
-    "no-done",
+    ...(statelessRpc ? ["no-done"] : []),
     "ofs-delta",
     "shallow",
   ];
@@ -249,7 +253,11 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
         const format = formatOf(repository);
         const offered = withFilterCapability(
           config.serverCapabilities ??
-            defaultUploadPackCapabilities(config.requestPolicy, repository),
+            defaultUploadPackCapabilities(
+              config.requestPolicy,
+              repository,
+              config.statelessRpc === true,
+            ),
           config.uploadPackFilter,
         );
         // upload-pack's symref=HEAD:<branch> (as the smart-HTTP advertisement has it): a
@@ -267,7 +275,8 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
         if (config.sessionId !== undefined && !offered.some((c) => c.startsWith("session-id="))) {
           offered.push(`session-id=${config.sessionId}`);
         }
-        const capabilities = v0ObjectFormatCapabilities(offered, format);
+        // git's send_ref order, `object-format=` and `agent=` last
+        const capabilities = uploadPackV0Capabilities(offered, format);
 
         let first = true;
 
@@ -277,6 +286,7 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
           for (const oid of repositoryShallow) await transport.writeLine(`shallow ${oid}`);
           await transport.writeFlush();
           state.advertisedCapabilities = new Set(capabilities);
+          state.advertisedNoRef = true;
           return "EMPTY_REPO";
         }
 
@@ -431,8 +441,26 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
           ? [...(await refStore.listAll())].map(([, oid]) => oid)
           : [...state.refs.values()];
 
+        // after an advertisement of no ref, git's reachability check fails whatever the want:
+        // only a (hidden) ref's own tip passes the allow-*-sha1-in-want policies
+        const noReachability = state.advertisedNoRef && !config.statelessRpc;
         for (const oid of state.wants) {
           let valid = false;
+
+          if (
+            noReachability &&
+            (policy === "REACHABLE_COMMIT" || policy === "REACHABLE_COMMIT_TIP")
+          ) {
+            valid = refStore.isRefTip
+              ? await refStore.isRefTip(oid)
+              : [...(await refStore.listAll())].some(([, id]) => id === oid);
+            if (!valid) {
+              output.error = notOurRef(oid);
+              output.invalidWant = oid;
+              return "INVALID_WANT";
+            }
+            continue;
+          }
 
           switch (policy) {
             case "ADVERTISED":
@@ -774,7 +802,9 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
       const repository = getRepository(ctx);
 
       try {
-        const useSideband = state.capabilities.has("side-band-64k");
+        // side-band-64k wins over plain side-band (1000-byte packets), as git's
+        const sideband64k = state.capabilities.has("side-band-64k");
+        const useSideband = sideband64k || state.capabilities.has("side-band");
         const thin = state.capabilities.has("thin-pack");
         const includeTag = state.capabilities.has("include-tag");
         const noProgress = state.capabilities.has("no-progress");
@@ -783,6 +813,9 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
         // own); the parents of unshallowed commits are tips of their own
         const wants = new Set(state.wants);
         for (const oid of state.extraWants ?? []) if (!state.commonBase.has(oid)) wants.add(oid);
+        // ...and the unshallowed commits themselves, which the client has, are edges: after
+        // `--not` with the haves (send_unshallow's extra_edge_obj)
+        const haves = new Set([...state.commonBase, ...(state.serverUnshallow ?? [])]);
         const hook = config.uploadPack?.packObjectsHook;
         const packShallow = state.packShallow ?? state.serverShallow;
         const packStream = hook
@@ -800,17 +833,16 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
               },
               packObjectsHookInput({
                 shallow: packShallow ?? [],
-                wants: state.wants,
+                // send_unshallow appends the parents to want_obj
+                wants: [...state.wants, ...(state.extraWants ?? [])],
                 haves: state.commonBase,
-                extraEdges: [...(state.extraWants ?? [])].filter(
-                  (oid) => !state.commonBase.has(oid),
-                ),
+                extraEdges: state.serverUnshallow ?? [],
               }),
               (chunk) => {
                 if (useSideband) void transport.writeSideband(2, chunk).catch(() => {});
               },
             )
-          : repository.exportPack(wants, state.commonBase, {
+          : repository.exportPack(wants, haves, {
               thin,
               ofsDelta: state.capabilities.has("ofs-delta"),
               includeTag,
@@ -825,6 +857,7 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
         // Band 1 with keep-alives until the first byte and errors on band 3; raw otherwise
         const sent = await sendPackStream(transport, packStream, {
           sideband: useSideband,
+          ...(sideband64k ? {} : { maxPayload: SIDEBAND_MAX_PAYLOAD }),
           // with the hook, pack-objects' own progress is on its stderr
           progress: !noProgress && !hook,
           keepAliveMs: config.keepAliveMs,

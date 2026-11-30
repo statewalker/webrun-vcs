@@ -70,6 +70,13 @@ export abstract class DiffPlumbingCommand extends GitCommand<Uint8Array> {
     return this;
   }
 
+  /** `-l<n>`: the rename/copy detection's limit (default `diff.renameLimit`, 1000) */
+  setRenameLimit(limit: number): this {
+    this.checkCallable();
+    this.textOptions = { ...this.textOptions, renameLimit: limit };
+    return this;
+  }
+
   /** `-z`: NUL-terminated fields, paths unquoted */
   setNullTerminated(z: boolean): this {
     this.checkCallable();

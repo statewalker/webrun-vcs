@@ -15,6 +15,7 @@ import { type Duplex, endDuplex } from "../api/duplex.js";
 import { PktStream } from "../fetch-client/pkt-stream.js";
 import { encodeFlush, encodePacket } from "../protocol/pkt-line-codec.js";
 import { encodeSidebandPacket } from "../protocol/sideband.js";
+import { SidebandRelay, type SidebandRelayOptions } from "../protocol/sideband-relay.js";
 
 /**
  * Where an {@link UploadArchiveWriter} writes: git's `upload-archive--writer` stdout and stderr
@@ -54,7 +55,6 @@ const CHUNK = 16384;
 export const ARCHIVER_DIED = "git upload-archive: archiver died with error";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 /** The outcome of {@link serveUploadArchive}. */
 export interface ServeUploadArchiveResult {
@@ -213,7 +213,21 @@ export interface RemoteArchiveOptions {
    * death (exit 128, its message as the `fatal:` line).
    */
   output?: (chunk: Uint8Array) => void | Promise<void>;
+  /**
+   * Whose relay of the server's messages to follow (default 2.56: control characters masked,
+   * as git 2.5x's `sideband.allowControlCharacters`; 2.43 writes them raw)
+   */
+  compatibility?: SidebandRelayOptions["compatibility"];
+  /** `sideband.allowControlCharacters` (see {@link SidebandRelayOptions}) */
+  allowControlCharacters?: SidebandRelayOptions["allowControlCharacters"];
 }
+
+const relayOptionsOf = (options: RemoteArchiveOptions): SidebandRelayOptions => ({
+  ...(options.compatibility ? { compatibility: options.compatibility } : {}),
+  ...(options.allowControlCharacters !== undefined
+    ? { allowControlCharacters: options.allowControlCharacters }
+    : {}),
+});
 
 /**
  * Asks the upload-archive at the other end of `duplex` for an archive (builtin/archive.c's
@@ -266,48 +280,25 @@ export async function requestRemoteArchive(
     if (!flush) return die("the remote end hung up unexpectedly");
     if (flush.type !== "flush") return die("git archive: expected a flush");
 
-    // recv_sideband: band 1 to stdout, band 2 as `remote: ` lines, band 3 ends with an error
-    let scratch = "";
-    const flushScratch = () => {
-      if (scratch) stderr += `${scratch}\n`;
-      scratch = "";
-    };
+    // recv_sideband: band 1 to stdout, band 2 as `remote: ` lines; a flush ends it, band 3
+    // or a packet git refuses ends it with an error (exit 1)
+    const relay = new SidebandRelay("archive", relayOptionsOf(options));
     for (;;) {
       const packet = await input.read();
-      if (!packet) {
-        flushScratch();
-        return die("the remote end hung up unexpectedly");
-      }
-      if (packet.type !== "data") {
-        flushScratch();
-        return { exitCode: 0, archive: archive(), stderr };
-      }
-      if (packet.data.length === 0) continue;
-      const band = packet.data[0];
-      const payload = packet.data.subarray(1);
-      if (band === 1) {
+      const kind = relay.demultiplex(
+        packet === undefined
+          ? undefined
+          : packet.type === "data"
+            ? { type: "data", data: packet.data }
+            : { type: "flush" },
+      );
+      stderr += relay.takeText();
+      if (kind === "primary") {
+        const payload = relay.payload;
         if (options.output) await options.output(payload.slice());
         else chunks.push(payload.slice());
-      } else if (band === 2) {
-        let text = decoder.decode(payload);
-        for (;;) {
-          const brk = text.search(/[\n\r]/);
-          if (brk < 0) break;
-          if (!scratch) scratch = "remote: ";
-          if (brk > 0) scratch += `${text.slice(0, brk)}        `;
-          stderr += `${scratch}${text[brk]}`;
-          scratch = "";
-          text = text.slice(brk + 1);
-        }
-        if (text) scratch = `${scratch || "remote: "}${text}`;
-      } else if (band === 3) {
-        stderr += `${scratch ? `${scratch}\n` : ""}remote: ${decoder.decode(payload)}\n`;
-        scratch = "";
-        return { exitCode: 1, archive: archive(), stderr };
-      } else {
-        stderr += `${scratch ? `${scratch}\n` : ""}archive: protocol error: bad band #${band}\n`;
-        scratch = "";
-        return { exitCode: 1, archive: archive(), stderr };
+      } else if (kind !== "progress") {
+        return { exitCode: kind === "flush" ? 0 : 1, archive: archive(), stderr };
       }
     }
   } catch (error) {

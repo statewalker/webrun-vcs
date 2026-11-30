@@ -144,6 +144,11 @@ export async function servedRepositoryOf(
   // v2 upload-pack's ACKs: git before 2.45 acknowledges every have it holds
   if ((options.host?.compatibility ?? hooks?.compatibility) === "2.43") {
     settings.acknowledgeEveryHave = true;
+    // and advertises a bare `object-info` whatever transfer.advertiseObjectInfo says
+    settings.advertiseObjectInfo = "legacy";
+    // takes a `packfile-uris` argument whatever uploadpack.blobPackfileUri says and lists
+    // wanted-refs in request order
+    settings.uploadPackBefore245 = true;
   }
   if (options.packObjectsHook !== false && hooks) {
     const hook = await packObjectsHookOf(hooks);

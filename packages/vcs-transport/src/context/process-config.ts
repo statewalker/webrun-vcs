@@ -276,6 +276,14 @@ export class ProcessConfiguration {
    * request (`do_got_oid`'s `THEY_HAVE`, `send_acks` over `have_obj`)
    */
   acknowledgeEveryHave?: boolean;
+  /**
+   * Protocol v2 upload-pack as git before 2.45 (`process_args`, `parse_want_ref`): a
+   * `packfile-uris` argument taken whatever `uploadpack.blobPackfileUri` says (a second one
+   * adding to the first), `wanted-refs` listed in request order with repeated want-refs kept.
+   * Default false: git 2.45+ takes `packfile-uris` only with a configured URI and keeps
+   * want-refs in a strmap (hash order, a repeated one refused)
+   */
+  uploadPackBefore245?: boolean;
 
   /**
    * Protocol v2: git's `uploadpack.blobPackfileUri` values, `<object-hash> <pack-hash> <uri>`.
@@ -308,7 +316,7 @@ export class ProcessConfiguration {
    * default false: not advertised, and the command is refused as "invalid command"). Added
    * to `serverCapabilities` as `object-info=size type` unless they name it already.
    */
-  advertiseObjectInfo?: boolean;
+  advertiseObjectInfo?: boolean | "legacy";
   /**
    * upload-pack's partial clone filters (see `UploadPackFilterPolicy`): `filter` offered by
    * the default capabilities with `allowFilter`, requests checked against the allow-list

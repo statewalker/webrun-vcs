@@ -1332,6 +1332,27 @@ export class IndexFile {
   }
 
   /**
+   * Forgets an index file the last read refused (see {@link read}), as a command replacing
+   * the whole index without reading it does (git's plain `read-tree <tree>`, `read-tree
+   * --empty`): the next write replaces the file, unless another writer replaced it since.
+   * Nothing changes while the last read succeeded.
+   */
+  async forgetUnreadable(): Promise<void> {
+    if (!this.refused) return;
+    this.refused = undefined;
+    this.encoding = undefined;
+    this.extensions = [];
+    this.entriesKept = undefined;
+    this.split = undefined;
+    this.lastEntries = [];
+    this.sparseDirs = undefined;
+    this.version = undefined;
+    this.fsmonitor = undefined;
+    this.fsmonitorRemoved = false;
+    this.checksum = await readIndexChecksum(this.files, this.path, this.rawLength);
+  }
+
+  /**
    * Write `entries` (sorted by path, stage) with the extensions that still apply.
    *
    * @throws IndexChangedError when the index on disk is no longer the one this

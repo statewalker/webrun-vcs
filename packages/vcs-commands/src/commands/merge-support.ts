@@ -78,18 +78,22 @@ const sameEntry = (a: CheckedEntry | undefined, b: CheckedEntry | undefined) =>
  *   same tree (a crafted tree holding both, which fsck calls `duplicateEntries`) is dropped
  *   once a file of that directory is read, so the map never holds a file/directory clash
  *   (webrun-vcs#247)
+ * @param options.missingTree Called with a tree the repository lacks (git dies `unable to
+ *   read tree`); without it a missing tree reads as empty
  */
 export async function flatTree(
   trees: CommandTrees,
   treeId: ObjectId | undefined,
-  options?: { asIndex?: boolean },
+  options?: { asIndex?: boolean; missingTree?: (id: ObjectId) => never },
 ): Promise<Map<string, CheckedEntry>> {
   const out = new Map<string, CheckedEntry>();
   if (!treeId) return out;
   const asIndex = options?.asIndex === true;
+  const missingTree = options?.missingTree;
   const walk = async (id: ObjectId, prefix: string): Promise<boolean> => {
     let added = false;
-    for await (const entry of trees.loadTree(id)) {
+    const listing = missingTree ? ((await trees.load(id)) ?? missingTree(id)) : trees.loadTree(id);
+    for await (const entry of listing) {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.mode === FileMode.TREE) {
         // an empty directory adds nothing, so a file of its name stays
@@ -1493,10 +1497,17 @@ export function firstPlainError(
   return best ? plainUnpackError(best.kind, best.path) : undefined;
 }
 
-/** git's `# Conflicts:` block appended to MERGE_MSG. */
-export function conflictsComment(paths: string[], unclean = paths.length > 0): string {
+/**
+ * git's `# Conflicts:` block appended to MERGE_MSG, commented with `comment`
+ * (`core.commentChar`/`core.commentString`: strbuf_commented_addf puts no space before a tab).
+ */
+export function conflictsComment(
+  paths: string[],
+  unclean = paths.length > 0,
+  comment = "#",
+): string {
   if (!unclean) return "";
-  return `\n# Conflicts:\n${paths.map((p) => `#\t${p}\n`).join("")}`;
+  return `\n${comment} Conflicts:\n${paths.map((p) => `${comment}\t${p}\n`).join("")}`;
 }
 
 /** The commit's first line (git's subject, as in `<abbrev> (<subject>)`). */

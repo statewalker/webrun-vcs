@@ -16,7 +16,7 @@
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
 import type { StagingEntry } from "@statewalker/vcs-working-tree";
 
-import { WorktreeError } from "../errors/index.js";
+import { IndexUnreadableError, WorktreeError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import type { PlumbingTextOutput } from "./check-ref-format-command.js";
 import { MergeOneFileCommand } from "./merge-one-file.js";
@@ -87,6 +87,10 @@ export class MergeIndexCommand extends GitCommand<PlumbingTextOutput> {
     } catch (error) {
       // a working copy that gives no index at all (a bare one opened without a staging):
       // refused as a death
+      if (error instanceof IndexUnreadableError) {
+        stderr += `${error.message}\n`;
+        return done(128);
+      }
       if (!(error instanceof WorktreeError)) throw error;
       stderr += `fatal: ${error.message}\n`;
       return done(128);

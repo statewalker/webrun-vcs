@@ -9,6 +9,7 @@ import {
   attributesIndexOf,
   cacheTreeOfTree,
   entryStatOf,
+  IndexCorruptError,
   type IndexEntryOptions,
   isIndexUnborn,
   repairCacheTree,
@@ -16,7 +17,7 @@ import {
   type Worktree,
 } from "@statewalker/vcs-working-tree";
 import { InvalidPathError } from "../errors/checkout-errors.js";
-import { ReadTreeFailedError } from "../errors/index.js";
+import { IndexUnreadableError, ReadTreeFailedError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
 import {
@@ -177,6 +178,19 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
     return this;
   }
 
+  /** The git version whose messages this command prints (default: the hook runner's). */
+  setCompatibility(compatibility: "2.43" | "2.56"): this {
+    this.checkCallable();
+    this.compatibility = compatibility;
+    return this;
+  }
+
+  private compatibility?: "2.43" | "2.56";
+
+  protected override gitCompatibility(): "2.43" | "2.56" {
+    return this.compatibility ?? super.gitCompatibility();
+  }
+
   /** `-n` / `--dry-run`: everything checked, neither the index nor the worktree written. */
   setDryRun(dryRun: boolean): this {
     this.checkCallable();
@@ -197,18 +211,35 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
     return this;
   }
 
+  /** The index file could not be read (a bare repository's): a plain read replaces it. */
+  private indexUnreadable = false;
+
   async call(): Promise<ReadTreeResult> {
     // a tree entry the decoder refuses (`..`, `/` in a name, an empty name): git's message
     const trees: ObjectId[] = [];
-    if (this.dryRun) {
+    try {
+      return await this.callChecked(trees);
+    } catch (error) {
+      // a plain read that dies after dropping an unreadable index (a tree that cannot be
+      // read, an invalid path) leaves the file as it was, so its refusal comes back
+      if (this.indexUnreadable && !this.dryRun) await this.readIndexAgain();
+      throw error;
+    } finally {
       // -n: nothing the run changed in memory outlives it
-      try {
-        return await this.callChecked(trees);
-      } finally {
-        await this.staging.read();
-      }
+      if (this.dryRun) await this.readIndexAgain();
     }
-    return this.callChecked(trees);
+  }
+
+  /**
+   * The index read again from its file. One that cannot be read (a bare repository's) is
+   * refused again by the staging, as before the run: the failure is the run's own business.
+   */
+  private async readIndexAgain(): Promise<void> {
+    try {
+      await this.staging.read();
+    } catch (error) {
+      if (!(error instanceof IndexCorruptError)) throw error;
+    }
   }
 
   private callChecked(trees: ObjectId[]): Promise<ReadTreeResult> {
@@ -237,14 +268,25 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       fatal("Which one? -m, --reset, or --prefix?");
     }
     if (this.prefix?.startsWith("/")) fatal("Invalid prefix, prefix cannot start with '/'");
-    await this.readCurrentIndex();
+    try {
+      await this.readCurrentIndex();
+    } catch (error) {
+      // builtin/read-tree.c reads the index only for -m, --reset or --prefix: a plain
+      // read-tree replaces an index file git could not read (a bare repository's)
+      if (!(error instanceof IndexUnreadableError) || this.merge || this.reset || prefixSet) {
+        throw error;
+      }
+      this.indexUnreadable = true;
+    }
 
     let merge = this.merge;
     let unmergedIndex = false;
-    for await (const e of this.staging.entries()) {
-      if (e.stage !== 0) {
-        unmergedIndex = true;
-        break;
+    if (!this.indexUnreadable) {
+      for await (const e of this.staging.entries()) {
+        if (e.stage !== 0) {
+          unmergedIndex = true;
+          break;
+        }
       }
     }
     if (this.reset || merge || prefixSet) {
@@ -278,6 +320,9 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       fatal(`${this.update ? "-u" : "-i"} is meaningless without -m, --reset, or --prefix`);
     }
     if (merge && treeIds.length === 0) fatal("you must specify at least one tree to merge");
+    // every argument checked: the unreadable file is replaced (refused again if the run
+    // dies or is a dry run: `call`)
+    if (this.indexUnreadable) await this.staging.clear();
 
     // the worktree checked (none with -i) and updated (-u): a merge without -i needs one
     // (setup_work_tree: a bare repository dies), a plain read none
@@ -408,7 +453,15 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
    * replace a file of its name, whichever tree holds which.
    */
   private async readWithoutMerge(treeIds: ObjectId[]): Promise<void> {
-    const flat = await Promise.all(treeIds.map((id) => flatTree(this.trees, id)));
+    // tree-walk.c's fill_tree_descriptor: 2.43 dies without parentheses
+    const missingTree = (id: ObjectId): never => {
+      throw new ReadTreeFailedError(
+        this.gitCompatibility() === "2.43"
+          ? `fatal: unable to read tree ${id}`
+          : `fatal: unable to read tree (${id})`,
+      );
+    };
+    const flat = await Promise.all(treeIds.map((id) => flatTree(this.trees, id, { missingTree })));
     const all = new Set<string>();
     for (const m of flat) for (const p of m.keys()) all.add(p);
     const entries = new Map<string, CheckedEntry>();

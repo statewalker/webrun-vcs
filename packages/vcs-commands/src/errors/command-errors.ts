@@ -247,3 +247,15 @@ export class CheckoutIndexFailedError extends GitApiError {
     this.name = "CheckoutIndexFailedError";
   }
 }
+
+/**
+ * A command reading an index file git cannot read (read-cache.c do_read_index dies: `fatal:
+ * <path>: index file smaller than expected`, `fatal: index file corrupt` after its `error:`
+ * line): git's stderr lines as the message, exit 128.
+ */
+export class IndexUnreadableError extends GitApiError {
+  constructor(lines: readonly string[], options?: { cause?: unknown }) {
+    super(lines.join("\n"), { exitCode: 128, ...(options?.cause ? { cause: options.cause } : {}) });
+    this.name = "IndexUnreadableError";
+  }
+}

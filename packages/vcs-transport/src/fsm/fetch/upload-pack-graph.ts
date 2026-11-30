@@ -30,6 +30,13 @@ export function notOurRef(oid: string): string {
 /** A request upload-pack refuses (sent to the client as `ERR <message>`). */
 export class UploadPackRequestError extends Error {}
 
+/**
+ * The death of git's `get_shallow_commits_by_rev_list` (`--shallow-since`/`--shallow-exclude`
+ * selecting no commit): protocol v2 has written its `shallow-info` header by then, and dies
+ * with no ERR packet.
+ */
+export class ShallowSelectionError extends UploadPackRequestError {}
+
 const SERVED_SHALLOW = Symbol("servedShallow");
 
 /**
@@ -519,7 +526,7 @@ async function shallowByRevList(
     stack.push(...commit.parents);
   }
   if (included.size === 0) {
-    throw new UploadPackRequestError("no commits selected for shallow requests");
+    throw new ShallowSelectionError("no commits selected for shallow requests");
   }
 
   const shallow: string[] = [];

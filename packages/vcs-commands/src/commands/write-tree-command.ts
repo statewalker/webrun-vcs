@@ -11,6 +11,7 @@
 
 import { FileMode, PromisorFetchError } from "@statewalker/vcs-core";
 import type { CacheTree, StagingEntry } from "@statewalker/vcs-working-tree";
+import { IndexUnreadableError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import type { PlumbingTextOutput } from "./check-ref-format-command.js";
@@ -43,7 +44,13 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
   async call(): Promise<PlumbingTextOutput> {
     this.checkCallable();
     this.setCallable(false);
-    await this.readCurrentIndex(false);
+    try {
+      await this.readCurrentIndex(false);
+    } catch (error) {
+      // an index file git cannot read: its death (do_read_index)
+      if (!(error instanceof IndexUnreadableError)) throw error;
+      return { exitCode: 128, stdout: "", stderr: `${error.message}\n` };
+    }
     const entries = [];
     for await (const e of this.staging.entries()) entries.push(e);
     // verify_cache: the first ten conflict stages named, then `...`
