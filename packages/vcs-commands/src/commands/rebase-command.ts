@@ -2332,11 +2332,10 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const merged = pickedMessage.endsWith("\n") ? pickedMessage : `${pickedMessage}\n`;
     if (conflicts.length > 0 || !merge.clean) {
       const paths = [...new Set(conflicts.map((c) => c.stagePath))].sort(compareGitPaths);
-      // do_recursive_merge adds the conflicts hint; another strategy's MERGE_MSG has none
-      await state.write(
-        "MERGE_MSG",
-        merge.external ? merged : `${merged}${conflictsComment(paths, true)}`,
-      );
+      // do_recursive_merge adds the conflicts hint (append_conflicts_hint, commented with
+      // core.commentChar); another strategy's MERGE_MSG has none
+      const hint = conflictsComment(paths, true, commentPrefixOf(this.workingCopy));
+      await state.write("MERGE_MSG", merge.external ? merged : `${merged}${hint}`);
       if (!fixup) {
         // do_pick_commit writes CHERRY_PICK_HEAD after a conflicted merge too; the rebase
         // stopping there deletes it again (REBASE_HEAD names the commit instead)
@@ -2353,11 +2352,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
             ? `${merged}\n`
             : merge.external
               ? merged
-              : `${merged}${conflictsComment(
-                  [...new Set(conflicts.map((c) => c.stagePath))].sort(compareGitPaths),
-                  true,
-                  commentPrefixOf(this.workingCopy),
-                )}`,
+              : `${merged}${hint}`,
         lines: [
           `error: could not apply ${short}... ${subject}`,
           ...this.mergeConflictAdvice(),

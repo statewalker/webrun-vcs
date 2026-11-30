@@ -598,6 +598,20 @@ describeGit("JGit RebaseCommandTest: git rebase as native git", () => {
       run("add", FILE1);
     };
 
+  // not a JGit case: the conflict list of MERGE_MSG and rebase-merge/message commented with
+  // core.commentChar (append_conflicts_hint), then --continue's editor
+  it("testStopOnConflictAndContinue with core.commentChar=;", async () => {
+    const build = conflictHistory(conflictingTopic);
+    await expectRebase(
+      (run, write, dir) => {
+        build(run, write, dir);
+        run("config", "core.commentChar", ";");
+      },
+      rebase("refs/heads/master"),
+      operation("continue", { before: addLines("1topic", "2", "3", "4topic") }),
+    );
+  });
+
   it("JGit RebaseCommandTest#testStopOnConflictAndContinue", async () => {
     await expectRebase(
       conflictHistory(conflictingTopic),
