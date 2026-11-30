@@ -128,6 +128,8 @@ export interface HistoryHarness {
   ): Promise<Outcome>;
   /** A deterministic `gpg.program` */
   fakeGpg(): string;
+  /** `git history <argv>` run by ours alone in `dir` (where ours deliberately differs) */
+  ours(dir: string, argv: string[]): Promise<Outcome>;
 }
 
 /** The options of {@link HistoryHarness.step}. */
@@ -254,6 +256,13 @@ export function historyTwins(
     }
 
     type StepOptions = HistoryStepOptions;
+
+    async function oursOnly(dir: string, argv: string[]): Promise<Outcome> {
+      const git = await openOurs(dir, ".git");
+      const result = await historyArgs(git, argv).call();
+      git.close();
+      return { status: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+    }
 
     /**
      * `git history <argv>` in both twins, compared with the repositories' state after; the
@@ -1657,6 +1666,7 @@ export function historyTwins(
       markBare: (dir) => bareDirs.add(dir),
       step,
       fakeGpg,
+      ours: oursOnly,
     });
   });
 }

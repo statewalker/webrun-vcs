@@ -41,6 +41,8 @@ let srv: string;
 let bin: string;
 let backend: ReturnType<typeof nativeGitHttpBackend>;
 let server: LoopbackServer;
+/** The same repositories on a second origin (another port) */
+let server2: LoopbackServer;
 /** `<method> <path> <auth|-> <status>` of every request */
 let seen: string[] = [];
 let counter = 0;
@@ -207,10 +209,12 @@ describeGit("configured credential helpers on HTTP, as native git", () => {
     chmodSync(join(bin, "git-credential-logger"), 0o755);
     backend = nativeGitHttpBackend(srv, root, { REMOTE_USER: USER });
     server = await serveOnLoopback(route());
+    server2 = await serveOnLoopback(route());
   });
 
   afterAll(async () => {
     await server?.close();
+    await server2?.close();
     backend?.close();
     await rm(root, { recursive: true, force: true });
   });
@@ -335,6 +339,126 @@ describeGit("configured credential helpers on HTTP, as native git", () => {
     expect(t.ours.ok).toBe(true);
     expect(t.ours.log).toBe(t.native.log);
     expect(t.ours.seen).toEqual(t.native.seen);
+  });
+
+  /** A served repository allowing filters: `main` at a second commit, `old` at the first. */
+  function servedForPartialClone(): string {
+    const name = `repo-${counter++}`;
+    const work = fresh("work");
+    git(work, "init", "-q", "-b", "main", ".");
+    writeFileSync(join(work, "a"), "a one\n");
+    git(work, "add", "a");
+    git(work, "commit", "-qm", "one");
+    git(work, "branch", "old");
+    writeFileSync(join(work, "a"), "a two\n");
+    writeFileSync(join(work, "b"), "b two\n");
+    git(work, "add", "a", "b");
+    git(work, "commit", "-qm", "two");
+    const bare = join(srv, `${name}.git`);
+    git(work, "clone", "-q", "--bare", ".", bare);
+    git(bare, "config", "uploadpack.allowFilter", "true");
+    return name;
+  }
+
+  /**
+   * statewalker/webrun-vcs#635: a partial clone's lazy fetches (the clone's checkout, a later
+   * switch) ask the configured helper, as git's child `fetch` reads `credential.helper`.
+   */
+  async function partialCloneBoth(
+    url: string,
+    config: [string, string][],
+    beforeSwitch?: (dest: string) => void,
+  ) {
+    const result: (Side & { switched: boolean; switchLog: string })[] = [];
+    for (const which of ["native", "ours"] as const) {
+      const base = fresh(which);
+      const log = join(base, "helper.log");
+      const env = envFor(log, config);
+      seen = [];
+      let ok: boolean;
+      let switched = false;
+      let cloneLog = "";
+      const dest = join(base, "dest");
+      if (which === "native") {
+        ok =
+          (await gitAsync(root, base, ["clone", "-q", "--filter=blob:none", url, "dest"], env))
+            .status === 0;
+        if (ok) {
+          beforeSwitch?.(dest);
+          cloneLog = readLog(log);
+          switched = (await gitAsync(root, dest, ["switch", "-q", "old"], env)).status === 0;
+        }
+      } else {
+        await emptyDest(base);
+        const g = await ours(dest, env);
+        ok = await g
+          .clone()
+          .setURI(url)
+          .setFilter("blob:none")
+          .call()
+          .then(
+            () => true,
+            () => false,
+          );
+        if (ok) {
+          beforeSwitch?.(dest);
+          cloneLog = readLog(log);
+          switched = await (await ours(dest, env))
+            .switch()
+            .setName("old")
+            .call()
+            .then(
+              () => true,
+              () => false,
+            );
+        }
+      }
+      if (switched) expect(readFileSync(join(dest, "a"), "utf8")).toBe("a one\n");
+      const full = readLog(log);
+      result.push({
+        ok,
+        switched,
+        log: full,
+        switchLog: full.slice(cloneLog.length),
+        seen: [...seen],
+      });
+    }
+    type PartialSide = Side & { switched: boolean; switchLog: string };
+    return { native: result[0] as PartialSide, ours: result[1] as PartialSide };
+  }
+
+  it("partial clone: lazy fetches of the checkout and a later switch ask the helper (#635)", async () => {
+    const url = `${server.baseUrl}/auth/${servedForPartialClone()}.git`;
+    const t = await partialCloneBoth(url, [["credential.helper", logger("lazy", USER, PASS)]]);
+    expect(t.native.ok).toBe(true);
+    expect(t.native.switched).toBe(true);
+    expect(t.ours.ok).toBe(true);
+    expect(t.ours.switched).toBe(true);
+    expect(t.ours.log).toBe(t.native.log);
+    expect(t.ours.seen).toEqual(t.native.seen);
+  });
+
+  it("partial clone: a lazy fetch asks only the helper of the promisor remote's origin (#635)", async () => {
+    const repo = servedForPartialClone();
+    const url = `${server.baseUrl}/auth/${repo}.git`;
+    // the clone authenticates through "one" (its origin); the promisor remote then moves to a
+    // second origin, whose helper is "two": the switch's lazy fetch asks "two" alone
+    const t = await partialCloneBoth(
+      url,
+      [
+        [`credential.${server.baseUrl}.helper`, logger("one", USER, PASS)],
+        [`credential.${server2.baseUrl}.helper`, logger("two", USER, PASS)],
+      ],
+      (dest) => git(dest, "config", "remote.origin.url", `${server2.baseUrl}/auth/${repo}.git`),
+    );
+    expect(t.native.ok).toBe(true);
+    expect(t.native.switched).toBe(true);
+    expect(t.native.switchLog).toContain("two: get");
+    expect(t.native.switchLog).not.toContain("one:");
+    expect(t.ours.ok).toBe(true);
+    expect(t.ours.switched).toBe(true);
+    expect(t.ours.switchLog).toBe(t.native.switchLog);
+    expect(t.ours.log).toBe(t.native.log);
   });
 
   it("no hook runner: no configured helper runs", async () => {

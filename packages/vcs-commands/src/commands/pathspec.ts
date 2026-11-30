@@ -736,6 +736,12 @@ export interface TreePathspec {
   /** Some element excludes (`PATHSPEC_EXCLUDE` in the pathspec's magic) */
   hasExclude: boolean;
   /**
+   * git's `pathspec.recursive` (default true): a directory matches a wildcard element whose
+   * files it may hold. False as list-objects.c asks the revision's `diffopt.pathspec`,
+   * which no diff made recursive.
+   */
+  recursive?: boolean;
+  /**
    * With `:(attr)` elements: the attributes they name, the values read so far by path, and
    * the path `treeEntryInteresting` asks for when it returns `NEED_ATTRIBUTES`.
    */
@@ -1024,7 +1030,7 @@ function doMatch(ps: TreePathspec, mode: number, exclude: boolean): number {
           continue;
         }
         // all directories match: their files are matched later
-        if (isDir) return ENTRY_INTERESTING;
+        if (isDir && ps.recursive !== false) return ENTRY_INTERESTING;
       }
       continue;
     }
@@ -1041,7 +1047,7 @@ function doMatch(ps: TreePathspec, mode: number, exclude: boolean): number {
       if (r !== NEXT_ELEMENT) return r;
       continue;
     }
-    if (isDir) return ENTRY_INTERESTING;
+    if (isDir && ps.recursive !== false) return ENTRY_INTERESTING;
   }
   return never;
 }

@@ -43,6 +43,7 @@ import {
 import type { CommitEditor } from "./commit-command.js";
 import { coreBool } from "./core-config.js";
 import { DiffCommand } from "./diff-command.js";
+import { approxidateCareful } from "./git-date.js";
 import type { LogResult } from "./log-command.js";
 import { configValue, conflictStyleOf } from "./merge-config.js";
 import { ortConfigOptions } from "./merge-drivers.js";
@@ -57,6 +58,7 @@ import {
   treeDelta,
 } from "./merge-support.js";
 import { commentPrefixOf, stripspace } from "./message-cleanup.js";
+import { shortenUnambiguous } from "./name-rev.js";
 import { ortResultEntries } from "./ort-merge.js";
 import { mergeStoredTrees, storedBase } from "./ort-recursive.js";
 import {
@@ -68,7 +70,9 @@ import {
   subjectLength,
   type TodoItem,
 } from "./rebase-todo.js";
+import { CommitFilters } from "./rev-filter/index.js";
 import { RevListCommand } from "./rev-list-command.js";
+import { isRevisionOption } from "./revision-options.js";
 import { SigningFailedError, signRequestOf } from "./signing.js";
 import { formatStatusText } from "./status-format.js";
 
@@ -1148,6 +1152,22 @@ function strmapOrder(keys: Iterable<string>): string[] {
   return table.flat().map((x) => x.key);
 }
 
+/** revision.c's parse_count: a whole integer, else git dies */
+function parseCount(value: string): number {
+  if (!/^\s*[+-]?\d+$/.test(value) || Math.abs(Number(value)) > 2147483647) {
+    throw new HistoryFailure([`fatal: '${value}': not an integer`], 128);
+  }
+  return Number.parseInt(value, 10);
+}
+
+/** revision.c's parse_age: seconds since the epoch, else git dies */
+function parseAge(value: string): number {
+  if (!/^\s*\+?\d+$/.test(value)) {
+    throw new HistoryFailure([`fatal: '${value}': not a number of seconds since epoch`], 128);
+  }
+  return Number.parseInt(value, 10);
+}
+
 /** The walk options setup_squash_revisions resets (with its warning) or takes as they are. */
 const WALK_REF_OPTIONS =
   /^--(?:all|branches|tags|remotes|not|glob=.*|exclude=.*|(?:branches|tags|remotes)=.*)$/;
@@ -1227,10 +1247,30 @@ export class HistorySquashCommand extends HistoryCommandBase {
     let sort = "graph";
     let boundary = false;
     const unknown: string[] = [];
+    /** `--min-parents`/`--max-parents` as the options leave them (revision.c keeps one pair) */
+    let parents: { min: number; max: number } | undefined;
+    /** the last count given: git's get_revision takes a negative one for no limit */
+    let maxCount: number | undefined;
     // RevListCommand reads its ref-option list apart from its mixed list, so with `--not` or
     // a ref option every revision goes to the ordered one (setup_revisions reads one argv)
     const ordered = this.args.some((arg) => WALK_REF_OPTIONS.test(arg));
-    for (const arg of this.args) {
+    const args = this.args;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      /** parse_long_opt's value: after `=`, else the next argument */
+      const longValue = (name: string): string | undefined => {
+        if (arg.startsWith(`--${name}=`)) return arg.slice(name.length + 3);
+        if (arg !== `--${name}`) return undefined;
+        if (i + 1 >= args.length) {
+          throw new HistoryFailure([`fatal: Option '--${name}' requires a value`], 128);
+        }
+        return args[++i] as string;
+      };
+      const grep = longValue("author") ?? longValue("committer") ?? longValue("grep");
+      const countOption = longValue("max-count") ?? longValue("skip");
+      const age = ["since", "after", "max-age", "until", "before", "min-age"].find(
+        (name) => arg === `--${name}` || arg.startsWith(`--${name}=`),
+      );
       if (arg === "--reverse") reverse = !reverse;
       else if (arg === "--topo-order") sort = "graph";
       else if (arg === "--date-order") sort = "date";
@@ -1244,8 +1284,54 @@ export class HistorySquashCommand extends HistoryCommandBase {
       else if (!arg.startsWith("-") || arg === "-" || arg === "--") {
         if (ordered && arg !== "--") revs.addRevision(arg);
         else revs.addArgument(arg);
-      } else unknown.push(arg);
+      } else if (grep !== undefined) {
+        if (arg.startsWith("--author")) revs.addAuthor(grep);
+        else if (arg.startsWith("--committer")) revs.addCommitter(grep);
+        else revs.addGrep(grep);
+      } else if (countOption !== undefined) {
+        const n = parseCount(countOption);
+        if (arg.startsWith("--skip")) revs.setSkip(n);
+        else maxCount = n;
+      } else if (/^-\d/.test(arg)) maxCount = parseCount(arg.slice(1));
+      else if (arg.startsWith("-n") && arg.length > 2) maxCount = parseCount(arg.slice(2));
+      else if (age !== undefined) {
+        const value = longValue(age) as string;
+        const t = age.endsWith("-age") ? parseAge(value) : approxidateCareful(value).timestamp;
+        if (age === "since" || age === "after" || age === "max-age") revs.setSince(t);
+        else revs.setUntil(t);
+      } else if (/^--(?:min|max)-parents=/.test(arg)) {
+        const n = parseCount(arg.slice(arg.indexOf("=") + 1));
+        parents = {
+          min: 0,
+          max: -1,
+          ...parents,
+          [arg[2] === "m" && arg[3] === "i" ? "min" : "max"]: n,
+        };
+      } else if (
+        arg === "--merges" ||
+        arg === "--no-merges" ||
+        arg === "--no-min-parents" ||
+        arg === "--no-max-parents"
+      ) {
+        const p = parents ?? { min: 0, max: -1 };
+        if (arg === "--merges") p.min = 2;
+        else if (arg === "--no-merges") p.max = 1;
+        else if (arg === "--no-min-parents") p.min = 0;
+        else p.max = -1;
+        parents = p;
+      } else if (!this.walkFlag(revs, arg)) {
+        if (isRevisionOption(arg)) {
+          const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+          throw new HistoryFailure(
+            [`fatal: history squash option '${name}' is not supported by webrun-vcs`],
+            128,
+          );
+        }
+        unknown.push(arg);
+      }
     }
+    if (parents) revs.addCommitFilter(CommitFilters.parents(parents.min, parents.max));
+    if (maxCount !== undefined && maxCount >= 0) revs.setMaxCount(maxCount);
     let resolved: Awaited<ReturnType<RevListCommand["resolve"]>>;
     try {
       resolved = await revs.resolve();
@@ -1264,6 +1350,72 @@ export class HistorySquashCommand extends HistoryCommandBase {
       fail("error: not a '<base>..<tip>' revision range");
     }
     return revs;
+  }
+
+  /**
+   * The flag-like rev-list options setup_squash_revisions leaves to setup_revisions, applied
+   * to the walk as given; false for any other argument.
+   */
+  private walkFlag(revs: RevListCommand, arg: string): boolean {
+    switch (arg) {
+      case "--first-parent":
+        revs.setFirstParent(true);
+        return true;
+      case "--simplify-merges":
+        revs.setSimplifyMerges(true);
+        return true;
+      case "--simplify-by-decoration":
+        revs.setSimplifyByDecoration(true);
+        return true;
+      case "--dense":
+      case "--sparse":
+        revs.setDense(arg === "--dense");
+        return true;
+      case "--show-pulls":
+        revs.setShowPulls(true);
+        return true;
+      case "--cherry-pick":
+        revs.setCherryPick(true);
+        return true;
+      case "--cherry-mark":
+        revs.setCherryMark(true);
+        return true;
+      case "--left-only":
+        revs.setLeftOnly(true);
+        return true;
+      case "--right-only":
+        revs.setRightOnly(true);
+        return true;
+      case "--all-match":
+        revs.setAllMatch(true);
+        return true;
+      case "--invert-grep":
+        revs.setInvertGrep(true);
+        return true;
+      case "-i":
+      case "--regexp-ignore-case":
+        revs.setRegexpIgnoreCase(true);
+        return true;
+      case "--basic-regexp":
+        revs.setPatternType("basic");
+        return true;
+      case "-E":
+      case "--extended-regexp":
+        revs.setPatternType("extended");
+        return true;
+      case "-F":
+      case "--fixed-strings":
+        revs.setPatternType("fixed");
+        return true;
+      case "-P":
+      case "--perl-regexp":
+        revs.setPatternType("perl");
+        return true;
+      case "--do-walk":
+        return true;
+      default:
+        return false;
+    }
   }
 
   /**
@@ -1360,9 +1512,13 @@ export class HistorySquashCommand extends HistoryCommandBase {
     if (names.length === 0) return;
     const keyed = names.map((n) => ({ n, key: encodeGitPath(n) }));
     keyed.sort((a, b) => compareBytes(a.key, b.key));
+    // %(refname:short): refs_shorten_unambiguous_ref
+    const exists = (name: string) => this.refsStore.has(name).catch(() => false);
+    const shortNames: string[] = [];
+    for (const { n } of keyed) shortNames.push(await shortenUnambiguous(n, exists));
     const lines = [
       "error: the following branches cannot be rewritten as descendants of the squashed commit:",
-      ...keyed.map(({ n }) => `  ${n.slice("refs/heads/".length)}`),
+      ...shortNames.map((n) => `  ${n}`),
     ];
     const advice = configValue(this.workingCopy, "advice.historyUpdateRefs");
     if (advice === undefined || (parseGitBool(advice) ?? true)) {
