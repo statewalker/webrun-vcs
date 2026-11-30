@@ -340,6 +340,13 @@ export interface CompatObjects {
   readAsCompat(
     compatId: ObjectId,
   ): Promise<{ type: ObjectTypeString; content: Uint8Array } | undefined>;
+  /**
+   * The same translation reading objects through `objects` (a view of the store, such as
+   * upload-pack's with its own promisor fetcher): `readAsCompat` then reads, and lazily
+   * fetches, through that view, never the store's own objects. A view of a store whose compat
+   * has no such method offers no compat at all.
+   */
+  withObjects?(objects: GitObjects): CompatObjects;
 }
 
 /** Options of `createGitObjects`. */

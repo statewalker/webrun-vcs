@@ -1132,6 +1132,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
         ),
       // do_fetch commits its transaction even with no update: 2.5x always, 2.43 with --atomic
       ...(compatibility !== "2.43" || this.atomic ? { emptyTransaction: true } : {}),
+      compatibility,
       dryRun: this.dryRun,
       onProgress: this.progressMessageCallback,
       // index-pack's "Receiving objects" and "Resolving deltas"
@@ -1196,6 +1197,9 @@ export class FetchCommand extends TransportCommand<FetchResult> {
         explicit: !useConfig,
         firstIsExact: given.length > 0 && !parseRefSpec(given[0]).wildcard,
         hasMerge: upstream !== undefined,
+        // store_updated_refs classifies an entry that is no commit only while FETCH_HEAD is
+        // open (not with --no-write-fetch-head or --dry-run)
+        classify: !this.dryRun && this.writeFetchHead,
       });
     const result = await withRemoteUploadPack(remote, sessionOptions, (connection) =>
       fetchFromConnection(connection, fetchOptions),
@@ -2101,7 +2105,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
    * refspecs, the refs the current branch's `branch.<name>.merge` names (fetched for this
    * alone when no refspec took them), or else the first ref when the first refspec names
    * one ref. Tags (`--tags`, auto-follow), the rest, and anything that does not peel to a
-   * commit are `not-for-merge`.
+   * commit (while FETCH_HEAD is written: `classify`) are `not-for-merge`.
    */
   private async fetchHeadEntries(
     result: FetchClientResult,
@@ -2111,6 +2115,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       explicit: boolean;
       firstIsExact: boolean;
       hasMerge: boolean;
+      classify: boolean;
     },
   ): Promise<Array<FetchHeadEntry & { localRef?: string; shallowRejected?: boolean }>> {
     const mergeSpec = (index: number | undefined) =>
@@ -2166,7 +2171,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       const tagsAt = entries.findIndex((e) => e.refspec === undefined || e.refspec >= marks.given);
       entries.splice(tagsAt < 0 ? entries.length : tagsAt, 0, ...extra);
     }
-    for (const entry of entries) {
+    for (const entry of marks.classify ? entries : []) {
       if (!entry.notForMerge && !(await this.peelsToCommit(entry.oid))) entry.notForMerge = true;
     }
     return entries.map(({ oid, remoteRef, notForMerge, localRef, shallowRejected }) => ({

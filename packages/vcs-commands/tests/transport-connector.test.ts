@@ -55,6 +55,8 @@ const refs = (dir: string) =>
 
 /** Every connect a connector was asked for: `<connector> <service> <path> v<version>`. */
 let calls: string[] = [];
+/** The `program` (git's `--upload-pack`/`remote.<name>.uploadpack`) each native connect got. */
+let programs: (string | undefined)[] = [];
 
 /**
  * The transports of the tests: `test://<host>/<repo>` serves `<root>/<repo>` natively,
@@ -69,6 +71,7 @@ function transportsFor(g: Git): GitTransportRegistry {
     schemes: ["test"],
     async connect(request: GitConnectRequest) {
       calls.push(`native ${request.service} ${request.url.path} v${request.protocolVersion}`);
+      programs.push(request.program);
       const repo = await open(request.url.path);
       const [client, server] = createDuplexPair();
       const head = await repo.history.refs.get("HEAD");
@@ -130,6 +133,25 @@ describeGit("remote commands over registered connectors", () => {
   afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
   beforeEach(() => {
     calls = [];
+    programs = [];
+  });
+
+  // builtin/remote.c set_head -> get_remote_ref_states -> transport_get(remote->uploadpack)
+  it("remote set-head -a hands the connector remote.<name>.uploadpack", async () => {
+    const [, o] = twins();
+    git(join(root, o), "remote", "add", "origin", "test://host/src");
+    git(join(root, o), "config", "remote.origin.uploadpack", "/opt/bin/my-upload-pack");
+    const g = await ours(o);
+    await g.fetch().setRemote("origin").setTransports(transportsFor(g)).call();
+    programs = [];
+    const command = g
+      .remoteSetHead()
+      .setRemoteName("origin")
+      .setAuto(true)
+      .setTransports(transportsFor(g));
+    expect(await command.call()).toBe("refs/remotes/origin/main");
+    expect(programs).toEqual(["/opt/bin/my-upload-pack"]);
+    expect(command.getWarnings()).toEqual([]);
   });
 
   for (const scheme of ["test", "testhttp"] as const) {

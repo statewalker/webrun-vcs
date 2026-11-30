@@ -1153,6 +1153,7 @@ export class RemoteSetHeadCommand extends TransportCommand<string | undefined> {
   private deleteHead = false;
   private auto = false;
   private messages: string[] = [];
+  private warnings: string[] = [];
 
   /** Set the remote whose HEAD is set. */
   setRemoteName(name: string): this {
@@ -1182,6 +1183,15 @@ export class RemoteSetHeadCommand extends TransportCommand<string | undefined> {
    */
   getMessages(): string[] {
     return [...this.messages];
+  }
+
+  /**
+   * What `git remote set-head -a` prints on stderr while it asks the remote: transport-helper's
+   * `warning: setting remote service path not supported by protocol` for an `ext::` remote
+   * whose `remote.<name>.uploadpack` names a program. Empty before {@link call}.
+   */
+  getWarnings(): string[] {
+    return [...this.warnings];
   }
 
   /** Ask the remote which branch its HEAD is, and point at that one (`-a`). */
@@ -1237,8 +1247,15 @@ export class RemoteSetHeadCommand extends TransportCommand<string | undefined> {
     const previous = await this.refsStore.get(`${top}HEAD`);
     // git's `create_symref(..., "remote set-head")`: logged in the symbolic ref's reflog
     await this.refsStore.setSymbolic(`${top}HEAD`, target, this.reflogLine("remote set-head"));
-    if (this.auto)
-      this.messages.push(reportSetHeadAuto(remote, target.slice(top.length), previous));
+    if (this.auto) {
+      const head = target.slice(top.length);
+      // git 2.43's set_head: `printf("%s/HEAD set to %s\n", ...)`; 2.48+ report_set_head_auto
+      this.messages.push(
+        this.hooks.compatibility === "2.43"
+          ? `${remote}/HEAD set to ${head}`
+          : reportSetHeadAuto(remote, head, previous),
+      );
+    }
     const store = RemoteConfigStore.from(this.workingCopy);
     if (store.value(`remote.${remote}.followRemoteHEAD`) === "always") {
       store.setValue(`remote.${remote}.followRemoteHEAD`, "warn");
@@ -1255,10 +1272,17 @@ export class RemoteSetHeadCommand extends TransportCommand<string | undefined> {
   private async remoteHeads(remote: string): Promise<string[]> {
     const url = RemoteConfigStore.from(this.workingCopy).urlFor(remote);
     if (!url) throw new InvalidRemoteError(remote);
-    // the remote's transport: local in process, else the registry's connector
+    // the remote's transport (local in process, else the registry's connector), as
+    // get_remote_ref_states' transport_get: with remote->uploadpack as the program
+    const program = this.remoteProgram(remote, "uploadpack");
     const refs: readonly TransportRemoteRef[] = await withRemoteUploadPack(
       await this.prepareRemote(url),
-      this.remoteSessionOptions(),
+      {
+        ...this.remoteSessionOptions(),
+        ...(program !== undefined ? { program } : {}),
+        // transport-helper's warnings go to git's stderr, apart from set-head's report
+        onWarning: (line: string) => this.warnings.push(line),
+      },
       async (connection) =>
         connection.version === 2 ? lsRefs(connection, []) : (connection.advertisedRefs ?? []),
     );

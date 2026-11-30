@@ -1286,18 +1286,67 @@ export class HookSession {
    * The repository as git's remote helpers see it (transport-helper's `get_helper`): `GIT_DIR`
    * as `get_git_dir()` gives it after setup (`.git` from the worktree top, `.` when bare, a
    * gitfile's real target, else absolute) and the host directory git runs in; undefined when
-   * the repository's files have no host path.
+   * the repository's files have no host path. Where setup.c leaves git in the directory it
+   * started in (the host environment's `currentDirectory`), so does this: an explicit
+   * `$GIT_DIR` without a worktree setting (`setup_explicit_git_dir`: the value as given, a
+   * gitfile's real target) and a bare repository discovered from a subdirectory
+   * (`setup_bare_git_dir`: its absolute physical path).
    */
   async helperRepository(): Promise<{ gitDir?: string; cwd?: string } | undefined> {
     const layout = await this.host.layout();
     const cwd = layout ? hostPathOf(layout.files, layout.cwd) : undefined;
     if (!layout || !cwd) return undefined;
+    const environment = this.host.environment();
+    const start = environment?.currentDirectory;
+    if (start?.startsWith("/")) {
+      const explicit = environment?.gitDir;
+      if (
+        explicit !== undefined &&
+        environment?.workTree === undefined &&
+        this.host.configValue("core.worktree") === undefined
+      ) {
+        const host = explicit.startsWith("/")
+          ? explicit
+          : `/${normalizeFilesPath(`${start}/${explicit}`)}`;
+        const filesPath = filesPathOfHost(layout.files, host);
+        const gitfile =
+          filesPath !== undefined &&
+          (await layout.files
+            .stats(filesPath)
+            .then((st) => st?.kind === "file")
+            .catch(() => false));
+        const target = gitfile ? await gitfileTarget(layout.files, filesPath) : undefined;
+        const named = await realHostPath(target ?? host, environment);
+        // only for the repository $GIT_DIR names: a submodule sharing the superproject's
+        // environment, or a host whose process started elsewhere, keeps its own values
+        if (await this.isOwnGitDir(layout, named)) {
+          return { gitDir: target ? named : explicit, cwd: start };
+        }
+      }
+      const gitDirHost = hostPathOf(layout.files, layout.gitDir);
+      if (explicit === undefined && layout.bare && gitDirHost) {
+        const real = await realHostPath(gitDirHost, environment);
+        const here = await realHostPath(start, environment);
+        if (here.startsWith(`${real}/`)) return { gitDir: real, cwd: here };
+      }
+    }
     let gitDir = layout.gitDirEnv;
     if (gitDir === undefined) {
       const relative = relativeFilesPath(layout.cwd, layout.gitDir);
       gitDir = relative.startsWith("../") ? hostPathOf(layout.files, layout.gitDir) : relative;
     }
     return { ...(gitDir !== undefined ? { gitDir } : {}), cwd };
+  }
+
+  /**
+   * Whether the real host path `named` is this layout's git directory (its common directory,
+   * or a linked worktree's own, as its gitfile names it).
+   */
+  private async isOwnGitDir(layout: HookLayout, named: string): Promise<boolean> {
+    const environment = this.host.environment();
+    const own = hostPathOf(layout.files, layout.gitDir);
+    if (own !== undefined && (await realHostPath(own, environment)) === named) return true;
+    return layout.gitDirEnv?.startsWith("/") === true && layout.gitDirEnv === named;
   }
 
   /** Whether `name` exists as an executable hook (git's `hook_exists`), giving no hint. */
