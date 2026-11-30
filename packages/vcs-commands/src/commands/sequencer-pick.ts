@@ -8,6 +8,7 @@
 
 import {
   type Commit,
+  copyPersonIdentVerbatim,
   type ObjectId,
   objectFormatOf,
   type PersonIdent,
@@ -24,7 +25,12 @@ import type { CommandCommits, CommandRefs, CommandTrees } from "../git-command.j
 import { RemoteConfigStore } from "../remote-config/index.js";
 import { coreBool, createIdAbbreviator, type IdAbbreviator } from "./core-config.js";
 import { type HookSession, sequencerPostCommit, sequencerPrepareMessage } from "./git-hooks.js";
-import { authorIdentOf, committerIdentOf } from "./git-ident.js";
+import {
+  authorIdentOf,
+  committerIdentOf,
+  hostEnvironmentOf,
+  resolveIdentDate,
+} from "./git-ident.js";
 import { UNMERGED_FILES_MESSAGE } from "./merge-command.js";
 import { conflictStyleOf } from "./merge-config.js";
 import { ortConfigOptions } from "./merge-drivers.js";
@@ -53,8 +59,8 @@ import { reflogLine, reflogMessages, updateHead } from "./reflog-messages.js";
 import { runRerere } from "./rerere.js";
 import {
   cleanupMessage,
+  gitCommitAuthorOf,
   moveHeadAsReset,
-  refuseMalformedAuthor,
   removeBranchState,
   resetMerge,
 } from "./sequencer-support.js";
@@ -519,7 +525,6 @@ export class PickSequencer {
     const format = objectFormatOf(deps.workingCopy.history);
     const commit = await deps.commits.load(item.id);
     if (!commit) throw new RefNotFoundError(item.id, `Cannot find commit: ${item.id}`);
-    if (action === "pick") refuseMalformedAuthor(item.id, commit.author);
     // an unborn HEAD picks onto the empty tree (repo_get_oid fails: `unborn`)
     const headId = await this.headIfBorn();
     const headCommit = headId ? await deps.commits.load(headId) : undefined;
@@ -733,7 +738,8 @@ export class PickSequencer {
     const newHead = await this.commit(
       treeId,
       headId ? [headId] : [],
-      action === "pick" ? commit.author : this.revertAuthor(committer),
+      // try_to_commit: a pick's author line as it is stored (get_author), parsed or not
+      action === "pick" ? copyPersonIdentVerbatim(commit.author) : this.revertAuthor(committer),
       committer,
       message,
       // the sequencer's update_head_with_reflog: "cherry-pick: <subject>", "revert: ..."
@@ -823,7 +829,12 @@ export class PickSequencer {
       newHead = await this.commit(
         treeId,
         [newHead],
-        action === "pick" ? commit.author : this.revertAuthor(committer),
+        // git commit takes the author from CHERRY_PICK_HEAD (determine_author_info)
+        action === "pick"
+          ? gitCommitAuthorOf("CHERRY_PICK_HEAD", commit.author, () =>
+              resolveIdentDate("author", hostEnvironmentOf(this.deps.workingCopy)),
+            )
+          : this.revertAuthor(committer),
         committer,
         message,
         // `--continue` commits as `git commit` does: "commit (cherry-pick): <subject>" (a

@@ -408,6 +408,19 @@ describeGit("git fast-export against native git", () => {
     expect(gitIn(target, ["cat-file", "-p", "main:hi"]).stdout).toBe("hi\n");
   });
 
+  it("setCatBlobOutput: a locked answers stream fails the call and leaves the input stream unlocked", async () => {
+    const target = emptyRepo("locked-answers");
+    const ours = await openOurs(target);
+    const input = new TransformStream<Uint8Array, Uint8Array>();
+    const answers = new TransformStream<Uint8Array, Uint8Array>();
+    const held = answers.writable.getWriter();
+    await expect(
+      ours.fastImport().setInput(input.readable).setCatBlobOutput(answers.writable).call(),
+    ).rejects.toThrow(TypeError);
+    expect(input.readable.locked).toBe(false);
+    held.releaseLock();
+  });
+
   it('t9350-fast-export.sh: "cope with tagger-less tags"', async () => {
     const head = gitOk(root, repo, "rev-parse", "HEAD").trim();
     const id = gitIn(
