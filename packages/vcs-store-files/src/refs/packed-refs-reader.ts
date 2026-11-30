@@ -145,13 +145,17 @@ export function verifyPackedRefs(text: string, path: string, hexLength = 40): vo
     start = eol + 1;
   }
   if (start === text.length) return;
-  assertPackedRefsTerminated(text, path);
-  // verify_buffer_safe: find_start_of_record backs over a `^` line to its ref line
+  // verify_buffer_safe: find_start_of_record backs over a `^` line to its ref line; an
+  // unterminated or short record goes to die_invalid_line, which says `unterminated` only
+  // when the record holds no newline (else `unexpected`, naming its first line)
   const lineStart = (at: number) => (at <= 0 ? 0 : text.lastIndexOf("\n", at - 1) + 1);
   let last = Math.max(start, lineStart(text.length - 1));
   while (last > start && text[last] === "^") last = Math.max(start, lineStart(last - 1));
-  if (byteLengthBelow(text.slice(last), hexLength + 2)) {
-    throw new PackedRefsUnexpectedLineError(path, text.slice(last, text.indexOf("\n", last)));
+  const record = text.slice(last);
+  if (!text.endsWith("\n") || byteLengthBelow(record, hexLength + 2)) {
+    const eol = record.indexOf("\n");
+    if (eol < 0) throw new PackedRefsUnterminatedLineError(path, record);
+    throw new PackedRefsUnexpectedLineError(path, record.slice(0, eol));
   }
   if (sorted) return;
   // sort_snapshot: each record's first line, its `^` line kept with it

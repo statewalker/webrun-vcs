@@ -122,6 +122,12 @@ describe("packed-refs with a line too short to be a ref (packed-backend.c die_in
     ["a second peel line", (id) => `${id} refs/tags/x\n^${id}\n^${id}\n`],
     ["a peel line first", (id) => `^${id}\n${id} refs/tags/x\n`],
     ["a first line that is no header", (id) => `#junk\n${id} refs/tags/x\n`],
+    // (the last record, its `^` line unterminated: `unexpected`, naming the ref line)
+    ["an unterminated peel line", (id) => `${id} refs/tags/x\n^${id}`],
+    [
+      "an unterminated peel line under a header",
+      (id) => `# pack-refs with: peeled \n${id} refs/tags/x\n^${id}`,
+    ],
     [
       "a line one byte short of the hex width plus 2",
       (id) => `${id} refs/tags/x\n${"a".repeat(41)}\n`,
