@@ -20,6 +20,7 @@ import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 
 import { InvalidConfigError } from "../errors/index.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
+import type { ConfigEntryCheck } from "./config-checks.js";
 import { parseGitColor } from "./config-value-types.js";
 import { badConfigVariableLine, readColorBool } from "./diff-color-config.js";
 import { DEFAULT_STATUS_COLORS, type StatusColors } from "./status-format.js";
@@ -62,12 +63,52 @@ export function readStatusColors(
   const entries = workingCopy.config
     ? (RemoteConfigStore.from(workingCopy).allEntriesWithOrigin() ?? [])
     : [];
-  for (const { key, text, file, line } of entries) {
-    if (key === "color.ui") ui = readColorBool(key, text);
-    else if (key === "color.status" || key === "status.color") status = readColorBool(key, text);
-    else if (key.startsWith("color.status.") || key.startsWith("status.color.")) {
-      const slot = STATUS_SLOTS[key.slice(13).toLowerCase()];
-      if (!slot) continue;
+  const check = statusColorCheck(compatibility, (read) => {
+    if (read.ui) ui = read.ui;
+    if (read.status) status = read.status;
+    if (read.slot) colors[read.slot[0]] = read.slot[1];
+  });
+  for (const entry of entries) if (check.matches(entry.key)) check.check(entry);
+  let want = status ?? ui ?? "auto";
+  if (options.color !== undefined) {
+    want = options.color === true ? "always" : options.color === false ? "never" : options.color;
+  }
+  return want === "always" ? colors : undefined;
+}
+
+/** What one variable told {@link statusColorCheck}. */
+interface StatusColorRead {
+  ui?: "never" | "always" | "auto";
+  status?: "never" | "always" | "auto";
+  slot?: [keyof StatusColors, string];
+}
+
+/**
+ * `git_status_config`'s colors as one check of a command's config pass
+ * ({@link checkConfigInOrder}): `color.ui`, `color.status`/`status.color` and the known
+ * slots, a value git refuses dying with git's lines.
+ */
+export function statusColorCheck(
+  compatibility: "2.43" | "2.56" = "2.56",
+  onRead?: (read: StatusColorRead) => void,
+): ConfigEntryCheck {
+  return {
+    matches: (key) =>
+      key === "color.ui" ||
+      key === "color.status" ||
+      key === "status.color" ||
+      ((key.startsWith("color.status.") || key.startsWith("status.color.")) &&
+        STATUS_SLOTS[key.slice(13).toLowerCase()] !== undefined),
+    check({ key, text, file, line }) {
+      if (key === "color.ui") {
+        onRead?.({ ui: readColorBool(key, text) });
+        return;
+      }
+      if (key === "color.status" || key === "status.color") {
+        onRead?.({ status: readColorBool(key, text) });
+        return;
+      }
+      const slot = STATUS_SLOTS[key.slice(13).toLowerCase()] as keyof StatusColors;
       if (text === undefined) {
         throw new InvalidConfigError(
           key,
@@ -81,12 +122,7 @@ export function readStatusColors(
           `error: invalid color value: ${text}\n${badConfigVariableLine(key, file, line)}`,
         );
       }
-      colors[slot] = color;
-    }
-  }
-  let want = status ?? ui ?? "auto";
-  if (options.color !== undefined) {
-    want = options.color === true ? "always" : options.color === false ? "never" : options.color;
-  }
-  return want === "always" ? colors : undefined;
+      onRead?.({ slot: [slot, color] });
+    },
+  };
 }

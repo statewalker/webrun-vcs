@@ -52,10 +52,12 @@ import {
 } from "../results/status-result.js";
 import {
   applyColumnOption,
+  columnCheck,
   columnConfigOf,
   finalizeColopts,
   terminalColumnsOf,
 } from "./column/index.js";
+import { type ConfigEntryCheck, checkConfigInOrder } from "./config-checks.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
 import { DiffCommand } from "./diff-command.js";
 import { hostEnvironmentOf } from "./git-ident.js";
@@ -71,7 +73,7 @@ import {
   untrackedScanPathspec,
 } from "./pathspec.js";
 import { PathspecAttributes } from "./pathspec-attributes.js";
-import { readStatusColors } from "./status-color-config.js";
+import { readStatusColors, statusColorCheck } from "./status-color-config.js";
 import {
   type CommitWhence,
   formatStatusText,
@@ -87,7 +89,7 @@ import {
   type SubmoduleIgnoreMode,
   submoduleIgnoreFlags,
 } from "./submodule-config.js";
-import { readDiffSubmoduleConfig } from "./submodule-summary.js";
+import { diffSubmoduleCheck } from "./submodule-summary.js";
 import { SubmoduleSummaryCommand } from "./submodule-summary-command.js";
 import type { TrackingSource } from "./tracking-info.js";
 import { openUntrackedCache } from "./untracked-cache-support.js";
@@ -172,24 +174,64 @@ export function parseUntrackedFilesMode(value: string | undefined): UntrackedFil
  * ```
  */
 export function readShowUntrackedFiles(workingCopy: WorkingCopy): UntrackedFilesMode | undefined {
-  const key = "status.showuntrackedfiles";
   let configured: UntrackedFilesMode | undefined;
-  const values = RemoteConfigStore.from(workingCopy).valuesWithOrigin("status.showUntrackedFiles");
-  for (const { text, file, line } of values) {
-    const mode = parseUntrackedFilesMode(text);
-    if (mode === undefined) {
-      const where =
-        file !== undefined && line !== undefined
-          ? `fatal: bad config variable '${key}' in file '${file}' at line ${line}`
-          : `fatal: unable to parse '${key}' from command-line config`;
-      throw new InvalidConfigError(
-        "status.showUntrackedFiles",
-        `error: Invalid untracked files mode '${text}'\n${where}`,
-      );
-    }
+  const check = showUntrackedFilesCheck((mode) => {
     configured = mode;
-  }
+  });
+  const values = RemoteConfigStore.from(workingCopy).valuesWithOrigin("status.showUntrackedFiles");
+  for (const where of values) check.check({ key: "status.showuntrackedfiles", ...where });
   return configured;
+}
+
+/**
+ * `status.showUntrackedFiles` as one check of a command's config pass
+ * ({@link checkConfigInOrder}), handing each mode read to `onMode`.
+ */
+export function showUntrackedFilesCheck(
+  onMode?: (mode: UntrackedFilesMode) => void,
+): ConfigEntryCheck {
+  const key = "status.showuntrackedfiles";
+  return {
+    matches: (k) => k === key,
+    check({ text, file, line }) {
+      const mode = parseUntrackedFilesMode(text);
+      if (mode === undefined) {
+        const where =
+          file !== undefined && line !== undefined
+            ? `fatal: bad config variable '${key}' in file '${file}' at line ${line}`
+            : `fatal: unable to parse '${key}' from command-line config`;
+        throw new InvalidConfigError(
+          "status.showUntrackedFiles",
+          `error: Invalid untracked files mode '${text}'\n${where}`,
+        );
+      }
+      onMode?.(mode);
+    },
+  };
+}
+
+/**
+ * The deaths of `git_status_config` (and `git_diff_ui_config` after it), as `git status` and
+ * `git commit` read them before anything else: the status colors, `status.showUntrackedFiles`,
+ * `column.ui`/`column.status` and `diff.submodule`, checked in the configuration's order so
+ * the first value git refuses decides the death.
+ *
+ * @throws InvalidConfigError for the first value git refuses (exit 128)
+ */
+export function checkStatusConfig(workingCopy: WorkingCopy): void {
+  checkConfigInOrder(
+    workingCopy,
+    [statusColorCheck(), showUntrackedFilesCheck(), columnCheck("status"), diffSubmoduleCheck()],
+    [
+      "color.ui",
+      "color.status",
+      "status.color",
+      "status.showUntrackedFiles",
+      "column.ui",
+      "column.status",
+      "diff.submodule",
+    ],
+  );
 }
 
 /** A value of `--ignored` (builtin/commit.c `handle_ignored_arg`), else undefined. */
@@ -600,8 +642,10 @@ export class StatusCommand extends GitCommand<Status> {
           ? !cfgBool(config, "status.aheadBehind", true)
           : false;
     const showStash = options.showStash ?? cfgBool(config, "status.showStash", false);
-    // git_status_config: the colors (a bad slot dies before anything is read, the commit
-    // template's run too); never in a file (the commit template: GIT_COLOR_NEVER)
+    // git_status_config's deaths in the configuration's order (the commit template's run
+    // was checked by the commit), then the colors: never in a file (the commit template:
+    // GIT_COLOR_NEVER)
+    if (options.commitTemplate !== true) checkStatusConfig(this.workingCopy);
     const palette = readStatusColors(this.workingCopy, {
       ...(options.color !== undefined ? { color: options.color } : {}),
       ...(options.colorCompatibility ? { compatibility: options.colorCompatibility } : {}),
@@ -846,10 +890,21 @@ export class StatusCommand extends GitCommand<Status> {
   async call(): Promise<Status> {
     this.checkCallable();
     this.setCallable(false);
-    // git reads its configuration, then the options, before anything else
-    this.resolvedUntracked = this.untrackedFilesMode();
-    // git_status_config ends in git_diff_ui_config: a diff.submodule without a value dies
-    readDiffSubmoduleConfig(this.workingCopy);
+    // git reads its configuration, then the options, before anything else:
+    // status.showUntrackedFiles, and git_diff_ui_config's diff.submodule (a variable without
+    // a value dies), in the configuration's order
+    let configured: UntrackedFilesMode | undefined;
+    checkConfigInOrder(
+      this.workingCopy,
+      [
+        showUntrackedFilesCheck((mode) => {
+          configured = mode;
+        }),
+        diffSubmoduleCheck(),
+      ],
+      ["status.showUntrackedFiles", "diff.submodule"],
+    );
+    this.resolvedUntracked = this.untrackedMode ?? configured ?? "normal";
     this.pathspec = this.parsePaths();
     if (this.ignoredMode === "matching" && this.resolvedUntracked === "no") {
       throw new IncompatibleOptionsError(
@@ -875,16 +930,6 @@ export class StatusCommand extends GitCommand<Status> {
 
   private get config(): RemoteConfigStore {
     return RemoteConfigStore.from(this.workingCopy);
-  }
-
-  /**
-   * The untracked mode: the setter, else `status.showUntrackedFiles`, else `normal`. A bad
-   * value of the variable fails whatever the setter says, as git reads its configuration
-   * first.
-   */
-  private untrackedFilesMode(): UntrackedFilesMode {
-    const configured = readShowUntrackedFiles(this.workingCopy);
-    return this.untrackedMode ?? configured ?? "normal";
   }
 
   private async compute(worktree: Worktree | undefined): Promise<Status> {

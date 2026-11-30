@@ -46,7 +46,6 @@ import {
   runPatchSelection,
   type TemporaryIndex,
 } from "./add-patch/index.js";
-import { columnConfigOf } from "./column/index.js";
 import {
   amendCommitText,
   autosquashSubject,
@@ -101,14 +100,13 @@ import { type CommitReflogKind, reflogMessages, updateHead } from "./reflog-mess
 import { applyAutostash } from "./sequencer-support.js";
 import { signCommit, signRequestOf } from "./signing.js";
 import {
+  checkStatusConfig,
   cutLine,
-  readShowUntrackedFiles,
   StatusCommand,
   type StatusTextResult,
   type UntrackedFilesMode,
 } from "./status-command.js";
 import { type CommitWhence, StatusPrinter } from "./status-format.js";
-import { readDiffSubmoduleConfig } from "./submodule-summary.js";
 import {
   amendWithTrailers,
   appendSignoff,
@@ -849,11 +847,7 @@ export class CommitCommand extends GitCommand<CommitResult> {
   async callDryRun(): Promise<CommitDryRunResult> {
     this.checkCallable();
     this.setCallable(false);
-    readShowUntrackedFiles(this.workingCopy);
-    // ... its column.ui/column.status (a bad value dies)
-    columnConfigOf(this.workingCopy, "status");
-    // ... and git_diff_ui_config: a diff.submodule without a value dies
-    readDiffSubmoduleConfig(this.workingCopy);
+    checkStatusConfig(this.workingCopy);
     await this.readCurrentIndex();
     await this.checkReuseOptions();
     this.applyPathspecFile();
@@ -1338,13 +1332,10 @@ export class CommitCommand extends GitCommand<CommitResult> {
    */
   async call(): Promise<CommitResult> {
     this.checkCallable();
-    // git commit reads the status configuration first (git_status_config): a bad
-    // status.showUntrackedFiles fails it before anything is done
-    readShowUntrackedFiles(this.workingCopy);
-    // ... its column.ui/column.status (a bad value dies)
-    columnConfigOf(this.workingCopy, "status");
-    // ... and git_diff_ui_config: a diff.submodule without a value dies
-    readDiffSubmoduleConfig(this.workingCopy);
+    // git commit reads its configuration first (git_commit_config → git_status_config →
+    // git_diff_ui_config, one pass): the first value it refuses fails it before anything is
+    // done
+    checkStatusConfig(this.workingCopy);
     await this.parseAuthorOptions();
     // the index as it is now: one another writer replaced is read again (git reads the
     // index at its start), unless this instance holds unwritten edits (refused)
