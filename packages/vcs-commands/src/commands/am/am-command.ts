@@ -1035,10 +1035,14 @@ export class AmCommand extends GitCommand<AmResult> {
         : undefined;
     if (!id || !commit) this.fatal(`could not parse .git/${DIR}/${name}`);
     const author = commit.author;
+    // get_commit_info splits the author line: one without `<...>` dies, one without a date
+    // shows time 0 (show_ident_date of a "person only" ident)
+    if (author.malformed === "ident") this.fatal(`invalid ident line: ${author.raw ?? ""}`);
+    const dated = author.malformed ? { timestamp: 0, tzOffset: "+0000" } : author;
     st.author = {
       name: pathToLatin1(author.name),
       email: pathToLatin1(author.email),
-      date: showDate(author.timestamp, author.tzOffset, DEFAULT_DATE_MODE),
+      date: showDate(dated.timestamp, dated.tzOffset, DEFAULT_DATE_MODE),
     };
     st.msg = pathToLatin1(commit.message);
     const parent = commit.parents[0];
