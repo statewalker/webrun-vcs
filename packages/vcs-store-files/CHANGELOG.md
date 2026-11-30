@@ -1,5 +1,34 @@
 # @statewalker/vcs-store-files
 
+## 0.14.1
+
+### Patch Changes
+
+- aa52b91: A bare repository's working copy (`Git.fromWorktreeAdmin`) reads and writes the index `$GIT_INDEX_FILE` names (`WorktreeAdmin.staging`), so index-only plumbing works there as in git: `ls-files -s`, `read-tree <tree>`, `write-tree` (new `WriteTreeCommand`, `git.writeTree()`), `update-index --cacheinfo`/`--index-info` and `merge-index` (t6060 "merge-one-file fails without a work tree"), while commands needing a working tree still die `this operation must be run in a work tree`.
+- 9faf987: `GitWorkingCopyConfig`'s `renameSection`, `copySection` and `unsetSection` now put the changes not saved yet into the file's lines first and then edit them as git's `config.c` does, so a sequence of edits writes what the same `git config` commands write in order: a header written after another on its line (`[a] [b]`) is neither renamed nor removed (git: `no such section`), and values read after a copy match the file written. A key added to a section whose last header shares its line (`[a][b]`) is written right after that header, splitting the line, as git does.
+- 7f12db7: Index reads print git's `error: invalid IEOT version <n>` / `invalid number of IEOT entries 0` for a garbled IEOT under `index.threads` (status, ls-files, add, update-index), and a bad `index.threads` dies on index reads and writes, a bad `index.recordOffsetTable` / `index.recordEndOfIndexEntries` on writes, with git's lines and exit 128.
+- 8f2c5bf: Commits and tags whose ident lines git's `split_ident_line` reads only in part (no email, no date or zone, an extra `>`, a date that is no number) are read instead of refused: `parsePersonIdent` follows ident.c, marking such idents `malformed: "ident" | "date"` (writers still refuse them), so `rev-list`, `log` (its formats and `pretty.c`'s placeholders), `show` and `fast-export` (with `--anonymize`'s `Malformed Ident`) walk and print them as native git does. Reflog lines are still read strictly (`parseStrictPersonIdent`), as git's reflog readers take such a line for corrupt.
+- 3106e08: A packed-refs file whose last line has no newline is refused as git refuses it (packed-backend.c `verify_buffer_safe`): every packed-refs read of the files ref store (listings, lookups, batches, `packRefs`) throws `PackedRefsUnterminatedLineError` instead of reading the line as a ref, and commands die with git's `fatal: unterminated line in .git/packed-refs: <line>` (exit 128; `./packed-refs` in a bare repository, the common directory's absolute path from a linked worktree), leaving the file unchanged.
+- 70df9f5: The files ref store tells the reference-transaction hook of a batch git refuses while preparing it what each git version tells: a symbolic root ref written through (`ORIG_HEAD` naming a branch) is named as asked in `preparing`, and the nested packed-refs transaction aborted holds the deletions git had queued, which depends on where git finds the refusal: while locking (an old-value mismatch, a conflict with a loose ref, a new ref's parent created after it) or, in git 2.5x, only after every update is locked (a conflict with a packed ref or between two new refs, the parent first: every deletion), where 2.43 found it while locking.
+- ea6bf8e: `git repack --max-pack-size` and `pack.packSizeLimit`: `writePackSplit` splits pack-objects' output as git's write_one does, and every repack run (main, promisor, filtered, geometric, cruft) honours the limit; geometric repacks list each pack's objects in pack order, as `--stdin-packs` does. Geometric repacks now write the rolled-up objects in pack order with or without a limit, so their packs (and names) can differ from before.
+- ec03cd1: repack and gc follow git on `repack.midx*` settings and cruft packs in a non-geometric `--write-midx`:
+  - `git gc` dies as git 2.55+'s repack child does on `repack.midxSplitFactor` below 2, `repack.midxNewLayerThreshold` below 1, or a value that is no number (`in file <f>` named).
+  - A non-geometric `repack --write-midx` leaves the cruft packs out under `repack.midxMustContainCruft=false` (2.5x). Under `setCompatibility("2.57")` (git master) it keeps them when kept packs exist or when the repack is an incremental one.
+  - A midx write that fails (a bitmap it cannot close) stops the repack before `-d`, with git's lines and exit 255 (`RepackMidxError`).
+  - A multi-pack bitmap selects only the commits the ref walk lists (`onlyListedCommits`), as git's `find_commits_for_midx_bitmap` does.
+  - Incremental multi-pack-index layers written with a bitmap (`multi-pack-index write --incremental --bitmap`, `compact --bitmap`, `repack --write-midx=incremental --write-bitmap-index`) get git's `multi-pack-index.d/multi-pack-index-<hash>.bitmap`, byte for byte (`writePackBitmap({ base })`, `multiPackIndexLayerBitmap`). `compact` writes the hash cache only when `pack.writeBitmapHashCache` says true, as git does.
+- d63b124: repack: a pack written under the name of one already there loses every optional file the run did not write (`.mtimes`, `.promisor`, `.bitmap`, `.rev`), in the non-geometric and cruft paths too, as git's `generated_pack_install` (`removeUnwrittenPackFiles`).
+- 3fac26b: Comment only: `createGitFilesBackend` no longer says a compatibility object format is refused (`extensions.compatObjectFormat` opens).
+- Updated dependencies [aa52b91]
+- Updated dependencies [7f12db7]
+- Updated dependencies [8f2c5bf]
+- Updated dependencies [ea6bf8e]
+- Updated dependencies [ec03cd1]
+- Updated dependencies [a0af226]
+- Updated dependencies [8a38574]
+  - @statewalker/vcs-working-tree@0.14.1
+  - @statewalker/vcs-core@0.14.1
+
 ## 0.14.0
 
 ### Minor Changes

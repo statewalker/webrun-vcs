@@ -1,5 +1,18 @@
 # @statewalker/vcs-working-tree
 
+## 0.14.1
+
+### Patch Changes
+
+- aa52b91: A bare repository's working copy (`Git.fromWorktreeAdmin`) reads and writes the index `$GIT_INDEX_FILE` names (`WorktreeAdmin.staging`), so index-only plumbing works there as in git: `ls-files -s`, `read-tree <tree>`, `write-tree` (new `WriteTreeCommand`, `git.writeTree()`), `update-index --cacheinfo`/`--index-info` and `merge-index` (t6060 "merge-one-file fails without a work tree"), while commands needing a working tree still die `this operation must be run in a work tree`.
+- 7f12db7: Index reads print git's `error: invalid IEOT version <n>` / `invalid number of IEOT entries 0` for a garbled IEOT under `index.threads` (status, ls-files, add, update-index), and a bad `index.threads` dies on index reads and writes, a bad `index.recordOffsetTable` / `index.recordEndOfIndexEntries` on writes, with git's lines and exit 128.
+- Updated dependencies [8f2c5bf]
+- Updated dependencies [ea6bf8e]
+- Updated dependencies [ec03cd1]
+- Updated dependencies [a0af226]
+- Updated dependencies [8a38574]
+  - @statewalker/vcs-core@0.14.1
+
 ## 0.14.0
 
 ### Minor Changes

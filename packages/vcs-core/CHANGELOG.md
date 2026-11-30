@@ -1,5 +1,20 @@
 # @statewalker/vcs-core
 
+## 0.14.1
+
+### Patch Changes
+
+- 8f2c5bf: Commits and tags whose ident lines git's `split_ident_line` reads only in part (no email, no date or zone, an extra `>`, a date that is no number) are read instead of refused: `parsePersonIdent` follows ident.c, marking such idents `malformed: "ident" | "date"` (writers still refuse them), so `rev-list`, `log` (its formats and `pretty.c`'s placeholders), `show` and `fast-export` (with `--anonymize`'s `Malformed Ident`) walk and print them as native git does. Reflog lines are still read strictly (`parseStrictPersonIdent`), as git's reflog readers take such a line for corrupt.
+- ea6bf8e: `git repack --max-pack-size` and `pack.packSizeLimit`: `writePackSplit` splits pack-objects' output as git's write_one does, and every repack run (main, promisor, filtered, geometric, cruft) honours the limit; geometric repacks list each pack's objects in pack order, as `--stdin-packs` does. Geometric repacks now write the rolled-up objects in pack order with or without a limit, so their packs (and names) can differ from before.
+- ec03cd1: repack and gc follow git on `repack.midx*` settings and cruft packs in a non-geometric `--write-midx`:
+  - `git gc` dies as git 2.55+'s repack child does on `repack.midxSplitFactor` below 2, `repack.midxNewLayerThreshold` below 1, or a value that is no number (`in file <f>` named).
+  - A non-geometric `repack --write-midx` leaves the cruft packs out under `repack.midxMustContainCruft=false` (2.5x). Under `setCompatibility("2.57")` (git master) it keeps them when kept packs exist or when the repack is an incremental one.
+  - A midx write that fails (a bitmap it cannot close) stops the repack before `-d`, with git's lines and exit 255 (`RepackMidxError`).
+  - A multi-pack bitmap selects only the commits the ref walk lists (`onlyListedCommits`), as git's `find_commits_for_midx_bitmap` does.
+  - Incremental multi-pack-index layers written with a bitmap (`multi-pack-index write --incremental --bitmap`, `compact --bitmap`, `repack --write-midx=incremental --write-bitmap-index`) get git's `multi-pack-index.d/multi-pack-index-<hash>.bitmap`, byte for byte (`writePackBitmap({ base })`, `multiPackIndexLayerBitmap`). `compact` writes the hash cache only when `pack.writeBitmapHashCache` says true, as git does.
+- a0af226: `git rev-list --objects` lists objects as native git does (list-objects.c's traverse_commit_list over the revision walk): the walk's commits (with `--parents`, `--boundary` marks...), then the tags, trees and blobs given in git's pending order and each shown commit's tree depth first, as `<id> <name>` (a tag's `tag` name, `<rev>:<path>`'s path, a space alone for a root tree, names cut at a newline), pruned by the pathspec as git's non-recursive `diffopt.pathspec` prunes them, without what the uninteresting parents' trees hold. Every walk option applies (`--max-count`, `--first-parent`, `--since`, paths...), `--count` counts the objects, and `--disk-usage --objects` counts this listing. vcs-core's `listObjects` takes the walk's commits (`commits`) and a pathspec (`entryInteresting`); `RevisionArgEntry.path` keeps a name's path; `TreePathspec.recursive` turns off wildcard matching of directories.
+- 8a38574: Served upload-pack's lazy-fetch view is made per connection and only for upload-pack (statewalker/webrun-vcs#609): `ServedRepository.openUploadPackRepository` (vcs-transport, with `repositoryForService`) is asked once per upload-pack request, so `servedRepositoryOf` no longer lists promisor packs or opens the admin working copy for a push, and a refusing view warns `lazy fetching disabled` once per connection instead of growing a shared list. `historyWithPromisorFetcher`'s view carries the store's `objects.compat`.
+
 ## 0.14.0
 
 ### Minor Changes
