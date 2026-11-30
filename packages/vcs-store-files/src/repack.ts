@@ -33,7 +33,6 @@ import {
   createGitObjects,
   joinPath,
   loadMultiPackIndex,
-  MIN_PACK_SIZE_LIMIT,
   objectFormatOf,
   objectsWithoutLazyFetch,
   type PackFile,
@@ -41,9 +40,7 @@ import {
   parseObjectFilter,
   parseTagTarget,
   resolveObjectFilter,
-  writePack,
   writePackBitmap,
-  writePackSplit,
 } from "@statewalker/vcs-core";
 import { type ProgressMonitor, startProgress } from "@statewalker/vcs-utils";
 import { parseGitBool } from "@statewalker/vcs-utils/encoding";
@@ -60,6 +57,7 @@ import {
   packDeltaSearch,
   readPackWriteSettings,
 } from "./pack/pack-write-settings.js";
+import { installPackParts, packSizeLimitOf } from "./pack/write-pack-parts.js";
 import { type PromisorExclusions, promisorExclusions } from "./promisor-objects.js";
 import {
   type PseudoMergeConfigEntry,
@@ -641,6 +639,39 @@ export async function repack(options: RepackOptions): Promise<RepackResult | nul
   return result && errors.length > 0 ? { ...result, errors } : result;
 }
 
+/**
+ * The order repack-promisor.c hands the promisor objects to pack-objects
+ * (`odb_for_each_object(..., ODB_FOR_EACH_OBJECT_PROMISOR_ONLY)`): pack by pack, the newest
+ * first (git's pack list), each in index order (by id), every object once; pack-objects then
+ * writes them as given, so the new promisor pack is never an old one rewritten under its name.
+ */
+async function promisorObjectOrder(
+  files: FilesApi,
+  packDir: string,
+  packs: readonly Pack[],
+  inPromisorPacks: ReadonlySet<ObjectId>,
+): Promise<ObjectId[]> {
+  const dated: { pack: Pack; mtime: number }[] = [];
+  for (const pack of packs) {
+    if (!(await files.exists(joinPath(packDir, `${packNameOf(pack)}.promisor`)))) continue;
+    const mtime = (await files.stats(joinPath(packDir, `${packNameOf(pack)}.pack`)))?.lastModified;
+    dated.push({ pack, mtime: mtime ?? 0 });
+  }
+  dated.sort((a, b) => b.mtime - a.mtime);
+  const seen = new Set<ObjectId>();
+  const out: ObjectId[] = [];
+  for (const { pack } of dated) {
+    for (const id of pack.ids()) {
+      if (!inPromisorPacks.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  // promisor packs installed after the snapshot
+  for (const id of [...inPromisorPacks].sort()) if (!seen.has(id)) out.push(id);
+  return out;
+}
+
 /** The filter of a repack, parsed and resolved (a `sparse:oid` one must come resolved). */
 async function repackFilterOf(options: RepackOptions): Promise<ResolvedObjectFilter | undefined> {
   if (options.filter === undefined) return undefined;
@@ -710,9 +741,21 @@ export async function repackListed(
     }
     return false;
   };
+  // repack_promisor_objects (-a) runs whether or not the repository has a promisor remote
+  // (`repo_has_promisor_remote` decides only --exclude-promisor-objects): every object of the
+  // promisor packs goes into a new promisor pack, which the main pack leaves out
+  // (`--keep-pack`) only with -d, without --cruft and when non-kept packs exist
+  const inPromisorPacks = all
+    ? (exclusions?.inPacks ?? (await objects.promisor?.promisorPackObjects()))
+    : undefined;
+  const leftToPromisorPack =
+    inPromisorPacks && deleteRedundant && !options.cruft && replaced.length > 0
+      ? inPromisorPacks
+      : undefined;
   const ids: ListedObject[] = [];
   for (const o of reachable) {
     if (skip.some((p) => p.has(o.id))) continue;
+    if (leftToPromisorPack?.has(o.id)) continue;
     if (alternates.length > 0 && (await borrowed(o.id))) continue;
     ids.push(o);
   }
@@ -727,7 +770,7 @@ export async function repackListed(
       if (seen.has(id)) return;
       seen.add(id);
       // a partial clone's promisor objects went into the promisor pack (git's --keep-pack of it)
-      if (exclusions?.excluded.has(id)) return;
+      if (exclusions?.excluded.has(id) || leftToPromisorPack?.has(id)) return;
       if (keptOnDisk.some((p) => p.has(id))) return;
       if (options.local) for (const alt of alternates) if (await alt.objects.has(id)) return;
       const o = await objects.get(id);
@@ -754,11 +797,10 @@ export async function repackListed(
       if (off) (o as ListedObject & { noDelta?: boolean }).noDelta = true;
     }
   }
-  // repack_promisor_objects (-a): every object of the promisor packs goes into a new promisor
-  // pack, which the main pack then leaves out (`--keep-pack`)
+  // repack_promisor_objects (-a): every object of the promisor packs into a new promisor pack
   const promised: ListedObject[] = [];
-  if (all && exclusions) {
-    for (const id of exclusions.inPacks) {
+  if (inPromisorPacks) {
+    for (const id of await promisorObjectOrder(files, packDir, before, inPromisorPacks)) {
       if (skip.some((p) => p.has(id))) continue;
       const o = await objects.get(id);
       if (!o) continue;
@@ -848,46 +890,30 @@ export async function repackListed(
     return written;
   };
   // --max-pack-size, else pack.packSizeLimit (pack-objects reads it when the option is 0)
-  let packSizeLimit = options.maxPackSize || settings.packSizeLimit || 0;
-  if (packSizeLimit > 0 && packSizeLimit < MIN_PACK_SIZE_LIMIT) {
-    warnings.push("warning: minimum pack size limit is 1 MiB");
-    packSizeLimit = MIN_PACK_SIZE_LIMIT;
-  }
+  const packSizeLimit = packSizeLimitOf(
+    options.maxPackSize || settings.packSizeLimit || 0,
+    warnings,
+  );
+  const existingPacks = new Set(before.map((p) => p.packId));
   /** One pack-objects run: its packs (several when split), each installed in turn. */
   const installAll = async (
     list: ListedObject[],
     extra: { progress?: ProgressMonitor } = {},
     /** leave the stale files of a pack named as one already there for the caller to drop */
     keepStale = false,
-  ): Promise<Awaited<ReturnType<typeof installOne>>[]> => {
-    const install = keepStale
-      ? (source: Parameters<typeof packs.install>[0]) => packs.install(source, installOptions)
-      : installOne;
-    if (!packSizeLimit)
-      return [await install(writePack(objects, list, { ...packOptions, ...extra }))];
-    const out: Awaited<ReturnType<typeof installOne>>[] = [];
-    let lastMtime: number | undefined;
-    for await (const part of writePackSplit(objects, list, {
-      ...packOptions,
-      ...extra,
-      maxPackSize: packSizeLimit,
-    })) {
-      const written = await install(chunksOf(part.chunks));
-      // write_pack_file: each later pack a second older than the one before (git dates its
-      // temporary file: a pack already there under that name keeps its own time)
-      const pack = joinPath(packDir, `pack-${written.packId}.pack`);
-      const existed = new Set(before.map((p) => p.packId)).has(written.packId);
-      if (lastMtime === undefined) {
-        const modified = existed ? undefined : (await files.stats(pack))?.lastModified;
-        lastMtime = Math.floor((modified ?? Date.now()) / 1000);
-      } else {
-        lastMtime--;
-        if (!existed) await files.touch?.(pack, lastMtime * 1000);
-      }
-      out.push(written);
-    }
-    return out;
-  };
+  ): Promise<Awaited<ReturnType<typeof installOne>>[]> =>
+    installPackParts({
+      objects,
+      list,
+      packOptions: { ...packOptions, ...extra },
+      limit: packSizeLimit,
+      install: keepStale
+        ? (source: Parameters<typeof packs.install>[0]) => packs.install(source, installOptions)
+        : installOne,
+      files,
+      packDir,
+      existing: existingPacks,
+    });
   // the promisor pack first, with its (empty) `.promisor` file, as repack-promisor.c writes it
   let promisorPack: string | undefined;
   const promisorPacks: string[] = [];
@@ -1567,9 +1593,4 @@ async function deltaIslandsOf(
     idLength: objectFormatOf(options.objects).rawLength,
     warn: (line) => warnings.push(line),
   });
-}
-
-/** A pack held whole, as the stream `install` reads. */
-async function* chunksOf(chunks: Uint8Array[]): AsyncGenerator<Uint8Array> {
-  yield* chunks;
 }
