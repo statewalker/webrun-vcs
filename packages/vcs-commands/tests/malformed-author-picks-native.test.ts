@@ -23,7 +23,13 @@ import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { type Git, GitApiError, type RebaseCommand, type RebaseResult } from "../src/index.js";
+import {
+  type Git,
+  GitApiError,
+  type RebaseCommand,
+  RebaseOperation,
+  type RebaseResult,
+} from "../src/index.js";
 import {
   git,
   gitOk,
@@ -137,6 +143,7 @@ const evenOut = (line: string) =>
   line
     .replace(/^(Could not apply [0-9a-f]+\.\.\. )# /, "$1")
     .replace(/^(hint: +pick [0-9a-f]+ )# /, "$1")
+    .replace(/^(Stopped at [0-9a-f]+\.\.\. {2})# /, "$1")
     .replace(/^hint: $/, "hint:");
 
 /** What native git printed, without the progress and the `git commit` children's summaries. */
@@ -281,6 +288,43 @@ describeGit("picks of commits with malformed author lines against native git", (
         await rebaseTwins(dirs, ["--committer-date-is-author-date", "other"], (r) =>
           r.setUpstream("other").setCommitterDateIsAuthorDate(true),
         );
+      });
+
+      it("rebase --continue after a conflicted pick: git commit reads the author-script", async () => {
+        const dirs = twins(author);
+        for (const d of [dirs.native, dirs.ours]) {
+          gitOk(root, d, "checkout", "-q", "other");
+          put(d, "f", "other\n");
+          gitOk(root, d, "commit", "-q", "-am", "other f");
+          gitOk(root, d, "checkout", "-q", "topic");
+        }
+        expect(await rebaseTwins(dirs, ["other"], (r) => r.setUpstream("other"))).toBe(1);
+        for (const d of [dirs.native, dirs.ours]) {
+          put(d, "f", "resolved\n");
+          gitOk(root, d, "add", "f");
+        }
+        // write_author_script's `GIT_AUTHOR_DATE='@'`: fmt_ident dies on it
+        await rebaseTwins(dirs, ["--continue"], (r) => r.setOperation(RebaseOperation.CONTINUE));
+      });
+
+      it("rebase --continue after an edit with staged changes: git commit --amend", async () => {
+        const dirs = twins(author);
+        expect(
+          await rebaseTwins(
+            dirs,
+            ["-i", "other"],
+            (r) =>
+              r.setUpstream("other").runInteractively({
+                editTodo: (t) => t.replace(/^pick/, "edit"),
+              }),
+            { GIT_SEQUENCE_EDITOR: sequenceEditor("1s/^pick/edit/") },
+          ),
+        ).toBe(0);
+        for (const d of [dirs.native, dirs.ours]) {
+          put(d, "e", "edited\n");
+          gitOk(root, d, "add", "e");
+        }
+        await rebaseTwins(dirs, ["--continue"], (r) => r.setOperation(RebaseOperation.CONTINUE));
       });
 
       it("rebase --apply: am --rebasing parses the author line", async () => {

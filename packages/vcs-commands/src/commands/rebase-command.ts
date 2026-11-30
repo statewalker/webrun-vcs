@@ -44,7 +44,12 @@ import {
   sequencerPostCommit,
   sequencerPrepareMessage,
 } from "./git-hooks.js";
-import { hostEnvironmentOf, localTimezoneOffset, resolveIdentDate } from "./git-ident.js";
+import {
+  hostEnvironmentOf,
+  localTimezoneOffset,
+  parseGitDate,
+  resolveIdentDate,
+} from "./git-ident.js";
 import { commitsBaseSource, MergeBaseGraph } from "./merge-bases.js";
 import { favorOf, MergeCommand } from "./merge-command.js";
 import { configBool, configValue, conflictStyleOf } from "./merge-config.js";
@@ -3774,6 +3779,23 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       await state.remove("MERGE_MSG");
       if (!finalFixup) return undefined;
     }
+    // run_git_commit hands git commit the author-script (read_env_script): a date fmt_ident
+    // cannot parse (write_author_script's `@` for an author line without one) dies there
+    const authorScript = await state.read(`${DIR}/author-script`);
+    const badAuthorDate =
+      authorScript !== undefined ? authorScriptBadDate(authorScript) : undefined;
+    const scriptAuthor = authorScript !== undefined ? parseAuthorScript(authorScript) : undefined;
+    const amendAuthorDate = (): Pick<PersonIdent, "timestamp" | "tzOffset"> => {
+      if (badAuthorDate !== undefined) throw new InvalidAuthorDateError(badAuthorDate);
+      return scriptAuthor ?? resolveIdentDate("author", hostEnvironmentOf(this.workingCopy));
+    };
+    const commitFailure = (error: unknown): RebaseResult | undefined =>
+      error instanceof MalformedAuthorLineError || error instanceof InvalidAuthorDateError
+        ? {
+            status: RebaseStatus.FAILED,
+            message: `${error.message}\nerror: could not commit staged changes.`,
+          }
+        : undefined;
     // run_git_commit: `rebase-merge/message` (HEAD's own message for a final fixup), edited
     // (git commit -e: comments stripped) or cleaned up (--cleanup=strip)
     const comment = commentPrefixOf(this.workingCopy);
@@ -3802,15 +3824,17 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       }
       if (gitCommit) {
         const run = gitCommit;
-        if (amend) await this.amendHead(state, treeId, message, "continue", true, run);
-        else {
+        if (amend) {
+          await this.amendHead(state, treeId, message, "continue", true, run, {
+            authorDate: amendAuthorDate,
+          });
+        } else {
           const mergeHeads = ((await state.read("MERGE_HEAD")) ?? "")
             .split("\n")
             .map((line) => line.trim())
             .filter((line) => /^[0-9a-f]{40,64}$/.test(line));
-          const author =
-            parseAuthorScript((await state.read(`${DIR}/author-script`)) ?? "") ??
-            this.resolveAuthor();
+          if (badAuthorDate !== undefined) throw new InvalidAuthorDateError(badAuthorDate);
+          const author = scriptAuthor ?? this.resolveAuthor();
           // git commit, a child with GIT_REFLOG_ACTION: its HEAD update and its cleanup
           // (sequencer_post_commit_cleanup: CHERRY_PICK_HEAD when there, AUTO_MERGE)
           await this.withRefTransactionEnv(run.env ?? {}, async () => {
@@ -3831,6 +3855,9 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       }
     } catch (error) {
       if (error instanceof SigningFailedError) return commitStagedSigningFailure(error);
+      // git commit died on the author: nothing committed, the stop stays as it is
+      const failed = commitFailure(error);
+      if (failed) return failed;
       // git commit failed on its editor: nothing committed, the stop stays as it is
       return {
         status: RebaseStatus.FAILED,
@@ -3843,9 +3870,13 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       // committed above, with git commit's hooks
     } else if (amend) {
       try {
-        await this.amendHead(state, treeId, message, "continue", true);
+        await this.amendHead(state, treeId, message, "continue", true, undefined, {
+          authorDate: amendAuthorDate,
+        });
       } catch (error) {
         if (error instanceof SigningFailedError) return commitStagedSigningFailure(error);
+        const failed = commitFailure(error);
+        if (failed) return failed;
         throw error;
       }
     } else {
@@ -3855,8 +3886,10 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
         .split("\n")
         .map((line) => line.trim())
         .filter((line) => /^[0-9a-f]{40,64}$/.test(line));
-      const author =
-        parseAuthorScript((await state.read(`${DIR}/author-script`)) ?? "") ?? this.resolveAuthor();
+      if (badAuthorDate !== undefined) {
+        return commitFailure(new InvalidAuthorDateError(badAuthorDate)) as RebaseResult;
+      }
+      const author = scriptAuthor ?? this.resolveAuthor();
       try {
         await this.commitOnto(state, [headId, ...mergeHeads], treeId, author, message, "continue");
       } catch (error) {
@@ -5576,6 +5609,27 @@ function rescheduledAdvice(line: string): string {
     "hint:     git rebase --edit-todo",
     "hint:     git rebase --continue",
   ].join("\n");
+}
+
+/**
+ * The `GIT_AUTHOR_DATE` of git's `author-script` that git commit's fmt_ident refuses
+ * (`invalid date format`), as write_author_script writes it for an author line without a
+ * date (`@`); undefined when there is none or it parses.
+ */
+function authorScriptBadDate(text: string): string | undefined {
+  const match = /^GIT_AUTHOR_DATE='(.*)'$/m.exec(text);
+  if (!match) return undefined;
+  const date = (match[1] as string).replaceAll("'\\''", "'");
+  if (date === "") return undefined;
+  return parseGitDate(date) ? undefined : date;
+}
+
+/** git commit dying on the author-script's date (fmt_ident: `invalid date format: <date>`). */
+class InvalidAuthorDateError extends GitApiError {
+  constructor(date: string) {
+    super(`fatal: invalid date format: ${date}`, { exitCode: 128 });
+    this.name = "InvalidAuthorDateError";
+  }
 }
 
 /** The author of git's `author-script` (`GIT_AUTHOR_NAME='...'`, ...). */
