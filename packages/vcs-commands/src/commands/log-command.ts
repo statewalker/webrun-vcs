@@ -2700,6 +2700,14 @@ export class LogCommand extends GitCommand<AsyncIterable<LogResult>> {
   }
 
   /**
+   * Every ref's and HEAD's decorations, as log-tree.c's get_name_decoration loads them when
+   * nothing loaded them before (`git rev-list --bisect-all`'s show_decorations).
+   */
+  allRefDecorations(): Promise<RefDecorations> {
+    return this.refDecorations();
+  }
+
+  /**
    * The refs' decorations (log-tree.c's load_ref_decorations): with `logOptions`, git log's
    * decoration filter; without, every ref and HEAD (get_name_decoration's own load).
    */
