@@ -1,5 +1,14 @@
 # @statewalker/vcs-store-kv
 
+## 0.14.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core ^0.14.0 -> ^0.14.1
+  - @statewalker/vcs-working-tree ^0.14.0 -> ^0.14.1
+
 ## 0.14.0
 
 ### Minor Changes
