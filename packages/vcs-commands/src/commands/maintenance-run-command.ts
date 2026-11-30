@@ -1,13 +1,15 @@
 import type { FilesApi, History, ObjectId } from "@statewalker/vcs-core";
-import { objectFormatOf, writePack } from "@statewalker/vcs-core";
+import { objectFormatOf } from "@statewalker/vcs-core";
 import {
   expireReflogs,
   FileRawStorage,
   geometricSplit,
+  installPackParts,
   multiPackIndexExpire,
   multiPackIndexRepack,
   multiPackIndexWrite,
   packDeltaSearch,
+  packSizeLimitOf,
   parseExpiryDate,
   prunePacked,
   readPackWriteSettings,
@@ -718,16 +720,31 @@ export class MaintenanceRunCommand extends GuardedTransportCommand<MaintenanceRu
     const settings = await readPackWriteSettings(repo.files, repo.gitDir, {
       ...(environment ? { environment } : {}),
     });
-    await packs.install(
-      writePack(history.objects, ids, {
+    // pack_loose runs `pack-objects <objdir>/pack/loose`, which splits at pack.packSizeLimit
+    const warnings: string[] = [];
+    const limit = packSizeLimitOf(settings.packSizeLimit, warnings);
+    for (const line of warnings) this.error(line);
+    await installPackParts({
+      objects: history.objects,
+      list: ids,
+      packOptions: {
         packs,
         reuseObjects: true,
         reuseDeltas: true,
         deltaSearch: packDeltaSearch(settings, undefined),
         ...(settings.compression !== undefined ? { compression: settings.compression } : {}),
-      }),
-      { writeReverseIndex: settings.writeReverseIndex, namePrefix: "loose" },
-    );
+      },
+      limit,
+      install: (source) =>
+        packs.install(source, {
+          writeReverseIndex: settings.writeReverseIndex,
+          namePrefix: "loose",
+        }),
+      files: repo.files,
+      packDir: `${repo.objectsDir}/pack`,
+      namePrefix: "loose",
+      existing: new Set((await packs.packs()).map((p) => p.packId)),
+    });
     await packs.refresh();
     return false;
   }
