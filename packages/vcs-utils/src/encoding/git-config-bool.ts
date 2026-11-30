@@ -28,12 +28,21 @@
 const INT_MAX = 2147483647;
 const INT_MIN = -2147483648;
 
-const UNIT_FACTOR: Record<string, bigint> = {
-  "": 1n,
-  k: 1024n,
-  m: 1024n * 1024n,
-  g: 1024n * 1024n * 1024n,
-};
+/** `get_unit_factor`: the unit's factor, undefined for anything but `k`/`m`/`g` or nothing. */
+function unitFactor(unit: string): bigint | undefined {
+  switch (unit.toLowerCase()) {
+    case "":
+      return 1n;
+    case "k":
+      return 1024n;
+    case "m":
+      return 1024n * 1024n;
+    case "g":
+      return 1024n * 1024n * 1024n;
+    default:
+      return undefined;
+  }
+}
 
 /**
  * A git boolean config value (`git_parse_maybe_bool`): `true` for a key with no `=`
@@ -129,7 +138,7 @@ export function parseGitIntWithReason(value: string): number | "invalid unit" | 
   if (!scanned) return "invalid unit";
   const { negative, magnitude, rest } = scanned;
   if (magnitude > (negative ? INTMAX_MAX + 1n : INTMAX_MAX)) return "out of range";
-  const factor = UNIT_FACTOR[rest.toLowerCase()];
+  const factor = unitFactor(rest);
   if (factor === undefined) return "invalid unit";
   const product = magnitude * factor;
   if (product > (negative ? -BigInt(INT_MIN) : BigInt(INT_MAX))) return "out of range";
@@ -159,7 +168,7 @@ export function parseGitUlong(value: string | undefined): number | "invalid unit
   const scanned = scanGitNumber(value);
   if (!scanned) return "invalid unit";
   if (scanned.magnitude > UINTMAX_MAX) return "out of range"; // strtoumax's ERANGE first
-  const factor = UNIT_FACTOR[scanned.rest.toLowerCase()];
+  const factor = unitFactor(scanned.rest);
   if (factor === undefined) return "invalid unit";
   const magnitude = scanned.magnitude * factor;
   if (magnitude > ULONG_MAX) return "out of range";

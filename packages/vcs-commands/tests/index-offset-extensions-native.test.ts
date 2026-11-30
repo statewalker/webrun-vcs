@@ -524,6 +524,7 @@ describeGit("index reads and writes against git's IEOT errors and config deaths"
       "10000000000000000000x",
       "-99999999999999999999x",
       "9999999999x",
+      "1constructor",
     ]) {
       label = value;
       const dir = threaded({ "index.threads": value });
