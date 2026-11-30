@@ -33,10 +33,7 @@ import {
   objectFormatOf,
   overlayMethods,
 } from "@statewalker/vcs-core";
-import {
-  PackedRefsUnterminatedLineError,
-  unterminatedLineMessage,
-} from "@statewalker/vcs-store-files";
+import { PackedRefsInvalidLineError, packedRefsLineMessage } from "@statewalker/vcs-store-files";
 import {
   type ObjectFormat,
   OrderedMap,
@@ -457,8 +454,9 @@ export abstract class GitCommand<T> {
   }
 
   /**
-   * Each entry point turns the ref store's refusal of a packed-refs file whose last line has
-   * no newline into git's death (packed-backend.c `die_unterminated_line`, exit 128), the
+   * Each entry point turns the ref store's refusal of a packed-refs file (a last line without
+   * its newline, a line too short to be a ref) into git's death (packed-backend.c
+   * `die_unterminated_line`/`die_invalid_line`, exit 128), the
    * file named as git names it (`.git/packed-refs`, `./packed-refs` when bare, the common
    * directory's absolute path from a linked worktree).
    */
@@ -471,9 +469,9 @@ export abstract class GitCommand<T> {
         const result = (method as (...a: unknown[]) => unknown).apply(this, args);
         if (!result || typeof (result as Promise<unknown>).catch !== "function") return result;
         return (result as Promise<unknown>).catch(async (error: unknown) => {
-          if (!(error instanceof PackedRefsUnterminatedLineError)) throw error;
+          if (!(error instanceof PackedRefsInvalidLineError)) throw error;
           const path = await commonGitFileDisplay(this.hooks, this._workingCopy, "packed-refs");
-          const message = vreportf("fatal: ", unterminatedLineMessage(path, error.line));
+          const message = vreportf("fatal: ", packedRefsLineMessage(error.kind, path, error.line));
           throw new GitApiError(message.slice(0, -1), {
             cause: error,
             exitCode: 128,
