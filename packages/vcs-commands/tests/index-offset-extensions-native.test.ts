@@ -525,6 +525,7 @@ describeGit("index reads and writes against git's IEOT errors and config deaths"
       "-99999999999999999999x",
       "9999999999x",
       "1constructor",
+      "1\u212a", // a Kelvin sign: strcasecmp folds ASCII only
     ]) {
       label = value;
       const dir = threaded({ "index.threads": value });

@@ -169,7 +169,14 @@ describe("strtoimax/strtoumax's ERANGE before the unit (statewalker/webrun-vcs#6
 
 describe("units git does not know, Object.prototype's names included (statewalker/webrun-vcs#661)", () => {
   it("is invalid unit, never a crash", () => {
-    for (const unit of ["constructor", "__proto__", "CONSTRUCTOR", "toString", "hasOwnProperty"]) {
+    for (const unit of [
+      "constructor",
+      "__proto__",
+      "CONSTRUCTOR",
+      "toString",
+      "hasOwnProperty",
+      "\u212a",
+    ]) {
       expect(parseGitIntWithReason(`1${unit}`)).toBe("invalid unit");
       expect(parseGitUlong(`0${unit}`)).toBe("invalid unit");
       expect(parseGitInt(`1${unit}`)).toBeUndefined();

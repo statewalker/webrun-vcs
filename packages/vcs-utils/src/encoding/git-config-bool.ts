@@ -30,14 +30,18 @@ const INT_MIN = -2147483648;
 
 /** `get_unit_factor`: the unit's factor, undefined for anything but `k`/`m`/`g` or nothing. */
 function unitFactor(unit: string): bigint | undefined {
-  switch (unit.toLowerCase()) {
+  // strcasecmp folds ASCII only (the Kelvin sign is no `k`)
+  switch (unit) {
     case "":
       return 1n;
     case "k":
+    case "K":
       return 1024n;
     case "m":
+    case "M":
       return 1024n * 1024n;
     case "g":
+    case "G":
       return 1024n * 1024n * 1024n;
     default:
       return undefined;
