@@ -867,12 +867,12 @@ export function createFilesRefOps(
           out.push(c.name);
         }
       }
-      let at = commands.length;
-      for (const [i, c] of commands.entries()) {
-        const target = points.targets[i] ?? c.name;
-        if (target === c.name) continue;
-        if (at++ >= end) break;
-        if (c.new === null && target.startsWith("refs/")) out.push(target);
+      const appended = [...points.slots.entries()].sort((a, b) => a[1] - b[1]);
+      for (const [i, at] of appended) {
+        if (at >= end) break;
+        const c = commands[i];
+        const target = points.targets[i];
+        if (c && target && c.new === null && target.startsWith("refs/")) out.push(target);
       }
       return out;
     };
@@ -909,7 +909,7 @@ export function createFilesRefOps(
     commands: RefCommand[],
     plan: { rejected: RefRejection[] },
     packed: Map<string, PackedEntry>,
-  ): Promise<{ legacy: number; current: number; targets: string[] }> {
+  ): Promise<{ legacy: number; current: number; targets: string[]; slots: Map<number, number> }> {
     const targets: string[] = [];
     let legacy = Number.POSITIVE_INFINITY;
     let current = Number.POSITIVE_INFINITY;
@@ -961,12 +961,38 @@ export function createFilesRefOps(
     // appended to the transaction, so its refusal comes after every command; an old value
     // that does not match fails its lock there in every version
     let throughSymref = Number.POSITIVE_INFINITY;
-    let appended = commands.length;
+    // each symbolic ref is followed one level per appended update, as lock_raw_ref reads one
+    // level: `sym -> sym2 -> ref` appends `sym2` after the commands, and `sym2`'s own split
+    // appends `ref` after everything appended before it; `slots` gives the index of each
+    // command's last level (the ref locked, whose old value is checked and whose deletion is
+    // queued)
+    const chains: string[][] = [];
     for (const [i, c] of commands.entries()) {
-      const target = c.noDeref ? c.name : await deref(c.name, read).catch(() => c.name);
-      targets[i] = target;
+      const chain: string[] = [];
+      if (!c.noDeref) {
+        let at = c.name;
+        for (let k = 0; k < MAX_SYMREF_READS; k++) {
+          const v = await read(at).catch(() => undefined);
+          if (!v || !("target" in v)) break;
+          at = v.target;
+          chain.push(at);
+        }
+      }
+      chains[i] = chain;
+      targets[i] = chain[chain.length - 1] ?? c.name;
+    }
+    const slots = new Map<number, number>();
+    const queue: [number, number][] = [];
+    for (const [i, chain] of chains.entries()) if (chain.length) queue.push([i, 0]);
+    for (let k = 0; k < queue.length; k++) {
+      const [i, level] = queue[k] as [number, number];
+      if (level + 1 < (chains[i]?.length ?? 0)) queue.push([i, level + 1]);
+      else slots.set(i, commands.length + k);
+    }
+    for (const [i, c] of commands.entries()) {
+      const target = targets[i] ?? c.name;
       if (target !== c.name) {
-        const at = appended++;
+        const at = slots.get(i) ?? Number.POSITIVE_INFINITY;
         const reason = refused.get(c.name);
         let lockFails = reason === "mismatch" || reason === "locked";
         if (reason === undefined && c.old !== undefined) {
@@ -1017,7 +1043,7 @@ export function createFilesRefOps(
     }
     // (the commands after a refusal are never read)
     for (let i = targets.length; i < commands.length; i++) targets[i] = commands[i]?.name ?? "";
-    return { legacy, current, targets };
+    return { legacy, current, targets, slots };
   }
 
   /** The updates as the transaction hook is told them. */

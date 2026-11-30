@@ -45,7 +45,8 @@ const create = (name: string): Step => ({ kind: "create", name, value: "A" });
 
 /**
  * Packed: b, d1, d2, p, pc/y, z (at A); loose: d3, q/y, refs/stash (at A), master (at B),
- * sym (`ref: refs/heads/d3`).
+ * sym (`ref: refs/heads/d3`), chain (`ref: refs/heads/sym`), d4 (at A), sym4
+ * (`ref: refs/heads/d4`).
  */
 function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile(
@@ -59,6 +60,9 @@ function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile("refs/stash", `${ids.A}\n`);
   t.writeGitFile("refs/heads/master", `${ids.B}\n`);
   t.writeGitFile("refs/heads/sym", "ref: refs/heads/d3\n");
+  t.writeGitFile("refs/heads/chain", "ref: refs/heads/sym\n");
+  t.writeGitFile("refs/heads/d4", `${ids.A}\n`);
+  t.writeGitFile("refs/heads/sym4", "ref: refs/heads/d4\n");
 }
 
 const CASES: Record<string, Step[]> = {
@@ -165,6 +169,19 @@ const CASES: Record<string, Step[]> = {
     { kind: "delete", name: "refs/heads/sym", old: "B" },
     del("refs/heads/d2"),
   ],
+  // (a chain is followed one level per appended update: d3 is appended after d4)
+  "a deletion through a chain of symbolic refs with a wrong old value": [
+    del("refs/heads/d1"),
+    { kind: "delete", name: "refs/heads/chain", old: "B" },
+    del("refs/heads/sym4"),
+  ],
+  "a deletion through a chain of symbolic refs, then one through a symbolic ref, then a packed conflict":
+    [
+      del("refs/heads/d1"),
+      del("refs/heads/chain"),
+      del("refs/heads/sym4"),
+      create("refs/heads/p/x"),
+    ],
   "a no-deref deletion of a symbolic ref, then a mismatch": [
     del("refs/heads/d1"),
     { kind: "delete", name: "refs/heads/sym", noDeref: true },
