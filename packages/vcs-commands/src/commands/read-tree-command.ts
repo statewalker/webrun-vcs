@@ -16,7 +16,7 @@ import {
   type Worktree,
 } from "@statewalker/vcs-working-tree";
 import { InvalidPathError } from "../errors/checkout-errors.js";
-import { ReadTreeFailedError } from "../errors/index.js";
+import { IndexUnreadableError, ReadTreeFailedError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
 import {
@@ -237,7 +237,16 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       fatal("Which one? -m, --reset, or --prefix?");
     }
     if (this.prefix?.startsWith("/")) fatal("Invalid prefix, prefix cannot start with '/'");
-    await this.readCurrentIndex();
+    try {
+      await this.readCurrentIndex();
+    } catch (error) {
+      // builtin/read-tree.c reads the index only for -m, --reset or --prefix: a plain
+      // read-tree replaces an index file git could not read (a bare repository's)
+      if (!(error instanceof IndexUnreadableError) || this.merge || this.reset || prefixSet) {
+        throw error;
+      }
+      await this.staging.clear();
+    }
 
     let merge = this.merge;
     let unmergedIndex = false;

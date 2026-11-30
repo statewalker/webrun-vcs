@@ -446,6 +446,31 @@ describeGit("a corrupt index in a bare repository against native git", () => {
     });
   }
 
+  it("read-tree replaces the corrupt index, write-tree and update-index die", async () => {
+    const corrupt = (bare: string) => writeFileSync(join(bare, "index"), "garbage\n");
+    const blob = run(join(fixture(), "bare.git"), ["rev-parse", "HEAD:a"]).stdout.trim();
+    await twins([{ args: ["write-tree"], ours: writeTree }], undefined, corrupt);
+    await twins(
+      [
+        {
+          args: ["update-index", "--add", "--cacheinfo", `100644,${blob},g`],
+          ours: cacheInfo(0o100644, blob, "g"),
+        },
+      ],
+      undefined,
+      corrupt,
+    );
+    const outcomes = await twins(
+      [
+        { args: ["read-tree", "HEAD"], ours: readTree("HEAD") },
+        { args: ["ls-files", "-s"], ours: lsFilesStage },
+      ],
+      undefined,
+      corrupt,
+    );
+    expect(outcomes[0]?.status).toBe(0);
+  });
+
   it("without an index file, the readers see an empty index", async () => {
     // (rev-parse's own printing of a missing path is not this case's)
     for (const reader of readers.filter((r) => r.args[0] !== "rev-parse")) {
