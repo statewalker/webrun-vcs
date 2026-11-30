@@ -163,7 +163,7 @@ const RULES = [
 ];
 
 /** refs.c's `refs_shorten_unambiguous_ref(ref, strict = 0)`. */
-async function shortenUnambiguous(
+export async function shortenUnambiguous(
   ref: string,
   exists: (name: string) => Promise<boolean>,
 ): Promise<string> {

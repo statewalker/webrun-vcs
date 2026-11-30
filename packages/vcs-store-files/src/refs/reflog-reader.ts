@@ -15,7 +15,7 @@
 import {
   type FilesApi,
   joinPath,
-  parsePersonIdent,
+  parseStrictPersonIdent,
   type ReflogEntry,
   type ReflogReader,
 } from "@statewalker/vcs-core";
@@ -120,7 +120,7 @@ export function parseReflogLine(line: string): ReflogEntry | undefined {
     return undefined;
 
   try {
-    const who = parsePersonIdent(identStr);
+    const who = parseStrictPersonIdent(identStr);
     return { oldId, newId, who, comment };
   } catch {
     return undefined;

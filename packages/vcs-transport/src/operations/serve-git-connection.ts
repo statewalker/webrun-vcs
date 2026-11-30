@@ -65,6 +65,13 @@ export interface ServedRepository {
    * `repository`, which never fetches
    */
   uploadPackRepository?: RepositoryFacade;
+  /**
+   * Makes the facade one upload-pack connection reads, asked once per upload-pack request
+   * and never for receive-pack (wins over {@link uploadPackRepository}): a view with state
+   * of its own per connection, as git's upload-pack is a process per connection, built only
+   * when upload-pack is served
+   */
+  openUploadPackRepository?: () => Promise<RepositoryFacade>;
   refStore: RefStore;
   /**
    * Its configuration: git-daemon's per-repository `daemon.uploadpack` / `daemon.receivepack`
@@ -752,14 +759,11 @@ export async function serveGitService(
   const settings = resolveServeSettings(options.settings, served);
   try {
     const servedService = service as "git-upload-pack" | "git-receive-pack";
-    const serve = () =>
+    const serve = async () =>
       serveOverDuplex({
         ...settings,
         duplex,
-        repository:
-          servedService === "git-upload-pack"
-            ? (served.uploadPackRepository ?? served.repository)
-            : served.repository,
+        repository: await repositoryForService(served, servedService),
         refStore: served.refStore,
         service: servedService,
         ...(service === "git-upload-pack" && version === 2
@@ -778,4 +782,17 @@ export async function serveGitService(
   } finally {
     if (options.closeDuplex !== false) await closeQuietly(duplex);
   }
+}
+
+/**
+ * The facade `service` reads of `served`: upload-pack's own (made for this connection when
+ * `openUploadPackRepository` is given), else `repository`.
+ */
+export async function repositoryForService(
+  served: ServedRepository,
+  service: "git-upload-pack" | "git-receive-pack",
+): Promise<RepositoryFacade> {
+  if (service !== "git-upload-pack") return served.repository;
+  if (served.openUploadPackRepository) return served.openUploadPackRepository();
+  return served.uploadPackRepository ?? served.repository;
 }

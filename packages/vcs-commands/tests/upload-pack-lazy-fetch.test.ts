@@ -29,8 +29,9 @@ import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
 } from "@statewalker/vcs-utils-node/files";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDuplexPair, openLocalRemote } from "../src/commands/local-transport.js";
+import { uploadPackViews } from "../src/commands/served-lazy-fetch.js";
 import { type Git, type ServedRepositoryOptions, servedRepositoryOf } from "../src/index.js";
 import { openOurs } from "./merge-native-helpers.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
@@ -312,6 +313,75 @@ describeGit("upload-pack's lazy fetch of absent promisor objects", () => {
           headers: undefined,
         });
       }
+    });
+  });
+
+  describe("upload-pack's views (statewalker/webrun-vcs#609)", () => {
+    it("each connection's view warns once however often it refuses, the store's never", async () => {
+      const { g: host } = await client();
+      const opened = await openLocalRemote(host.workingCopy, `../${freshServer()}`);
+      const views = await uploadPackViews(opened, undefined, undefined);
+      expect(views).toBeDefined();
+      for (let connection = 0; connection < 3; connection++) {
+        const view = views?.();
+        for (let read = 0; read < 3; read++) {
+          await view?.objects?.get(largeOid).catch(() => undefined);
+        }
+        expect(view?.objects?.promisor?.warnings).toEqual([
+          "warning: lazy fetching disabled; some objects may not be available",
+        ]);
+      }
+      expect(opened.history.objects?.promisor?.warnings).toEqual([]);
+    });
+
+    it("a push builds no upload-pack view; each upload-pack connection gets its own", async () => {
+      const { g: host } = await client();
+      const name = freshServer();
+      const opened = await openLocalRemote(host.workingCopy, `../${name}`);
+      const promisor = opened.history.objects?.promisor;
+      expect(promisor).toBeDefined();
+      // what deciding upload-pack's view lists first (receive-pack lists nothing of it)
+      const promisorPacks = vi.spyOn(promisor as NonNullable<typeof promisor>, "promisorPacks");
+      const served = await servedRepositoryOf(opened, {});
+      const serve = () => {
+        const [c, s] = createDuplexPair();
+        void serveGitConnection({
+          duplex: s,
+          resolveRepository: async () => served,
+          enableReceivePack: true,
+        });
+        return createDefaultTransports({ openSocket: async () => c });
+      };
+      // a push of an unrelated history
+      const { g: pusher, dir } = await client();
+      writeFileSync(join(root, dir, "f"), "f\n");
+      git(join(root, dir), "add", "f");
+      git(join(root, dir), "commit", "-qm", "f");
+      await pusher
+        .push()
+        .setRemote(`git://localhost/${name}`)
+        .setRefSpecs("HEAD:refs/heads/pushed")
+        .setTransports(serve())
+        .call();
+      expect(promisorPacks).not.toHaveBeenCalled();
+      // two upload-pack connections, each refused with its own warning
+      for (let connection = 0; connection < 2; connection++) {
+        const progress: string[] = [];
+        const { g } = await client();
+        await g
+          .clone()
+          .setURI(`git://localhost/${name}`)
+          .setTransports(serve())
+          .setProgressMessageCallback((m) => progress.push(m))
+          .call()
+          .catch(() => undefined);
+        expect(progress).toEqual([
+          "warning: lazy fetching disabled; some objects may not be available",
+          `fatal: could not fetch ${largeOid} from promisor remote`,
+        ]);
+      }
+      // decided once, for the first one
+      expect(promisorPacks).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -31,7 +31,12 @@
  * @module
  */
 
-import type { Commit, ObjectId, PersonIdent } from "@statewalker/vcs-core";
+import {
+  type Commit,
+  type ObjectId,
+  type PersonIdent,
+  parsePersonIdent,
+} from "@statewalker/vcs-core";
 import { decodeGitPath, encodeGitPath, gitCharWidth } from "@statewalker/vcs-utils/encoding";
 
 import { InvalidArgumentError } from "../errors/index.js";
@@ -793,16 +798,11 @@ export function reencodedCommitParts(
   return { message: parsed.body, author: author ? identOf(author) : undefined };
 }
 
-/** An `author`/`committer` header line's ident (`Name <email> time zone`) */
+/** An `author`/`committer` header line's ident, read as git's `split_ident_line` reads it */
 function identOf(line: string): PersonIdent | undefined {
-  const m = /^[a-z]+ (.*?) ?<([^>]*)> ?(\d*) ?([+-]?\d*)\n?$/.exec(line);
-  if (!m) return undefined;
-  return {
-    name: m[1] as string,
-    email: m[2] as string,
-    timestamp: Number(m[3] || 0),
-    tzOffset: m[4] || "+0000",
-  };
+  const space = line.indexOf(" ");
+  if (space < 0) return undefined;
+  return parsePersonIdent(line.slice(space + 1, line.endsWith("\n") ? -1 : undefined));
 }
 
 /** A commit's raw text synthesized from its fields (a store that keeps no raw bytes). */
@@ -1728,6 +1728,9 @@ export class LogPrinter {
     inBody: string[] = [],
     tagger = false,
   ): string {
+    // split_ident_line found no `<...>`: nothing is printed; no date: show_ident_date's 0
+    if (ident.malformed === "ident") return sb;
+    if (ident.malformed === "date") ident = { ...ident, timestamp: 0, tzOffset: "+0000" };
     const mailmap = !tagger;
     let { name, email } = mailmap ? this.mapped(ident) : ident;
     let out = sb;
