@@ -14,6 +14,7 @@ export function createCompatObjects(map: LooseObjectMap, objects: GitObjects): C
   return {
     storage: map.storage,
     compat: map.compat,
+    withObjects: (other) => createCompatObjects(map, other),
     toCompat: (id) => map.toCompat(id),
     toStorage: (compatId) => map.toStorage(compatId),
     compatIdsWithPrefix: (prefix) => map.compatIdsWithPrefix(prefix),
