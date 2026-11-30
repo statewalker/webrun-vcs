@@ -4,8 +4,9 @@
  * cache-tree.c's `update_one` reuses a cache-tree node that is valid and whose tree object
  * exists without looking at the entries below it, and checks an entry's object only when
  * `must_check_existence` holds: not for a skip-worktree entry in a repository with a
- * promisor remote (a sparse partial clone leaves those blobs out). Neither check fetches.
- * Same in git 2.43 and 2.5x.
+ * promisor remote (a sparse partial clone leaves those blobs out). In a partial clone the
+ * entries it checks are fetched first (`prefetch_cache_entries`), and each check fetches what
+ * is still absent. Same in git 2.43 and 2.5x.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -73,6 +74,38 @@ git update-index --add --cacheinfo 100644,$nb,d/new`,
     const { native, ours } = await twins(join(root, "c"), { GIT_NO_LAZY_FETCH: "1" });
     expect(ours).toEqual(native);
     expect(native.exitCode).toBe(0);
+  });
+
+  it("a partial clone fetches the absent blobs of an invalidated index before checking them", async () => {
+    sh(
+      root,
+      `git init -q -b main src
+cd src
+echo r >r
+mkdir d
+echo x >d/x
+git add .
+git commit -q -m one
+git config uploadpack.allowFilter true
+cd ..
+git clone -q --filter=blob:none --no-checkout "file://${root}/src" p
+cd p
+git read-tree HEAD
+nb=$(echo new | git hash-object -w --stdin)
+git update-index --add --cacheinfo 100644,$nb,d/new`,
+    );
+    const absent = sh(join(root, "p"), "git rev-parse :d/x").trim();
+    const missing = (dir: string) =>
+      spawnSync("git", ["cat-file", "-e", absent], {
+        cwd: join(root, dir),
+        env: env({ GIT_NO_LAZY_FETCH: "1" }),
+      }).status !== 0;
+    expect(missing("p")).toBe(true);
+    const { native, ours } = await twins(join(root, "p"));
+    expect(ours).toEqual(native);
+    expect(native.exitCode).toBe(0);
+    expect(missing("p")).toBe(false);
+    expect(missing("p-ours")).toBe(false);
   });
 
   it("a missing object under a valid cache-tree node is not reported, one under an invalidated node is", async () => {
