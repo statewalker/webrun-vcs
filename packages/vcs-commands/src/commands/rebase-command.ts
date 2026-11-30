@@ -1,5 +1,6 @@
 import {
   type Commit,
+  copyPersonIdentVerbatim,
   isSymbolicRef,
   listObjectsWithPrefix,
   type ObjectId,
@@ -43,7 +44,7 @@ import {
   sequencerPostCommit,
   sequencerPrepareMessage,
 } from "./git-hooks.js";
-import { hostEnvironmentOf, localTimezoneOffset } from "./git-ident.js";
+import { hostEnvironmentOf, localTimezoneOffset, resolveIdentDate } from "./git-ident.js";
 import { commitsBaseSource, MergeBaseGraph } from "./merge-bases.js";
 import { favorOf, MergeCommand } from "./merge-command.js";
 import { configBool, configValue, conflictStyleOf } from "./merge-config.js";
@@ -54,6 +55,7 @@ import {
   FlatTreeCache,
   flatTree,
   indexChanges,
+  indexChangesFromTree,
   OperationState,
   readIndex,
   refsWatched,
@@ -97,11 +99,13 @@ import {
   applyAutostash,
   cleanupMessage,
   createAutostash,
+  gitCommitAuthorOf,
+  MalformedAuthorLineError,
   moveHeadAsReset,
-  refuseMalformedAuthor,
   removeBranchState,
   resetMerge,
   saveAutostash,
+  tryToCommitAuthor,
 } from "./sequencer-support.js";
 import { showCommit } from "./show-commit.js";
 import {
@@ -271,6 +275,14 @@ function signingFailure(error: unknown): Extract<PickOutcome, { kind: "conflicts
   };
 }
 
+/** git commit --amend dying on HEAD's author line (a reword): the rebase stops there. */
+function authorLineFailure(
+  error: unknown,
+): Extract<PickOutcome, { kind: "conflicts" }> | undefined {
+  if (!(error instanceof MalformedAuthorLineError)) return undefined;
+  return { kind: "conflicts", conflicts: [], lines: [error.message] };
+}
+
 /** rebase-interactive.c's edit_todo_list_advice. */
 const EDIT_TODO_ADVICE = [
   "You can fix this with 'git rebase --edit-todo' and then run 'git rebase --continue'.",
@@ -342,6 +354,11 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
   private committer?: PersonIdent;
   /** `--committer-date-is-author-date` (kept in `rebase-merge/cdate_is_adate`) */
   private committerDateIsAuthorDate = false;
+  /**
+   * A pick left its change staged without committing it (try_to_commit's `--ignore-date`
+   * refusal): the next pick checks the index against HEAD (error_dirty_index).
+   */
+  private indexMayDifferFromHead = false;
   /** `--ignore-date` / `--reset-author-date` (kept in `rebase-merge/ignore_date`) */
   private ignoreDate = false;
   /** `--signoff` (kept in `rebase-merge/signoff`) */
@@ -908,7 +925,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     lines: string[],
     options: { message?: string } = {},
   ): PickOutcome {
-    if (this.hooks.compatibility === "2.43") {
+    if (this.gitCompatibility() === "2.43") {
       return {
         kind: "reschedule",
         result: {
@@ -2161,8 +2178,28 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
   ): Promise<PickOutcome> {
     const commit = await this.commits.load(item.id);
     if (!commit) throw new CommitNotFoundError(item.id);
-    refuseMalformedAuthor(item.id, commit.author);
     const headId = await this.resolveHead();
+    // do_pick_commit's error_dirty_index: a pick never commits on top of staged changes. The
+    // rebase starts clean and every step leaves the index at HEAD, except try_to_commit's
+    // `--ignore-date` refusal, which returns success with the pick staged: only then is the
+    // index compared (statewalker/webrun-vcs#697)
+    if (this.indexMayDifferFromHead) {
+      this.indexMayDifferFromHead = false;
+      const { index } = await readIndex(this.staging);
+      const headTree = await this.commits.getTree(headId);
+      if ((await indexChangesFromTree(index, this.trees, headTree)).length > 0) {
+        return {
+          kind: "reschedule",
+          result: {
+            status: RebaseStatus.FAILED,
+            currentCommit: item.id,
+            message:
+              "error: your local changes would be overwritten by rebase.\nhint: commit your changes or stash them to proceed.",
+            reschedule: true,
+          },
+        };
+      }
+    }
     const signoff = await state.exists(`${DIR}/signoff`);
     const fixup = isFixup(item.action);
     // on git's squash_onto (--root, `reset [new root]`) the pick makes a root commit
@@ -2193,7 +2230,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
           await this.rewordHead(state);
         } catch (error) {
           // fast_forward_edit's git commit failed: a stop with HEAD to amend
-          return signingFailure(error) ?? editorFailure(error);
+          return signingFailure(error) ?? authorLineFailure(error) ?? editorFailure(error);
         }
       }
       return { kind: "ok" };
@@ -2377,9 +2414,48 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
           )) ?? "";
         if (signoff) message = stripspace(message);
       }
+      // try_to_commit's AMEND_MSG author is HEAD's line (get_author), git commit's (the edited
+      // end of a chain) HEAD's split, dated by the author-script when it has no date
+      let author: PersonIdent | undefined;
+      if (messageFile !== "edit") {
+        const read = tryToCommitAuthor(head.author, await this.dateOptions(state));
+        if ("error" in read) {
+          if (!read.goesOn) return this.signingStop(item, [read.error]);
+          output.push(read.error);
+          this.indexMayDifferFromHead = true;
+          await state.remove("MERGE_MSG");
+          if (finalFixup) await this.endFixupChain(state);
+          return { kind: "ok" };
+        }
+        author = read.author;
+      }
       try {
-        await this.amendHead(state, treeId, message, item.action, messageFile === "edit");
+        await this.amendHead(
+          state,
+          treeId,
+          message,
+          item.action,
+          messageFile === "edit",
+          undefined,
+          {
+            author,
+            authorDate: () => ({
+              timestamp: commit.author.timestamp,
+              tzOffset: commit.author.tzOffset,
+            }),
+          },
+        );
       } catch (error) {
+        if (error instanceof MalformedAuthorLineError && messageFile === "edit") {
+          // git commit died before its cleanup: AUTO_MERGE stays
+          await state.setRef("AUTO_MERGE", treeId);
+          return {
+            kind: "conflicts",
+            conflicts: [],
+            lines: [error.message],
+            toAmend: this.gitCompatibility() !== "2.43",
+          };
+        }
         if (!(error instanceof SigningFailedError)) throw error;
         // the end of a chain with a squash is git commit's (it dies), the rest try_to_commit's
         // (an error); then error_failed_squash, 2.43 rescheduling an in-process amend
@@ -2418,19 +2494,26 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       }
       // try_to_commit: a signed-off message is cleaned up as whitespace (else verbatim)
       const message = signoff ? stripspace(pickedMessage) : pickedMessage;
+      // try_to_commit's author: the stored line, unless a date option makes git parse it
+      const read = tryToCommitAuthor(commit.author, await this.dateOptions(state));
+      if ("error" in read && !read.goesOn) {
+        await state.setRef("CHERRY_PICK_HEAD", item.id);
+        return this.signingStop(item, [read.error], { message: pickedMessage });
+      }
       // do_pick_commit writes CHERRY_PICK_HEAD for the commit to come; do_commit deletes it
       // once try_to_commit made it
       try {
-        await state.withRefDuring("CHERRY_PICK_HEAD", item.id, () =>
-          this.commitOnto(
-            state,
-            unborn ? [] : [headId],
-            treeId,
-            commit.author,
-            message,
-            item.action,
-          ),
-        );
+        if ("error" in read) {
+          // --ignore-date's refusal returns success unchanged: nothing committed, HEAD stays
+          output.push(read.error);
+          this.indexMayDifferFromHead = true;
+          await state.writeAndDeleteRef("CHERRY_PICK_HEAD", item.id);
+        } else {
+          const author = read.author;
+          await state.withRefDuring("CHERRY_PICK_HEAD", item.id, () =>
+            this.commitOnto(state, unborn ? [] : [headId], treeId, author, message, item.action),
+          );
+        }
       } catch (error) {
         if (!(error instanceof SigningFailedError)) throw error;
         // try_to_commit could not sign: 2.43 reschedules the pick, 2.5x stops as after a
@@ -2448,7 +2531,14 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
         } catch (error) {
           // git commit --amend -e failed (the editor, the signing): the pick stays, the
           // rebase stops
-          return { ...(signingFailure(error) ?? editorFailure(error)), message: pickedMessage };
+          const authorLine = authorLineFailure(error);
+          // git commit died on the author line: 2.43's error_with_patch leaves the message to
+          // make_patch (the commit's, a line end added), 2.5x writes the picked one
+          if (authorLine && this.gitCompatibility() === "2.43") return authorLine;
+          return {
+            ...(signingFailure(error) ?? authorLine ?? editorFailure(error)),
+            message: pickedMessage,
+          };
         }
       }
     }
@@ -2477,6 +2567,8 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
   private async rewordHead(state: OperationState): Promise<void> {
     const head = await this.commits.load(await this.resolveHead());
     if (!head) return;
+    // git commit dies on HEAD's author line before anything else (determine_author_info)
+    gitCommitAuthorOf("HEAD", head.author, () => ({ timestamp: 0, tzOffset: "+0000" }));
     if (this.hooks.enabled) {
       // run_git_commit(EDIT_MSG | VERIFY_MSG | AMEND_MSG): git commit --amend -e, its hooks
       await state.removeRef("AUTO_MERGE");
@@ -2537,21 +2629,29 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     byGitCommit = false,
     /** `git commit` run with hooks: `message` is its template, edited and checked by them */
     gitCommit?: GitCommitHookRun,
+    authorOptions: {
+      /** try_to_commit's author (already read by {@link tryToCommitAuthor}) */
+      author?: PersonIdent;
+      /** git commit's date for a HEAD author without one (default `GIT_AUTHOR_DATE`, else now) */
+      authorDate?: () => Pick<PersonIdent, "timestamp" | "tzOffset">;
+    } = {},
   ): Promise<ObjectId> {
     const headId = await this.resolveHead();
     const head = await this.commits.load(headId);
     if (!head) throw new NoHeadError("HEAD cannot be resolved");
-    const id = await this.commitOnto(
-      state,
-      head.parents,
-      tree,
-      head.author,
-      message,
-      step,
-      gitCommit,
-    );
+    // git commit --amend splits HEAD's author line (determine_author_info); try_to_commit's
+    // AMEND_MSG copies it as it is stored
+    const author = byGitCommit
+      ? gitCommitAuthorOf(
+          "HEAD",
+          head.author,
+          authorOptions.authorDate ??
+            (() => resolveIdentDate("author", hostEnvironmentOf(this.workingCopy))),
+        )
+      : (authorOptions.author ?? copyPersonIdentVerbatim(head.author));
+    const id = await this.commitOnto(state, head.parents, tree, author, message, step, gitCommit);
     // commit_post_rewrite of the amend (git commit --amend, try_to_commit's AMEND_MSG)
-    await copyNotesForAmend(this.notesContext(), headId, id, byGitCommit ? head.author : undefined);
+    await copyNotesForAmend(this.notesContext(), headId, id, byGitCommit ? author : undefined);
     // ... and git commit's post-rewrite hook, told "amend"
     if (gitCommit) await gitCommitAfterHooks(this.hooks, gitCommit, { from: headId, to: id });
     return id;
@@ -3484,8 +3584,22 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     return out;
   }
 
+  /** The date options try_to_commit reads (`ignore_date`, `cdate_is_adate` in the state). */
+  private async dateOptions(
+    state: OperationState,
+  ): Promise<{ ignoreDate: boolean; committerDateIsAuthorDate: boolean }> {
+    return {
+      ignoreDate: await state.exists(`${DIR}/ignore_date`),
+      committerDateIsAuthorDate: await state.exists(`${DIR}/cdate_is_adate`),
+    };
+  }
+
   /** git's `author-script` of the commit being picked. */
   private async writeAuthorScript(state: OperationState, author: PersonIdent): Promise<void> {
+    if (author.malformed && author.raw !== undefined) {
+      await state.write(`${DIR}/author-script`, authorScriptOfLine(author.raw));
+      return;
+    }
     await state.write(
       `${DIR}/author-script`,
       `GIT_AUTHOR_NAME=${sq(author.name)}\nGIT_AUTHOR_EMAIL=${sq(author.email)}\nGIT_AUTHOR_DATE=${sq(`@${author.timestamp} ${author.tzOffset}`)}\n`,
@@ -5426,6 +5540,27 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
 /** The commands in a todo or done list (comments and blank lines not counted). */
 function countCommands(text: string): number {
   return text.split("\n").filter((l) => l.trim() !== "" && !l.trim().startsWith("#")).length;
+}
+
+/**
+ * sequencer.c's write_author_script over an author line as it is stored: the name up to
+ * ` <`, the email up to `> `, the date after `@`, each `'` written `'\''`. Only a malformed
+ * line (statewalker/webrun-vcs#697) needs it: `Bad <b@x>` gives the email `b@x>` and the
+ * date `@`, as git writes them.
+ */
+function authorScriptOfLine(line: string): string {
+  const quote = (text: string) => text.replaceAll("'", "'\\''");
+  const end = line.search(/[\r\n]/);
+  let rest = end < 0 ? line : line.slice(0, end);
+  const field = (separator: string) => {
+    const at = rest.indexOf(separator);
+    const value = at < 0 ? rest : rest.slice(0, at);
+    rest = at < 0 ? "" : rest.slice(at + separator.length);
+    return quote(value);
+  };
+  const name = field(" <");
+  const email = field("> ");
+  return `GIT_AUTHOR_NAME='${name}'\nGIT_AUTHOR_EMAIL='${email}'\nGIT_AUTHOR_DATE='@${quote(rest)}'\n`;
 }
 
 /** git's advice where a todo command could not run and was put back (`rescheduled_advice`). */
