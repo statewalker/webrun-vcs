@@ -15,18 +15,24 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openRepositoryFromEnvironment } from "@statewalker/vcs-store-files";
 import { createDefaultTransports, type ExtCommand } from "@statewalker/vcs-transport";
-import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
+import {
+  createNodeFilesApi,
+  createNodeGitHostEnvironment,
+} from "@statewalker/vcs-utils-node/files";
+import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-
+import { installPromisorFetcher } from "../src/commands/promisor-remote.js";
 import {
   fetchOutputText,
-  type Git,
+  Git,
   type LsRemoteResult,
   pushOutputText,
   pushSucceeded,
@@ -616,6 +622,182 @@ exec git "$@"
         read(logs.n).replaceAll(dirs.n, "<dst>"),
       );
       expect(cloneStateOf(root, dirs.o).refs).toBe(cloneStateOf(root, dirs.n).refs);
+    });
+
+    /**
+     * statewalker/webrun-vcs#704: the setups git's setup.c leaves in other states. Each side
+     * gets a base directory of its own (a bare repository, a repository with `sub/`, a linked
+     * worktree of it, a `--separate-git-dir` one); logs are compared with the base written as
+     * `<base>`.
+     */
+    describe("the setups git exports GIT_DIR from (setup.c)", () => {
+      /** Two bases, `<k>-n` and `<k>-o`, each holding the repositories of the setups. */
+      function bases(): { n: string; o: string } {
+        const k = counter++;
+        const dirs = { n: join(root, `setup${k}-n`), o: join(root, `setup${k}-o`) };
+        for (const d of Object.values(dirs)) {
+          mkdirSync(d);
+          git(d, "init", "-q", "--bare", "b.git");
+          git(d, "init", "-q", "-b", "main", "w");
+          mkdirSync(join(d, "w", "sub"));
+          ticked(join(d, "w"), "commit", "-q", "--allow-empty", "-m", "one");
+          git(join(d, "w"), "worktree", "add", "-q", "../lw");
+          git(d, "init", "-q", "-b", "main", `--separate-git-dir=${join(d, "sep.git")}`, "sw");
+        }
+        return dirs;
+      }
+
+      /**
+       * Native `ls-remote` from `<base>/<at>` and ours, opened as git's setup opens it there
+       * (`openRepositoryFromEnvironment`, the host's current directory that one), each command's
+       * `GIT_DIR` and directory recorded; `env` holds `GIT_DIR` and the like.
+       */
+      async function twin(at: string, env: Record<string, string> = {}) {
+        const dirs = bases();
+        const logs = { n: `${dirs.n}.log`, o: `${dirs.o}.log` };
+        const url = `ext::rec-env %s ${other}`;
+        const native = gitRun(
+          root,
+          join(dirs.n, at),
+          ["ls-remote", url],
+          nativeEnv({ ...env, REC_ENV_LOG: logs.n }),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const cwd = realpathSync(join(dirs.o, at));
+        const environment = createNodeGitHostEnvironment({
+          env: testEnv(root, nativeEnv(env)),
+          currentDirectory: cwd,
+        });
+        const { admin, setup } = await openRepositoryFromEnvironment({
+          files: createNodeFilesApi({ rootDir: "/" }),
+          cwd: cwd.slice(1),
+          environment,
+        });
+        const g =
+          setup.workTree === undefined
+            ? Git.fromWorktreeAdmin(admin)
+            : Git.fromWorkingCopy(admin as WorkingCopy);
+        // the host runs a command git gives no directory in its own: <root>
+        const transports = createDefaultTransports({
+          extExec: (c) =>
+            extExec(root, { calls: [], stderr: [] })({
+              ...c,
+              env: { ...c.env, REC_ENV_LOG: logs.o },
+            }),
+        });
+        const result = await g.lsRemote().setRemote(url).setTransports(transports).call();
+        expect(lsRemoteText(result)).toBe(native.stdout);
+        const real = { n: realpathSync(dirs.n), o: realpathSync(dirs.o) };
+        expect(read(logs.o).replaceAll(real.o, "<base>")).toBe(
+          read(logs.n).replaceAll(real.n, "<base>"),
+        );
+        return read(logs.n).replaceAll(real.n, "<base>");
+      }
+
+      it("a bare repository discovered from its top: GIT_DIR=., in the git directory", async () => {
+        expect(await twin("b.git")).toBe("GIT_DIR=. PWD=<base>/b.git\n");
+      });
+
+      it("a bare repository discovered from a subdirectory: absolute, where git started", async () => {
+        expect(await twin("b.git/refs")).toBe("GIT_DIR=<base>/b.git PWD=<base>/b.git/refs\n");
+      });
+
+      it("GIT_DIR without GIT_WORK_TREE: as given, where git started", async () => {
+        expect(await twin("w/sub", { GIT_DIR: "../.git" })).toBe(
+          "GIT_DIR=../.git PWD=<base>/w/sub\n",
+        );
+      });
+
+      it("a linked worktree: its real git directory, in the worktree", async () => {
+        expect(await twin("lw")).toBe("GIT_DIR=<base>/w/.git/worktrees/lw PWD=<base>/lw\n");
+      });
+
+      it("--separate-git-dir: the real git directory, in the worktree", async () => {
+        expect(await twin("sw")).toBe("GIT_DIR=<base>/sep.git PWD=<base>/sw\n");
+      });
+
+      it("clone --bare: the new repository's real path, where clone ran", async () => {
+        const k = counter++;
+        const dirs = { n: join(root, `envbare${k}-n`), o: join(root, `envbare${k}-o`) };
+        const logs = { n: `${dirs.n}.log`, o: `${dirs.o}.log` };
+        const url = `ext::rec-env %s ${other}`;
+        const native = gitRun(
+          root,
+          root,
+          ["clone", "-q", "--bare", url, dirs.n],
+          nativeEnv({ REC_ENV_LOG: logs.n }),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const transports = createDefaultTransports({
+          extExec: (c) =>
+            extExec(root, { calls: [], stderr: [] })({
+              ...c,
+              env: { ...c.env, REC_ENV_LOG: logs.o },
+            }),
+        });
+        await ourClone(root, dirs.o, (c) => c.setURI(url).setBare(true).setTransports(transports), {
+          bare: true,
+          extraEnv: nativeEnv(),
+        });
+        expect(read(logs.n)).toBe(`GIT_DIR=${dirs.n} PWD=${root}\n`);
+        expect(read(logs.o).replaceAll(dirs.o, "<dst>")).toBe(
+          read(logs.n).replaceAll(dirs.n, "<dst>"),
+        );
+        expect(cloneStateOf(root, dirs.o).refs).toBe(cloneStateOf(root, dirs.n).refs);
+      });
+
+      // promisor-remote.c fetch_objects: a child `git fetch` in git's directory (the worktree
+      // top), GIT_DIR inherited, so a relative path in the command is the top's
+      it("a lazy fetch from an ext:: promisor remote: GIT_DIR=.git, in the worktree top", async () => {
+        const k = counter++;
+        // a server with a blob to promise; ext:: sessions are v0: unadvertised wants allowed
+        const server = join(root, `lazy${k}.git`);
+        const work = join(root, `lazy${k}-work`);
+        git(root, "init", "-q", "-b", "main", work);
+        writeFileSync(join(work, "a.txt"), "a\n");
+        git(work, "add", "a.txt");
+        ticked(work, "commit", "-q", "-m", "a");
+        git(root, "clone", "-q", "--bare", work, server);
+        git(server, "config", "uploadpack.allowFilter", "true");
+        git(server, "config", "uploadpack.allowAnySHA1InWant", "true");
+        const dirs = { n: join(root, `envlazy${k}-n`), o: join(root, `envlazy${k}-o`) };
+        const logs = { n: `${dirs.n}.log`, o: `${dirs.o}.log` };
+        for (const d of Object.values(dirs)) {
+          const run = gitRun(
+            root,
+            root,
+            ["clone", "-q", "--no-checkout", "--filter=blob:none", `ext::git %s ${server}`, d],
+            nativeEnv(),
+          );
+          expect(run.status, run.stderr).toBe(0);
+          // ../lazy<k>.git from the top names the server; from sub/ it would name nothing
+          git(d, "config", "remote.origin.url", `ext::rec-env %s ../lazy${k}.git`);
+          mkdirSync(join(d, "sub"));
+        }
+        const native = gitRun(
+          root,
+          join(dirs.n, "sub"),
+          ["checkout", "-q", "main"],
+          nativeEnv({ REC_ENV_LOG: logs.n }),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const g = await ours(rel(dirs.o));
+        installPromisorFetcher(g.workingCopy, {
+          transports: createDefaultTransports({
+            extExec: (c) =>
+              extExec(join(dirs.o, "sub"), { calls: [], stderr: [] })({
+                ...c,
+                env: { ...c.env, REC_ENV_LOG: logs.o },
+              }),
+          }),
+        });
+        await g.checkout().setName("main").call();
+        expect(read(logs.n)).toBe(`GIT_DIR=.git PWD=${dirs.n}\n`);
+        expect(read(logs.o).replaceAll(dirs.o, "<repo>")).toBe(
+          read(logs.n).replaceAll(dirs.n, "<repo>"),
+        );
+        expect(git(dirs.o, "ls-files")).toBe(git(dirs.n, "ls-files"));
+      });
     });
   });
 
