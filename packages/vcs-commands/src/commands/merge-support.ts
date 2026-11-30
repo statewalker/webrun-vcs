@@ -924,7 +924,11 @@ export async function switchTrees(
   const switched = await switchTreesWith(ctx, head, target, { ...options, conflicts }, sparse);
   if (switched.refused) return switched.refused;
   if (sparse && !options.checkOnly) {
-    const outcome = await sparse.finish(ctx, { written: switched.written });
+    // check_updates hands the unpack's metadata to the files coming back as well
+    const outcome = await sparse.finish(ctx, {
+      written: switched.written,
+      ...(options.metadata ? { metadata: options.metadata } : {}),
+    });
     pushSparseWarnings(ctx.sparseWarnings, sparse, outcome, true);
   }
   return undefined;
