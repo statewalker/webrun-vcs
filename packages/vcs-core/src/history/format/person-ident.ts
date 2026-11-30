@@ -19,10 +19,12 @@ import type { PersonIdent } from "../../common/person/person-ident.js";
  * @param ident Person identity
  * @returns Formatted string
  * @throws Error for an ident read from a malformed line ({@link PersonIdent.malformed}):
- *   writers never store one
+ *   writers never store one, unless it is marked to be copied as stored
+ *   ({@link copyPersonIdentVerbatim}), when its {@link PersonIdent.raw} line is written
  */
 export function formatPersonIdent(ident: PersonIdent): string {
   if (ident.malformed) {
+    if (ident.verbatim && ident.raw !== undefined) return ident.raw;
     throw new Error(`Invalid person ident (malformed ${ident.malformed}): ${ident.name}`);
   }
   // Git timestamps are always integers (seconds since epoch).
@@ -30,6 +32,20 @@ export function formatPersonIdent(ident: PersonIdent): string {
   // during pack import round-trips (parseInt in parsePersonIdent truncates).
   const ts = Math.floor(ident.timestamp);
   return `${ident.name} <${ident.email}> ${ts} ${ident.tzOffset}`;
+}
+
+/**
+ * The ident of a stored line to be written back as git copies a raw header (sequencer.c
+ * `get_author` → `commit_tree_extended`, replay.c's `create_commit`): a malformed one is
+ * marked {@link PersonIdent.verbatim}, so {@link formatPersonIdent} writes its line as it
+ * is stored; a well-formed one is returned as it is.
+ *
+ * ```ts
+ * formatPersonIdent(copyPersonIdentVerbatim(parsePersonIdent("Bad Author"))); // "Bad Author"
+ * ```
+ */
+export function copyPersonIdentVerbatim(ident: PersonIdent): PersonIdent {
+  return ident.malformed && ident.raw !== undefined ? { ...ident, verbatim: true } : ident;
 }
 
 /** C's isspace in the "C" locale */
@@ -57,7 +73,8 @@ function isDigit(code: number): boolean {
  * `malformed: "date"` (git's "person only"): git walks and prints such objects, so reading
  * never refuses one; writing it back does ({@link formatPersonIdent}). A malformed ident's
  * timestamp is the one git's walks read (commit.c `parse_commit_date`: the number after the
- * last `>`, else 0), its zone `+0000`; git's formats print it without a date.
+ * last `>`, else 0), its zone `+0000`, and its `raw` the line as given; git's formats print
+ * it without a date.
  *
  * @param str String in format "Name <email> timestamp timezone"
  * @returns Parsed PersonIdent
@@ -67,7 +84,14 @@ export function parsePersonIdent(str: string): PersonIdent {
   const mailBegin = str.indexOf("<") + 1;
   const mailEnd = mailBegin > 0 ? str.indexOf(">", mailBegin) : -1;
   if (mailEnd < 0) {
-    return { name: "", email: "", timestamp: walkDate(str), tzOffset: "+0000", malformed: "ident" };
+    return {
+      name: "",
+      email: "",
+      timestamp: walkDate(str),
+      tzOffset: "+0000",
+      malformed: "ident",
+      raw: str,
+    };
   }
   let nameEnd = mailBegin - 1;
   while (nameEnd > 0 && isSpace(str.charCodeAt(nameEnd - 1))) nameEnd--;
@@ -85,7 +109,14 @@ export function parsePersonIdent(str: string): PersonIdent {
   cp = tzBegin;
   while (cp < len && isDigit(str.charCodeAt(cp))) cp++;
   if (dateEnd === dateBegin || (sign !== "+" && sign !== "-") || cp === tzBegin) {
-    return { name, email, timestamp: walkDate(str), tzOffset: "+0000", malformed: "date" };
+    return {
+      name,
+      email,
+      timestamp: walkDate(str),
+      tzOffset: "+0000",
+      malformed: "date",
+      raw: str,
+    };
   }
   const timestamp = Number(str.slice(dateBegin, dateEnd));
   return { name, email, timestamp, tzOffset: `${sign}${zoneDigits(str.slice(tzBegin, cp))}` };
