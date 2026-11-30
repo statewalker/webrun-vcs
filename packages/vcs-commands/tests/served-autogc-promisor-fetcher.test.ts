@@ -14,13 +14,13 @@
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OpenedRepository } from "@statewalker/vcs-store-files";
 import { createBasePathResolver, serveGitConnection } from "@statewalker/vcs-transport";
 import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
   createNodeHookRunner,
 } from "@statewalker/vcs-utils-node/files";
+import type { OpenedRepository } from "@statewalker/vcs-working-tree";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openLocalRemote, remoteHookSession } from "../src/commands/local-transport.js";
 import { createPromisorFetcher, promisorOf } from "../src/commands/promisor-remote.js";
