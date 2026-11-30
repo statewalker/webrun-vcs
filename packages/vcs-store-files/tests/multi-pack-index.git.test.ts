@@ -725,6 +725,83 @@ describe("midx bitmaps", () => {
   });
 });
 
+describe("midx bitmaps of a partial clone (find_commits_for_midx_bitmap's exclude_promisor_objects)", () => {
+  /**
+   * A blob:none clone of a server whose every blob is in its HEAD tree (the checkout fetches
+   * them all, so the bitmap closes), with two local commits packed beside the promisor packs.
+   */
+  function partialClone(): string {
+    const server = packedRepo(0);
+    git(server, ["config", "uploadpack.allowFilter", "true"]);
+    for (let c = 0; c < 6; c++) {
+      const date = `${1700000100 + c} +0000`;
+      writeFileSync(join(server, `new${c}.txt`), `new ${c}\n`);
+      git(server, ["add", "-A"]);
+      git(server, ["commit", "-q", "-m", `n${c}`], {
+        GIT_AUTHOR_DATE: date,
+        GIT_COMMITTER_DATE: date,
+      });
+    }
+    const dir = mkdtempSync(join(tmpdir(), "midx-partial-"));
+    dirs.push(dir);
+    git(dir, ["clone", "-q", "--filter=blob:none", "--no-local", `file://${server}`, "."]);
+    for (let c = 0; c < 2; c++) {
+      const date = `${1700000200 + c} +0000`;
+      writeFileSync(join(dir, `local${c}.txt`), `local ${c}\n`);
+      git(dir, ["add", "-A"]);
+      git(dir, ["commit", "-q", "-m", `l${c}`], {
+        GIT_AUTHOR_DATE: date,
+        GIT_COMMITTER_DATE: date,
+      });
+    }
+    git(dir, ["repack", "-dq"]);
+    return dir;
+  }
+
+  async function expectNativeBitmap(dir: string) {
+    git(dir, ["multi-pack-index", "write", "--bitmap"]);
+    const name = midxFiles(dir).find((f) => f.endsWith(".bitmap")) as string;
+    const native = readFileSync(join(packDir(dir), name));
+    for (const f of midxFiles(dir)) rmSync(join(packDir(dir), f), { force: true });
+    const r = await multiPackIndexWrite({ files: files(dir), compatibility, bitmap: true });
+    expect(r.stderr).toEqual([]);
+    expect(Buffer.from(readFileSync(join(packDir(dir), name))).equals(native)).toBe(true);
+    const test = gitRun(dir, ["rev-list", "--test-bitmap", "HEAD"]);
+    expect(test.status, test.err).toBe(0);
+  }
+
+  it("selects only the commits outside the promisor packs, as native", async () => {
+    const dir = partialClone();
+    expect(packNames(dir, ".promisor").length).toBeGreaterThan(0);
+    await expectNativeBitmap(dir);
+  });
+
+  it("excludes the promisor packs' objects without a promisor remote too", async () => {
+    const dir = partialClone();
+    git(dir, ["config", "--unset", "remote.origin.promisor"]);
+    git(dir, ["config", "--unset", "remote.origin.partialclonefilter"]);
+    await expectNativeBitmap(dir);
+  });
+});
+
+describe("midx write config (git_multi_pack_index_write_config)", () => {
+  for (const key of ["pack.writeBitmapHashCache", "pack.writeBitmapLookupTable"]) {
+    it(`a bad ${key} dies as native, with or without --bitmap`, async () => {
+      const dir = packedRepo(2);
+      git(dir, ["config", key, "maybe"]);
+      for (const bitmap of [true, false]) {
+        const native = gitRun(dir, ["multi-pack-index", "write", ...(bitmap ? ["--bitmap"] : [])]);
+        expect(native.status).toBe(128);
+        expect(midxFiles(dir)).toEqual([]);
+        const r = await multiPackIndexWrite({ files: files(dir), compatibility, bitmap });
+        expect(r.exitCode).toBe(native.status);
+        expect(r.stderr.map((l) => `${l}\n`).join("")).toBe(native.err);
+        expect(midxFiles(dir)).toEqual([]);
+      }
+    });
+  }
+});
+
 describe("midx bitmaps read and served", () => {
   it("our pack set prefers native's midx bitmap and serves the packs native lists", async () => {
     const dir = packedRepo(4);

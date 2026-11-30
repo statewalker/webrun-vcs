@@ -126,6 +126,13 @@ export interface BitmapBase {
   position(id: ObjectId): number;
   /** The id at base position `pos`. */
   idAt(pos: number): ObjectId;
+  /**
+   * The stored reachability bitmap of the base commit at position `pos`, in base positions,
+   * undefined when its layer's bitmap has none (git's `bitmap_for_commit` over the base chain's
+   * bitmaps, which `bitmap_writer_build` takes instead of walking on: the output is the same,
+   * the walk stops there).
+   */
+  bitmapFor?(pos: number): EwahBitmap | undefined;
 }
 
 interface CommitData {
@@ -327,7 +334,8 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
     }
   };
   const built = new Map<number, RawBitmap>();
-  // a commit of the base layers the walk reaches (git parses it and walks on)
+  // a commit the walk reaches that was not listed (the base layers', or one a midx bitmap's
+  // selection walk left out, as a promisor pack's): git parses it and walks on
   const baseCommits = new Map<number, CommitData>();
   const baseCommit = async (c: number): Promise<CommitData | undefined> => {
     let data = baseCommits.get(c);
@@ -357,7 +365,13 @@ export async function writePackBitmap(options: PackBitmapWriteOptions): Promise<
         bitmap.or(done);
         continue;
       }
-      const data = commits.get(c) ?? (c < B ? await baseCommit(c) : undefined);
+      const stored = c < B ? base?.bitmapFor?.(c) : undefined;
+      if (stored) {
+        bitmap.orEwah(stored, B);
+        bitmap.set(c);
+        continue;
+      }
+      const data = commits.get(c) ?? (await baseCommit(c));
       if (!data) throw new BitmapClosureError(idOfPos(c));
       bitmap.set(c);
       trees.push(need(data.tree));
