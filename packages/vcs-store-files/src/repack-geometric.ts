@@ -29,6 +29,7 @@ import type {
   ObjectId,
   ObjectTypeString,
   Pack,
+  PackFile,
   PackObjectRef,
 } from "@statewalker/vcs-core";
 import {
@@ -37,17 +38,15 @@ import {
   joinPath,
   listObjects,
   loadMultiPackIndex,
-  MIN_PACK_SIZE_LIMIT,
   objectFormatOf,
   packNameOf,
   parseCommitHeader,
-  writePack,
-  writePackSplit,
 } from "@statewalker/vcs-core";
 import { multiPackIndexWrite } from "./multi-pack-index.js";
 import { keepPackNames, looseObjectIdsInGitOrder, objectIdPattern } from "./object-names.js";
 import { removeUnwrittenPackFiles } from "./pack/generated-pack-install.js";
 import { packDeltaSearch, readPackWriteSettings } from "./pack/pack-write-settings.js";
+import { installPackParts, packSizeLimitOf } from "./pack/write-pack-parts.js";
 import {
   IncrementalBitmapError,
   NO_CLOSURE_BITMAP_WARNING,
@@ -86,7 +85,7 @@ export function geometricSplit(weights: readonly number[], factor: number): numb
 
 /** A pack of the repository, with what the geometric repack needs to know of it. */
 interface PackInfo {
-  pack: Pack;
+  pack: PackFile;
   /** a `.keep` file, or named by `--keep-pack` */
   keep: boolean;
   /** named by `--keep-pack` (git's kept in core: its objects never go into the new packs) */
@@ -532,11 +531,10 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
   };
 
   // --max-pack-size, else pack.packSizeLimit (pack-objects reads it when the option is 0)
-  let packSizeLimit = options.maxPackSize || settings.packSizeLimit || 0;
-  if (packSizeLimit > 0 && packSizeLimit < MIN_PACK_SIZE_LIMIT) {
-    warnings.push("warning: minimum pack size limit is 1 MiB");
-    packSizeLimit = MIN_PACK_SIZE_LIMIT;
-  }
+  const packSizeLimit = packSizeLimitOf(
+    options.maxPackSize || settings.packSizeLimit || 0,
+    warnings,
+  );
   /** One pack-objects run: its packs, several when the size limit splits them. */
   const install = async (listed: PackObjectRef[]) => {
     const packOptions = {
@@ -549,32 +547,16 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
         : {}),
       ...(settings.compression !== undefined ? { compression: settings.compression } : {}),
     };
-    if (!packSizeLimit) return [await installOne(writePack(objects, listed, packOptions))];
-    const out: { packId: string; count: number }[] = [];
-    let lastMtime: number | undefined;
-    for await (const part of writePackSplit(objects, listed, {
-      ...packOptions,
-      maxPackSize: packSizeLimit,
-    })) {
-      const written = await installOne(
-        (async function* () {
-          yield* part.chunks;
-        })(),
-      );
-      // write_pack_file: each later pack a second older than the one before (git dates its
-      // temporary file: a pack already there under that name keeps its own time)
-      const pack = joinPath(packDir, `pack-${written.packId}.pack`);
-      const existed = new Set(info.map((i) => i.pack.packId)).has(written.packId);
-      if (lastMtime === undefined) {
-        const modified = existed ? undefined : (await files.stats(pack))?.lastModified;
-        lastMtime = Math.floor((modified ?? Date.now()) / 1000);
-      } else {
-        lastMtime--;
-        if (!existed) await files.touch?.(pack, lastMtime * 1000);
-      }
-      out.push(written);
-    }
-    return out;
+    return installPackParts({
+      objects,
+      list: listed,
+      packOptions,
+      limit: packSizeLimit,
+      install: installOne,
+      files,
+      packDir,
+      existing: new Set(info.map((i) => i.pack.packId)),
+    });
   };
   const installOne = async (source: AsyncIterable<Uint8Array>) => {
     const written = await packs.install(source, { writeReverseIndex: settings.writeReverseIndex });
@@ -784,12 +766,7 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
   };
 }
 
-/** A pack's ids in pack order (offsets ascending), else in idx order. */
-function* packOrderIds(pack: Pack): Generator<ObjectId> {
-  const p = pack as Pack & { packOrder?(): Uint32Array; idAt?(i: number): ObjectId };
-  if (!p.packOrder || !p.idAt) {
-    yield* pack.ids();
-    return;
-  }
-  for (const i of p.packOrder()) yield p.idAt(i);
+/** A pack's ids in pack order (offsets ascending, or its `.rev`). */
+function* packOrderIds(pack: PackFile): Generator<ObjectId> {
+  for (const i of pack.packOrder()) yield pack.idAt(i);
 }
