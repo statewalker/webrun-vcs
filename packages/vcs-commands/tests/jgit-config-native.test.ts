@@ -821,7 +821,9 @@ describeGit("JGit ConfigTest twins (git config -f)", () => {
         for (const [name, dir] of Object.entries(twins)) {
           if (step.text !== undefined) writeFileSync(join(dir, "cfg"), step.text, "utf8");
           const pinNow = step.args.includes("--expiry-date");
-          const env = pinNow ? { ...envOf(dir), GIT_TEST_DATE_NOW: String(EXPIRY_NOW) } : envOf(dir);
+          const env = pinNow
+            ? { ...envOf(dir), GIT_TEST_DATE_NOW: String(EXPIRY_NOW) }
+            : envOf(dir);
           const argv = ["-f", "cfg", ...step.args];
           const normalize = (text: string) =>
             text.replaceAll(dir, "<dir>").replace(/usage: git config[\s\S]*$/, "");
