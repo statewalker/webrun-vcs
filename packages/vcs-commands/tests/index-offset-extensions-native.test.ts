@@ -517,6 +517,25 @@ describeGit("index reads and writes against git's IEOT errors and config deaths"
     }
   });
 
+  it("index.threads digits past intmax_t with a bad unit: strtoimax's ERANGE first (#661)", async () => {
+    for (const value of [
+      "99999999999999999999x",
+      "0xFFFFFFFFFFFFFFFFFz",
+      "10000000000000000000x",
+      "-99999999999999999999x",
+      "9999999999x",
+      "1constructor",
+      "1\u212a", // a Kelvin sign: strcasecmp folds ASCII only
+    ]) {
+      label = value;
+      const dir = threaded({ "index.threads": value });
+      const native = run(dir, ["ls-files"]);
+      expect(native.status, label).toBe(128);
+      expect(await oursLsFiles(dir), label).toEqual(native);
+      expect(await oursStatus(dir), label).toEqual(run(dir, ["status", "--porcelain"]));
+    }
+  });
+
   it("an index.threads git cannot parse dies on every index read and write", async () => {
     const dir = threaded({ "index.threads": "bogus" });
     const index = join(dir, ".git", "index");
