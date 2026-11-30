@@ -12,7 +12,7 @@
  */
 
 import type { Trees } from "@statewalker/vcs-core";
-import { parseGitBool, parseGitInt, parseGitUlong } from "@statewalker/vcs-utils";
+import { parseGitBool, parseGitInt, parseGitIntWithReason } from "@statewalker/vcs-utils";
 import {
   type GitHostEnvironment,
   type IndexHost,
@@ -240,14 +240,10 @@ function indexThreadsOf(
   );
 }
 
-/**
- * Why git's `git_parse_int` refused `text` (`die_bad_number`): `out of range` for a number
- * past an `int` (ERANGE), else `invalid unit`.
- */
+/** Why git's `git_parse_int` refused `text` (`die_bad_number`). */
 function intErrorReason(text: string): "out of range" | "invalid unit" {
-  // the magnitude as an unsigned long: a number at all (any size) is past the int's range
-  const magnitude = parseGitUlong(text.replace(/^(\s*)[-+]/, "$1"));
-  return magnitude === "invalid unit" ? "invalid unit" : "out of range";
+  const n = parseGitIntWithReason(text);
+  return typeof n === "number" ? "invalid unit" : n;
 }
 
 /** A boolean git's `git_config_get_bool` reads: undefined when unset, an error when no boolean. */
