@@ -115,9 +115,9 @@ function errnoError(code: string, message: string): Error {
  * - Names that are not UTF-8 are given as `decodeGitPath`'s escapes, as the tree store reads them.
  * - Every entry's `lastModified` is the commit's committer time when the source named a commit
  *   or a tag of one; else undefined (`lstat` reports 0).
- * - In a partial clone, listing fetches nothing (a blob the store lacks is listed without a
- *   size); `read`, `readlink`, `stats` and `lstat` of such a file fetch its blob through the
- *   store's lazy fetch.
+ * - In a partial clone, `list` and `stats` fetch nothing (a blob the store lacks is reported
+ *   without a size); `read`, `readlink` and `lstat` (whose `size` is required) of such a file
+ *   fetch its blob through the store's lazy fetch.
  * - Every write method rejects with {@link ReadOnlyFilesError} and writes nothing.
  *
  * Throws {@link TreeSourceError} when the source names no tree (a blob, a missing object, a ref
@@ -135,7 +135,13 @@ export async function createTreeFilesApi(
   options: TreeFilesApiOptions,
 ): Promise<TreeFilesApi> {
   const { treeId, commitId, lastModified } = await resolveTreeSource(history, options.tree);
-  return new TreeFilesApiImpl(history, treeId, commitId, lastModified, options.cacheSize ?? 256);
+  return new TreeFilesApiImpl(
+    history,
+    treeId,
+    commitId,
+    lastModified,
+    Math.max(1, options.cacheSize ?? 256),
+  );
 }
 
 /** Peels a source to its tree (and the commit it went through), as git's `peel_to_type`. */
@@ -275,9 +281,11 @@ class TreeFilesApiImpl implements TreeFilesApi {
   async stats(path: string): Promise<FileStats | undefined> {
     const node = await this.locate(path);
     if (!node) return undefined;
-    const stats: FileStats = isDirectoryLike(node.mode)
-      ? { kind: "directory" }
-      : { kind: "file", size: await this.requiredSize(node, path) };
+    const stats: FileStats = isDirectoryLike(node.mode) ? { kind: "directory" } : { kind: "file" };
+    if (stats.kind === "file") {
+      const size = await this.sizeOf(node.id, false);
+      if (size !== undefined) stats.size = size;
+    }
     if (this.lastModified !== undefined) stats.lastModified = this.lastModified;
     return stats;
   }

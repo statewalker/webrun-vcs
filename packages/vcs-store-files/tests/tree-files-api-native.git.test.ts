@@ -294,6 +294,11 @@ describe("createTreeFilesApi in a --filter=blob:none clone", () => {
     const paths: string[] = [];
     for await (const info of files.list("/", { recursive: true })) paths.push(info.path);
     expect(paths).toContain("/src/deep/b.txt");
+    // stats of an absent blob fetches nothing either: its size is left out
+    expect(await files.stats("/src/a.txt")).toEqual({
+      kind: "file",
+      lastModified: 1700000000 * 1000,
+    });
     expect(fetched).toEqual([]);
 
     const readme = git(clone, ["rev-parse", "HEAD:README.md"]).toString().trim();
