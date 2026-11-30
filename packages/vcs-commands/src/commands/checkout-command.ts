@@ -270,6 +270,8 @@ type SwitchPlan =
       logName: string;
       /** `checkout --orphan <new> <start-point>`: the commit whose tree the switch merges to */
       startId?: ObjectId;
+      /** ... and the start point as setup_branch_path names it (its checkout metadata) */
+      startName?: string;
     }
   | { kind: "detach"; targetId: ObjectId; logName: string }
   | { kind: "stay"; targetId: ObjectId; logName: string };
@@ -281,7 +283,8 @@ type SwitchPlan =
  */
 function switchArgument(plan: SwitchPlan, name: string | undefined): string | undefined {
   if (plan.kind === "create" && plan.implicitStart) return undefined;
-  const arg = plan.kind === "create" ? plan.startName : name;
+  const arg =
+    plan.kind === "create" ? plan.startName : plan.kind === "orphan" ? plan.startName : name;
   return arg === "@" ? "HEAD" : arg === "-" ? "@{-1}" : arg;
 }
 
@@ -1602,8 +1605,10 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     const written = new Set<string>();
     // merge_working_tree's init_checkout_metadata: the name given (none without
     // setup_branch_path) and its commit, which check_updates hands every write
-    const metadata = targetId
-      ? await this.checkoutRefOf(switchArgument(switchTo, this.name), targetId)
+    // (`checkout --orphan <new> <start-point>`: the start point and its commit)
+    const metadataId = targetId ?? orphanStart;
+    const metadata = metadataId
+      ? await this.checkoutRefOf(switchArgument(switchTo, this.name), metadataId)
       : undefined;
     if (worktree && (targetTreeId || switched.length > 0 || this.force)) {
       const plan = targetTreeId
@@ -1974,7 +1979,9 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
       if (!targetId) throw nonCommit;
       // `checkout --orphan <new> <start-point>`: the index and worktree merge to the start
       // point's tree (switch_branches with the start point's commit), the new branch unborn
-      if (this.orphan) return { kind: "orphan", branch: given, logName: given, startId: targetId };
+      if (this.orphan) {
+        return { kind: "orphan", branch: given, logName: given, startId: targetId, startName };
+      }
       return {
         kind: "create",
         branch: given,

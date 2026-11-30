@@ -9,6 +9,7 @@ import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 
 import { InvalidConfigError } from "../../errors/index.js";
 import { RemoteConfigStore } from "../../remote-config/index.js";
+import type { ConfigEntryCheck } from "../config-checks.js";
 import { hostEnvironmentOf } from "../git-ident.js";
 import {
   applyColumnOption,
@@ -38,6 +39,33 @@ export function columnConfigOf(workingCopy: WorkingCopy, command?: string): numb
   const read = readColumnConfig(entries, command);
   if ("message" in read) throw new InvalidConfigError(read.key, read.message);
   return read.colopts;
+}
+
+/**
+ * `git_column_config` as one check of a command's config pass ({@link checkConfigInOrder}):
+ * `column.ui` and `column.<command>` in order, a value git refuses dying with git's lines.
+ */
+export function columnCheck(command?: string): ConfigEntryCheck {
+  let colopts = 0;
+  return {
+    matches: (key) => key === "column.ui" || (command !== undefined && key === `column.${command}`),
+    check({ key, text, file, line }) {
+      const read = readColumnConfig(
+        [
+          {
+            key,
+            value: text,
+            ...(file !== undefined ? { file } : {}),
+            ...(line !== undefined ? { line } : {}),
+          },
+        ],
+        command,
+        colopts,
+      );
+      if ("message" in read) throw new InvalidConfigError(read.key, read.message);
+      colopts = read.colopts;
+    },
+  };
 }
 
 /**
