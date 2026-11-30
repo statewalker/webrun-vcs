@@ -168,7 +168,7 @@ export interface PackSet {
    */
   listPrefix?(prefix: string, options?: { packs?: readonly Pack[] }): AsyncIterable<ObjectId>;
   /** The packs, in lookup order (newest first), after a rescan within the rate limit. */
-  packs(): Promise<readonly Pack[]>;
+  packs(): Promise<readonly PackFile[]>;
   /** Whether `install` writes `.rev` files unless told otherwise (`pack.writeReverseIndex`). */
   readonly writeReverseIndex?: boolean;
   /** Installs a pack with `installPack` into the directory and adds it to the set. */
