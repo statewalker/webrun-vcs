@@ -119,6 +119,18 @@ describeGit("config deaths in the configuration's order, native twins (#666)", (
     await twin(extra, ["status"], status);
   });
 
+  it("a #rgb status color: 2.43 refuses it in file order, 2.5x reads on", async () => {
+    const compat = /^git version 2\.43\./.test(version) ? "2.43" : "2.56";
+    const extra = `[color "status"]\n\tadded = "#f00"\n${UNTRACKED}`;
+    await twin(extra, ["commit", "-m", "m"], (g) =>
+      g.commit().setCompatibility(compat).setMessage("m").call(),
+    );
+    await twin(extra, ["commit", "--dry-run"], (g) =>
+      g.commit().setCompatibility(compat).callDryRun(),
+    );
+    await twin(extra, ["status"], (g) => g.status().callText({ colorCompatibility: compat }));
+  });
+
   it("clean -n: clean.requireForce dies on a bad value, in file order with column.*", async () => {
     const clean = (g: Git) => g.clean().setDryRun(true).call();
     const FORCE = "[clean]\n\trequireForce = maybe\n";

@@ -216,12 +216,22 @@ export function showUntrackedFilesCheck(
  * `column.ui`/`column.status` and `diff.submodule`, checked in the configuration's order so
  * the first value git refuses decides the death.
  *
+ * `colorCompatibility` is the colors' (2.43 knows no `#rgb` colors).
+ *
  * @throws InvalidConfigError for the first value git refuses (exit 128)
  */
-export function checkStatusConfig(workingCopy: WorkingCopy): void {
+export function checkStatusConfig(
+  workingCopy: WorkingCopy,
+  colorCompatibility: "2.43" | "2.56" = "2.56",
+): void {
   checkConfigInOrder(
     workingCopy,
-    [statusColorCheck(), showUntrackedFilesCheck(), columnCheck("status"), diffSubmoduleCheck()],
+    [
+      statusColorCheck(colorCompatibility),
+      showUntrackedFilesCheck(),
+      columnCheck("status"),
+      diffSubmoduleCheck(),
+    ],
     [
       "color.ui",
       "color.status",
@@ -645,7 +655,9 @@ export class StatusCommand extends GitCommand<Status> {
     // git_status_config's deaths in the configuration's order (the commit template's run
     // was checked by the commit), then the colors: never in a file (the commit template:
     // GIT_COLOR_NEVER)
-    if (options.commitTemplate !== true) checkStatusConfig(this.workingCopy);
+    if (options.commitTemplate !== true) {
+      checkStatusConfig(this.workingCopy, options.colorCompatibility);
+    }
     const palette = readStatusColors(this.workingCopy, {
       ...(options.color !== undefined ? { color: options.color } : {}),
       ...(options.colorCompatibility ? { compatibility: options.colorCompatibility } : {}),

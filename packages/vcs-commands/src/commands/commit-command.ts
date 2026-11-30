@@ -847,7 +847,7 @@ export class CommitCommand extends GitCommand<CommitResult> {
   async callDryRun(): Promise<CommitDryRunResult> {
     this.checkCallable();
     this.setCallable(false);
-    checkStatusConfig(this.workingCopy);
+    checkStatusConfig(this.workingCopy, this.patchCompatibility);
     await this.readCurrentIndex();
     await this.checkReuseOptions();
     this.applyPathspecFile();
@@ -1335,7 +1335,7 @@ export class CommitCommand extends GitCommand<CommitResult> {
     // git commit reads its configuration first (git_commit_config → git_status_config →
     // git_diff_ui_config, one pass): the first value it refuses fails it before anything is
     // done
-    checkStatusConfig(this.workingCopy);
+    checkStatusConfig(this.workingCopy, this.patchCompatibility);
     await this.parseAuthorOptions();
     // the index as it is now: one another writer replaced is read again (git reads the
     // index at its start), unless this instance holds unwritten edits (refused)
