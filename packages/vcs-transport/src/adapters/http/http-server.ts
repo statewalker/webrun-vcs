@@ -65,7 +65,11 @@ import {
   withPushCertCapability,
 } from "../../fsm/push/server-push-fsm.js";
 import { receivePackRefs, visibleRefs } from "../../protocol/hidden-refs.js";
-import { formatOf, v0ObjectFormatCapabilities } from "../../protocol/object-format.js";
+import {
+  formatOf,
+  uploadPackV0Capabilities,
+  v0ObjectFormatCapabilities,
+} from "../../protocol/object-format.js";
 import { encodeFlush, encodePacketLine } from "../../protocol/pkt-line-codec.js";
 import { pushCertNonce } from "../../protocol/push-cert.js";
 import { gitNamespacePrefix } from "../../protocol/ref-namespace.js";
@@ -143,7 +147,7 @@ export interface HttpServerOptions {
    * `transfer.advertiseObjectInfo`). Default false, as git: not advertised, and a request for
    * it is refused ("invalid command 'object-info'").
    */
-  advertiseObjectInfo?: boolean;
+  advertiseObjectInfo?: boolean | "legacy";
   /**
    * upload-pack's partial clone filters (git's `uploadpack.allowFilter` and
    * `uploadpackfilter.*`; see `UploadPackFilterPolicy`). Default: none advertised.
@@ -160,6 +164,14 @@ export interface HttpServerOptions {
   allowSidebandAll?: boolean;
   /** Protocol v2 acknowledges every have held (git before 2.45; see `ProcessConfiguration`) */
   acknowledgeEveryHave?: boolean;
+  /**
+   * Protocol v2 upload-pack as git before 2.45 (`process_args`, `parse_want_ref`): a
+   * `packfile-uris` argument taken whatever `uploadpack.blobPackfileUri` says (a second one
+   * adding to the first), `wanted-refs` listed in request order with repeated want-refs kept.
+   * Default false: git 2.45+ takes `packfile-uris` only with a configured URI and keeps
+   * want-refs in a strmap (hash order, a repeated one refused)
+   */
+  uploadPackBefore245?: boolean;
   /**
    * Protocol v2: `fetch=... packfile-uris` and the `uploadpack.blobPackfileUri` values
    * (`<object-hash> <pack-hash> <uri>`): objects left out of the pack for a client taking
@@ -621,6 +633,7 @@ function plain(status: number, message: string): HttpResponse {
 const DEFAULT_UPLOAD_PACK_CAPABILITIES = [
   "multi_ack",
   "multi_ack_detailed",
+  "side-band",
   "side-band-64k",
   "thin-pack",
   "no-progress",
@@ -723,7 +736,8 @@ export async function handleInfoRefs(
   }
 
   // First ref with capabilities
-  const advertised = v0ObjectFormatCapabilities(capabilities, format);
+  // git's send_ref order, `object-format=` and `agent=` last
+  const advertised = uploadPackV0Capabilities(capabilities, format);
   if (refs.length > 0) {
     const [firstRefName, firstOid] = refs[0] as [string, string];
     const capsStr = advertised.join(" ");
@@ -968,6 +982,7 @@ export async function handleUploadPackV2(
     ...(options.allowRefInWant ? { allowRefInWant: true } : {}),
     ...(options.allowSidebandAll ? { allowSidebandAll: true } : {}),
     ...(options.acknowledgeEveryHave ? { acknowledgeEveryHave: true } : {}),
+    ...(options.uploadPackBefore245 ? { uploadPackBefore245: true } : {}),
     ...(options.blobPackfileUris?.length ? { blobPackfileUris: options.blobPackfileUris } : {}),
     ...(options.bundleUris !== undefined ? { bundleUris: options.bundleUris } : {}),
     ...(advertisedSessionId(options) !== undefined
@@ -1527,13 +1542,15 @@ export interface HttpHandlerOptions {
   /** Capabilities of the v2 advertisement (see {@link HttpServerOptions.v2Capabilities}) */
   v2Capabilities?: string[];
   /** Advertise and serve v2 `object-info` (see {@link HttpServerOptions.advertiseObjectInfo}) */
-  advertiseObjectInfo?: boolean;
+  advertiseObjectInfo?: boolean | "legacy";
   /** v2 `ref-in-want` (see {@link HttpServerOptions.allowRefInWant}) */
   allowRefInWant?: boolean;
   /** v2 `sideband-all` (see {@link HttpServerOptions.allowSidebandAll}) */
   allowSidebandAll?: boolean;
   /** v2 ACKs of every have (see {@link HttpServerOptions.acknowledgeEveryHave}) */
   acknowledgeEveryHave?: boolean;
+  /** v2 upload-pack as git before 2.45 (see {@link HttpServerOptions.uploadPackBefore245}) */
+  uploadPackBefore245?: boolean;
   /**
    * Protocol v2: `fetch=... packfile-uris` and the `uploadpack.blobPackfileUri` values
    * (`<object-hash> <pack-hash> <uri>`): objects left out of the pack for a client taking
@@ -1600,6 +1617,7 @@ export function createHttpHandler(
     allowRefInWant,
     allowSidebandAll,
     acknowledgeEveryHave,
+    uploadPackBefore245,
     blobPackfileUris,
     bundleUris,
     advertiseSID,
@@ -1634,6 +1652,7 @@ export function createHttpHandler(
       ...(allowRefInWant ? { allowRefInWant } : {}),
       ...(allowSidebandAll ? { allowSidebandAll } : {}),
       ...(acknowledgeEveryHave ? { acknowledgeEveryHave } : {}),
+      ...(uploadPackBefore245 ? { uploadPackBefore245 } : {}),
       ...(blobPackfileUris?.length ? { blobPackfileUris } : {}),
       ...(bundleUris !== undefined ? { bundleUris } : {}),
       ...(advertiseSID ? { advertiseSID } : {}),
@@ -1678,7 +1697,7 @@ export function createHttpHandler(
     // v0 upload-pack advertises (and accepts) only what it implements for this repository
     const uploadPackOptions: HttpServerOptions = {
       ...serverOptions,
-      capabilities: defaultUploadPackCapabilities(requestPolicy ?? "ADVERTISED", repository),
+      capabilities: defaultUploadPackCapabilities(requestPolicy ?? "ADVERTISED", repository, true),
     };
 
     try {
@@ -1753,7 +1772,7 @@ export interface GitHttpServerOptions {
   /** Capabilities of the v2 advertisement (see {@link HttpServerOptions.v2Capabilities}) */
   v2Capabilities?: string[];
   /** Advertise and serve v2 `object-info` (see {@link HttpServerOptions.advertiseObjectInfo}) */
-  advertiseObjectInfo?: boolean;
+  advertiseObjectInfo?: boolean | "legacy";
   /** receive-pack hooks, limits and ref policies (see {@link ReceivePackServerOptions}) */
   receivePack?: ReceivePackServerOptions;
   /** upload-pack hooks and hidden refs (see {@link UploadPackServerOptions}) */

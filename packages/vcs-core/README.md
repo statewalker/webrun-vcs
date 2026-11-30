@@ -91,6 +91,29 @@ const readme = await history.trees.getEntry(treeId, "README.md");
 const commit = await history.commits.load(commitId); // Commit | undefined
 ```
 
+### Browse a revision as files
+
+```typescript
+import { createTreeFilesApi } from "@statewalker/vcs-core";
+import { readText } from "@statewalker/vcs-utils/files";
+
+const files = await createTreeFilesApi(history, { tree: "refs/heads/main" }); // a commit, tag, tree id or ref
+for await (const info of files.list("/src", { recursive: true })) console.log(info.path);
+const text = await readText(files, "/README.md");
+const head = await files.read("/big.bin", { start: 0, length: 4096 }); // streams, stops at the range's end
+```
+
+`createTreeFilesApi` gives a read-only `PosixFilesApi` over one tree, with no checkout and no
+worktree. The source is resolved once: the view stays on that tree when the ref moves later.
+A subtree is read only when a path reaches it, and blob content streams from the store. A
+symlink (120000) has `lstat` kind `symlink` and its blob as `readlink`'s target, `lstat`'s
+`mode` is the entry's git mode, and a gitlink (160000) is an empty directory, as `git checkout`
+leaves an uninitialised submodule. Every entry's `lastModified` is the commit's committer time
+when the source named a commit or a tag of one. In a partial clone a listing fetches nothing,
+and reading a file fetches its blob through the store's lazy fetch. Every write method rejects
+with `ReadOnlyFilesError` (`code: "EROFS"`), and a source that names no tree (a blob, a missing
+object) with `TreeSourceError`.
+
 ### Walk history and refs
 
 ```typescript

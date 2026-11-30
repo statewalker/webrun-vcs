@@ -211,6 +211,30 @@ export class IndexCorruptError extends Error {
   ) {
     super(message);
   }
+
+  /**
+   * git's stderr lines when the command reads the index file as `path` (most lines do not
+   * name it; see {@link IndexTooSmallError}).
+   */
+  linesAt(_path: string): readonly string[] {
+    return this.lines;
+  }
+}
+
+/**
+ * An index file smaller than its header and trailer (read-cache.c do_read_index: `fatal:
+ * <path>: index file smaller than expected`, exit 128); the path is the command's name for
+ * the index file ({@link linesAt}).
+ */
+export class IndexTooSmallError extends IndexCorruptError {
+  override name = "IndexTooSmallError";
+  constructor() {
+    super("Index file too small", ["fatal: index file smaller than expected"]);
+  }
+
+  override linesAt(path: string): readonly string[] {
+    return [`fatal: ${path}: index file smaller than expected`];
+  }
 }
 
 /** git's `index file corrupt` death after an error line of `verify_hdr` */
@@ -468,7 +492,7 @@ export async function parseIndexFile(
   const layout = layoutOf(options.objectFormat);
   const CHECKSUM_SIZE = layout.checksumSize;
   if (data.length < HEADER_SIZE + CHECKSUM_SIZE) {
-    throw new Error("Index file too small");
+    throw new IndexTooSmallError();
   }
 
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);

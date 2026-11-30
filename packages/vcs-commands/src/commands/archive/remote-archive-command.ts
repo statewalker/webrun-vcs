@@ -11,6 +11,7 @@ import {
   requestRemoteArchive,
   serveUploadArchive,
 } from "@statewalker/vcs-transport";
+import { isUrlNormalizeError, normalizeUrl, urlMatchedEntries } from "@statewalker/vcs-utils";
 import { GitApiError } from "../../errors/index.js";
 import { RemoteConfigStore } from "../../remote-config/index.js";
 import { TransportCommand } from "../../transport-command.js";
@@ -137,11 +138,17 @@ export class RemoteArchiveCommand extends TransportCommand<RemoteArchiveResult> 
       this.outputName !== undefined
         ? new ArchiveCommand(this.workingCopy).formatFromFilename(this.outputName)
         : undefined;
+    const config = RemoteConfigStore.from(this.workingCopy);
+    const url = config.remoteUrlOf(this.remote);
+    const compatibility = this.gitCompatibility();
+    const allowControlCharacters =
+      compatibility === "2.43" ? undefined : sidebandAllowControlCharacters(config, url);
     const options = {
       ...(formatHint ? { formatHint } : {}),
       ...(this.output ? { output: this.output } : {}),
+      compatibility,
+      ...(allowControlCharacters !== undefined ? { allowControlCharacters } : {}),
     };
-    const url = RemoteConfigStore.from(this.workingCopy).remoteUrlOf(this.remote);
     const remote = await this.prepareRemote(url);
     if (remote.kind === "bundle") {
       throw new GitApiError("fatal: operation not supported by protocol");
@@ -178,4 +185,27 @@ export class RemoteArchiveCommand extends TransportCommand<RemoteArchiveResult> 
       },
     );
   }
+}
+
+/**
+ * `sideband.allowControlCharacters` as transport.c's `sideband_apply_url_config` reads it for
+ * the remote's URL (`sideband.<url>.allowControlCharacters` by urlmatch, the plain key too):
+ * the last value read wins, a key without a value is true.
+ */
+function sidebandAllowControlCharacters(
+  config: RemoteConfigStore,
+  url: string,
+): string | boolean | undefined {
+  const entries = config.entriesWithPrefix("sideband.") ?? [];
+  const normalized = normalizeUrl(url);
+  const matched = isUrlNormalizeError(normalized)
+    ? entries
+        .filter((e) => e.key.indexOf(".", 9) < 0)
+        .map((entry) => ({ name: entry.key.slice(9), entry }))
+    : [...urlMatchedEntries(entries, "sideband", normalized)];
+  let value: string | boolean | undefined;
+  for (const { name, entry } of matched) {
+    if (name === "allowcontrolcharacters") value = entry.value ?? true;
+  }
+  return value;
 }

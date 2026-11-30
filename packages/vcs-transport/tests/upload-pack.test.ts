@@ -1,8 +1,10 @@
 /**
  * Upload-Pack (Server Fetch) Tests
  *
- * Ported from JGit's UploadPackTest.java — comprehensive tests for the
- * server-side fetch FSM covering:
+ * Unit tests of the server-side fetch FSM's handlers (mocked transport and repository),
+ * first sketched after JGit's UploadPackTest.java. JGit's cases themselves are ported as
+ * native twins, native git deciding each answer, in vcs-commands'
+ * `tests/jgit-upload-pack-native.test.ts` (statewalker/webrun-vcs#713). Covering:
  * - Shallow clone support
  * - Filter support (partial clone)
  * - Protocol V2 capabilities
