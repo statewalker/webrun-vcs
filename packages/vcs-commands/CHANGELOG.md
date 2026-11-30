@@ -1,5 +1,74 @@
 # @statewalker/vcs-commands
 
+## 0.16.0
+
+### Minor Changes
+
+- ffa9b0c: fast-import: `setCatBlobOutput(WritableStream)` is `--cat-blob-fd`, a second stream taking exactly the `cat-blob`/`ls`/`get-mark` answers (one awaited chunk per answer) while the rest stays on the output; `setMaxPackSize`, `setDepth`, `setBigFileThreshold`, `setActiveBranches` and `setExportPackEdges` accept git's pack options from the command line, checked as git checks them and otherwise ignored (objects stay loose; the edges file is created empty) (statewalker/webrun-vcs#563)
+
+### Patch Changes
+
+- f207675: A bare repository's index that cannot be read now makes every command reading it die as git does (`diff --cached`, `rev-parse :<path>`, `fsck`, `merge-index`, `ls-files`), instead of reading as an empty index. An index file smaller than its header and trailer is `IndexTooSmallError`, whose `linesAt(path)` gives git's `fatal: <path>: index file smaller than expected`; commands throw `IndexUnreadableError` with git's lines.
+  
+  A plain `read-tree <tree>` replaces such an index without reading it, as git does: `IndexFile.forgetUnreadable()` (called by `FileStagingStore.clear()`) lets the next write replace an index file that the last read refused. `write-tree` returns the death in its output.
+  
+  `read-tree` of a tree naming a subtree the repository lacks dies as git does (`fatal: unable to read tree (<id>)`, 2.43 without the parentheses: `ReadTreeCommand.setCompatibility`) instead of reading it as empty.
+- e9d9783: Long-running filter processes (`filter.<driver>.process`) now get native git's checkout metadata in two more places. `checkout --orphan <new> <start-point>` sends `ref=` and `treeish=` for the start point it checks out. Files coming back into a sparse checkout carry the metadata of the operation that writes them, as git's `check_updates` gives it: a fast-forward merge (`treeish=`), and `reset --hard` (`ref=` for a name under `refs/`, `treeish=`). merge-ort merges, `read-tree -mu` and `stash apply` send none, as in git.
+- 9eb5d41: `commit`, `commit --dry-run` and `status` check their config deaths (status colors, `status.showUntrackedFiles`, `column.ui`/`column.status`, `diff.submodule`) in one pass in the configuration's order, as git's `git_commit_config` → `git_status_config` → `git_diff_ui_config`; `clean` dies on a bad `clean.requireForce`, `color.interactive`, `color.interactive.<slot>` or `color.ui` in file order with `column.*`, as `git_clean_config` (statewalker/webrun-vcs#666)
+- faed455: `ext::` commands get the `GIT_DIR` and directory native git gives them in more setups. A lazy fetch from an `ext::` promisor remote now passes the working copy's repository like any fetch. An explicit `$GIT_DIR` without a worktree setting passes the value as given and keeps the starting directory. A bare repository discovered from a subdirectory gets its absolute path and stays in that subdirectory. To support this, the new `GitHostEnvironment.currentDirectory` gives the directory git started in, and `createNodeGitHostEnvironment({ currentDirectory })` sets it (default `process.cwd()`).
+- 14a30ca: fetch auto-follows lightweight tags of trees and blobs present after the fetch, as git's `find_non_local_tags`/`backfill_tags`; a tag of the empty tree counts as here before the fetch under git 2.43 compatibility only (statewalker/webrun-vcs#682)
+- 1a80819: numeric config values whose digits overflow `intmax_t`/`uintmax_t` die `out of range` whatever suffix follows, as git's `strtoimax`/`strtoumax` set ERANGE before `get_unit_factor` looks at the unit; new `parseGitIntWithReason` (statewalker/webrun-vcs#661)
+- ce737c0: Config reads follow git where JGit's `ConfigTest` cases showed differences (statewalker/webrun-vcs#706). An `include.path` (or a true `includeIf.<cond>.path`) without a value fails the including file as git's `config_error_nonbool` does: `error: missing value for 'include.path'`, then `bad config line <n>`. An include naming a directory, such as an empty `path=` inside an included file, fails the including file with git's `warning: unable to access '<dir>/': Is a directory` line. `ConfigParseError` gains `details` (`messages`, `included`) and `entriesBefore`. `git config --list` with `--file`/a scope prints the entries git read before such a death, and the include-depth death is an exit-128 result instead of a thrown `ConfigIncludeDepthError`. Under 2.43 compatibility, `--int` refuses `-9223372036854775808`: git 2.43 bounds the magnitude of a number.
+- 692f262: Picks now copy a commit whose author line git reads only in part (no `<email>`, or no date) as native git does, instead of refusing it. cherry-pick, the merge backend's picks and fixups, and `git history` write the stored line byte for byte. The places where git parses the line give git's own errors: `--committer-date-is-author-date` and `--ignore-date`, the `git commit --amend` that a squash or a reword runs, and the apply backend's `am --rebasing`. A `PersonIdent` read from such a line now keeps the line as `raw`. `copyPersonIdentVerbatim` marks it so `formatPersonIdent` writes it back unchanged; every other writer still refuses it.
+- 003dedd: `--max-pack-size`/`pack.packSizeLimit` follow-ups: `writePackSplit` takes a `spool` and streams each part through a temporary pack file instead of holding it (a blob over `bigFileThreshold` or a long reused entry is never held whole; packed entries give their `rawLength`); `multi-pack-index repack` and maintenance's loose-objects task split their packs at `pack.packSizeLimit` as git's pack-objects children do (`installPackParts`, `packSizeLimitOf`), the midx repack now with pack-objects' delta search and `pack.*` settings; `PackSet.packs()` gives `PackFile`s.
+- dbb2761: `git merge` follows native git in four more places. The reflog action names only the heads left after git's reduce_heads, so `merge <id> master` where `<id>` is an ancestor of master logs `merge master: Fast-forward`. `--ff-only` prints git's `advice.diverging` hint before its fatal line (2.43's and 2.5x's wording), unless `advice.diverging` is false. The MERGE_MSG `Conflicts:` block uses `core.commentChar`/`core.commentString`. `-s resolve` refuses with read-tree's plumbing lines (`Entry 'x' not uptodate. Cannot merge.`), and its trivial in-index merge checks the worktree as unpack-trees does before it gives up with `Merge requires file-level merging`.
+- 6fa8486: fetch demotes a merge entry that is no commit to not-for-merge only while FETCH_HEAD is written, as git's `store_updated_refs`: with `--no-write-fetch-head` or `--dry-run` it stays in the first pass (display order, git 2.43's per-ref transactions); every transaction mode now queues the refs in that pass order, git 2.5x's batch and `--atomic` included (statewalker/webrun-vcs#658)
+- 001972d: Refuse a packed-refs file as git's `create_snapshot` does before reading any ref: a first `#` line that is no `# pack-refs with:` header, a last record shorter than the hex width plus 2, or (in a file not claiming `sorted`) any such line. Commands die with git's `fatal: unexpected line in <path>: <line>` (exit 128), the hex width following the repository's object format.
+- 621a53d: `git rebase` follows native git in four more places. `--abort` with no rebase in progress is refused with `fatal: No rebase in progress?` (exit 128) instead of reporting an abort. A commit message edited in a rebase resolves `core.commentChar=auto` from the editor's text, as `git commit` does, so a squash chain's `#` lines survive when git picks another comment char. Under 2.5x compatibility, a pick that stops on a merge-ort conflict writes `rebase-merge/message` with its `# Conflicts:` list, and `--continue` hands that list to the editor. Under 2.43 compatibility, `--rebase-merges` labels a merged branch by its merge message, not by the branch decorating it. A stopped pick's `Conflicts:` list, in MERGE_MSG and `rebase-merge/message`, is commented with `core.commentChar`/`core.commentString`.
+- 1e3831e: `git remote set-head -a` asks the remote with `remote.<name>.uploadpack` as git's `transport_get` does: the configured program reaches the connector, an `ext::` remote's `setting remote service path not supported by protocol` warning goes to the new `RemoteSetHeadCommand.getWarnings()`, and under git 2.43 compatibility the report is 2.43's `<remote>/HEAD set to <branch>`. `git remote show`/`prune` print each legacy remote file's warning right before that remote's query, as git's per-remote `remote_get` does.
+- 7adb702: rename and copy detection dies as git's `diff_populate_filespec` (`fatal: unable to read <id>`, exit 128) on a blob it must compare but the repository lacks, where it scored it as empty; the plumbing diffs take `-l<n>` (`DiffPlumbingCommand.setRenameLimit`, `DiffTextOptions.renameLimit`), `diff-tree <commit>` too. Found by JGit's RenameDetectorTest, ported as native `git diff-tree` twins (statewalker/webrun-vcs#714)
+- d04a9cb: `git rev-list --objects` now works with `--bisect`, `--bisect-vars` and the new `--bisect-all` (`RevListCommand.setBisectAll`), as builtin/rev-list.c runs them. The bisection picks the commits first. With `--objects`, the objects of the picked commits follow them, without what the uninteresting side holds. `--bisect-all` lists every weighed commit, nearest to halfway first, decorated as git does, e.g. ` (tag: v1, dist=2)`. With `--bisect-vars`, that listing and a `------` line come before the variables. `--bisect-vars` alone prints its variables, as before.
+- 0d0a76a: A served push's `receive.autogc` no longer leaves a promisor fetcher on the served store that runs a `credential.helper` named by the served repository's configuration: while the auto maintenance runs, lazy fetches ask no configured helper, and the store's previous fetcher comes back afterwards (#694).
+- 4e143be: `SidebandRelay` (vcs-transport) ports git's `demultiplex_sideband` (statewalker/webrun-vcs#709). It writes what a git client prints for the side-band packets it reads:
+  - **Band 2:** each line as `remote: <line>` with git's eight-space suffix, a line split across packets held until its end, and a held line written with a newline at the flush.
+  - **Band 3:** the server's error as `remote: <message>`.
+  - **Refusals:** git's lines for a bad band, an empty packet, or the stream ending inside the side-band.
+  
+  git 2.5x masks control characters (`^G`, `^?`) and keeps ANSI color sequences unless `sideband.allowControlCharacters` says otherwise, while git 2.43 writes them raw (`compatibility`).
+  
+  `requestRemoteArchive` now relays through it. An archive stream that ends without its flush, or that holds an empty packet, now ends as git's does: `archive: unexpected disconnect while reading sideband packet` or `archive: protocol error: missing sideband designator`, exit 1. Before, it died with exit 128 or skipped the packet. `RemoteArchiveCommand` passes on the git version and the URL-matched `sideband.allowControlCharacters`.
+- efaf86d: upload-pack answers as git's on the points JGit's UploadPackTest, re-ported as native twins, found (statewalker/webrun-vcs#713): the v0 advertisement in `send_ref`'s order with `side-band`, `object-format=` and `agent=` (`no-done` only over stateless RPC), plain `side-band` packs; wants read after an advertisement of no ref, where only a hidden ref's own tip passes the `allow-*-sha1-in-want` checks; `ls-refs` dying on an unknown argument; v2's `shallow-info` header written before a `--shallow-since`/`--shallow-exclude` selecting nothing dies; an unshallowed commit counted as had, not packed again; `wanted-refs` in git 2.45+'s strmap order. Served under git 2.43 compatibility, `servedRepositoryOf` advertises a bare `object-info`, takes a `packfile-uris` argument without `uploadpack.blobPackfileUri` and lists `wanted-refs` in request order (`uploadPackBefore245`)
+- ca54aa2: `write-tree` checks entries' objects as cache-tree.c's `update_one` does: nothing below a valid cache-tree node whose tree is stored, and no skip-worktree entry when the repository has a promisor remote (`must_check_existence`), so a sparse partial clone writes its tree without fetching them, as native git. In a partial clone whose cache-tree is not fully valid the entries it does check are fetched first in one batch (`prefetch_cache_entries`, not under `--missing-ok`), and each check fetches what is still absent, so an invalidated index over filtered blobs is written as native git writes it; a promisor object no remote sends is git's `fatal: could not fetch <id> from promisor remote` (exit 128).
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [953b50d]
+- Updated dependencies [f207675]
+- Updated dependencies [9f2f735]
+- Updated dependencies [faed455]
+- Updated dependencies [14a30ca]
+- Updated dependencies [1a80819]
+- Updated dependencies [ce737c0]
+- Updated dependencies [692f262]
+- Updated dependencies [003dedd]
+- Updated dependencies [951ffc2]
+- Updated dependencies [6fa8486]
+- Updated dependencies [001972d]
+- Updated dependencies [2f42cfd]
+- Updated dependencies [1ad01c5]
+- Updated dependencies [4e143be]
+- Updated dependencies [62f3296]
+- Updated dependencies [efaf86d]
+- Updated dependencies [da98aad]
+- Updated dependencies [93ddd89]
+  - @statewalker/vcs-store-files@0.15.0
+  - @statewalker/vcs-store-mem@0.15.0
+  - @statewalker/vcs-transport@0.16.0
+  - @statewalker/vcs-working-tree@0.15.0
+  - @statewalker/vcs-utils@0.12.1
+  - @statewalker/vcs-core@0.15.0
+
 ## 0.15.1
 
 ### Patch Changes

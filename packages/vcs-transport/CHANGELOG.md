@@ -1,5 +1,37 @@
 # @statewalker/vcs-transport
 
+## 0.16.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+
+### Patch Changes
+
+- 953b50d: a tag backfill round negotiates as git's second fetch-pack: it lists every remote ref again (a new connection's ls-refs without prefixes) and counts as complete the refs stored by then, the first round's under git 2.43's per-ref transactions, only those from before the fetch with one transaction (git 2.51+, `--atomic`) or a dry run (statewalker/webrun-vcs#655)
+- 14a30ca: fetch auto-follows lightweight tags of trees and blobs present after the fetch, as git's `find_non_local_tags`/`backfill_tags`; a tag of the empty tree counts as here before the fetch under git 2.43 compatibility only (statewalker/webrun-vcs#682)
+- 6fa8486: fetch demotes a merge entry that is no commit to not-for-merge only while FETCH_HEAD is written, as git's `store_updated_refs`: with `--no-write-fetch-head` or `--dry-run` it stays in the first pass (display order, git 2.43's per-ref transactions); every transaction mode now queues the refs in that pass order, git 2.5x's batch and `--atomic` included (statewalker/webrun-vcs#658)
+- 4e143be: `SidebandRelay` (vcs-transport) ports git's `demultiplex_sideband` (statewalker/webrun-vcs#709). It writes what a git client prints for the side-band packets it reads:
+  - **Band 2:** each line as `remote: <line>` with git's eight-space suffix, a line split across packets held until its end, and a held line written with a newline at the flush.
+  - **Band 3:** the server's error as `remote: <message>`.
+  - **Refusals:** git's lines for a bad band, an empty packet, or the stream ending inside the side-band.
+  
+  git 2.5x masks control characters (`^G`, `^?`) and keeps ANSI color sequences unless `sideband.allowControlCharacters` says otherwise, while git 2.43 writes them raw (`compatibility`).
+  
+  `requestRemoteArchive` now relays through it. An archive stream that ends without its flush, or that holds an empty packet, now ends as git's does: `archive: unexpected disconnect while reading sideband packet` or `archive: protocol error: missing sideband designator`, exit 1. Before, it died with exit 128 or skipped the packet. `RemoteArchiveCommand` passes on the git version and the URL-matched `sideband.allowControlCharacters`.
+- efaf86d: upload-pack answers as git's on the points JGit's UploadPackTest, re-ported as native twins, found (statewalker/webrun-vcs#713): the v0 advertisement in `send_ref`'s order with `side-band`, `object-format=` and `agent=` (`no-done` only over stateless RPC), plain `side-band` packs; wants read after an advertisement of no ref, where only a hidden ref's own tip passes the `allow-*-sha1-in-want` checks; `ls-refs` dying on an unknown argument; v2's `shallow-info` header written before a `--shallow-since`/`--shallow-exclude` selecting nothing dies; an unshallowed commit counted as had, not packed again; `wanted-refs` in git 2.45+'s strmap order. Served under git 2.43 compatibility, `servedRepositoryOf` advertises a bare `object-info`, takes a `packfile-uris` argument without `uploadpack.blobPackfileUri` and lists `wanted-refs` in request order (`uploadPackBefore245`)
+- 93ddd89: fetch requests and `.promisor` contents follow git in three want-ref corners: a tag of a commit already wanted is still sought by name, a deepening fetch with nothing left lists every ref it passes to fetch-pack in a filtered pack's `.promisor`, and a short `branch.<name>.merge` value matches by `refname_match` (`refs/tags/<v>` too); `refnameMatch` moves to the utils (statewalker/webrun-vcs#675)
+- Updated dependencies [1a80819]
+- Updated dependencies [692f262]
+- Updated dependencies [003dedd]
+- Updated dependencies [951ffc2]
+- Updated dependencies [62f3296]
+- Updated dependencies [da98aad]
+  - @statewalker/vcs-utils@0.12.1
+  - @statewalker/vcs-core@0.15.0
+
 ## 0.15.1
 
 ### Patch Changes

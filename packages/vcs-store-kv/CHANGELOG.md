@@ -1,5 +1,28 @@
 # @statewalker/vcs-store-kv
 
+## 0.15.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies [f207675]
+- Updated dependencies [faed455]
+- Updated dependencies [1a80819]
+- Updated dependencies [692f262]
+- Updated dependencies [003dedd]
+- Updated dependencies [951ffc2]
+- Updated dependencies [62f3296]
+- Updated dependencies [da98aad]
+  - @statewalker/vcs-working-tree@0.15.0
+  - @statewalker/vcs-utils@0.12.1
+  - @statewalker/vcs-core@0.15.0
+
 ## 0.14.1
 
 ### Patch Changes

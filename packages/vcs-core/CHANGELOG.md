@@ -1,5 +1,20 @@
 # @statewalker/vcs-core
 
+## 0.15.0
+
+### Minor Changes
+
+- 62f3296: `createTreeFilesApi(history, { tree })`: a read-only, pinned `PosixFilesApi` over a git tree (a tree, commit or annotated tag id, or a ref name): `list` (recursive too), `listKinds`, `stats`, `lstat`, `exists`, ranged `read` that stops pulling the blob at the range's end, `readlink`; symlinks as links, gitlinks as empty directories with mode 160000, `lastModified` from the committer time; listing a partial clone fetches nothing. Writes reject with `ReadOnlyFilesError` (`EROFS`), a source naming no tree with `TreeSourceError` (statewalker/webrun-vcs#276)
+
+### Patch Changes
+
+- 692f262: Picks now copy a commit whose author line git reads only in part (no `<email>`, or no date) as native git does, instead of refusing it. cherry-pick, the merge backend's picks and fixups, and `git history` write the stored line byte for byte. The places where git parses the line give git's own errors: `--committer-date-is-author-date` and `--ignore-date`, the `git commit --amend` that a squash or a reword runs, and the apply backend's `am --rebasing`. A `PersonIdent` read from such a line now keeps the line as `raw`. `copyPersonIdentVerbatim` marks it so `formatPersonIdent` writes it back unchanged; every other writer still refuses it.
+- 003dedd: `--max-pack-size`/`pack.packSizeLimit` follow-ups: `writePackSplit` takes a `spool` and streams each part through a temporary pack file instead of holding it (a blob over `bigFileThreshold` or a long reused entry is never held whole; packed entries give their `rawLength`); `multi-pack-index repack` and maintenance's loose-objects task split their packs at `pack.packSizeLimit` as git's pack-objects children do (`installPackParts`, `packSizeLimitOf`), the midx repack now with pack-objects' delta search and `pack.*` settings; `PackSet.packs()` gives `PackFile`s.
+- 951ffc2: Multi-pack-index bitmaps follow git more closely: an incremental layer's bitmap takes a base commit's stored bitmap from the base layers instead of walking the base history (same bytes, much less work); the commit walk that selects a midx bitmap's commits leaves out promisor-pack objects, as git's `find_commits_for_midx_bitmap` does, so a partial clone's midx bitmap equals git's; and `multi-pack-index write`/`compact` die as git on a `pack.writeBitmapHashCache` or `pack.writeBitmapLookupTable` that is no boolean.
+- da98aad: `historyWithPromisorFetcher`'s view rebuilds the store's `compat` over the view's objects (`CompatObjects.withObjects`), so a compat read through upload-pack's lazy-fetch view fetches with the view's fetcher, never the store's; a compat that cannot be rebound is not offered through the view (#700).
+- Updated dependencies [1a80819]
+  - @statewalker/vcs-utils@0.12.1
+
 ## 0.14.1
 
 ### Patch Changes
