@@ -8,6 +8,7 @@ import { isHexObjectId, type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalk
 import type { RemoteRef } from "../fetch-client/index.js";
 import { isNullId } from "../protocol/object-format.js";
 import type { AbbrevLengths } from "../summary/index.js";
+import { refnameMatch } from "../utils/index.js";
 import { pushStatusParts } from "./push-status.js";
 
 /** A refspec could not be resolved (git's push dies before it connects to send anything). */
@@ -164,20 +165,6 @@ function unqualifiedDestination(dst: string, src: string): PushRefspecError {
       "\n" +
       "Neither worked, so we gave up. You must fully qualify the ref.",
   );
-}
-// git's ref_rev_parse_rules, used to match a short name to a full one
-const RULES = [
-  "%s",
-  "refs/%s",
-  "refs/tags/%s",
-  "refs/heads/%s",
-  "refs/remotes/%s",
-  "refs/remotes/%s/HEAD",
-];
-
-/** Whether `abbrev` names `full` under git's rev-parse rules (`main` → `refs/heads/main`). */
-export function refnameMatch(abbrev: string, full: string): boolean {
-  return RULES.some((rule) => rule.replace("%s", abbrev) === full);
 }
 
 /**
