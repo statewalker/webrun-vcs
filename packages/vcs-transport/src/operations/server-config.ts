@@ -107,7 +107,7 @@ export interface ServerConfigSettings {
   /** `transfer.advertiseSID` (git's default: false) */
   advertiseSID?: boolean;
   /** `transfer.advertiseObjectInfo` (git's default: false): v2 `object-info` advertised and served */
-  advertiseObjectInfo?: boolean;
+  advertiseObjectInfo?: boolean | "legacy";
   /**
    * `uploadpack.advertiseBundleURIs` true: the `bundle.*` lines the v2 `bundle-uri` command
    * answers with (`<key>=<value>`, config order; a key without a value or with an empty one is
