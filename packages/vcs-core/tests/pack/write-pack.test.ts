@@ -654,6 +654,147 @@ describe("writePackSplit (pack-objects --max-pack-size)", () => {
     expect(parts.flatMap((p) => p.entries).some((e) => e.reused && e.kind === 6)).toBe(true);
   });
 
+  /**
+   * A spool over an in-memory FilesApi that counts each part's bytes as `writePackSplit` hands
+   * them over (`spooled`), and a FilesApi of a source pack counting what its second read of a
+   * long entry has given (`raw()` checks the CRC in a first pass, then streams).
+   */
+  function countingSpool() {
+    const files = createInMemoryFilesApi();
+    const state = { spooled: 0 };
+    const spoolFiles = new Proxy(files, {
+      get(target, prop, receiver) {
+        if (prop === "write")
+          return async (
+            path: string,
+            content: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+          ) => {
+            const held: Uint8Array[] = [];
+            for await (const c of content) {
+              state.spooled += c.length;
+              held.push(c.slice());
+            }
+            return target.write(path, held);
+          };
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    return { state, spool: { files: spoolFiles, dir: "/spool" }, files };
+  }
+
+  it("with a spool, streams each part (a big blob, a long reused entry) and writes the held bytes", async () => {
+    const MiB = 1024 * 1024;
+    const objects = memObjects();
+    const bigData = noise(11, 3 * MiB);
+    const big = await blob(objects, bigData);
+    const ids = [await blob(objects, "one\n"), big, await blob(objects, "two\n")];
+    for (let i = 0; i < 6; i++) ids.push(await blob(objects, noise(20 + i, 300 * 1024)));
+    const options = { bigFileThreshold: MiB };
+    const limit = 2 * MiB;
+
+    // the big blob is read in 64 KiB pieces: how far ahead of the spool its reads get
+    const { state, spool, files } = countingSpool();
+    let read = 0;
+    let gap = 0;
+    const chunked: GitObjects = new Proxy(objects, {
+      get(target, prop, receiver) {
+        if (prop === "getNow") return undefined;
+        if (prop !== "get") return Reflect.get(target, prop, receiver);
+        return async (id: string) => {
+          const o = await target.get(id);
+          if (!o || id !== big) return o;
+          return {
+            ...o,
+            bytes: undefined,
+            content: (async function* () {
+              for (let at = 0; at < bigData.length; at += 64 * 1024) {
+                read += Math.min(64 * 1024, bigData.length - at);
+                gap = Math.max(gap, read - state.spooled);
+                yield bigData.subarray(at, at + 64 * 1024);
+              }
+            })(),
+          };
+        };
+      },
+    });
+    const held = await split(objects, ids, options, limit);
+    const parts = [];
+    for await (const part of writePackSplit(chunked, ids, {
+      ...options,
+      maxPackSize: limit,
+      spool,
+    }))
+      parts.push({ ...part, bytes: await collect(part.chunks) });
+    expect(read).toBe(bigData.length);
+    // never more than a piece or two ahead (deflate's buffers), never the whole blob
+    expect(gap).toBeLessThan(MiB / 2);
+    expect(parts.map((p) => p.count)).toEqual(held.map((p) => p.count));
+    for (let k = 0; k < held.length; k++) {
+      const want = await collect((held[k] as (typeof held)[number]).chunks);
+      expect(
+        Buffer.from((parts[k] as (typeof parts)[number]).bytes).equals(Buffer.from(want)),
+      ).toBe(true);
+      expect(parts[k]?.entries).toEqual(held[k]?.entries);
+    }
+    // the spool files are gone
+    const left: string[] = [];
+    for await (const e of files.list("/spool")) left.push(e.name);
+    expect(left).toEqual([]);
+    await checkParts(objects, ids, held, limit);
+
+    // reused from a pack: the big entry is copied through raw() as it is read
+    const source = createInMemoryFilesApi();
+    await installPack(source, "/src", chunks(await collect(writePack(objects, ids, {})), 4096));
+    let second = 0;
+    let reads = 0;
+    let before = 0;
+    const counted = new Proxy(source, {
+      get(target, prop, receiver) {
+        if (prop !== "read") return Reflect.get(target, prop, receiver);
+        return (path: string, o?: { start?: number; length?: number }) => {
+          const it = target.read(path, o);
+          if (!o?.length || o.length < MiB) return it;
+          const pass = reads++;
+          return (async function* () {
+            // in 64 KiB pieces, as a file system reads them
+            for await (const whole of it)
+              for (let at = 0; at < whole.length; at += 64 * 1024) {
+                const c = whole.subarray(at, at + 64 * 1024);
+                if (pass % 2 === 1) {
+                  second += c.length;
+                  gap = Math.max(gap, second - (state.spooled - before));
+                }
+                yield c;
+              }
+          })();
+        };
+      },
+    });
+    const packs = await openPackSet(counted, "/src");
+    const heldReused = await split(objects, ids, { ...options, packs }, limit);
+    gap = 0;
+    second = 0;
+    reads = 0;
+    before = state.spooled;
+    const reused = [];
+    for await (const part of writePackSplit(objects, ids, {
+      ...options,
+      packs,
+      maxPackSize: limit,
+      spool,
+    }))
+      reused.push(await collect(part.chunks));
+    expect(second).toBeGreaterThan(2 * MiB);
+    expect(gap).toBeLessThan(MiB / 2);
+    expect(reused.length).toBe(heldReused.length);
+    for (let k = 0; k < reused.length; k++)
+      expect(
+        Buffer.from(reused[k] as Uint8Array).equals(
+          Buffer.from(await collect((heldReused[k] as (typeof heldReused)[number]).chunks)),
+        ),
+      ).toBe(true);
+  });
+
   it("an object larger than the limit gets a pack of its own", async () => {
     const objects = memObjects();
     const big = await blob(objects, noise(3, 5000));

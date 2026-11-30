@@ -10,6 +10,7 @@
  * worktree-prune, rerere-gc, geometric-repack, the 2.5x default strategy) run against 2.5x only.
  */
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -467,6 +468,28 @@ describeGit("git maintenance run twins", () => {
       await run("2", "one");
       r.blob("data-B");
       await run("2", "two");
+    });
+
+    it("pack.packSizeLimit splits the loose pack as pack-objects does", async () => {
+      const { caseDir, r } = history("loose-size-limit");
+      r.git(["repack", "-adkq"]);
+      // about 2.4 MiB of incompressible loose blobs: three loose packs at 1 MiB
+      for (let i = 0; i < 4; i++)
+        r.commit(`big${i}`, { [`big${i}.t`]: randomBytes(450 * 1024).toString("base64") });
+      for (const limit of ["1m", "100k"]) {
+        const o = await twins(
+          caseDir,
+          {
+            args: ["--task=loose-objects"],
+            ours: (c) => c.addTask("loose-objects"),
+            config: { "pack.packSizeLimit": limit },
+          },
+          `limit-${limit}`,
+        );
+        expect(o.ours.snapshot.packs.filter((p) => p.prefix === "loose").length).toBeGreaterThan(1);
+        // 100k: pack-objects' "minimum pack size limit is 1 MiB" warning
+        expect(o.ours.stderr).toBe(o.native.stderr);
+      }
     });
 
     it25x('t7900-maintenance.sh: "maintenance.loose-objects.batchSize"', async () => {
