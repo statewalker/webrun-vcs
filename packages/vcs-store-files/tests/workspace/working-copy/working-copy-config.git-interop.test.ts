@@ -815,6 +815,51 @@ describe("GitWorkingCopyConfig <-> native git", () => {
       );
     });
 
+    // statewalker/webrun-vcs#657: the line's inline variable changed too
+    it("splits a header line whose inline variable a later set changes", async () => {
+      await inOrder(
+        "[a] [b] z = 2\n",
+        (c) => {
+          c.set("a.x", "v");
+          c.set("b.z", "w");
+        },
+        [
+          ["a.x", "v"],
+          ["b.z", "w"],
+        ],
+        ["a.x", "b.z"],
+      );
+      // the other order gives git the same bytes
+      await inOrder(
+        "[a] [b] z = 2\n",
+        (c) => {
+          c.set("b.z", "w");
+          c.set("a.x", "v");
+        },
+        [
+          ["b.z", "w"],
+          ["a.x", "v"],
+        ],
+        ["a.x", "b.z"],
+      );
+    });
+
+    // statewalker/webrun-vcs#657: remove_section matches the line's first header
+    it("removes a header line from its first header to the next header", async () => {
+      await inOrder(
+        "[a][b]\n\tz = 1\n",
+        (c) => {
+          c.set("b.k", "1");
+          c.unsetSection("a");
+        },
+        [
+          ["b.k", "1"],
+          ["--remove-section", "a"],
+        ],
+        ["a.x", "b.z", "b.k"],
+      );
+    });
+
     it("copies a section with values added before the copy (git branch -c)", async () => {
       await inOrder(
         '[branch "feat"]\n\tm = 1\n[branch "feat2"]\n\tm = 0\n',

@@ -65,6 +65,7 @@ export function configFilesApiOf(
     ...(posix.lstat && posix.readlink
       ? { lstat: posix.lstat.bind(posix), readlink: posix.readlink.bind(posix) }
       : {}),
+    kind: async (path) => (await files.stats(path))?.kind,
   };
 }
 
@@ -109,9 +110,26 @@ export class ConfigParseError extends Error {
     readonly file: string,
     /** The line git names, from 1 */
     readonly line: number,
+    /**
+     * What git prints before its `fatal:` line (`error: missing value for 'include.path'`,
+     * `warning: unable to access '<dir>/': Is a directory`), and whether the file is one an
+     * include brought in (its `file` is then the name git gives it, not the file read)
+     */
+    readonly details: { messages?: readonly string[]; included?: boolean } = {},
   ) {
     super(`bad config line ${line} in file ${file}`);
     this.name = "ConfigParseError";
+  }
+
+  /**
+   * The entries read before git died, in order, where they are known (an include's failure in
+   * the file loaded): what `git config --list` prints before its `fatal:` line
+   */
+  entriesBefore?: (ConfigValueOrigin & { key: string })[];
+
+  /** The lines before git's `fatal:` line (none for a line git cannot parse) */
+  get messages(): readonly string[] {
+    return this.details.messages ?? [];
   }
 }
 
@@ -146,6 +164,11 @@ export interface ConfigFilesApi {
   lstat?(path: string): Promise<{ kind: string; size?: number } | undefined>;
   /** The target of the symbolic link at `path` (followed by `includes: "files"`) */
   readlink?(path: string): Promise<Uint8Array | undefined>;
+  /**
+   * What `path` is, through its symbolic links (`directory`, `file`; undefined when absent):
+   * an include naming a directory fails the including file, as git's `fopen_or_warn`
+   */
+  kind?(path: string): Promise<string | undefined>;
 }
 
 /**
@@ -582,13 +605,37 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
       path: this.configPath,
       scope: "local",
     };
+    let lineEnd = 0;
     for (const line of this.lines) {
+      lineEnd += physicalLines(line);
       const key = keyOfLine(line);
       if (key === undefined || !isIncludeKey(key)) continue;
       const value =
         line.kind === "entry" ? line.value : line.kind === "section" ? line.inlineValue : undefined;
       const entries: ConfigEntry[] = [];
-      await r.include(key, value, source, entries, 1);
+      try {
+        await r.include(key, value, source, entries, 1, false, {
+          file: originName(this.configPath),
+          line: lineEnd,
+          valueless: writtenValueOfLine(line) === undefined,
+          included: false,
+        });
+      } catch (error) {
+        if (error instanceof ConfigParseError || error instanceof ConfigIncludeDepthError) {
+          // what git's callback was given before it died (`git config --list` prints them):
+          // the chain up to this line, and what its include brought in so far
+          this.includedEntries.set(line, entries);
+          this.resolvedCache = undefined;
+          const all = this.resolved();
+          this.resolvedCache = undefined;
+          const own = originName(this.configPath);
+          const at = all.findIndex(
+            (e) => e.scope === "local" && e.origin?.file === own && e.origin.line === lineEnd,
+          );
+          error.entriesBefore = all.slice(0, at + 1 + entries.length).map(originEntry);
+        }
+        throw error;
+      }
       if (entries.length > 0) this.includedEntries.set(line, entries);
     }
     if (!reader && r.branchUsed) this.headSeen = { ref: await r.headRef() };
@@ -795,23 +842,7 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
    * ```
    */
   listWithOrigin(): (ConfigValueOrigin & { key: string })[] {
-    return this.resolved().map((e) =>
-      e.origin
-        ? {
-            key: e.key,
-            value: e.value,
-            text: e.origin.text,
-            ...(e.origin.file !== undefined ? { file: e.origin.file } : {}),
-            ...(e.origin.line !== undefined ? { line: e.origin.line } : {}),
-            ...(e.scope ? { scope: e.scope } : {}),
-          }
-        : {
-            key: e.key,
-            value: e.value,
-            text: e.value === true ? undefined : String(e.value),
-            ...(e.scope ? { scope: e.scope } : {}),
-          },
-    );
+    return this.resolved().map(originEntry);
   }
 
   /**
@@ -1018,12 +1049,21 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
     if (this.editsLines()) {
       // git's remove_section: from each header naming the section to the next header,
       // every line goes (comments and blank lines too)
+      // (a header line goes whole when its first header names the section: the other
+      // headers on it, and the variables under them, go too)
       let removing = false;
+      const affected = new Set([canonical]);
       this.lines = this.lines.filter((line) => {
         if (line.kind === "section") removing = headerNames(line.text, canonical) > 0;
+        if (removing) {
+          const section = sectionOfLine(line);
+          if (section !== undefined) affected.add(section);
+          if (line.kind === "section")
+            for (const prior of line.priorSections ?? []) affected.add(prior);
+        }
         return !removing;
       });
-      this.reparseSections([canonical]);
+      this.reparseSections([...affected]);
       return;
     }
     this.removedSections.add(canonical);
@@ -1576,10 +1616,9 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
     this.lines.forEach((line, index) => {
       if (removed[index] || droppedLine(line)) return;
       if (line.kind === "section") {
-        const asRead =
-          !kept.has(index) &&
-          !keptSection.has(index) &&
-          !(line.inlineKey !== undefined && this.dirtyKeys.has(line.inlineKey));
+        // a header line whose inline variable changes is still split after its headers (git
+        // copies the file up to the header's end whatever it then writes for the variable)
+        const asRead = !kept.has(index) && !keptSection.has(index);
         if (asRead) {
           line.priorSections?.forEach((prior, at) => {
             insertionPoint.set(prior, index);
@@ -1611,6 +1650,27 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
     };
     // whether the last line written is one git writes anew (it ends it with a newline)
     let rewroteLast = false;
+    // A header line (`text`, the line at `index` as written), split after each of its headers
+    // that gets new lines there (splitAt keeps a section only while its insertion point is a
+    // header of this line)
+    const emitHeaderText = (text: string, index: number): void => {
+      const splits = [...splitAt]
+        .filter(([s2]) => insertionPoint.get(s2) === index && pendingBySection.has(s2))
+        .sort((x, y) => x[1] - y[1]);
+      if (splits.length === 0) {
+        out.push(text);
+        return;
+      }
+      const ends = headerEnds(text);
+      let from = 0;
+      for (const [s2, at] of splits) {
+        out.push(text.slice(from, ends[at]));
+        out.push(...pendingLines(s2));
+        filledSections.add(s2);
+        from = ends[at] ?? text.length;
+      }
+      out.push(text.slice(from));
+    };
 
     this.lines.forEach((line, index) => {
       const section = sectionOfLine(line);
@@ -1642,31 +1702,15 @@ export class GitWorkingCopyConfig implements WorkingCopyConfig {
           const key = line.inlineKey;
           const slot = slotOf(key, line);
           if (slot?.kind === "keep") {
-            out.push(text);
+            emitHeaderText(text, index);
           } else {
-            out.push(headerOnly(text));
+            emitHeaderText(headerOnly(text), index);
             if (slot?.kind === "write") out.push(formatEntry(nameOf(key), slot.value));
             else if (!slot && !this.relocated.has(key)) emitValues(key);
             rewroteLast = true;
           }
         } else {
-          // splitAt keeps a section only while its insertion point is a header of this line
-          const splits = [...splitAt]
-            .filter(([s2]) => insertionPoint.get(s2) === index && pendingBySection.has(s2))
-            .sort((x, y) => x[1] - y[1]);
-          if (splits.length > 0) {
-            const ends = headerEnds(text);
-            let from = 0;
-            for (const [s2, at] of splits) {
-              out.push(text.slice(from, ends[at]));
-              out.push(...pendingLines(s2));
-              filledSections.add(s2);
-              from = ends[at] ?? text.length;
-            }
-            out.push(text.slice(from));
-          } else {
-            out.push(text);
-          }
+          emitHeaderText(text, index);
           rewroteLast = keptSection.has(index);
         }
       }
@@ -1815,6 +1859,21 @@ export class ConfigIncludeDepthError extends Error {
     );
     this.name = "ConfigIncludeDepthError";
   }
+
+  /** The entries read before git died (see {@link ConfigParseError.entriesBefore}) */
+  entriesBefore?: (ConfigValueOrigin & { key: string })[];
+}
+
+/** Where an include directive was read from a file (for git's `bad config line` death). */
+interface IncludeLine {
+  /** The including file as git names it */
+  file: string;
+  /** Its line, as git counts them */
+  line: number;
+  /** The directive has no `=` (a valueless `path`) */
+  valueless: boolean;
+  /** The including file was itself included */
+  included: boolean;
 }
 
 /** git's lines for command-line config whose include git refuses (`error:` + `fatal:`). */
@@ -1833,6 +1892,25 @@ const commandLineFailure = (reason: string) =>
 export function showOrigin(entry: { file?: string; scope?: ConfigScope }): string {
   if (entry.file !== undefined) return `file:${entry.file}`;
   return entry.scope === "command" ? "command line:" : "";
+}
+
+/** An entry of the chain as {@link GitWorkingCopyConfig.listWithOrigin} gives it. */
+function originEntry(e: ConfigEntry): ConfigValueOrigin & { key: string } {
+  return e.origin
+    ? {
+        key: e.key,
+        value: e.value,
+        text: e.origin.text,
+        ...(e.origin.file !== undefined ? { file: e.origin.file } : {}),
+        ...(e.origin.line !== undefined ? { line: e.origin.line } : {}),
+        ...(e.scope ? { scope: e.scope } : {}),
+      }
+    : {
+        key: e.key,
+        value: e.value,
+        text: e.value === true ? undefined : String(e.value),
+        ...(e.scope ? { scope: e.scope } : {}),
+      };
 }
 
 /** One value of the chain. */
@@ -2111,7 +2189,9 @@ class ChainReader {
     if (!content) return;
     const { lines, errorLine } = parseConfigText(decodeGitPatternFile(content));
     const file = source.name ?? originName(source.path, source.host);
-    if (errorLine !== undefined) throw new ConfigParseError(file, errorLine);
+    if (errorLine !== undefined) {
+      throw new ConfigParseError(file, errorLine, { included: depth > 0 });
+    }
     let lineEnd = 0;
     for (const line of lines) {
       lineEnd += physicalLines(line);
@@ -2147,7 +2227,12 @@ class ChainReader {
         });
       }
       if (this.followIncludes && isIncludeKey(key)) {
-        await this.include(key, value, source, out, depth + 1, forbidRemoteUrls);
+        await this.include(key, value, source, out, depth + 1, forbidRemoteUrls, {
+          file,
+          line: lineEnd,
+          valueless: writtenValueOfLine(line) === undefined,
+          included: depth > 0,
+        });
       }
     }
   }
@@ -2184,8 +2269,10 @@ class ChainReader {
     out: ConfigEntry[],
     depth: number,
     forbidRemoteUrls = false,
+    /** The including file's line, when the directive is read from a file */
+    at?: IncludeLine,
   ): Promise<void> {
-    if (typeof value !== "string" || value === "") return;
+    if (typeof value !== "string" && !at?.valueless) return;
     let forbid = forbidRemoteUrls;
     if (key !== "include.path") {
       const condition = key.slice("includeif.".length, -".path".length);
@@ -2194,8 +2281,28 @@ class ChainReader {
       // no remote URL (git swaps in forbid_remote_url for it and what it includes)
       if (this.unconditionalRemoteUrl) forbid = true;
     }
+    // handle_path_include: a path without a value is config_error_nonbool, which fails the
+    // including file's parse at its line
+    if (at?.valueless) {
+      throw new ConfigParseError(at.file, at.line, {
+        messages: [`error: missing value for '${key}'`],
+        included: at.included,
+      });
+    }
+    if (typeof value !== "string") return;
+    // an empty path is relative: the including file's directory as git names the file, which
+    // a name without a directory leaves empty (access("") fails: nothing is included)
+    if (value === "" && (!at || dirOf(at.file) === "")) return;
     const target = await this.resolvePath(value, from);
     if (!target) return;
+    // a path naming a directory fails to open (git's fopen_or_warn), failing the including file
+    if (at && !from.commandLine && (await this.isDirectory(target))) {
+      const name = target.name ?? originName(target.path, target.host);
+      throw new ConfigParseError(at.file, at.line, {
+        messages: [`warning: unable to access '${name}': Is a directory`],
+        included: at.included,
+      });
+    }
     // handle_path_include: a command-line include naming a directory fails to open (git's
     // fopen_or_warn), and so does the command line
     if (from.commandLine && target.host && this.env?.statFile) {
@@ -2214,6 +2321,17 @@ class ChainReader {
       );
     }
     await this.readFile(target, out, depth, forbid);
+  }
+
+  /** Whether an include's target is a directory (through its links). */
+  private async isDirectory(target: ConfigSource): Promise<boolean> {
+    if (target.host) {
+      const stat = await this.env?.statFile?.(target.path).catch(() => undefined);
+      return stat?.kind === "directory";
+    }
+    const files = (this.config as unknown as { files: ConfigFilesApi }).files;
+    const kind = await files.kind?.(target.path).catch(() => undefined);
+    return kind === "directory";
   }
 
   /** git's `handle_path_include`: `~/` in the home, a relative path beside `from`. */
