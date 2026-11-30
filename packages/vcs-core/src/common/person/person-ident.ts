@@ -21,7 +21,19 @@ export interface PersonIdent {
    * no date and zone (git's "person only", which `show_ident_date` prints as time 0, zone
    * `+0000`). The timestamp is then the one git's walks order by (commit.c
    * `parse_commit_date`: the number after the line's last `>`, else 0) and the zone `+0000`;
-   * printers show no date. git walks and prints such objects; writers refuse such an ident.
+   * printers show no date. git walks and prints such objects; writers refuse such an ident
+   * unless it is marked {@link verbatim}.
    */
   malformed?: "ident" | "date";
+  /**
+   * The line as it is stored (after `author `/`committer `/`tagger `), kept only with
+   * {@link malformed}: the text a writer copies for a {@link verbatim} ident.
+   */
+  raw?: string;
+  /**
+   * Set only by a writer that copies a stored line as git does (sequencer.c `get_author` →
+   * `commit_tree_extended`, replay.c): a malformed ident so marked is written as its
+   * {@link raw} line instead of being refused. Readers never set it.
+   */
+  verbatim?: true;
 }

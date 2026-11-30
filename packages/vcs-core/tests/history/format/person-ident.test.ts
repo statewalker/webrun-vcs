@@ -4,7 +4,11 @@
  * (statewalker/webrun-vcs#647, `tests/malformed-idents-native.test.ts` in vcs-commands).
  */
 import { describe, expect, it } from "vitest";
-import { formatPersonIdent, parsePersonIdent } from "../../../src/index.js";
+import {
+  copyPersonIdentVerbatim,
+  formatPersonIdent,
+  parsePersonIdent,
+} from "../../../src/index.js";
 
 describe("parsePersonIdent", () => {
   it("reads a well-formed line", () => {
@@ -37,6 +41,7 @@ describe("parsePersonIdent", () => {
         timestamp: 0,
         tzOffset: "+0000",
         malformed: "ident",
+        raw: line,
       });
     }
   });
@@ -54,6 +59,7 @@ describe("parsePersonIdent", () => {
         timestamp,
         tzOffset: "+0000",
         malformed: "date",
+        raw: line,
       });
     }
   });
@@ -65,10 +71,22 @@ describe("parsePersonIdent", () => {
       timestamp: 1700000005,
       tzOffset: "+0000",
       malformed: "ident",
+      raw: "C c@x> 1700000005 +0000",
     });
   });
 
   it("refuses to write a malformed ident", () => {
     expect(() => formatPersonIdent(parsePersonIdent("A <a@x>"))).toThrow(/malformed/);
+  });
+
+  it("writes a malformed ident marked to be copied as its stored line (statewalker/webrun-vcs#697)", () => {
+    for (const line of ["Bad Author", "Bad <b@x>", ""]) {
+      expect(formatPersonIdent(copyPersonIdentVerbatim(parsePersonIdent(line)))).toBe(line);
+    }
+    const good = parsePersonIdent("A <a@x> 1 +0000");
+    expect(copyPersonIdentVerbatim(good)).toBe(good);
+    // a copy changed by a writer that parses the ident is no longer the stored line
+    const { raw: _, ...noRaw } = copyPersonIdentVerbatim(parsePersonIdent("Bad"));
+    expect(() => formatPersonIdent(noRaw)).toThrow(/malformed/);
   });
 });
