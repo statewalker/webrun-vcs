@@ -247,6 +247,11 @@ export interface DiffTextOptions
    */
   renameCountLastSpan?: boolean;
   /**
+   * `-l<n>`: the rename limit, as {@link DiffCommand.setRenameLimit} (which wins); here so a
+   * diff built per commit (`git log`, `diff-tree <commit>`) takes it too
+   */
+  renameLimit?: number;
+  /**
    * With whitespace-ignoring options (`-w`, `-b`, `--ignore-space-at-eol`,
    * `--ignore-cr-at-eol`), `--name-only` and `--name-status` list only the files whose patch
    * shows a change, as git 2.5x does (default true; false lists every changed file, as
@@ -3554,7 +3559,10 @@ export class DiffCommand extends GitCommand<DiffEntry[]> {
     for (const e of destinations) byPath.set(`d:${e.newPath}`, e);
     const unmodifiedSet = new Set(unmodified);
     const limit =
-      this.renameLimit ?? intValue(this.config.value("diff.renameLimit")) ?? DEFAULT_RENAME_LIMIT;
+      this.renameLimit ??
+      this.textOptions.renameLimit ??
+      intValue(this.config.value("diff.renameLimit")) ??
+      DEFAULT_RENAME_LIMIT;
     let needed = 0;
     let degraded = false;
     const pairs = await detectRenames(

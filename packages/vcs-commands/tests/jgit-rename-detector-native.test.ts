@@ -452,5 +452,23 @@ describeGit("JGit RenameDetectorTest, against native git diff-tree", () => {
       ["-M", "-l2"],
       ["-M", "-l0"],
     ]);
+    // the same over one commit (diff-tree <commit>, each commit's diff against its parent)
+    const parent = git(t.dir, ["commit-tree", t.a], "old\n");
+    const commit = git(t.dir, ["commit-tree", t.b, "-p", parent], "new\n");
+    for (const flags of [
+      ["-M", "-l1"],
+      ["-M", "-l2"],
+    ]) {
+      const args = ["diff-tree", "-r", "-z", ...flags, commit];
+      const native = runNative(t.dir, env(), args);
+      const ours = await runOurs(await openOurs(t.dir), args, undefined, {
+        renameCountLastSpan: COUNT_LAST_SPAN,
+      });
+      expect({ args, status: ours.status, stdout: ours.stdout }).toEqual({
+        args,
+        status: native.status,
+        stdout: native.stdout,
+      });
+    }
   });
 });
