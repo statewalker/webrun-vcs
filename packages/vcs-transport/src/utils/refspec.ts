@@ -288,3 +288,18 @@ export function defaultFetchRefSpec(remoteName: string): RefSpec {
 export function defaultPushRefSpec(): RefSpec {
   return parseRefSpec(":");
 }
+
+// git's ref_rev_parse_rules, used to match a short name to a full one
+const REV_PARSE_RULES = [
+  "%s",
+  "refs/%s",
+  "refs/tags/%s",
+  "refs/heads/%s",
+  "refs/remotes/%s",
+  "refs/remotes/%s/HEAD",
+];
+
+/** Whether `abbrev` names `full` under git's rev-parse rules (`main` → `refs/heads/main`). */
+export function refnameMatch(abbrev: string, full: string): boolean {
+  return REV_PARSE_RULES.some((rule) => rule.replace("%s", () => abbrev) === full);
+}
