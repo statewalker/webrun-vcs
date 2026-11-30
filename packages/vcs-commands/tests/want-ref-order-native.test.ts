@@ -38,11 +38,14 @@ const describeGit = nativeGitAvailable() && process.platform === "linux" ? descr
 
 let root: string;
 let srv: string;
-/** The git on PATH's version, as our compatibility */
+/**
+ * The git on PATH's version, as our compatibility: batched fetch ref updates (and so a tag
+ * backfill that finds no new ref stored) came with git 2.51 (0e358de64a)
+ */
 const nativeCompatibility: "2.43" | "2.56" = (() => {
   if (!nativeGitAvailable()) return "2.56";
   const m = /git version (\d+)\.(\d+)/.exec(gitOut("/", "/", ["--version"]));
-  return m && (Number(m[1]) > 2 || Number(m[2]) >= 50) ? "2.56" : "2.43";
+  return m && (Number(m[1]) > 2 || Number(m[2]) >= 51) ? "2.56" : "2.43";
 })();
 let counter = 0;
 const git = (cwd: string, ...args: string[]) => gitOut(root, cwd, args);
