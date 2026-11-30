@@ -14,7 +14,11 @@
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBasePathResolver, serveGitConnection } from "@statewalker/vcs-transport";
+import {
+  createBasePathResolver,
+  createServedFetchHandler,
+  serveGitConnection,
+} from "@statewalker/vcs-transport";
 import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
@@ -124,48 +128,71 @@ describeGit("a served push's receive.autogc and the served store's promisor fetc
   }, 60_000);
 
   for (const compatibility of ["2.43", "2.56"] as const) {
-    it(`served over git:// (${compatibility}): no helper runs, the fetcher comes back`, async () => {
-      const t = setup();
-      let opened: OpenedRepository | undefined;
-      let before: unknown = "unset";
-      const resolveRepository = createBasePathResolver({
-        files: createNodeFilesApi({ rootDir: root }),
-        exportAll: true,
-        openRepository: async (gitDir) => {
-          const host = await openOurs(root, hostEnvironment(compatibility), undefined, "host");
-          const o = await openLocalRemote(host.workingCopy, `..${gitDir}`).catch(() => undefined);
-          if (!o) return undefined;
-          opened = o;
-          before = o.history.objects?.promisor?.fetcher;
-          const hooks = remoteHookSession(host.workingCopy, o);
-          return servedRepositoryOf(o, hooks ? { hooks } : {});
-        },
-      });
-      const daemon = await startTcpServer((duplex) =>
-        serveGitConnection({ duplex, resolveRepository, enableReceivePack: true }),
-      );
-      try {
+    for (const via of ["git://", "smart HTTP"] as const) {
+      it(`served over ${via} (${compatibility}): no helper runs, the fetcher comes back`, async () => {
+        const t = setup();
+        // http-backend's rule: receive-pack over HTTP needs http.receivepack without a user
+        if (via === "smart HTTP") git(t.dst, "config", "http.receivepack", "true");
+        let opened: OpenedRepository | undefined;
+        let before: unknown = "unset";
+        const resolveRepository = createBasePathResolver({
+          files: createNodeFilesApi({ rootDir: root }),
+          exportAll: true,
+          openRepository: async (gitDir) => {
+            const host = await openOurs(root, hostEnvironment(compatibility), undefined, "host");
+            const o = await openLocalRemote(host.workingCopy, `..${gitDir}`).catch(() => undefined);
+            if (!o) return undefined;
+            // the last repository opened is the one receive-pack ran in
+            opened = o;
+            before = o.history.objects?.promisor?.fetcher;
+            const hooks = remoteHookSession(host.workingCopy, o);
+            return servedRepositoryOf(o, hooks ? { hooks } : {});
+          },
+        });
         const rel = t.dst.slice(root.length);
-        const r = await gitAsync(root, t.src, [
-          "push",
-          `git://127.0.0.1:${daemon.port}${rel}`,
-          "HEAD:refs/heads/main",
-        ]);
-        expect(r.status, r.stderr).toBe(0);
-      } finally {
-        await daemon.close();
-      }
-      expect(opened).toBeDefined();
-      if (!opened) return;
-      expect(git(t.dst, "rev-parse", "main")).toBe(git(t.src, "rev-parse", "HEAD"));
-      expect(existsSync(t.marker)).toBe(false);
-      // nothing a served push installed outlives it
-      expect(opened.history.objects?.promisor?.fetcher).toBe(before);
-      // and a later lazy read on the served store runs no helper of its configuration
-      await lazyRead(opened);
-      expect(existsSync(t.marker)).toBe(false);
-    }, 60_000);
+        if (via === "git://") {
+          const daemon = await startTcpServer((duplex) =>
+            serveGitConnection({ duplex, resolveRepository, enableReceivePack: true }),
+          );
+          try {
+            const r = await gitAsync(root, t.src, [
+              "push",
+              `git://127.0.0.1:${daemon.port}${rel}`,
+              "HEAD:refs/heads/main",
+            ]);
+            expect(r.status, r.stderr).toBe(0);
+          } finally {
+            await daemon.close();
+          }
+        } else {
+          const server = await serveOnLoopback(
+            createServedFetchHandler({ resolveRepository, enableReceivePack: true }),
+          );
+          try {
+            const r = await gitAsync(root, t.src, [
+              "push",
+              `${server.baseUrl}${rel}`,
+              "HEAD:refs/heads/main",
+            ]);
+            expect(r.status, r.stderr).toBe(0);
+          } finally {
+            await server.close();
+          }
+        }
+        expect(opened).toBeDefined();
+        if (!opened) return;
+        expect(git(t.dst, "rev-parse", "main")).toBe(git(t.src, "rev-parse", "HEAD"));
+        expect(existsSync(t.marker)).toBe(false);
+        // nothing a served push installed outlives it
+        expect(opened.history.objects?.promisor?.fetcher).toBe(before);
+        // and a later lazy read on the served store runs no helper of its configuration
+        await lazyRead(opened);
+        expect(existsSync(t.marker)).toBe(false);
+      }, 60_000);
+    }
 
+    // a local push opens the target's store for the push alone and drops it after, so no
+    // fetcher can outlive it there: this checks only that no helper runs during the push
     it(`local push (${compatibility}): no helper of the target's configuration runs`, async () => {
       const t = setup();
       const mine = await openOurs(
