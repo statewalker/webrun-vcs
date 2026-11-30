@@ -332,9 +332,9 @@ export async function applyRefUpdates(
      */
     batchNonAtomic?: boolean;
     /**
-     * Without `atomic` or `batchNonAtomic`: the local refs whose transactions come first,
-     * the others after them, each group in the order given (git 2.43's store_updated_refs:
-     * the refs for merge in its first pass)
+     * The local refs written (or queued into the one transaction) first, the others after
+     * them, each group in the order given (store_updated_refs: the refs for merge in its
+     * first pass)
      */
     writeFirst?: ReadonlySet<string>;
     /**
@@ -351,7 +351,16 @@ export async function applyRefUpdates(
     verifyTarget?: (localRef: string, oid: string) => Promise<string | undefined>;
   } = {},
 ): Promise<string | undefined> {
-  const writes = updates.filter((u) => u.status !== "rejected" && u.status !== "up-to-date");
+  let writes = updates.filter((u) => u.status !== "rejected" && u.status !== "up-to-date");
+  if (options.writeFirst) {
+    // store_updated_refs queues (or, in 2.43 without --atomic, writes) the refs pass by pass:
+    // those for merge first
+    const first = options.writeFirst;
+    writes = [
+      ...writes.filter((u) => first.has(u.localRef)),
+      ...writes.filter((u) => !first.has(u.localRef)),
+    ];
+  }
   const deletes = options.atomic ? (options.deletes ?? []) : [];
   // git's fetch --atomic: a ref refused before the transaction (non-fast-forward, a tag it
   // would clobber) aborts it, nothing is written, no stale ref deleted (the other lines
@@ -480,13 +489,6 @@ export async function applyRefUpdates(
       },
     );
     if (result.ok) return undefined;
-  }
-  if (options.writeFirst && !options.batchNonAtomic) {
-    const first = options.writeFirst;
-    rest = [
-      ...rest.filter((u) => first.has(u.localRef)),
-      ...rest.filter((u) => !first.has(u.localRef)),
-    ];
   }
   for (const u of rest) {
     // git 2.43 checks the new value while preparing the ref's own transaction
