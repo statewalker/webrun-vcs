@@ -91,6 +91,8 @@ abstract class RemoteStatesCommand<T> extends GuardedTransportCommand<T> {
   }
 
   protected messages: string[] = [];
+  /** Each remote's legacy-file warnings, until git would print them */
+  private legacyWarnings = new Map<string, string[]>();
 
   /**
    * What git prints on stderr besides the output: legacy-remote warnings (2.5x), `more than
@@ -106,7 +108,7 @@ abstract class RemoteStatesCommand<T> extends GuardedTransportCommand<T> {
    * `GuardedTransportCommand`), before the first connection.
    */
   protected async prepareRemotes(names: readonly string[]): Promise<void> {
-    for (const name of names) this.messages.push(...(await this.loadLegacyRemote(name)));
+    await this.loadLegacyRemotes(names);
     const store = RemoteConfigStore.from(this.workingCopy);
     const head = await this.refsStore.get("HEAD");
     const branch =
@@ -117,6 +119,29 @@ abstract class RemoteStatesCommand<T> extends GuardedTransportCommand<T> {
       names.map((name) => this.urlsOf(store, name).fetch),
       store.urlFor(store.remoteForBranch(branch)),
     );
+  }
+
+  /**
+   * The legacy remote files of `names`, read now (the credential rule needs every URL before
+   * the first connection) with git 2.5x's warnings held back for {@link takeLegacyWarnings}.
+   */
+  protected async loadLegacyRemotes(names: readonly string[]): Promise<void> {
+    for (const name of names) {
+      const lines = await this.loadLegacyRemote(name);
+      if (!this.legacyWarnings.has(name)) this.legacyWarnings.set(name, lines);
+    }
+  }
+
+  /**
+   * Prints the legacy-remote warnings of `name` where git prints them: get_remote_ref_states
+   * calls `remote_get` per remote, before read_branches and the remote's transport, so
+   * `remote show a b` warns of `a`'s file, then `a`'s transport, then `b`'s file.
+   */
+  protected takeLegacyWarnings(name: string): void {
+    const lines = this.legacyWarnings.get(name);
+    if (!lines) return;
+    this.legacyWarnings.set(name, []);
+    this.messages.push(...lines);
   }
 
   /** The remote as `remote_get` gives it: its first URL and its push URLs. */
@@ -280,7 +305,7 @@ export class RemoteShowCommand extends RemoteStatesCommand<RemoteShowInfo[]> {
     this.setCallable(false);
     const infos: RemoteShowInfo[] = [];
     if (!this.noQuery) await this.prepareRemotes(this.names);
-    else for (const name of this.names) this.messages.push(...(await this.loadLegacyRemote(name)));
+    else await this.loadLegacyRemotes(this.names);
     for (const name of this.names) infos.push(await this.collect(name));
     return infos;
   }
@@ -302,7 +327,7 @@ export class RemoteShowCommand extends RemoteStatesCommand<RemoteShowInfo[]> {
     }
     this.setCallable(false);
     if (!this.noQuery) await this.prepareRemotes(this.names);
-    else for (const name of this.names) this.messages.push(...(await this.loadLegacyRemote(name)));
+    else await this.loadLegacyRemotes(this.names);
     let out = "";
     for (const name of this.names) {
       let info: RemoteShowInfo;
@@ -336,6 +361,7 @@ export class RemoteShowCommand extends RemoteStatesCommand<RemoteShowInfo[]> {
       mirror,
       push: [],
     };
+    this.takeLegacyWarnings(name);
     // read_branches comes before the query
     const branches = readBranches(store, this.messages);
     if (!this.noQuery) {
@@ -536,6 +562,7 @@ export class RemotePruneCommand extends RemoteStatesCommand<RemotePruneResult[]>
     let failure: string | undefined;
     await this.prepareRemotes(this.names);
     for (const name of this.names) {
+      this.takeLegacyWarnings(name);
       const store = RemoteConfigStore.from(this.workingCopy);
       const specs = store.configuredFetchRefspecs(name).map((s) => parseRefSpec(s));
       const url = this.urlsOf(store, name).fetch;
