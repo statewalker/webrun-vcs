@@ -1282,6 +1282,24 @@ export class HookSession {
     return layout ? hostPathOf(layout.files, layout.cwd) : undefined;
   }
 
+  /**
+   * The repository as git's remote helpers see it (transport-helper's `get_helper`): `GIT_DIR`
+   * as `get_git_dir()` gives it after setup (`.git` from the worktree top, `.` when bare, a
+   * gitfile's real target, else absolute) and the host directory git runs in; undefined when
+   * the repository's files have no host path.
+   */
+  async helperRepository(): Promise<{ gitDir?: string; cwd?: string } | undefined> {
+    const layout = await this.host.layout();
+    const cwd = layout ? hostPathOf(layout.files, layout.cwd) : undefined;
+    if (!layout || !cwd) return undefined;
+    let gitDir = layout.gitDirEnv;
+    if (gitDir === undefined) {
+      const relative = relativeFilesPath(layout.cwd, layout.gitDir);
+      gitDir = relative.startsWith("../") ? hostPathOf(layout.files, layout.gitDir) : relative;
+    }
+    return { ...(gitDir !== undefined ? { gitDir } : {}), cwd };
+  }
+
   /** Whether `name` exists as an executable hook (git's `hook_exists`), giving no hint. */
   async exists(name: string): Promise<boolean> {
     if (!this.enabled) return false;

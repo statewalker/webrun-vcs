@@ -16,6 +16,28 @@ import type { GitUrl } from "./git-url.js";
 /** The service a session talks to. */
 export type GitService = "git-upload-pack" | "git-receive-pack" | "git-upload-archive";
 
+/**
+ * The local repository a remote helper runs for (transport-helper's `get_helper`).
+ *
+ * @example
+ * ```ts
+ * // git ls-remote from a worktree's top: GIT_DIR=.git, run in the top
+ * const local: LocalRepositoryContext = { gitDir: ".git", cwd: "/work/repo" };
+ * ```
+ */
+export interface LocalRepositoryContext {
+  /**
+   * `GIT_DIR` as git exports it (`get_git_dir()`): relative to {@link cwd} (`.git`, `.` when
+   * bare) or absolute (a linked worktree's, a clone's); absent outside a repository
+   */
+  gitDir?: string;
+  /**
+   * The host directory git runs the helper in (the worktree top, the git directory when
+   * bare); absent: the host's own (where a `git clone` ran)
+   */
+  cwd?: string;
+}
+
 /** What a connector is asked to connect to. */
 export interface GitConnectRequest {
   /** The remote URL, parsed */
@@ -33,6 +55,11 @@ export interface GitConnectRequest {
    * in its request line. Default: the service's name.
    */
   program?: string;
+  /**
+   * The local repository as git's remote helpers see it (transport-helper's `get_helper`
+   * starts them with `GIT_DIR` and in git's working directory): an `ext::` command gets both
+   */
+  localRepository?: LocalRepositoryContext;
   /**
    * Receives the `warning:` lines git prints while it connects (transport-helper's "setting
    * remote service path not supported by protocol" for an `ext::` remote given a `program`)

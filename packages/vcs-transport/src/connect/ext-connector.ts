@@ -38,9 +38,17 @@ export interface ExtCommand {
   argv: string[];
   /**
    * Variables remote-ext sets for it: `GIT_EXT_SERVICE` (`git-upload-pack`,
-   * `git-receive-pack`, `git-upload-archive`) and `GIT_EXT_SERVICE_NOPREFIX` (without `git-`)
+   * `git-receive-pack`, `git-upload-archive`) and `GIT_EXT_SERVICE_NOPREFIX` (without `git-`),
+   * plus `GIT_DIR` as git's `get_helper` exports it to the helper (`.git` from a worktree's
+   * top, `.` when bare, else absolute; absent outside a repository)
    */
   env: Record<string, string>;
+  /**
+   * The host directory to run it in, as git's remote-ext helper runs in git's working
+   * directory (the worktree top, the git directory when bare); absent: the host's own (where
+   * a `git clone` ran, or outside a repository)
+   */
+  cwd?: string;
 }
 
 /** Options of {@link createExtConnector}. */
@@ -183,13 +191,20 @@ export function createExtConnector(options: ExtConnectorOptions): GitTransportCo
       } catch (error) {
         throw new TransportError(`${lead}${(error as Error).message}\n${COULD_NOT_READ}`);
       }
-      const env = {
+      const local = request.localRepository;
+      const env: Record<string, string> = {
+        // transport-helper's get_helper: the helper runs with GIT_DIR in git's directory
+        ...(local?.gitDir !== undefined ? { GIT_DIR: local.gitDir } : {}),
         GIT_EXT_SERVICE: service,
         GIT_EXT_SERVICE_NOPREFIX: service.startsWith("git-") ? service.slice(4) : service,
       };
       let stream: ByteStream;
       try {
-        stream = await options.exec({ argv: invocation.argv, env });
+        stream = await options.exec({
+          argv: invocation.argv,
+          env,
+          ...(local?.cwd !== undefined ? { cwd: local.cwd } : {}),
+        });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new TransportError(
