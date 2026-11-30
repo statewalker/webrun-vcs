@@ -237,6 +237,12 @@ export interface FetchClientOptions {
    */
   emptyTransaction?: boolean;
   /**
+   * The git version the fetch follows where they differ. "2.43": the empty tree counts as here
+   * whether stored or not (has_object_file's cached object), so a tag of it is a tag of an
+   * object here for find_non_local_tags; "2.56" (the default): only once it is stored.
+   */
+  compatibility?: "2.43" | "2.56";
+  /**
    * Negotiate and download, but write no ref, no shallow change (`--dry-run`): the objects are
    * stored as git's dry run stores them, so each ref's update is told (fast-forward, forced,
    * rejected) as a real fetch tells it
@@ -922,6 +928,16 @@ export async function fetchFromConnection(
     }
   };
 
+  // find_non_local_tags' has_object: presence, never a lazy fetch (the facade's `has` fetches
+  // nothing). git 2.43 counts the empty tree as here (its cached object, has_object_file),
+  // 2.5x only once it is stored
+  const emptyTreeId = formatOf(repository).emptyTreeId;
+  const present = async (id: string): Promise<boolean> => {
+    if (id !== emptyTreeId || options.compatibility === "2.43" || !repository.getObjectType) {
+      return repository.has(id);
+    }
+    return (await repository.getObjectType(id).catch(() => undefined)) === "tree";
+  };
   // git's FETCH_HEAD lists first the tags of objects being fetched or already here (fetch.c
   // find_non_local_tags before the fetch), then those found in the fetched history (backfill)
   const tagsOfTips = new Set<string>();
@@ -931,7 +947,7 @@ export async function fetchFromConnection(
       if (!ref.oid || !ref.name.startsWith("refs/tags/")) continue;
       const ids = ref.peeled && ref.peeled !== ref.oid ? [ref.oid, ref.peeled] : [ref.oid];
       for (const id of ids) {
-        if (plannedOids.has(id) || (await repository.has(id))) {
+        if (plannedOids.has(id) || (await present(id))) {
           tagsOfTips.add(ref.name);
           break;
         }
@@ -1120,16 +1136,44 @@ export async function fetchFromConnection(
       if (await refStore.get(ref.name)) continue;
       candidates.push(ref);
     }
-    const backfill: RemoteRef[] = [];
+    // backfill_tags' check_exist_and_connected: a tag of a commit is here once that commit's
+    // history is (COMPLETE), one of a tree or a blob once its object is
+    const followable = async (oid: string): Promise<boolean> => {
+      if (await complete.isComplete(oid)) return true;
+      let id = oid;
+      for (let i = 0; i < 16; i++) {
+        if (!(await present(id))) return false;
+        const type = await repository.getObjectType?.(id).catch(() => undefined);
+        if (type === "tree" || type === "blob") return true;
+        if (type !== "tag") return false;
+        const target = await repository.peelTag?.(id);
+        if (!target || target === id) return false;
+        id = target;
+      }
+      return false;
+    };
+    // find_non_local_tags run again after the fetch: the tags whose object (or the object it
+    // peels to) is here now, whatever its type
+    const found: RemoteRef[] = [];
     for (const ref of candidates) {
-      if (await complete.isComplete(ref.oid as string)) {
+      const oid = ref.oid as string;
+      if (
+        (await present(oid)) ||
+        (ref.peeled && ref.peeled !== oid && (await present(ref.peeled)))
+      ) {
+        found.push(ref);
+      }
+    }
+    const backfill: RemoteRef[] = [];
+    for (const ref of found) {
+      if (await followable(ref.oid as string)) {
         followed.push({
           remoteRef: ref.name,
           localRef: ref.name,
           oid: ref.oid as string,
           force: false,
         });
-      } else if (ref.peeled && ref.peeled !== ref.oid && (await complete.isComplete(ref.peeled))) {
+      } else {
         // an annotated tag of an object here, its tag object missing: fetch it
         backfill.push(ref);
       }
@@ -1151,18 +1195,27 @@ export async function fetchFromConnection(
     } else if (!connection.stateless && connection.version !== 2) {
       result.tagsNotFollowed = backfill.map((r) => r.name);
     } else {
-      const backfillWants = [...new Set(backfill.map((r) => r.oid as string))];
-      promisorSought = backfill;
-      // backfill_tags passes the tags to fetch-pack as sought refs: `want-ref <tag>` lines
-      // where the server takes them, in add_wants' order (by name)
-      const wantRefs: WantEntry[] = backfill
+      // backfill_tags passes every tag it found to fetch-pack as sought refs (the `.promisor`
+      // lines of a filtered round); add_wants skips those COMPLETE here: a tag of a tree or a
+      // blob already here is still wanted
+      const sent = found.filter((r) => !tagsOfTips.has(r.name));
+      const asked: RemoteRef[] = [];
+      for (const ref of sent) {
+        if (backfill.includes(ref) || !(await complete.isComplete(ref.oid as string))) {
+          asked.push(ref);
+        }
+      }
+      const backfillWants = [...new Set(asked.map((r) => r.oid as string))];
+      promisorSought = sent;
+      // `want-ref <tag>` lines where the server takes them, in add_wants' order (by name)
+      const wantRefs: WantEntry[] = asked
         .map((r) => ({ name: r.name, oid: r.oid as string }))
         .sort((x, y) => compareRefNames(x.name, y.name));
       await runFetchPack(backfillWants, { wantRefs });
       for (const ref of backfill) {
         // a tag that moved since it was listed takes the id the server sent (update_wanted_refs)
         const oid = answeredRefs.get(ref.name) ?? (ref.oid as string);
-        if (await complete.isComplete(oid)) {
+        if (await followable(oid)) {
           followed.push({
             remoteRef: ref.name,
             localRef: ref.name,
