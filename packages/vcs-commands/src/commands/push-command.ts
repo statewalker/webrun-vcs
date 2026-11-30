@@ -885,6 +885,8 @@ export class PushCommand extends TransportCommand<PushResult> {
           ...this.remoteSessionOptions(),
           streamRequestBody: this.streamRequestBody,
           ...(receivePack !== undefined ? { program: receivePack } : {}),
+          // transport-helper's warnings while connecting (an ext:: remote given a program)
+          onWarning: (line: string) => receiveWarnings.push(line),
         },
         (connection) => pushToConnection(connection, pushOptions),
         // receive-pack runs the remote repository's hooks

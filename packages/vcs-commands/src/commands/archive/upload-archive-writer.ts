@@ -9,6 +9,7 @@ import type { UploadArchiveSink, UploadArchiveWriter } from "@statewalker/vcs-tr
 import { parseGitBool } from "@statewalker/vcs-utils";
 import type { OpenedRepository, WorkingCopy } from "@statewalker/vcs-working-tree";
 import { GitApiError } from "../../errors/index.js";
+import { createPromisorFetcher, promisorOf } from "../promisor-remote.js";
 import { worktreeAdminWorkingCopy } from "../worktree-support.js";
 import { ArchiveCommand } from "./archive-command.js";
 
@@ -104,10 +105,20 @@ export function uploadArchiveWriterOf(
     const value = repository.config?.getAll("uploadarchive.allowUnreachable").at(-1);
     const allowUnreachable = value === undefined ? false : (parseGitBool(value ?? "true") ?? false);
     const admin = await worktrees.openAdmin();
-    return runArchiveWriter(withoutWorktree(worktreeAdminWorkingCopy(admin)), args, sink, {
-      allowUnreachable,
-      ...options,
-    });
+    const workingCopy = withoutWorktree(worktreeAdminWorkingCopy(admin));
+    // a lazy fetch while the archive is written never runs a credential helper the served
+    // repository's (someone else's) configuration names; the store's own fetcher comes back
+    const promisor = promisorOf(workingCopy);
+    const previous = promisor?.fetcher;
+    const fetcher = promisor
+      ? createPromisorFetcher(workingCopy, { configuredCredentialHelper: false })
+      : undefined;
+    if (fetcher) promisor?.setFetcher(fetcher);
+    try {
+      return await runArchiveWriter(workingCopy, args, sink, { allowUnreachable, ...options });
+    } finally {
+      if (fetcher && promisor?.fetcher === fetcher) promisor.setFetcher(previous);
+    }
   };
 }
 

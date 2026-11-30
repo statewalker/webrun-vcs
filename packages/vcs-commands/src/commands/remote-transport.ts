@@ -357,6 +357,8 @@ export interface RemoteSessionOptions {
    * directory: see `GitConnectRequest.localRepository`), asked when a session opens
    */
   localRepository?: () => Promise<LocalRepositoryContext | undefined>;
+  /** Receives git's `warning:` lines while connecting (see `GitConnectRequest.onWarning`) */
+  onWarning?: (line: string) => void;
   signal?: AbortSignal;
   /** Dumb HTTP: whether an alternate of the scheme may be used ({@link httpSessionSettings}) */
   alternateAllowed?: (scheme: string) => boolean;
@@ -426,6 +428,7 @@ function connectRequest(
     protocolVersion: protocolVersionFor(service, options.protocolVersion),
     ...(options.program !== undefined ? { program: options.program } : {}),
     ...(localRepository ? { localRepository } : {}),
+    ...(options.onWarning ? { onWarning: options.onWarning } : {}),
     ...(options.credentials ? { credentials: options.credentials } : {}),
     ...(options.headers ? { headers: options.headers } : {}),
     ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),

@@ -1337,6 +1337,8 @@ export class CloneCommand extends TransportCommand<CloneResult> {
         const gitDir = await this.hooks.hostGitDir();
         return gitDir !== undefined ? { gitDir } : undefined;
       },
+      // transport-helper's warnings while connecting (an ext:: remote given a program)
+      onWarning: (line: string) => messages.push(`${line}\n`),
     };
     // fetch_if_missing = 0 while the fetch runs: its walks read through the history's view
     // without lazy fetch (the facade above)

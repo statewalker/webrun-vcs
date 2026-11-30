@@ -35,6 +35,11 @@ export interface RevisionArgEntry {
   readonly name?: string;
   /** The left side of a symmetric difference (`a` of `a...b`, git's SYMMETRIC_LEFT) */
   readonly left?: boolean;
+  /**
+   * The path the name read an entry at (`<rev>:<path>`, `:<path>`: git's pending path, the
+   * name `rev-list --objects` lists a tree or blob given so with)
+   */
+  readonly path?: string;
 }
 
 /** A ref and the object it names (a symbolic ref resolved). */
@@ -350,7 +355,8 @@ export async function handleRevisionArg(
   const hint: DisambiguateHint | undefined = options.committish ? "committish" : undefined;
   const id = await resolver.resolve(rest, { hint });
   if (id === undefined) return false;
-  out.push({ id, exclude: local, name: rest });
+  const path = resolver.lastPath;
+  out.push({ id, exclude: local, name: rest, ...(path !== undefined ? { path } : {}) });
   return { verifyName: rest };
 }
 

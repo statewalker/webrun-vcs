@@ -131,7 +131,12 @@ abstract class RemoteStatesCommand<T> extends GuardedTransportCommand<T> {
     const program = this.remoteProgram(name, "uploadpack");
     return withRemoteUploadPack(
       await this.prepareRemote(url),
-      { ...this.remoteSessionOptions(), ...(program !== undefined ? { program } : {}) },
+      {
+        ...this.remoteSessionOptions(),
+        ...(program !== undefined ? { program } : {}),
+        // transport-helper's warnings (an ext:: remote given a program) go to git's stderr
+        onWarning: (line: string) => this.messages.push(line),
+      },
       async (connection) =>
         connection.version === 2 ? lsRefs(connection, []) : (connection.advertisedRefs ?? []),
     );

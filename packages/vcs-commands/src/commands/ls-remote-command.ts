@@ -39,6 +39,12 @@ export interface LsRemoteResult {
    * remote has no HEAD or it is unborn, or with `--heads`/`--tags`
    */
   head?: ObjectId;
+  /**
+   * The `warning:` lines git prints on stderr before the listing (transport-helper's
+   * "setting remote service path not supported by protocol" for an `ext::` remote given
+   * `--upload-pack`)
+   */
+  warnings?: string[];
 }
 
 /**
@@ -175,9 +181,11 @@ export class LsRemoteCommand extends TransportCommand<LsRemoteResult> {
       (this.remoteName !== undefined
         ? this.remoteProgram(this.remoteName, "uploadpack")
         : undefined);
+    const warnings: string[] = [];
     const options = {
       ...this.remoteSessionOptions(),
       ...(uploadPack !== undefined ? { program: uploadPack } : {}),
+      onWarning: (line: string) => warnings.push(line),
     };
     // builtin/ls-remote.c: --tags and --heads become v2 ref-prefixes (v0 lists everything,
     // filtered here). `ref-prefix HEAD` too, which git does not send: HEAD's symref gives
@@ -224,6 +232,7 @@ export class LsRemoteCommand extends TransportCommand<LsRemoteResult> {
       refs: filteredRefs,
       defaultBranch,
       ...(head?.oid && !this.heads && !this.tags ? { head: head.oid } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 
