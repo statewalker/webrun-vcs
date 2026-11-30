@@ -57,6 +57,11 @@ export interface NodeGitHostEnvironmentOptions {
    */
   hookRunner?: NodeHookRunner;
   /**
+   * The directory git starts in (default `process.cwd()`): where its setup stays when it does
+   * not move to the worktree top, and where remote helpers (`ext::`) then run
+   */
+  currentDirectory?: string;
+  /**
    * Signs commits (`createNodeSigner`); absent: every request to sign fails as git's does
    * when gpg cannot sign
    */
@@ -157,6 +162,7 @@ export interface NodeGitHostEnvironment {
   notesRewriteMode?: string;
   pathspecs?: { literal?: string; glob?: string; noglob?: string; icase?: string };
   hookRunner?: NodeHookRunner;
+  currentDirectory?: string;
   /** Opens a simple-ipc endpoint (a Unix socket's path) as a port: `connectSocketPort` */
   openIpcPort?: (request: { service: string; path: string }) => Promise<MessagePort>;
   signer?: NodeSigner;
@@ -653,6 +659,8 @@ export function createNodeGitHostEnvironment(
     // the repository's location (setup.c): an explicit git directory, worktree, common
     // directory, index and object directory, each as set (git takes an empty value as unset
     // only for GIT_DIR's discovery: `getenv` then an empty path, which fails as git's does)
+    // where git starts: its setup stays there unless it moves to the worktree top
+    currentDirectory: options.currentDirectory ?? process.cwd().replaceAll("\\", "/"),
     ...(env.GIT_DIR !== undefined ? { gitDir: env.GIT_DIR } : {}),
     ...(env.GIT_WORK_TREE !== undefined ? { workTree: env.GIT_WORK_TREE } : {}),
     ...(env.GIT_COMMON_DIR !== undefined ? { commonDir: env.GIT_COMMON_DIR } : {}),
