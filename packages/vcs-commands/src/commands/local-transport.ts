@@ -14,6 +14,7 @@ import {
   GitNamespaceError,
   type GitServeSettings,
   gitNamespacePrefix,
+  type HttpCredentialHelper,
   openDuplexConnection,
   openDuplexReceivePackConnection,
   type PackObjectsHook,
@@ -51,6 +52,7 @@ import {
   LOCAL_REPO_ENV,
   refTransactionHookOf,
 } from "./git-hooks.js";
+import { createPromisorFetcher, promisorOf } from "./promisor-remote.js";
 import { ReadTreeCommand } from "./read-tree-command.js";
 import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
 import { checkSignatureWith } from "./signature-check.js";
@@ -850,24 +852,42 @@ function afterPushOf(
           worktreeAdminWorkingCopy(admin),
           hooks?.hostEnvironment,
         );
-        // the child's stderr reaches the pusher on the side-band
-        let lines: string[];
-        if (v243) {
-          const result = await new GarbageCollectCommand(workingCopy)
-            .setAuto(true)
-            .setQuiet(true)
-            .call();
-          lines = [...(result.errors ?? []), ...(result.warnings ?? [])];
-        } else {
-          // loaded lazily: maintenance-run-command reaches this module again (through fetch)
-          const { MaintenanceRunCommand } = await import("./maintenance-run-command.js");
-          const result = await new MaintenanceRunCommand(workingCopy)
-            .setAuto(true)
-            .setQuiet(true)
-            .call();
-          lines = result.stderr.split("\n").filter((l) => l.length > 0);
+        // the served repository's configuration is someone else's (#694): while the
+        // maintenance runs, a lazy fetch of the served store asks no `credential.helper` it
+        // names and carries no static credentials; installed before the commands are made
+        // (GitCommand installs the default fetcher on a store without one), and the store's
+        // previous fetcher (or none) comes back after, so nothing a push installed outlives it
+        const promisor = promisorOf(workingCopy);
+        const previous = promisor?.fetcher;
+        const fetcher = promisor
+          ? createPromisorFetcher(workingCopy, { configuredCredentialHelper: false })
+          : undefined;
+        if (fetcher) promisor?.setFetcher(fetcher);
+        try {
+          // the child's stderr reaches the pusher on the side-band
+          let lines: string[];
+          if (v243) {
+            const result = await new GarbageCollectCommand(workingCopy)
+              .setAuto(true)
+              .setQuiet(true)
+              .call();
+            lines = [...(result.errors ?? []), ...(result.warnings ?? [])];
+          } else {
+            // loaded lazily: maintenance-run-command reaches this module again (through fetch)
+            const { MaintenanceRunCommand } = await import("./maintenance-run-command.js");
+            const result = await new MaintenanceRunCommand(workingCopy)
+              .setAuto(true)
+              .setQuiet(true)
+              // a fetch it starts (prefetch, which `--auto` never runs) asks no helper of the
+              // served configuration either: this one gives no credentials
+              .setCredentialHelper(NO_CREDENTIALS_HELPER)
+              .call();
+            lines = result.stderr.split("\n").filter((l) => l.length > 0);
+          }
+          if (lines.length > 0) await ctx.message(`${lines.join("\n")}\n`);
+        } finally {
+          if (fetcher && promisor?.fetcher === fetcher) promisor.setFetcher(previous);
         }
-        if (lines.length > 0) await ctx.message(`${lines.join("\n")}\n`);
       }
       const { files } = remote;
       const { objects, packs } = remote.history;
@@ -878,6 +898,9 @@ function afterPushOf(
     },
   };
 }
+
+/** A credential helper that never gives credentials (a served repository's maintenance). */
+const NO_CREDENTIALS_HELPER: HttpCredentialHelper = { fill: () => undefined };
 
 /**
  * `workingCopy` whose configuration answers `environment` (see `hostEnvironmentOf`) with
