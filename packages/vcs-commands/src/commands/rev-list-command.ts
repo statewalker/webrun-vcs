@@ -33,6 +33,7 @@ import {
   BisectGraph,
   type BisectPending,
   estimateBisectSteps,
+  FIND_BISECTION_ALL,
   FIND_BISECTION_FIRST_PARENT_ONLY,
   findBisection,
 } from "./bisect/index.js";
@@ -42,6 +43,7 @@ import { LogCommand, type LogOrder, type LogResult, RevFilter } from "./log-comm
 import type { LogOutputOptions } from "./log-output.js";
 import { objectDiskInfoOf } from "./object-disk-info.js";
 import { parsePathspecItem, treeEntryInteresting, treePathspec } from "./pathspec.js";
+import { formatRefDecorations, type RefDecorations } from "./pretty-format.js";
 import { humaniseBytes } from "./range-diff/index.js";
 import type { CommitFilter, GrepPatternType } from "./rev-filter/index.js";
 import { revisionMergeBases } from "./rev-parse-command.js";
@@ -78,6 +80,8 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   private readonly ownPaths: string[] = [];
   private firstParent = false;
   private bisect?: "bisect" | "vars";
+  /** `--bisect-all` (git's bisect_find_all and BISECT_SHOW_ALL) */
+  private bisectAll = false;
   private exitStatus = 0;
   /** What {@link prepare} gave the log: the commits and paths, for `--bisect` */
   private prepared?: { pending: BisectPending[]; paths: string[] };
@@ -445,6 +449,19 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   }
 
   /**
+   * `--bisect-all`: {@link callText} lists every commit find_bisection weighed, nearest to
+   * halfway first, each with git's decorations (the refs', then `dist=<n>`: ` (tag: v1,
+   * dist=2)`); with {@link setBisect} `"vars"` the listing comes before a `------` line and
+   * the variables, whose `bisect_rev` is the first one listed. With {@link setObjects}, the
+   * objects of the commits listed follow them.
+   */
+  setBisectAll(all: boolean): this {
+    this.checkCallable();
+    this.bisectAll = all;
+    return this;
+  }
+
+  /**
    * git rev-list's exit status after {@link callText}: 0, or 1 where `--bisect-vars` found no
    * commit to test.
    */
@@ -644,16 +661,11 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       throw new GitApiError("fatal: object filtering requires --objects", { exitCode: 128 });
     }
     if (this.diskUsage !== false) return this.diskUsageText(human);
-    if (this.objects) {
-      if (this.bisect) {
-        throw new GitApiError("rev-list --objects is not supported with --bisect");
-      }
-      return this.objectsText();
-    }
+    if (this.objects && !this.bisect && !this.bisectAll) return this.objectsText();
     let out = "";
     // git rev-list has no default revision: nothing given, nothing listed
     const log = await this.prepare(false);
-    if (this.bisect) return this.bisectText(log !== undefined);
+    if (this.bisect || this.bisectAll) return this.bisectText(log);
     let left = 0;
     let right = 0;
     let same = 0;
@@ -731,10 +743,7 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       const parents = this.printParents ? commit.parents.map((p) => ` ${p}`).join("") : "";
       out += `${this.revisionMark(commit)}${commit.id}${parents}\n`;
     }
-    for (const { id, name } of objects) {
-      const nl = name.indexOf("\n");
-      out += `${id} ${nl < 0 ? name : name.slice(0, nl)}\n`;
-    }
+    for (const { id, name } of objects) out += `${id} ${objectLine(name)}\n`;
     return out;
   }
 
@@ -746,7 +755,10 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
    * (mark_edges_uninteresting); through the bitmap under {@link setUseBitmapIndex} where
    * git's prepare_bitmap_walk would answer (revisions alone, no walk options).
    */
-  private async objectListing(): Promise<{
+  private async objectListing(
+    /** The commits find_bisection kept (the walk already prepared): listed in its place */
+    chosen?: readonly ObjectId[],
+  ): Promise<{
     commits: LogResult[];
     objects: { id: ObjectId; name: string }[];
   }> {
@@ -755,8 +767,8 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
     if (this.walkReflogs) {
       throw new GitApiError("rev-list --objects is not supported with --walk-reflogs");
     }
-    const plain = !this.walkLimited && this.mixed.length === 0;
-    const log = await this.prepare(false);
+    const plain = !this.walkLimited && this.mixed.length === 0 && !chosen;
+    const log = chosen ? undefined : await this.prepare(false);
     const commits: LogResult[] = [];
     if (log) for await (const commit of await log.call()) commits.push(commit);
     const entries = this.resolvedEntries ?? [];
@@ -797,7 +809,9 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       haves,
       ...(tipPaths.size > 0 ? { tipPaths } : {}),
       ...(filter ? { filter } : {}),
-      ...(bitmap ? { bitmap } : { commits: commits.filter((c) => !c.boundary).map((c) => c.id) }),
+      ...(bitmap
+        ? { bitmap }
+        : { commits: chosen ?? commits.filter((c) => !c.boundary).map((c) => c.id) }),
       ...(entryInteresting ? { entryInteresting } : {}),
     })) {
       if (o.type === "commit") continue;
@@ -895,8 +909,14 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
     return log.setLogConfig(true).callBytes(options);
   }
 
-  /** rev-list's `--bisect` / `--bisect-vars` output (builtin/rev-list.c, show_bisect_vars). */
-  private async bisectText(walk: boolean): Promise<string> {
+  /**
+   * rev-list's `--bisect`, `--bisect-all` and `--bisect-vars` output (builtin/rev-list.c):
+   * find_bisection over the limited walk replaces its commits, then either show_bisect_vars
+   * (the variables, after the listing under `--bisect-all`) or traverse_commit_list lists the
+   * commits kept (with `--objects`, their objects after them: {@link objectListing} over the
+   * commits chosen, the edges' trees left out as for the whole walk).
+   */
+  private async bisectText(log: LogCommand | undefined): Promise<string> {
     const prepared = this.prepared;
     const commits = this.walkCommits;
     const shallow = new Set((await this.refsStore.getShallow?.().catch(() => undefined)) ?? []);
@@ -912,31 +932,66 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
       differs: (from, to) => comparer.pathsDiffer(from, to),
     });
     const walked =
-      walk && prepared
+      log !== undefined && prepared
         ? await graph.walk(prepared.pending, {
             paths: prepared.paths,
             firstParent: this.firstParent,
           })
         : [];
-    const found = findBisection(walked, this.firstParent ? FIND_BISECTION_FIRST_PARENT_ONLY : 0);
+    const found = findBisection(
+      walked,
+      (this.firstParent ? FIND_BISECTION_FIRST_PARENT_ONLY : 0) |
+        (this.bisectAll ? FIND_BISECTION_ALL : 0),
+    );
     const best = found.list[0];
-    if (this.bisect === "bisect") return best ? `${best.id}\n` : "";
     // show_bisect_vars: nothing at all without a commit to test (it returns 1)
-    if (!best) {
+    if (this.bisect === "vars" && !best) {
       this.exitStatus = 1;
       return "";
     }
+    let out = "";
+    if (this.bisect !== "vars" || this.bisectAll) {
+      // traverse_commit_list over what find_bisection kept; --bisect-all's show_decorations
+      // prints the refs' decorations (loaded once asked), then the `dist=<n>` one
+      const refs = this.bisectAll && log ? await log.allRefDecorations() : undefined;
+      for (const node of found.list) {
+        let line = node.id;
+        if (this.bisectAll) {
+          const distance = found.distances?.get(node);
+          const decorations: RefDecorations = {
+            get: (id) => {
+              const list = [...(refs?.get(id) ?? [])];
+              if (distance !== undefined) list.push({ type: "none", name: `dist=${distance}` });
+              return list.length > 0 ? list : undefined;
+            },
+            ...(refs?.headBranch !== undefined ? { headBranch: refs.headBranch } : {}),
+          };
+          line += formatRefDecorations(decorations, node.id, {});
+        }
+        out += `${line}\n`;
+      }
+      if (this.objects && found.list.length > 0) {
+        const { objects } = await this.objectListing(found.list.map((n) => n.id));
+        for (const { id, name } of objects) out += `${id} ${objectLine(name)}\n`;
+      }
+      if (this.bisect !== "vars") return out;
+      out += "------\n";
+    }
+    if (!best) return out;
     const { reaches, all } = found;
     const cnt = Math.max(all - reaches, reaches);
-    return [
-      `bisect_rev='${best.id}'`,
-      `bisect_nr=${cnt - 1}`,
-      `bisect_good=${all - reaches - 1}`,
-      `bisect_bad=${reaches - 1}`,
-      `bisect_all=${all}`,
-      `bisect_steps=${estimateBisectSteps(all)}`,
-      "",
-    ].join("\n");
+    return (
+      out +
+      [
+        `bisect_rev='${best.id}'`,
+        `bisect_nr=${cnt - 1}`,
+        `bisect_good=${all - reaches - 1}`,
+        `bisect_bad=${reaches - 1}`,
+        `bisect_all=${all}`,
+        `bisect_steps=${estimateBisectSteps(all)}`,
+        "",
+      ].join("\n")
+    );
   }
 
   /**
@@ -1030,3 +1085,9 @@ function compareBytes(a: Uint8Array, b: Uint8Array): number {
 }
 
 async function* empty(): AsyncIterable<LogResult> {}
+
+/** show_object_with_name's name: cut at its first newline. */
+function objectLine(name: string): string {
+  const nl = name.indexOf("\n");
+  return nl < 0 ? name : name.slice(0, nl);
+}
