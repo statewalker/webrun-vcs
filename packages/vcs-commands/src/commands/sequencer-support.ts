@@ -5,6 +5,7 @@
  */
 
 import {
+  copyPersonIdentVerbatim,
   FileMode,
   formatPersonIdent,
   type ObjectId,
@@ -1057,14 +1058,65 @@ export async function squashMessage(
 }
 
 /**
- * A commit whose author line git's split_ident_line reads only in part (statewalker/webrun-vcs#647):
- * git copies such a line as it is stored; ours cannot write it yet, so the pick is refused
- * before anything changes.
+ * `git commit`'s author when it takes it from a commit (builtin/commit.c
+ * `determine_author_info` for `--amend`, `-c`/`-C` and a concluded cherry-pick, `source`
+ * naming that commit as git does: `HEAD`, `CHERRY_PICK_HEAD`): the line is split as
+ * `split_ident_line` splits it, so a line without `<...>` dies (`fatal: commit '<source>' has
+ * malformed author line`, exit 128) and one without a date takes `date()` (git's
+ * `GIT_AUTHOR_DATE`, else now). A well-formed author is returned as it is
+ * (statewalker/webrun-vcs#697).
  */
-export function refuseMalformedAuthor(id: string, author: { malformed?: string }): void {
-  if (!author.malformed) return;
-  throw new GitApiError(
-    `fatal: commit ${id} has a malformed author line, which webrun-vcs cannot copy yet`,
-    { exitCode: 128 },
-  );
+export function gitCommitAuthorOf(
+  source: string,
+  author: PersonIdent,
+  date: () => Pick<PersonIdent, "timestamp" | "tzOffset">,
+): PersonIdent {
+  if (!author.malformed) return author;
+  if (author.malformed === "ident") throw new MalformedAuthorLineError(source);
+  return { name: author.name, email: author.email, ...date() };
+}
+
+/** `git commit` dying on a commit's author line it cannot split ({@link gitCommitAuthorOf}). */
+export class MalformedAuthorLineError extends GitApiError {
+  constructor(source: string) {
+    super(`fatal: commit '${source}' has malformed author line`, { exitCode: 128 });
+    this.name = "MalformedAuthorLineError";
+  }
+}
+
+/**
+ * The author try_to_commit (sequencer.c) writes for a pick or a fixup, given the stored one:
+ * the line as it is stored (`get_author`), except where the date options make git parse it.
+ * `--committer-date-is-author-date` refuses a line without `<...>` (`invalid author
+ * identity '<line>'`) or without a date (`corrupt author: missing date information`): the
+ * step fails. `--ignore-date` refuses a line without `<...>` the same way, but git's
+ * try_to_commit then returns success without committing (`goesOn`); a line without a date is
+ * written anew from its name and email (dated now by the caller). A well-formed author is
+ * returned as it is (statewalker/webrun-vcs#697).
+ */
+export function tryToCommitAuthor(
+  author: PersonIdent,
+  options: { ignoreDate: boolean; committerDateIsAuthorDate: boolean },
+): { author: PersonIdent } | { error: string; goesOn: boolean } {
+  if (!author.malformed) return { author };
+  const invalid = `error: invalid author identity '${author.raw ?? ""}'`;
+  if (options.ignoreDate) {
+    if (author.malformed === "ident") return { error: invalid, goesOn: true };
+    return {
+      author: {
+        name: author.name,
+        email: author.email,
+        timestamp: author.timestamp,
+        tzOffset: author.tzOffset,
+      },
+    };
+  }
+  if (options.committerDateIsAuthorDate) {
+    return {
+      error:
+        author.malformed === "ident" ? invalid : "error: corrupt author: missing date information",
+      goesOn: false,
+    };
+  }
+  return { author: copyPersonIdentVerbatim(author) };
 }
