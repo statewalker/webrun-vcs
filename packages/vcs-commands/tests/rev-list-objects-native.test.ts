@@ -112,10 +112,14 @@ async function ours(git: NativeGit, dir: string, args: string[]): Promise<Outcom
     else if (arg.startsWith("--author=")) cmd.addAuthor(arg.slice(9));
     else if (arg === "--no-merges") cmd.setNoMerges(true);
     else if (arg.startsWith("--filter=")) cmd.setFilter(arg.slice(9));
+    else if (arg === "--bisect") cmd.setBisect("bisect");
+    else if (arg === "--bisect-vars") cmd.setBisect("vars");
+    else if (arg === "--bisect-all") cmd.setBisectAll(true);
     else cmd.addArgument(arg);
   }
   try {
-    return { status: 0, stdout: await cmd.callText(), stderr: "" };
+    const stdout = await cmd.callText();
+    return { status: cmd.getExitStatus(), stdout, stderr: "" };
   } catch (error) {
     if (!(error instanceof GitApiError)) throw error;
     return { status: error.exitCode, stdout: "", stderr: `${error.message}\n` };
@@ -263,6 +267,28 @@ describeGit("git rev-list --objects against native git", () => {
           ["--since=1112912200", "main"],
         ]) {
           await twin(repo, ["--objects", "--disk-usage", ...args]);
+        }
+      });
+
+      it("bisects first, then lists the objects of the commits it chose (statewalker/webrun-vcs#698)", async () => {
+        // builtin/rev-list.c: find_bisection replaces the walk's commits, then
+        // traverse_commit_list lists them and their trees, the edges' trees left out as for
+        // the whole walk (mark_edges_uninteresting ran before); --bisect-vars prints its
+        // variables alone, after the listing with --bisect-all
+        for (const range of [["main~3..main"], ["main"], ["v1..main"], ["side...main"]]) {
+          for (const firstParent of [[], ["--first-parent"]]) {
+            for (const mode of [
+              ["--bisect"],
+              ["--bisect-all"],
+              ["--bisect-vars"],
+              ["--bisect-all", "--bisect-vars"],
+            ]) {
+              await twin(repo, ["--objects", ...mode, ...firstParent, ...range]);
+            }
+            // --bisect-all without --objects: each commit and its distance, the refs'
+            // decorations first
+            await twin(repo, ["--bisect-all", ...firstParent, ...range]);
+          }
         }
       });
     });

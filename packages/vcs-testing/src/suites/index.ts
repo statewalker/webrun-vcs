@@ -98,5 +98,6 @@ export * from "./staging-store.suite.js";
 export * from "./stash-store.suite.js";
 export * from "./streaming-stores.suite.js";
 export * from "./tag-store.suite.js";
+export * from "./tree-files-api.suite.js";
 export * from "./tree-store.suite.js";
 export * from "./worktree-store.suite.js";

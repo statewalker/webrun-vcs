@@ -337,6 +337,11 @@ export interface Bisection {
   reaches: number;
   /** How many commits are testable (not TREESAME) */
   all: number;
+  /**
+   * With FIND_BISECTION_ALL, each listed commit's distance from halfway (best_bisection_sorted,
+   * the `dist=<n>` it decorates the commit with)
+   */
+  distances?: ReadonlyMap<BisectNode, number>;
 }
 
 /**
@@ -359,11 +364,16 @@ export function findBisection(walked: BisectNode[], bisectFlags: number): Bisect
   if (best.length === 0) return { list: [], reaches: 0, all: nr };
   const first = best[0] as BisectNode;
   const reaches = weights.get(first) ?? 0;
-  return {
-    list: bisectFlags & FIND_BISECTION_ALL ? best : [first],
-    reaches,
-    all: nr,
-  };
+  if (!(bisectFlags & FIND_BISECTION_ALL)) return { list: [first], reaches, all: nr };
+  const distances = new Map<BisectNode, number>();
+  for (const n of best) {
+    // best_bisection_sorted leaves a TREESAME commit undecorated (one kept when nothing is
+    // testable)
+    if (n.flags & TREESAME) continue;
+    const w = weights.get(n) ?? 0;
+    distances.set(n, Math.min(w, nr - w));
+  }
+  return { list: best, reaches, all: nr, distances };
 }
 
 function countInterestingParents(n: BisectNode, bisectFlags: number): number {

@@ -65,7 +65,7 @@ export async function objectDiskInfoOf(workingCopy: WorkingCopy): Promise<Object
     };
     if (!objectsFile) return;
     if (rescan) await packSet?.refresh().catch(() => false);
-    for (const pack of ((await packSet?.packs().catch(() => [])) ?? []) as OffsetPack[]) {
+    for (const pack of ((await packSet?.packs().catch(() => [])) ?? []) as readonly OffsetPack[]) {
       add(pack, objectsFile.path);
     }
     const alternates =
