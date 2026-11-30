@@ -638,7 +638,16 @@ export async function fetchFromConnection(
   let parsedCommits: Set<string> | undefined;
   // the ids the server's wanted-refs sections gave the refs asked for by name
   const answeredRefs = new Map<string, string>();
-  const runFetchPack = async (wants: string[], request: Partial<FetchPackRequest>) => {
+  const runFetchPack = async (
+    wants: string[],
+    request: Partial<FetchPackRequest>,
+    /** The local ref tips this round sees (a tag backfill's), else those before the fetch */
+    roundTips?: ReadonlySet<string>,
+    /** The remote refs this round lists (a tag backfill's), else the fetch's */
+    roundRefs?: readonly RemoteRef[],
+  ) => {
+    const tips = roundTips ?? localTips;
+    const roundComplete = roundTips ? new Completeness(repository, roundTips) : complete;
     if (connection.dumb) {
       // remote-curl's fetch_dumb: http-walker over the remote's files, objects stored as they
       // come (no quarantine, no index-pack checks); the refs are checked as any fetch's
@@ -671,8 +680,8 @@ export async function fetchFromConnection(
       request.deepenSince !== undefined ||
       (request.deepenNot?.length ?? 0) > 0;
     const knownCommon: string[] = [];
-    for (const ref of options.refetch || deepeningRequest ? [] : remoteRefs) {
-      if (ref.oid && !knownCommon.includes(ref.oid) && (await complete.isComplete(ref.oid))) {
+    for (const ref of options.refetch || deepeningRequest ? [] : (roundRefs ?? remoteRefs)) {
+      if (ref.oid && !knownCommon.includes(ref.oid) && (await roundComplete.isComplete(ref.oid))) {
         knownCommon.push(ref.oid);
       }
     }
@@ -715,7 +724,7 @@ export async function fetchFromConnection(
     const fetched = await fetchPack(connection, source, {
       wants,
       ...(repository.objectFormat ? { objectFormat: repository.objectFormat } : {}),
-      localTips: options.refetch ? [] : (options.negotiationTips ?? localTips),
+      localTips: options.refetch ? [] : (options.negotiationTips ?? tips),
       ...(options.negotiationIncludes?.length
         ? { negotiationIncludes: options.negotiationIncludes }
         : {}),
@@ -1211,7 +1220,27 @@ export async function fetchFromConnection(
       const wantRefs: WantEntry[] = asked
         .map((r) => ({ name: r.name, oid: r.oid as string }))
         .sort((x, y) => compareRefNames(x.name, y.name));
-      await runFetchPack(backfillWants, { wantRefs });
+      // the backfill's fetch-pack (the same process) marks COMPLETE from the refs stored by
+      // then: git 2.43 has written each ref of the first round in its own transaction, so the
+      // remote refs they reach are told as known common; with one transaction (git 2.51+'s
+      // batched updates, 0e358de64a "fetch: use batched reference updates", or --atomic)
+      // committed after the backfill, or a dry run, only the refs from before the fetch count
+      const written =
+        !options.atomic && !options.batchNonAtomic && !options.dryRun
+          ? [
+              ...planned,
+              ...opportunistic,
+              ...followed.filter((p) => tagsOfTips.has(p.remoteRef)),
+            ].flatMap((p) => (p.localRef !== undefined ? [p.oid] : []))
+          : [];
+      // backfill_tags fetches over a new connection (a secondary transport, or the closed one
+      // reopened: fetch_refs_via_pack's handshake), whose v2 ls-refs names no prefix: every
+      // remote ref complete here is told as known common, not only those the fetch listed
+      const listed =
+        connection.version === 2
+          ? await lsRefs(connection, [], options.serverOptions, options.promisorRemote)
+          : undefined;
+      await runFetchPack(backfillWants, { wantRefs }, new Set([...localTips, ...written]), listed);
       for (const ref of backfill) {
         // a tag that moved since it was listed takes the id the server sent (update_wanted_refs)
         const oid = answeredRefs.get(ref.name) ?? (ref.oid as string);
