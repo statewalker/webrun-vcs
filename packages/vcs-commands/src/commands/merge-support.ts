@@ -1493,10 +1493,17 @@ export function firstPlainError(
   return best ? plainUnpackError(best.kind, best.path) : undefined;
 }
 
-/** git's `# Conflicts:` block appended to MERGE_MSG. */
-export function conflictsComment(paths: string[], unclean = paths.length > 0): string {
+/**
+ * git's `# Conflicts:` block appended to MERGE_MSG, commented with `comment`
+ * (`core.commentChar`/`core.commentString`: strbuf_commented_addf puts no space before a tab).
+ */
+export function conflictsComment(
+  paths: string[],
+  unclean = paths.length > 0,
+  comment = "#",
+): string {
   if (!unclean) return "";
-  return `\n# Conflicts:\n${paths.map((p) => `#\t${p}\n`).join("")}`;
+  return `\n${comment} Conflicts:\n${paths.map((p) => `${comment}\t${p}\n`).join("")}`;
 }
 
 /** The commit's first line (git's subject, as in `<abbrev> (<subject>)`). */
