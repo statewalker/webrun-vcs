@@ -34,6 +34,8 @@ import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import { CRC32 } from "@statewalker/vcs-utils/hash/crc32";
 import { hexToBytes } from "@statewalker/vcs-utils/hash/utils";
+import type { FilesApi } from "../common/files/index.js";
+import { joinPath } from "../common/files/index.js";
 import type { ObjectId } from "../common/id/index.js";
 import { DEFAULT_BIG_FILE_THRESHOLD } from "../history/blobs/index.js";
 
@@ -82,7 +84,10 @@ export interface DeltaIslandRules {
 }
 
 /** A stored entry `writePack` may copy (a `PackSet` is one source of them). */
-export type ReusableEntry = Pick<PackedEntry, "kind" | "size" | "baseId" | "raw" | "data"> & {
+export type ReusableEntry = Pick<
+  PackedEntry,
+  "kind" | "size" | "baseId" | "raw" | "data" | "rawLength"
+> & {
   /**
    * The pack holding the entry (`PackSet` gives its id): the delta search does not try again a
    * delta between two objects of one pack where the target is stored whole (git's try_delta,
@@ -483,14 +488,29 @@ async function planPack(
   return { format, ofsDelta, compress, search, onEntry, order, writeOrder };
 }
 
-/** One pack of a split (`writePackSplit`): its bytes, whole, and what it holds. */
+/** One pack of a split (`writePackSplit`): its bytes and what it holds. */
 export interface WrittenPackPart {
-  /** The pack, header (with this part's count) to trailer */
-  chunks: Uint8Array[];
+  /**
+   * The pack, header (with this part's count) to trailer: held whole without a spool, else
+   * read back from the spool file, which goes once the next part is asked for (consume these
+   * chunks before that)
+   */
+  chunks: Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
   /** Objects in this pack */
   count: number;
   /** Its entries, offsets within this pack */
   entries: WrittenPackEntry[];
+}
+
+/**
+ * Where `writePackSplit` streams each part's entries while it does not yet know the part's
+ * count (git's temporary pack file, whose header and trailer `fixup_pack_header_footer` sets
+ * once the pack is full): `<dir>/tmp_pack_<random>`, removed once the part was read back.
+ */
+export interface PackSplitSpool {
+  files: FilesApi;
+  /** the directory of the temporary files (git's `objects/pack`) */
+  dir: string;
 }
 
 /** git's smallest `--max-pack-size` (pack-objects: "minimum pack size limit is 1 MiB"). */
@@ -501,14 +521,17 @@ export const MIN_PACK_SIZE_LIMIT = 1024 * 1024;
  * objects `writePack` would write, in its order, over as many packs as the limit asks. An entry
  * that would bring its pack to the limit (with the trailer) starts the next pack, unless it is
  * the pack's first; a delta whose base went to an earlier pack is written whole (git's
- * `usable_delta`), and a blob over `bigFileThreshold` is measured by its size, as git assumes it
- * does not compress. Each pack is held whole until its header's count is known (git fixes the
- * header up in its temporary file), so a part holds at most the limit, or one larger object.
- * `onEntry` is not called: each part lists its entries.
+ * `usable_delta`), a blob over `bigFileThreshold` is measured by its size, as git assumes it
+ * does not compress, and a reused entry by its stored length (`rawLength`). With a `spool`, each
+ * part's entries stream into a temporary file as they are written (a blob over
+ * `bigFileThreshold`, a long reused entry never held whole) and the part is read back from it
+ * behind its header, its trailer hashed on the way; without one, each part is held whole until
+ * its count is known. `onEntry` is not called: each part lists its entries.
  *
  * @example
  * ```typescript
- * for await (const part of writePackSplit(objects, listed, { maxPackSize: 1 << 20 })) {
+ * const spool = { files, dir: ".git/objects/pack" };
+ * for await (const part of writePackSplit(objects, listed, { maxPackSize: 1 << 20, spool })) {
  *   await packs.install(part.chunks);
  * }
  * ```
@@ -516,7 +539,7 @@ export const MIN_PACK_SIZE_LIMIT = 1024 * 1024;
 export async function* writePackSplit(
   objects: PackObjectSource,
   ids: readonly PackObjectRef[],
-  options: WritePackOptions & { maxPackSize: number },
+  options: WritePackOptions & { maxPackSize: number; spool?: PackSplitSpool },
 ): AsyncGenerator<WrittenPackPart> {
   const limit = options.maxPackSize;
   const { format, ofsDelta, compress, search, order, writeOrder } = await planPack(
@@ -526,95 +549,146 @@ export async function* writePackSplit(
   );
   const bigFileThreshold = options.bigFileThreshold ?? DEFAULT_BIG_FILE_THRESHOLD;
   const hashSize = format.rawLength;
+  const spool = options.spool;
   /** the part each object went to */
   const partOf = new Map<Planned, number>();
   const writing = startProgress(options.progress, "Writing objects", order.length);
   let i = 0;
   let part = 0;
   while (i < writeOrder.length) {
-    const chunks: Uint8Array[] = [new Uint8Array(12)];
     const entries: WrittenPackEntry[] = [];
     let offset = 12;
-    for (; i < writeOrder.length; i++) {
-      const p = writeOrder[i] as Planned;
-      if (partOf.has(p)) continue;
-      const reusedDelta = !!p.reuse && p.reuse.kind > 4;
-      const base = reusedDelta ? p.reuseBase : p.deltaBase?.have ? undefined : p.deltaBase;
-      // usable_delta: the base is in this pack (one in an earlier pack, a have or a base not
-      // written yet could end up elsewhere)
-      const usable = base !== undefined && partOf.get(base) === part;
-      const entry: Uint8Array[] = [];
-      let kind: PackedEntryKind;
-      let baseId: ObjectId | undefined;
-      let reused = false;
-      let fits = (len: number) => entries.length === 0 || offset + len + hashSize < limit;
-      if (p.reuse && (p.reuse.kind <= 4 || (usable && p.reuse.baseId))) {
-        reused = true;
-        const data = p.reuse.data?.();
-        let bytes: Uint8Array[];
-        if (data) bytes = [(data instanceof Uint8Array ? data : await data).slice()];
-        else {
-          bytes = [];
-          for await (const c of p.reuse.raw()) bytes.push(c.slice());
-        }
-        if (p.reuse.kind <= 4) {
-          kind = p.reuse.kind;
-          entry.push(entryHeader(kind, p.reuse.size).slice());
-        } else {
-          baseId = p.reuse.baseId as ObjectId;
-          kind = deltaKind(base, ofsDelta);
-          entry.push(deltaHeader(kind, p.reuse.size, offset, base, baseId).slice());
-        }
-        entry.push(...bytes);
-      } else if (usable && p.deltaBase) {
-        const d = p.delta ?? (await recomputeDelta(objects, p, coderOf(search || {})));
-        baseId = p.deltaBase.id;
-        kind = deltaKind(p.deltaBase, ofsDelta);
-        entry.push(deltaHeader(kind, d.length, offset, p.deltaBase, baseId).slice());
-        for await (const c of compress(once(d))) entry.push(c.slice());
-      } else {
-        const o = await objects.get(p.id);
-        if (!o) throw new MissingObjectError(`object ${p.id} is missing`);
-        kind = TYPE_CODE[o.type];
-        const head = entryHeader(kind, o.size).slice();
-        if (o.type === "blob" && o.size > bigFileThreshold) {
-          // the large blob case: git assumes it does not compress well
-          if (!fits(head.length + o.size)) {
-            await o.content[Symbol.asyncIterator]().return?.();
-            break;
+    /** this part's entries, as written: stops before the first one that does not fit */
+    const body = async function* (): AsyncGenerator<Uint8Array> {
+      for (; i < writeOrder.length; i++) {
+        const p = writeOrder[i] as Planned;
+        if (partOf.has(p)) continue;
+        const reusedDelta = !!p.reuse && p.reuse.kind > 4;
+        const base = reusedDelta ? p.reuseBase : p.deltaBase?.have ? undefined : p.deltaBase;
+        // usable_delta: the base is in this pack (one in an earlier pack, a have or a base not
+        // written yet could end up elsewhere)
+        const usable = base !== undefined && partOf.get(base) === part;
+        const fits = (len: number) => entries.length === 0 || offset + len + hashSize < limit;
+        /** the entry's first bytes, held */
+        const held: Uint8Array[] = [];
+        /** the rest, streamed once the entry is known to fit, and its length */
+        let stream: AsyncIterable<Uint8Array> | undefined;
+        let streamLength = 0;
+        let kind: PackedEntryKind;
+        let baseId: ObjectId | undefined;
+        let reused = false;
+        if (p.reuse && (p.reuse.kind <= 4 || (usable && p.reuse.baseId))) {
+          reused = true;
+          const reuse = p.reuse;
+          if (reuse.kind <= 4) {
+            kind = reuse.kind;
+            held.push(entryHeader(kind, reuse.size).slice());
+          } else {
+            baseId = reuse.baseId as ObjectId;
+            kind = deltaKind(base, ofsDelta);
+            held.push(deltaHeader(kind, reuse.size, offset, base, baseId).slice());
           }
-          fits = () => true;
+          const data = reuse.data?.();
+          if (data) held.push((data instanceof Uint8Array ? data : await data).slice());
+          else if (spool && reuse.rawLength !== undefined) {
+            // write_reuse_object measures it by its stored length: copied without holding it
+            stream = reuse.raw();
+            streamLength = reuse.rawLength;
+          } else for await (const c of reuse.raw()) held.push(c.slice());
+        } else if (usable && p.deltaBase) {
+          const d = p.delta ?? (await recomputeDelta(objects, p, coderOf(search || {})));
+          baseId = p.deltaBase.id;
+          kind = deltaKind(p.deltaBase, ofsDelta);
+          held.push(deltaHeader(kind, d.length, offset, p.deltaBase, baseId).slice());
+          for await (const c of compress(once(d))) held.push(c.slice());
+        } else {
+          const o = await objects.get(p.id);
+          if (!o) throw new MissingObjectError(`object ${p.id} is missing`);
+          kind = TYPE_CODE[o.type];
+          const head = entryHeader(kind, o.size).slice();
+          held.push(head);
+          if (o.type === "blob" && o.size > bigFileThreshold) {
+            // the large blob case: git assumes it does not compress well, and it is measured
+            // by its size whatever it compresses to
+            if (!fits(head.length + o.size)) {
+              await o.content[Symbol.asyncIterator]().return?.();
+              break;
+            }
+            if (spool) stream = compress(sized(o, p.id));
+            else for await (const c of compress(sized(o, p.id))) held.push(c.slice());
+            streamLength = -1; // fits whatever its length
+          } else for await (const c of compress(sized(o, p.id))) held.push(c.slice());
         }
-        entry.push(head);
-        for await (const c of compress(sized(o, p.id))) entry.push(c.slice());
+        let len = 0;
+        for (const c of held) len += c.length;
+        if (streamLength >= 0 && !fits(len + streamLength)) break;
+        p.delta = undefined;
+        const crc = new CRC32();
+        for (const c of held) {
+          crc.update(c);
+          yield c;
+        }
+        if (stream) {
+          let streamed = 0;
+          for await (const c of stream) {
+            crc.update(c);
+            streamed += c.length;
+            yield c;
+          }
+          len += streamed;
+        }
+        entries.push({
+          id: p.id,
+          offset,
+          crc32: crc.getValue(),
+          kind,
+          ...(baseId ? { baseId } : {}),
+          reused,
+        });
+        p.offset = offset;
+        partOf.set(p, part);
+        offset += len;
+        writing.tick();
       }
-      let len = 0;
-      for (const c of entry) len += c.length;
-      if (!fits(len)) break;
-      p.delta = undefined;
-      const crc = new CRC32();
-      for (const c of entry) crc.update(c);
-      chunks.push(...entry);
-      entries.push({
-        id: p.id,
-        offset,
-        crc32: crc.getValue(),
-        kind,
-        ...(baseId ? { baseId } : {}),
-        reused,
-      });
-      p.offset = offset;
-      partOf.set(p, part);
-      offset += len;
-      writing.tick();
+    };
+    const header = () => {
+      const head = new Uint8Array(12);
+      head.set([0x50, 0x41, 0x43, 0x4b, 0, 0, 0, 2]);
+      new DataView(head.buffer).setUint32(8, entries.length);
+      return head;
+    };
+    if (!spool) {
+      const chunks: Uint8Array[] = [];
+      for await (const c of body()) chunks.push(c);
+      chunks.unshift(header());
+      const hasher = format.createUnsafeHasher();
+      for (const c of chunks) hasher.update(c);
+      chunks.push(hasher.digest());
+      yield { chunks, count: entries.length, entries };
+    } else {
+      const tmp = joinPath(spool.dir, `tmp_pack_${Math.random().toString(36).slice(2, 10)}`);
+      try {
+        await spool.files.write(tmp, body());
+        const head = header();
+        const files = spool.files;
+        yield {
+          count: entries.length,
+          entries,
+          chunks: (async function* () {
+            const hasher = format.createUnsafeHasher();
+            hasher.update(head);
+            yield head;
+            for await (const c of files.read(tmp)) {
+              hasher.update(c);
+              yield c;
+            }
+            yield hasher.digest();
+          })(),
+        };
+      } finally {
+        await spool.files.remove(tmp).catch(() => false);
+      }
     }
-    const head = chunks[0] as Uint8Array;
-    head.set([0x50, 0x41, 0x43, 0x4b, 0, 0, 0, 2]);
-    new DataView(head.buffer).setUint32(8, entries.length);
-    const hasher = format.createUnsafeHasher();
-    for (const c of chunks) hasher.update(c);
-    chunks.push(hasher.digest());
-    yield { chunks, count: entries.length, entries };
     part++;
   }
   writing.stop();
