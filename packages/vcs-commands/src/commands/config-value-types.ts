@@ -88,6 +88,7 @@ const INT_MAX = 2147483647n;
 export function parseGitSigned(
   value: string | undefined,
   max: bigint = INT64_MAX,
+  compatibility: "2.43" | "2.56" = "2.56",
 ): { value: bigint } | { reason: "invalid unit" | "out of range" } {
   if (value === undefined || value === "") return { reason: "invalid unit" };
   const m = /^[ \t\n\v\f\r]*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)/.exec(value);
@@ -115,6 +116,11 @@ export function parseGitSigned(
             ? 1n << 30n
             : 0n;
   if (factor === 0n) return { reason: "invalid unit" };
+  // 2.43 bounds the magnitude by `max` (`-val` of intmax_t's minimum overflows: refused too);
+  // 2.5x takes negative values down to `-max - 1`
+  if (compatibility === "2.43" && (val < 0n ? -val : val) * factor > max) {
+    return { reason: "out of range" };
+  }
   if ((val < 0n && (-max - 1n) / factor > val) || (val > 0n && max / factor < val)) {
     return { reason: "out of range" };
   }
@@ -181,8 +187,9 @@ function configInt(
   value: string | undefined,
   source: ConfigValueSource,
   max: bigint,
+  compatibility: "2.43" | "2.56",
 ): bigint {
-  const parsed = parseGitSigned(value, max);
+  const parsed = parseGitSigned(value, max, compatibility);
   if ("reason" in parsed) throw badNumber(key, value, parsed.reason, source);
   return parsed.value;
 }
@@ -240,10 +247,11 @@ export async function formatConfigValue(
   switch (type) {
     case "int": {
       if (gently) {
-        const parsed = parseGitSigned(value);
+        const parsed = parseGitSigned(value, INT64_MAX, context.compatibility);
         return "value" in parsed ? { ok: parsed.value.toString() } : { error: [] };
       }
-      return { ok: configInt(key, value ?? "", source, INT64_MAX).toString() };
+      const n = configInt(key, value ?? "", source, INT64_MAX, context.compatibility);
+      return { ok: n.toString() };
     }
     case "bool": {
       if (gently) {
@@ -256,10 +264,10 @@ export async function formatConfigValue(
       const b = maybeBoolText(value);
       if (b >= 0) return { ok: b ? "true" : "false" };
       if (gently) {
-        const parsed = parseGitSigned(value, INT_MAX);
+        const parsed = parseGitSigned(value, INT_MAX, context.compatibility);
         return "value" in parsed ? { ok: parsed.value.toString() } : { error: [] };
       }
-      return { ok: configInt(key, value, source, INT_MAX).toString() };
+      return { ok: configInt(key, value, source, INT_MAX, context.compatibility).toString() };
     }
     case "bool-or-str": {
       const v = gitParseMaybeBool(value);
@@ -320,13 +328,13 @@ export function normalizeConfigValue(
     case "expiry-date":
       return value;
     case "int":
-      return configInt(key, value, param, INT64_MAX).toString();
+      return configInt(key, value, param, INT64_MAX, compatibility).toString();
     case "bool":
       return gitConfigBool(key, value) ? "true" : "false";
     case "bool-or-int": {
       const b = maybeBoolText(value);
       if (b >= 0) return b ? "true" : "false";
-      return configInt(key, value, param, INT_MAX).toString();
+      return configInt(key, value, param, INT_MAX, compatibility).toString();
     }
     case "bool-or-str": {
       const v = gitParseMaybeBool(value);
