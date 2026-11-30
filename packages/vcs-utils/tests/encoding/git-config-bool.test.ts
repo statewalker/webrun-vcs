@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { parseGitBool, parseGitInt, parseGitUlong } from "../../src/encoding/index.js";
+import {
+  parseGitBool,
+  parseGitInt,
+  parseGitIntWithReason,
+  parseGitUlong,
+} from "../../src/encoding/index.js";
 
 describe("parseGitBool (git_config_bool)", () => {
   it("a key with no `=` (the boolean true) is true; an empty value is false", () => {
@@ -101,5 +106,81 @@ describe("parseGitUlong", () => {
     expect(parseGitUlong(undefined)).toBe("invalid unit");
     expect(parseGitUlong("99999999999g")).toBe("out of range");
     expect(parseGitUlong("18446744073709551615")).toBe(2 ** 64);
+  });
+});
+
+describe("strtoimax/strtoumax's ERANGE before the unit (statewalker/webrun-vcs#661)", () => {
+  it("parseGitUlong: digits overflowing uintmax_t are out of range whatever the suffix", () => {
+    // decimal, hex and octal digits past 2^64 - 1: ERANGE before get_unit_factor
+    for (const digits of [
+      "99999999999999999999",
+      "0xFFFFFFFFFFFFFFFFF",
+      "02000000000000000000000",
+    ]) {
+      expect(parseGitUlong(digits)).toBe("out of range");
+      expect(parseGitUlong(`${digits}k`)).toBe("out of range");
+      expect(parseGitUlong(`${digits}x`)).toBe("out of range");
+      expect(parseGitUlong(` ${digits}z`)).toBe("out of range");
+    }
+    // within uintmax_t: the bad suffix decides
+    expect(parseGitUlong("10000000000000000000x")).toBe("invalid unit");
+    expect(parseGitUlong("0xFFFFFFFFFFFFFFFFz")).toBe("invalid unit");
+    expect(parseGitUlong("01777777777777777777777z")).toBe("invalid unit");
+    // within uintmax_t, a valid unit taking it past the limit
+    expect(parseGitUlong("20000000000000000000")).toBe("out of range");
+    expect(parseGitUlong("0xFFFFFFFFFFFFFFFk")).toBe("out of range");
+    // strtoumax stops at the first digit its base does not take
+    expect(parseGitUlong("089")).toBe("invalid unit");
+    expect(parseGitUlong("0x")).toBe("invalid unit");
+    expect(parseGitUlong("017")).toBe(15);
+  });
+
+  it("parseGitIntWithReason: digits overflowing intmax_t are out of range whatever the suffix", () => {
+    for (const digits of [
+      "99999999999999999999",
+      "9223372036854775808",
+      "0x8000000000000000",
+      "01000000000000000000000",
+    ]) {
+      expect(parseGitIntWithReason(digits)).toBe("out of range");
+      expect(parseGitIntWithReason(`${digits}k`)).toBe("out of range");
+      expect(parseGitIntWithReason(`${digits}x`)).toBe("out of range");
+    }
+    expect(parseGitIntWithReason("0xFFFFFFFFFFFFFFFFFz")).toBe("out of range");
+    expect(parseGitIntWithReason("-99999999999999999999x")).toBe("out of range");
+    // -2^63 itself fits intmax_t: the suffix decides
+    expect(parseGitIntWithReason("-9223372036854775808x")).toBe("invalid unit");
+    expect(parseGitIntWithReason("9223372036854775807x")).toBe("invalid unit");
+    expect(parseGitIntWithReason("0x7fffffffffffffffz")).toBe("invalid unit");
+    expect(parseGitIntWithReason("0777777777777777777777z")).toBe("invalid unit");
+    expect(parseGitIntWithReason("9999999999x")).toBe("invalid unit");
+    expect(parseGitIntWithReason("lots")).toBe("invalid unit");
+    expect(parseGitIntWithReason("")).toBe("invalid unit");
+    // fits intmax_t, valid unit, past the int
+    expect(parseGitIntWithReason("9999999999")).toBe("out of range");
+    expect(parseGitIntWithReason("0x7fffffffffffffffk")).toBe("out of range");
+    expect(parseGitIntWithReason("2g")).toBe("out of range");
+    expect(parseGitIntWithReason("-2147483648")).toBe(-2147483648);
+    expect(parseGitIntWithReason("-2147483649")).toBe("out of range");
+    expect(parseGitIntWithReason("-0")).toBe(0);
+    expect(parseGitIntWithReason(" +1k")).toBe(1024);
+  });
+});
+
+describe("units git does not know, Object.prototype's names included (statewalker/webrun-vcs#661)", () => {
+  it("is invalid unit, never a crash", () => {
+    for (const unit of [
+      "constructor",
+      "__proto__",
+      "CONSTRUCTOR",
+      "toString",
+      "hasOwnProperty",
+      "\u212a",
+    ]) {
+      expect(parseGitIntWithReason(`1${unit}`)).toBe("invalid unit");
+      expect(parseGitUlong(`0${unit}`)).toBe("invalid unit");
+      expect(parseGitInt(`1${unit}`)).toBeUndefined();
+      expect(parseGitBool(`1${unit}`)).toBeUndefined();
+    }
   });
 });
