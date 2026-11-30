@@ -459,7 +459,8 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
     expect(ourSteps).toEqual(steps);
   });
 
-  // pseudo-merge groups are 2.46+ (2.43 ignores bitmapPseudoMerge.*: ours under "2.43" too)
+  // native pseudo-merge groups are 2.46+ (2.43 ignores bitmapPseudoMerge.*); ours runs at its
+  // default (2.5x) compatibility, so it dies whatever git is on PATH
   const [gitMajor = 0, gitMinor = 0] = (
     /(\d+)\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8" })) ?? []
   )
@@ -487,46 +488,69 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
       before.set(dir, packFilesOf(dir));
     }
     if (pseudoMerges) {
-      let died = false;
+      let stderr = "";
       try {
         git(native, ["-c", "repack.writeBitmaps=true", "repack", "-adq"]);
-      } catch {
-        died = true;
+      } catch (error) {
+        stderr = String((error as { stderr?: Buffer }).stderr ?? "");
       }
-      expect(died).toBe(true);
+      expect(stderr).toContain("pseudo-merge group 'bad' missing required pattern");
       // the dying pack-objects leaves its temporary pack behind
       expect(packFilesOf(native).filter((f) => !f.startsWith("tmp_"))).toEqual(before.get(native));
     }
     // ours writes the same pack under its name, then fails on the bitmap: the pack's
-    // `.mtimes` goes only once a bitmap was written
-    await expect(ourRepack(ours, { writeBitmaps: true })).rejects.toThrow(
-      "pseudo-merge group 'bad' missing required pattern",
-    );
+    // `.mtimes` goes only once a bitmap was written. The finished "Writing objects" phase shows
+    // the failure came after the pack was written, not from reading the config early
+    const finished: string[] = [];
+    await expect(
+      repack({
+        ...(await createGitFilesBackend({ files: createNodeFilesApi({ rootDir: ours }) })),
+        writeBitmaps: true,
+        progress: ({ phase, finished: done }) => void (done && finished.push(phase)),
+      }),
+    ).rejects.toThrow("pseudo-merge group 'bad' missing required pattern");
+    expect(finished).toContain("Writing objects");
     expect(packFilesOf(ours)).toEqual(before.get(ours));
   });
 
   /**
-   * Runs `run` in two copies of `dir`: the first shows which packs it writes; in the second,
-   * `stale` files are put under those names first (a state git does not reach by itself:
-   * native git gives none of these packs such a file), and `run` must remove them, as
-   * generated_pack_install unlinks the extensions a new pack lacks.
+   * Runs native `git repack <nativeArgs>` and ours (`run`) each in two copies of `dir`: the
+   * first copy shows which packs the run writes; in the second, `stale` files are put under
+   * those names first (a state git does not reach by itself: no repack gives these packs such
+   * a file), and the run must remove them, as generated_pack_install unlinks the extensions a
+   * new pack lacks. Native git is the oracle: both runs must end where their plain run did,
+   * and ours must write the files native git writes.
    */
-  async function plantedTwins(dir: string, run: (dir: string) => Promise<void>, stale: string[]) {
-    const first = join(tmp(), "repo");
-    const second = join(tmp(), "repo");
-    execFileSync("cp", ["-a", `${dir}/.`, first]);
-    execFileSync("cp", ["-a", `${dir}/.`, second]);
-    const old = new Set(packFilesOf(first));
-    await run(first);
-    const written = packFilesOf(first).filter((f) => !old.has(f));
-    const names = [...new Set(written.map((f) => f.replace(/\.[a-z]+$/, "")))];
-    expect(names.length).toBeGreaterThan(0);
-    for (const name of names)
-      for (const ext of stale) writeFileSync(join(packDirOf(second), `${name}.${ext}`), "stale");
-    await run(second);
-    expect(packFilesOf(second)).toEqual(packFilesOf(first));
-    git(second, ["fsck", "--strict", "--no-progress"]);
-    return written;
+  async function plantedTwins(
+    dir: string,
+    nativeArgs: string[],
+    run: (dir: string) => Promise<void>,
+    stale: string[],
+  ) {
+    const written: Record<string, string[]> = {};
+    for (const side of ["native", "ours"] as const) {
+      const go =
+        side === "native"
+          ? async (d: string) => void git(d, ["-c", "pack.threads=1", "repack", ...nativeArgs])
+          : run;
+      const first = join(tmp(), "repo");
+      const second = join(tmp(), "repo");
+      execFileSync("cp", ["-a", `${dir}/.`, first]);
+      execFileSync("cp", ["-a", `${dir}/.`, second]);
+      const old = new Set(packFilesOf(first));
+      await go(first);
+      const files = packFilesOf(first).filter((f) => !old.has(f));
+      const names = [...new Set(files.map((f) => f.replace(/\.[a-z]+$/, "")))];
+      expect(names.length).toBeGreaterThan(0);
+      for (const name of names)
+        for (const ext of stale) writeFileSync(join(packDirOf(second), `${name}.${ext}`), "stale");
+      await go(second);
+      expect(packFilesOf(second)).toEqual(packFilesOf(first));
+      git(second, ["fsck", "--strict", "--no-progress"]);
+      written[side] = files.map((f) => f.replace(/^pack-[0-9a-f]{40}/, "<pack>")).sort();
+    }
+    expect(written.ours).toEqual(written.native);
+    return written.ours ?? [];
   }
 
   it("--cruft writing a cruft pack under a name with a stale .promisor and .bitmap removes them (statewalker/webrun-vcs#659)", async () => {
@@ -546,6 +570,7 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
     git(dir, ["reflog", "expire", "--all", "--expire=all"]);
     const written = await plantedTwins(
       dir,
+      ["--cruft", "-q"],
       async (d) => {
         await repack({
           ...(await createGitFilesBackend({ files: createNodeFilesApi({ rootDir: d }) })),
@@ -572,6 +597,7 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
     git(dir, ["config", "pack.writeReverseIndex", "false"]);
     const written = await plantedTwins(
       dir,
+      ["--geometric=2", "-q"],
       async (d) => {
         await repack({
           ...(await createGitFilesBackend({ files: createNodeFilesApi({ rootDir: d }) })),
@@ -581,9 +607,6 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
       ["mtimes", "bitmap", "promisor", "rev"],
     );
     // the loose objects rolled into a pack of their own, the big pack above the split
-    expect(written.map((f) => f.replace(/^pack-[0-9a-f]{40}/, "<pack>"))).toEqual([
-      "<pack>.idx",
-      "<pack>.pack",
-    ]);
+    expect(written).toEqual(["<pack>.idx", "<pack>.pack"]);
   });
 });
