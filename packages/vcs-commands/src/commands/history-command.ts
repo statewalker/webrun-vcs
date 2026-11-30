@@ -23,7 +23,7 @@
  */
 
 import type { Commit, ObjectId } from "@statewalker/vcs-core";
-import { EMPTY_TREE_ID, FileMode } from "@statewalker/vcs-core";
+import { copyPersonIdentVerbatim, EMPTY_TREE_ID, FileMode } from "@statewalker/vcs-core";
 import { parseGitBool } from "@statewalker/vcs-utils";
 import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { tryReadFile } from "@statewalker/vcs-utils/files";
@@ -297,7 +297,8 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     return this.writeCommit({
       tree,
       parents,
-      author: original.author,
+      // the author line as it is stored (commit_tree_ext copies the raw header)
+      author: copyPersonIdentVerbatim(original.author),
       committer: this.resolveCommitter(),
       message,
     });
@@ -630,7 +631,8 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     const id = await this.writeCommit({
       tree,
       parents: [base],
-      author: commit.author,
+      // the author line as it is stored (replay.c's create_commit copies the raw header)
+      author: copyPersonIdentVerbatim(commit.author),
       committer: this.resolveCommitter(),
       message: commit.message.replace(/^(?:[ \t\r]*\n)+/, ""),
       ...(commit.encoding ? { encoding: commit.encoding } : {}),

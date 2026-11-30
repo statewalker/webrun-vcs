@@ -59,7 +59,7 @@ import {
   type ObjectFormat,
   SHA1_OBJECT_FORMAT,
 } from "@statewalker/vcs-utils/hash";
-import { assertPackedRefsTerminated } from "./packed-refs-reader.js";
+import { verifyPackedRefs } from "./packed-refs-reader.js";
 import { parseReflogLine } from "./reflog-reader.js";
 
 /** `chunks` as one buffer. */
@@ -235,11 +235,12 @@ function log2u(n: number): number {
   return l;
 }
 
-function parsePacked(text: string | undefined): Map<string, PackedEntry> {
+function parsePacked(text: string | undefined, hexLength?: number): Map<string, PackedEntry> {
   const out = new Map<string, PackedEntry>();
   if (!text) return out;
-  // git refuses the whole file when its last line has no newline (verify_buffer_safe)
-  assertPackedRefsTerminated(text, PACKED);
+  // git refuses the whole file before reading a ref (create_snapshot): an unterminated last
+  // line, a bad header, a line too short to be a ref
+  verifyPackedRefs(text, PACKED, hexLength);
   // the header's traits say which entries without a peel line are known not to peel
   // (packed-backend.c create_snapshot / next_record): every one under `fully-peeled`, those
   // under refs/tags/ under `peeled`; a `^` line makes its entry known whatever the traits
@@ -523,7 +524,8 @@ export function createFilesRefOps(
     if (!m) throw new Error(`${name} is broken: ${JSON.stringify(text.slice(0, 50))}`);
     return { id: (m[1] as string).toLowerCase() };
   }
-  const readPacked = async () => parsePacked(await readText(PACKED));
+  const readPacked = async () =>
+    parsePacked(await readText(PACKED), options.objectFormat?.hexLength);
   /** The names packed-refs lists, kept with the stat data they were read at. */
   let packedNames: { size?: number; lastModified?: number; names: Set<string> } | undefined;
   /**
@@ -856,11 +858,26 @@ export function createFilesRefOps(
     // (a root ref written through is one update, refused before it queues a deletion)
     if (requestedAs !== undefined) return;
     const points = await refusalPoints(commands, plan, packed);
-    const deletedBefore = (end: number) =>
-      commands
-        .slice(0, end)
-        .filter((c) => c.new === null && c.name.startsWith("refs/"))
-        .map((c) => c.name);
+    // the deletions git queued before the update at `end`: those of the commands in order,
+    // a deletion through a symbolic ref left out (its own update is log-only), then the
+    // referents' deletions split_symref_update appended, each after the commands
+    const deletedBefore = (end: number) => {
+      const out: string[] = [];
+      for (const [i, c] of commands.entries()) {
+        if (i >= end) break;
+        if (c.new === null && points.targets[i] === c.name && c.name.startsWith("refs/")) {
+          out.push(c.name);
+        }
+      }
+      const appended = [...points.slots.entries()].sort((a, b) => a[1] - b[1]);
+      for (const [i, at] of appended) {
+        if (at >= end) break;
+        const c = commands[i];
+        const target = points.targets[i];
+        if (c && target && c.new === null && target.startsWith("refs/")) out.push(target);
+      }
+      return out;
+    };
     const legacy = deletedBefore(points.legacy);
     const current = deletedBefore(points.current);
     if (legacy.join("\n") === current.join("\n")) {
@@ -878,7 +895,11 @@ export function createFilesRefOps(
   /**
    * Where git refuses a transaction `planRefBatch` refused, as the index of the update whose
    * lock fails (the deletions before it are queued in the nested packed transaction), or
-   * `Infinity` when git finds the refusal only after locking every update. This follows
+   * `Infinity` when git finds the refusal only after locking every update. An update through
+   * a symbolic ref is split (split_symref_update): its referent's update is appended to the
+   * transaction, at `commands.length` plus the number of such updates before it, so a
+   * refusal there comes after every command; `targets` gives each command's ref as locked
+   * (its referent when updated through a symbolic ref). This follows
    * `files_transaction_prepare`'s loop: each update is locked in order (`lock_raw_ref`), which
    * fails on a loose ref at an ancestor's name, on a directory holding loose refs or the lock
    * of an update locked before it (a lock makes its directories: `X/y` locked, then `X`), and
@@ -890,7 +911,8 @@ export function createFilesRefOps(
     commands: RefCommand[],
     plan: { rejected: RefRejection[] },
     packed: Map<string, PackedEntry>,
-  ): Promise<{ legacy: number; current: number }> {
+  ): Promise<{ legacy: number; current: number; targets: string[]; slots: Map<number, number> }> {
+    const targets: string[] = [];
     let legacy = Number.POSITIVE_INFINITY;
     let current = Number.POSITIVE_INFINITY;
     const ancestorsOf = (name: string) => {
@@ -938,18 +960,49 @@ export function createFilesRefOps(
     const read = onceEach();
     const refused = new Map(plan.rejected.map((r) => [r.name, r.reason]));
     // a symbolic ref updated through (split_symref_update): its referent's update is
-    // appended to the transaction, so its refusal comes after every queued deletion
-    let throughSymref = false;
+    // appended to the transaction, so its refusal comes after every command; an old value
+    // that does not match fails its lock there in every version
+    let throughSymref = Number.POSITIVE_INFINITY;
+    // each symbolic ref is followed one level per appended update, as lock_raw_ref reads one
+    // level: `sym -> sym2 -> ref` appends `sym2` after the commands, and `sym2`'s own split
+    // appends `ref` after everything appended before it; `slots` gives the index of each
+    // command's last level (the ref locked, whose old value is checked and whose deletion is
+    // queued)
+    const chains: string[][] = [];
     for (const [i, c] of commands.entries()) {
-      const target = c.noDeref ? c.name : await deref(c.name, read).catch(() => c.name);
-      if (target !== c.name) {
-        if (refused.has(c.name)) throughSymref = true;
-        else if (c.old !== undefined) {
-          const ref = await readRefOrOutside(target, packed, read).catch(() => undefined);
-          if (mismatch(c.old, ref && "objectId" in ref ? ref.objectId : undefined)) {
-            throughSymref = true;
-          }
+      const chain: string[] = [];
+      if (!c.noDeref) {
+        let at = c.name;
+        for (let k = 0; k < MAX_SYMREF_READS; k++) {
+          const v = await read(at).catch(() => undefined);
+          if (!v || !("target" in v)) break;
+          at = v.target;
+          chain.push(at);
         }
+      }
+      chains[i] = chain;
+      targets[i] = chain[chain.length - 1] ?? c.name;
+    }
+    const slots = new Map<number, number>();
+    const queue: [number, number][] = [];
+    for (const [i, chain] of chains.entries()) if (chain.length) queue.push([i, 0]);
+    for (let k = 0; k < queue.length; k++) {
+      const [i, level] = queue[k] as [number, number];
+      if (level + 1 < (chains[i]?.length ?? 0)) queue.push([i, level + 1]);
+      else slots.set(i, commands.length + k);
+    }
+    for (const [i, c] of commands.entries()) {
+      const target = targets[i] ?? c.name;
+      if (target !== c.name) {
+        const at = slots.get(i) ?? Number.POSITIVE_INFINITY;
+        const reason = refused.get(c.name);
+        let lockFails = reason === "mismatch" || reason === "locked";
+        if (reason === undefined && c.old !== undefined) {
+          const ref = await readRefOrOutside(target, packed, read).catch(() => undefined);
+          lockFails = mismatch(c.old, ref && "objectId" in ref ? ref.objectId : undefined);
+        }
+        if (lockFails) current = Math.min(current, at);
+        if (lockFails || reason !== undefined) throughSymref = Math.min(throughSymref, at);
         continue;
       }
       const early = async (): Promise<boolean> => {
@@ -984,13 +1037,15 @@ export function createFilesRefOps(
         if (clash) legacy = i;
       }
     }
-    if (throughSymref) legacy = Math.min(legacy, commands.length);
+    legacy = Math.min(legacy, throughSymref);
     if (legacy === Number.POSITIVE_INFINITY) {
       // (none recognised: git's first refused update)
       const first = commands.findIndex((c) => refused.has(c.name));
       legacy = first < 0 ? commands.length : first;
     }
-    return { legacy, current };
+    // (the commands after a refusal are never read)
+    for (let i = targets.length; i < commands.length; i++) targets[i] = commands[i]?.name ?? "";
+    return { legacy, current, targets, slots };
   }
 
   /** The updates as the transaction hook is told them. */

@@ -48,6 +48,8 @@ export interface ReadRefsOptions {
    * deleted, so they abort as `git gc` does.
    */
   strict?: boolean;
+  /** The repository's object id width in hex digits (40, or 64 for SHA-256) */
+  hexLength?: number;
 }
 
 /**
@@ -62,6 +64,7 @@ export async function readRef(
   files: FilesApi,
   gitDir: string,
   refName: string,
+  options: ReadRefsOptions = {},
 ): Promise<Ref | SymbolicRef | undefined> {
   // a name git's check_refname_format refuses (`refs/heads/x.lock`, `a..b`) names no ref
   // (refs_resolve_ref_unsafe), whatever file lies there
@@ -73,7 +76,7 @@ export async function readRef(
   }
 
   // Fall back to packed-refs
-  return findPackedRef(files, gitDir, refName);
+  return findPackedRef(files, gitDir, refName, options);
 }
 
 /**
@@ -184,11 +187,12 @@ export async function resolveRef(
   files: FilesApi,
   gitDir: string,
   refOrName: string | Ref | SymbolicRef,
+  options: ReadRefsOptions = {},
 ): Promise<Ref | undefined> {
   let current: Ref | SymbolicRef | undefined;
 
   if (typeof refOrName === "string") {
-    current = await readRef(files, gitDir, refOrName);
+    current = await readRef(files, gitDir, refOrName, options);
   } else {
     current = refOrName;
   }
@@ -199,7 +203,7 @@ export async function resolveRef(
     if (reads >= MAX_SYMREF_READS) {
       throw new Error(`Symbolic ref depth exceeded for ${current.name}`);
     }
-    current = await readRef(files, gitDir, current.target);
+    current = await readRef(files, gitDir, current.target, options);
     reads++;
   }
 

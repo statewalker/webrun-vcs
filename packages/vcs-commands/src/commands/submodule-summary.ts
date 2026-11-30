@@ -11,6 +11,7 @@ import { collectChunks, type WorkingCopy } from "@statewalker/vcs-working-tree";
 import { InvalidConfigError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
+import type { ConfigEntryCheck } from "./config-checks.js";
 import { createIdAbbreviator, type IdAbbreviator } from "./core-config.js";
 import { commitsBaseSource, MergeBaseGraph } from "./merge-bases.js";
 import { formatCommitPretty } from "./pretty-format.js";
@@ -50,22 +51,36 @@ export interface DiffSubmoduleConfig {
  * ```
  */
 export function readDiffSubmoduleConfig(workingCopy: WorkingCopy): DiffSubmoduleConfig {
-  const key = "diff.submodule";
   const out: DiffSubmoduleConfig = { warnings: [] };
   if (!workingCopy.config) return out;
-  for (const { text, file, line } of RemoteConfigStore.from(workingCopy).valuesWithOrigin(key)) {
-    if (text === undefined) {
-      const where =
-        file !== undefined && line !== undefined
-          ? `fatal: bad config variable '${key}' in file '${file}' at line ${line}`
-          : `fatal: unable to parse '${key}' from command-line config`;
-      throw new InvalidConfigError(key, `error: missing value for '${key}'\n${where}`);
-    }
-    const format = parseSubmoduleDiffFormat(text);
-    if (format) out.format = format;
-    else out.warnings.push(`warning: Unknown value for '${key}' config variable: '${text}'`);
+  const check = diffSubmoduleCheck(out);
+  for (const where of RemoteConfigStore.from(workingCopy).valuesWithOrigin("diff.submodule")) {
+    check.check({ key: "diff.submodule", ...where });
   }
   return out;
+}
+
+/**
+ * `diff.submodule` as one check of a command's config pass ({@link checkConfigInOrder}),
+ * collecting into `out` what {@link readDiffSubmoduleConfig} returns.
+ */
+export function diffSubmoduleCheck(out: DiffSubmoduleConfig = { warnings: [] }): ConfigEntryCheck {
+  const key = "diff.submodule";
+  return {
+    matches: (k) => k === key,
+    check({ text, file, line }) {
+      if (text === undefined) {
+        const where =
+          file !== undefined && line !== undefined
+            ? `fatal: bad config variable '${key}' in file '${file}' at line ${line}`
+            : `fatal: unable to parse '${key}' from command-line config`;
+        throw new InvalidConfigError(key, `error: missing value for '${key}'\n${where}`);
+      }
+      const format = parseSubmoduleDiffFormat(text);
+      if (format) out.format = format;
+      else out.warnings.push(`warning: Unknown value for '${key}' config variable: '${text}'`);
+    },
+  };
 }
 
 /** git's null object id: the side of a submodule that is not there. */
