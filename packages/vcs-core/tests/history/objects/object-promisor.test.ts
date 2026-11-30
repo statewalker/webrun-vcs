@@ -5,7 +5,11 @@
  */
 import { describe, expect, it } from "vitest";
 import { createBlobs } from "../../../src/history/blobs/blobs.impl.js";
-import { createGitObjects, type GitObjects } from "../../../src/history/objects/index.js";
+import {
+  createGitObjects,
+  type GitObjects,
+  objectFormatOf,
+} from "../../../src/history/objects/index.js";
 import {
   createObjectPromisor,
   namedObjects,
@@ -213,8 +217,68 @@ describe("historyWithPromisorFetcher (statewalker/webrun-vcs#609)", () => {
       },
     });
     expect(view?.objects?.compat).toBeUndefined();
-    const compat = { marker: true } as unknown as NonNullable<GitObjects["compat"]>;
+    const compat = fakeCompat(objects);
     objects.compat = compat;
-    expect(view?.objects?.compat).toBe(compat);
+    // rebuilt over the view's objects (statewalker/webrun-vcs#700)
+    expect(view?.objects?.compat?.storage).toBe(compat.storage);
+    expect(view?.objects?.compat).not.toBe(compat);
+  });
+
+  it("a compat read through the view fetches with the view's fetcher, never the store's (statewalker/webrun-vcs#700)", async () => {
+    const { createHistoryFromComponents, historyWithPromisorFetcher } = await import(
+      "../../../src/history/create-history.js"
+    );
+    const { objects, ids, batches } = await setup();
+    objects.compat = fakeCompat(objects);
+    const history = createHistoryFromComponents({ objects, refs: { type: "memory" } });
+    const viewBatches: string[][] = [];
+    const view = historyWithPromisorFetcher(history, {
+      hasPromisorRemote: () => true,
+      async fetch(wanted) {
+        viewBatches.push([...wanted]);
+        return wanted;
+      },
+    });
+    const id = ids[0] as string;
+    await view?.objects?.compat?.readAsCompat(id).catch(() => undefined);
+    expect(batches).toEqual([]);
+    expect(viewBatches).toEqual([[id]]);
+  });
+
+  it("a store compat that cannot be rebound is not offered through the view (statewalker/webrun-vcs#700)", async () => {
+    const { createHistoryFromComponents, historyWithPromisorFetcher } = await import(
+      "../../../src/history/create-history.js"
+    );
+    const { objects } = await setup();
+    const { withObjects: _, ...unbound } = fakeCompat(objects);
+    objects.compat = unbound;
+    const history = createHistoryFromComponents({ objects, refs: { type: "memory" } });
+    const view = historyWithPromisorFetcher(history, {
+      hasPromisorRemote: () => true,
+      async fetch(ids) {
+        return ids;
+      },
+    });
+    expect(view?.objects?.compat).toBeUndefined();
   });
 });
+
+/** A compat view naming each object by its storage id, reading through `objects`. */
+function fakeCompat(objects: GitObjects): NonNullable<GitObjects["compat"]> {
+  return {
+    storage: objectFormatOf(objects),
+    compat: objectFormatOf(objects),
+    toCompat: async (id) => id,
+    toStorage: async (id) => id,
+    compatIdsWithPrefix: async () => [],
+    convertToCompat: async (_type, content) => content,
+    async readAsCompat(compatId) {
+      const obj = await objects.get(compatId);
+      if (!obj) return undefined;
+      const chunks: Uint8Array[] = [];
+      for await (const c of obj.content) chunks.push(c.slice());
+      return { type: obj.type, content: chunks[0] ?? new Uint8Array() };
+    },
+    withObjects: (other) => fakeCompat(other),
+  };
+}
