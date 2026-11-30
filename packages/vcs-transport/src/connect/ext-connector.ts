@@ -53,6 +53,14 @@ export interface ExtConnectorOptions {
   exec(command: ExtCommand): Promise<ByteStream>;
 }
 
+/**
+ * transport-helper's warning when `--upload-pack`/`--receive-pack` (or
+ * `remote.<name>.uploadpack`/`receivepack`) names a program: remote-ext has no `option`
+ * capability, so the service's own name runs.
+ */
+export const SERVICE_PATH_WARNING =
+  "warning: setting remote service path not supported by protocol";
+
 /** The lines git adds when the helper's stream ends before the remote spoke. */
 const COULD_NOT_READ =
   "fatal: Could not read from remote repository.\n\n" +
@@ -147,11 +155,12 @@ export function extGitRequest(
  * `ext::<command>` remotes: each session runs the expanded command through `exec` (with
  * `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`), writes `%G`'s request line, and lets the
  * remote speak first. git asks the helper for the service's name, never the program
- * `--upload-pack` names, and sends no `GIT_PROTOCOL`, so the session is protocol v0 unless the
+ * `--upload-pack` names (a program other than the service's name is told to
+ * `request.onWarning` as {@link SERVICE_PATH_WARNING}), and sends no `GIT_PROTOCOL`, so the session is protocol v0 unless the
  * command's peer offers more. `protocol.ext.allow` (default `never`) is checked before any
  * connector is asked.
  *
- * @throws TransportError git's lines: a bad placeholder, or a command `exec` could not start
+ * @throws TransportError git's lines (the service-path warning first when it applies): a bad placeholder, or a command `exec` could not start
  *   (`fatal: Can't run specified command`), each followed by git's "Could not read from
  *   remote repository" (the helper dies after accepting `connect`)
  */
@@ -162,11 +171,17 @@ export function createExtConnector(options: ExtConnectorOptions): GitTransportCo
     async connect(request) {
       const command = request.url.address ?? "";
       const service = request.service;
+      // transport-helper's process_connect_service: a program other than the service's own
+      // name is asked of the helper as `option servpath`, which remote-ext does not take. git
+      // warns before the helper parses or runs the command, so a failure below still starts
+      // with the warning: it leads the error's lines, else it goes to `onWarning`
+      const warn = request.program !== undefined && request.program !== service;
+      const lead = warn ? `${SERVICE_PATH_WARNING}\n` : "";
       let invocation: ExtInvocation;
       try {
         invocation = parseExtCommand(command, service);
       } catch (error) {
-        throw new TransportError(`${(error as Error).message}\n${COULD_NOT_READ}`);
+        throw new TransportError(`${lead}${(error as Error).message}\n${COULD_NOT_READ}`);
       }
       const env = {
         GIT_EXT_SERVICE: service,
@@ -178,9 +193,10 @@ export function createExtConnector(options: ExtConnectorOptions): GitTransportCo
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new TransportError(
-          `${message ? `${message}\n` : ""}fatal: Can't run specified command\n${COULD_NOT_READ}`,
+          `${lead}${message ? `${message}\n` : ""}fatal: Can't run specified command\n${COULD_NOT_READ}`,
         );
       }
+      if (warn) request.onWarning?.(SERVICE_PATH_WARNING);
       const duplex = duplexOfStream(stream);
       if (invocation.gitRequest) {
         try {

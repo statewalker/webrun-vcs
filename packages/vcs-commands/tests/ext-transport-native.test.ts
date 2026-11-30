@@ -488,4 +488,177 @@ describeGit("ext:: remotes, as native git (t5802-connect-helper)", () => {
       expect(error?.exitCode).toBe(128);
     });
   });
+
+  /**
+   * statewalker/webrun-vcs#639: transport-helper's process_connect_service asks remote-ext
+   * (no `option` capability) to set `servpath` when `--upload-pack`/`--receive-pack` or
+   * `remote.<name>.uploadpack`/`receivepack` names a program other than the service: git warns
+   * `setting remote service path not supported by protocol` and runs the service's name.
+   */
+  describe("a program for the service (--upload-pack, --receive-pack)", () => {
+    const WARNING = "warning: setting remote service path not supported by protocol";
+    const url = () => `ext::sh -c %S% ${src}`;
+
+    for (const program of ["foo", undefined, "git-upload-pack"]) {
+      it(`ls-remote${program ? ` --upload-pack=${program}` : ""}`, async () => {
+        const native = gitRun(
+          root,
+          src,
+          ["ls-remote", ...(program ? [`--upload-pack=${program}`] : []), url()],
+          nativeEnv(),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const g = await ours("trash");
+        const command = g
+          .lsRemote()
+          .setRemote(url())
+          .setTransports(transportsFor(src, { calls: [], stderr: [] }));
+        if (program) command.setUploadPack(program);
+        const result = await command.call();
+        expect(lsRemoteText(result)).toBe(native.stdout);
+        expect(result.warnings ?? []).toEqual(native.stderr.split("\n").filter(Boolean));
+        expect(result.warnings ?? []).toEqual(program === "foo" ? [WARNING] : []);
+      });
+    }
+
+    /** A fresh repository for each side, named `<prefix>-n`/`<prefix>-o`. */
+    function pair(prefix: string): { n: string; o: string } {
+      const k = counter++;
+      const dirs = { n: join(root, `${prefix}${k}-n`), o: join(root, `${prefix}${k}-o`) };
+      for (const d of Object.values(dirs)) git(root, "init", "-q", "-b", "main", d);
+      return dirs;
+    }
+
+    for (const how of ["--upload-pack", "remote.<name>.uploadpack"] as const) {
+      it(`fetch with ${how}`, async () => {
+        const dirs = pair("fetch");
+        for (const d of Object.values(dirs)) {
+          git(d, "remote", "add", "origin", url());
+          if (how !== "--upload-pack") git(d, "config", "remote.origin.uploadpack", "foo");
+        }
+        const native = gitRun(
+          root,
+          dirs.n,
+          ["fetch", ...(how === "--upload-pack" ? ["--upload-pack=foo"] : []), "origin"],
+          nativeEnv(),
+        );
+        expect(native.status, native.stderr).toBe(0);
+        const g = await ours(rel(dirs.o));
+        const command = g
+          .fetch()
+          .setCompatibility(compatibility)
+          .setRemote("origin")
+          .setTransports(transportsFor(dirs.o, { calls: [], stderr: [] }));
+        if (how === "--upload-pack") command.setUploadPack("foo");
+        const result = await command.call();
+        // the tag backfill starts a second remote-ext helper that git disconnects before any
+        // `connect`: remote-ext's "Bad command" on its stderr, with or without a program (a
+        // helper ours never starts); it has no newline of its own, so it may run into the next
+        // line git writes ("Bad commandFrom ext::...")
+        const theirs = native.stderr.replaceAll("Bad command", "").split("\n").filter(Boolean);
+        // git's first line, before the ref lines
+        expect(theirs[0]).toBe(WARNING);
+        expect(result.messages[0]).toBe(WARNING);
+        expect(result.messages.filter((l) => l === WARNING)).toHaveLength(1);
+        const text = fetchOutputText(result).split("\n").filter(Boolean);
+        expect(text.filter((l) => l !== WARNING)).toEqual(theirs.slice(1));
+        expect(refsOf(dirs.o)).toBe(refsOf(dirs.n));
+        expect(git(dirs.o, "for-each-ref", "refs/remotes/")).toBe(
+          git(dirs.n, "for-each-ref", "refs/remotes/"),
+        );
+      });
+    }
+
+    it("clone --upload-pack=foo", async () => {
+      const k = counter++;
+      const dirs = { n: join(root, `clone${k}-n`), o: join(root, `clone${k}-o`) };
+      const native = gitRun(root, root, ["clone", "--upload-pack=foo", url(), dirs.n], nativeEnv());
+      expect(native.status, native.stderr).toBe(0);
+      const result = await ourClone(
+        root,
+        dirs.o,
+        (c) =>
+          c
+            .setURI(url())
+            .setUploadPack("foo")
+            .setTransports(transportsFor(root, { calls: [], stderr: [] })),
+        { extraEnv: nativeEnv() },
+      );
+      // git's lines: "Cloning into ...", then the warning
+      expect(native.stderr.split("\n").filter(Boolean)).toEqual([
+        `Cloning into '${dirs.n}'...`,
+        WARNING,
+      ]);
+      expect(result.messages ?? []).toEqual([`${WARNING}\n`]);
+      expect(cloneStateOf(root, dirs.o).refs).toBe(cloneStateOf(root, dirs.n).refs);
+    });
+
+    it("push --receive-pack=foo", async () => {
+      const targets = {
+        n: join(root, `push${counter}-n.git`),
+        o: join(root, `push${counter++}-o.git`),
+      };
+      for (const t of Object.values(targets)) git(root, "init", "-q", "--bare", t);
+      const native = gitRun(
+        root,
+        src,
+        ["push", "--receive-pack=foo", `ext::sh -c %S% ${targets.n}`, "main"],
+        nativeEnv(),
+      );
+      expect(native.status, native.stderr).toBe(0);
+      const g = await ours("trash");
+      const result = await g
+        .push()
+        .setRemote(`ext::sh -c %S% ${targets.o}`)
+        .setReceivePack("foo")
+        .setRefSpecs("main")
+        .setTransports(transportsFor(src, { calls: [], stderr: [] }))
+        .call();
+      expect(pushSucceeded(result)).toBe(true);
+      expect(result.warnings).toEqual([WARNING]);
+      expect(pushOutputText(result).replaceAll(targets.o, "<t>")).toBe(
+        native.stderr.replaceAll(targets.n, "<t>"),
+      );
+      expect(git(targets.o, "for-each-ref")).toBe(git(targets.n, "for-each-ref"));
+    });
+
+    // git warns before remote-ext parses or runs the command, so its failures follow the warning
+    for (const command of ["rec %Z", "no-such-program-here x"]) {
+      it(`ls-remote --upload-pack=foo "ext::${command}": the warning, then the failure`, async () => {
+        const remote = `ext::${command}`;
+        const native = gitRun(root, src, ["ls-remote", "--upload-pack=foo", remote], nativeEnv());
+        expect(native.stderr.split("\n")[0]).toBe(WARNING);
+        const g = await ours("trash");
+        const error = await failure(() =>
+          g
+            .lsRemote()
+            .setRemote(remote)
+            .setUploadPack("foo")
+            .setTransports(transportsFor(src, { calls: [], stderr: [] }))
+            .call(),
+        );
+        expect(error?.message).toBe(native.stderr.trim());
+        expect(error?.exitCode).toBe(native.status);
+      });
+    }
+
+    it("remote show with remote.<name>.uploadpack", async () => {
+      const dirs = pair("show");
+      for (const d of Object.values(dirs)) {
+        git(d, "remote", "add", "o", url());
+        git(d, "config", "remote.o.uploadpack", "foo");
+      }
+      const native = gitRun(root, dirs.n, ["remote", "show", "o"], nativeEnv());
+      expect(native.status, native.stderr).toBe(0);
+      const g = await ours(rel(dirs.o));
+      const command = g
+        .remoteShow()
+        .setRemoteNames("o")
+        .setTransports(transportsFor(dirs.o, { calls: [], stderr: [] }));
+      const text = await command.callText();
+      expect(text).toBe(native.stdout);
+      expect(command.getMessages()).toEqual([WARNING]);
+      expect(command.getMessages().join("\n")).toBe(native.stderr.trimEnd());
+    });
+  });
 });
