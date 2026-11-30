@@ -1,5 +1,13 @@
 # @statewalker/vcs-transport-xet
 
+## 0.11.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-transport-lfs ^0.11.0 -> ^0.11.1
+
 ## 0.11.0
 
 ### Minor Changes
