@@ -374,8 +374,9 @@ describe("a repack writing a pack of a name already there (repack.c generated_pa
     // one already there, its .promisor written anew
     const files = (name: string) => [".idx", ".pack", ".promisor", ".rev"].map((e) => name + e);
     expect(steps).toEqual([files("<new>"), files("<new>")]);
-    // ours writes its promisor pack in its old pack's order, so it takes that name at once
-    expect(ourSteps).toEqual([files("<name>"), files("<name>")]);
+    // ours hands the promisor objects over in index order too (statewalker/webrun-vcs#653), so
+    // its first promisor pack is a new one as well
+    expect(ourSteps).toEqual(steps);
     for (const dir of [native, ours]) {
       const [promisor] = packFilesOf(dir).filter((f) => f.endsWith(".promisor"));
       expect(readFileSync(join(packDirOf(dir), promisor as string)).length).toBe(0);
