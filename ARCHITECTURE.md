@@ -216,7 +216,7 @@ have run, so a host can run it exactly as git does or substitute an in-process i
 textconv runner no textconv applies. A merge driver configured (`merge.<name>.*`) with no host
 driver dies as git does when it has no `merge.<name>.driver` (`custom merge driver <name> lacks
 command line.`), and otherwise merges as the builtin `text` driver, since nothing can run its
-command (a deliberate difference: git would run it). `ext::` URLs run through the transports' `extExec`, below.
+command (where git would run it). `ext::` URLs run through the transports' `extExec`, below.
 
 On Node, `createNodeGitHostEnvironment` (vcs-utils-node) fills the environment from the process,
 and `createNodeHookRunner`, `createNodeSigner` and `createNodeVerifier` run programs as git
