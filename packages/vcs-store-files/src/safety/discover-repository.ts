@@ -305,8 +305,9 @@ export interface GitDirectorySetup {
   indexFile: string;
   /**
    * The git directory as git's setup spells it for a repository without a worktree
-   * (`repo->gitdir`): `.` for a bare repository found at {@link cwd}, its absolute host path
-   * once discovery climbed or a gitfile was followed, `$GIT_DIR` as given otherwise;
+   * (`repo->gitdir`): `.` for a bare repository found at {@link cwd}, `.git` for a `core.bare`
+   * `.git` found there, its absolute host path once discovery climbed or a gitfile was
+   * followed, `$GIT_DIR` as given otherwise;
    * undefined where not known (a worktree)
    */
   gitDirName?: string;
@@ -392,6 +393,16 @@ export async function setupGitDirectory(
     const found = await discoverFrom(options);
     const format = await worktreeSettings(files, found.gitDir);
     bareConfig = format.bare;
+    // the gitdir setup_bare_git_dir and setup_discovered_git_dir hand on: "." (a bare repository
+    // at cwd) or ".git" (at the top), else the real path (climbed to, or a gitfile's target)
+    const gitDirName =
+      found.gitfile !== undefined
+        ? hostPathOf(files, await paths.realPath(found.gitDir))
+        : cwd === found.dir
+          ? found.kind === "bare"
+            ? "."
+            : ".git"
+          : hostPathOf(files, found.gitDir);
     if (workTreeEnv !== undefined || format.workTree !== undefined) {
       // --work-tree without --git-dir (or core.worktree): the discovered one made explicit
       const r = await setupExplicit(
@@ -401,16 +412,14 @@ export async function setupGitDirectory(
         workTreeEnv,
         found.kind === "bare" ? false : environment?.implicitWorkTree,
         format,
+        gitDirName,
       );
       core = { ...r.setup, warnings: [...found.warnings, ...r.setup.warnings] };
     } else if (found.kind === "bare" || format.bare === true) {
       // #16.2, #17.2, ...: no worktree; git comes back to cwd
       core = {
         gitDir: found.gitDir,
-        // setup_bare_git_dir: "." at the repository, else its (physical) absolute path
-        ...(found.kind === "bare"
-          ? { gitDirName: cwd === found.gitDir ? "." : hostPathOf(files, found.gitDir) }
-          : {}),
+        gitDirName,
         cwd,
         insideGitDir: found.kind === "bare" || isInside(cwd, found.gitDir),
         insideWorkTree: false,
@@ -653,6 +662,8 @@ async function setupExplicit(
   workTreeEnv: string | undefined,
   implicitWorkTree: boolean | undefined,
   known?: WorktreeSettings,
+  /** the discovered git directory as setup.c hands it to setup_explicit_git_dir */
+  discoveredName?: string,
 ): Promise<{
   setup: Omit<GitDirectorySetup, "commonDir" | "indexFile" | "objectDirectory" | "bare">;
   bareConfig: boolean | undefined;
@@ -710,7 +721,8 @@ async function setupExplicit(
     setup: {
       ...base,
       // setup_explicit_git_dir's set_git_dir(gitdirenv, 0): as given, a gitfile's real target
-      gitDirName: gitfile !== undefined ? hostPathOf(files, gitDir) : gitDirValue,
+      gitDirName:
+        discoveredName ?? (gitfile !== undefined ? hostPathOf(files, gitDir) : gitDirValue),
       cwd,
       insideGitDir: isInside(cwd, gitDir),
       insideWorkTree: false,

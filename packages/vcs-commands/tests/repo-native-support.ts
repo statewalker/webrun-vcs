@@ -168,7 +168,7 @@ export async function openOursFromEnvironment(
   home: string,
   cwd: string,
   env: Record<string, string> = {},
-): Promise<{ git: Git; prefix: string; cwd: string }> {
+): Promise<{ git: Git; prefix: string; cwd: string; warnings: string[] }> {
   const files = createNodeFilesApi({ rootDir: "/" });
   const environment = createNodeGitHostEnvironment({ env: { ...nativeGitEnv(home), ...env } });
   const { admin, setup } = await openRepositoryFromEnvironment({
@@ -181,7 +181,13 @@ export async function openOursFromEnvironment(
       ? Git.fromWorktreeAdmin(admin)
       : Git.fromWorkingCopy(admin as WorkingCopy);
   // the FilesApi is rooted at `/`: its paths are host paths without the leading slash
-  return { git, prefix: setup.prefix ?? "", cwd: `/${setup.cwd.replace(/^\/+/, "")}` };
+  return {
+    git,
+    prefix: setup.prefix ?? "",
+    cwd: `/${setup.cwd.replace(/^\/+/, "")}`,
+    // setup's own lines (core.bare with core.worktree), which git prints before the command's
+    warnings: setup.warnings,
+  };
 }
 
 /** A plumbing run as an outcome (stdout as latin1). */

@@ -638,7 +638,16 @@ describeGit("the corrupt bare index's path as git's setup spells it", () => {
     cwd: string;
     /** the variables, given the side's absolute fixture directory */
     env: (dir: string) => Record<string, string>;
+    /** more fixture, given the side's absolute fixture directory (after the garbage indexes) */
+    prepare?: (dir: string) => void;
   }
+  const git = (dir: string, ...args: string[]) => execFileSync("git", ["-C", dir, ...args]);
+  /** `n/.git`: the bare repository as a `.git` directory, still `core.bare=true` */
+  const dotGitBare = (dir: string) => {
+    mkdirSync(join(dir, "n", "sub"), { recursive: true });
+    execFileSync("cp", ["-a", join(dir, "bare.git"), join(dir, "n", ".git")]);
+    git(join(dir, "n", ".git"), "config", "core.bare", "true");
+  };
   const setups: Setup[] = [
     { title: "at the bare directory", cwd: "bare.git", env: () => ({}) },
     {
@@ -664,6 +673,41 @@ describeGit("the corrupt bare index's path as git's setup spells it", () => {
       cwd: "bare.git/sub",
       env: () => ({ GIT_INDEX_FILE: "my.index" }),
     },
+    // setup_bare_git_dir with core.worktree: setup_explicit_git_dir(".") at the directory
+    {
+      title: "core.bare with core.worktree, at the bare directory",
+      cwd: "bare.git",
+      env: () => ({}),
+      prepare: (dir) => git(join(dir, "bare.git"), "config", "core.worktree", join(dir, "wt")),
+    },
+    {
+      title: "core.bare with core.worktree, from sub/",
+      cwd: "bare.git/sub",
+      env: () => ({}),
+      prepare: (dir) => git(join(dir, "bare.git"), "config", "core.worktree", join(dir, "wt")),
+    },
+    // setup_discovered_git_dir under core.bare: set_git_dir(".git", offset != cwd->len)
+    { title: "a core.bare .git, at the top", cwd: "n", env: () => ({}), prepare: dotGitBare },
+    { title: "a core.bare .git, from sub/", cwd: "n/sub", env: () => ({}), prepare: dotGitBare },
+    {
+      title: "a core.bare .git with core.worktree, at the top",
+      cwd: "n",
+      env: () => ({}),
+      prepare: (dir) => {
+        dotGitBare(dir);
+        git(join(dir, "n", ".git"), "config", "core.worktree", join(dir, "wt"));
+      },
+    },
+    // a discovered gitfile: read_gitfile's real path
+    {
+      title: "a discovered gitfile to the bare repository",
+      cwd: "w",
+      env: () => ({}),
+      prepare: (dir) => {
+        mkdirSync(join(dir, "w"));
+        writeFileSync(join(dir, "w", ".git"), "gitdir: ../bare.git\n");
+      },
+    },
   ];
 
   for (const setup of setups) {
@@ -678,12 +722,16 @@ describeGit("the corrupt bare index's path as git's setup spells it", () => {
         for (const file of ["index", "my.index", "sub/my.index", "sub/index"]) {
           writeFileSync(join(bare, file), "garbage\n");
         }
+        setup.prepare?.(dir);
         const cwd = join(dir, setup.cwd);
         const vars = setup.env(dir);
-        const outcome =
-          side === "native"
-            ? run(cwd, ["ls-files", "-s"], vars)
-            : await lsFilesStage((await openOursFromEnvironment(root, cwd, vars)).git);
+        let outcome: Outcome;
+        if (side === "native") outcome = run(cwd, ["ls-files", "-s"], vars);
+        else {
+          const opened = await openOursFromEnvironment(root, cwd, vars);
+          const r = await lsFilesStage(opened.git);
+          outcome = { ...r, stderr: opened.warnings.map((w) => `${w}\n`).join("") + r.stderr };
+        }
         const at = (text: string) =>
           text.split(realpathSync(dir)).join("<dir>").split(dir).join("<dir>");
         outcomes[side] = { ...outcome, stdout: at(outcome.stdout), stderr: at(outcome.stderr) };
