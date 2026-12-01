@@ -27,10 +27,14 @@ await history.initialize();
 Deno can use the npm packages directly:
 
 ```typescript
-import { createMemoryHistory } from "npm:@statewalker/vcs-core@^0.3";
+import { createMemoryHistory } from "npm:@statewalker/vcs-core@^0.15";
 ```
 
-`@statewalker/vcs-utils-node` only picks the Node `FilesApi` (`NodeFilesApi` from `@statewalker/webrun-files-node`) and is meant for Node.js only. Every other package uses portable APIs.
+`@statewalker/vcs-utils-node` holds the Node adapters (the Node `FilesApi` from `createNodeFilesApi`,
+sockets as `MessagePort`s, the hook runner, the gpg/ssh-keygen signer and verifier, the host
+environment built from the process) and needs Node's built-in modules; Deno runs it only with its
+Node compatibility layer. Every other package uses web APIs only and runs in Deno, browsers and
+workers as it is.
 
 ### JSR
 
@@ -49,7 +53,7 @@ Packages published to npm are available from npm-backed CDNs without extra steps
 <script type="importmap">
 {
   "imports": {
-    "@statewalker/vcs-core": "https://ga.jspm.io/npm:@statewalker/vcs-core@0.3.2/dist/index.js"
+    "@statewalker/vcs-core": "https://ga.jspm.io/npm:@statewalker/vcs-core@0.15.0/dist/index.js"
   }
 }
 </script>
@@ -68,7 +72,7 @@ npx jspm install @statewalker/vcs-core
 
 ```html
 <script type="module">
-  import { createMemoryHistory } from "https://esm.sh/@statewalker/vcs-core@0.3";
+  import { createMemoryHistory } from "https://esm.sh/@statewalker/vcs-core@0.15";
 </script>
 ```
 
@@ -77,14 +81,15 @@ npx jspm install @statewalker/vcs-core
 | Package | Description | Platforms |
 |---------|-------------|-----------|
 | `@statewalker/vcs-core` | Git object model, refs, packs, history | npm, CDN |
-| `@statewalker/vcs-utils` | Hashing, compression, diff, streams | npm, CDN |
-| `@statewalker/vcs-utils-node` | Node.js compression and file adapters | npm (Node.js only) |
+| `@statewalker/vcs-utils` | Hashing (sha1dc, SHA-256), compression, diff, streams, ports | npm, CDN |
+| `@statewalker/vcs-utils-node` | Node.js adapters: files, sockets as MessagePorts, hooks, signing | npm (Node.js only) |
 | `@statewalker/vcs-working-tree` | Index, checkout, worktree, status | npm, CDN |
 | `@statewalker/vcs-commands` | High-level Git operations | npm, CDN |
 | `@statewalker/vcs-transport` | Git protocols (fetch, push, clone) | npm, CDN |
 | `@statewalker/vcs-transport-adapters` | Core to transport adapters | npm, CDN |
 | `@statewalker/vcs-transport-lfs` | Git LFS batch protocol, basic transfer | npm, CDN |
 | `@statewalker/vcs-transport-xet` | Git LFS xet chunk transfer | npm, CDN |
+| `@statewalker/vcs-transport-httpeers` | git and Git LFS over an httpeers mesh | npm, CDN |
 | `@statewalker/vcs-store-files` | File-backed storage backend | npm, CDN |
 | `@statewalker/vcs-store-mem` | In-memory storage backend | npm, CDN |
 | `@statewalker/vcs-store-kv` | Key-value storage backend | npm, CDN |

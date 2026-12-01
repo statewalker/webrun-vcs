@@ -1,10 +1,14 @@
 # StateWalker VCS
 
-A Git-compatible version control system written in TypeScript. It reads and writes Git objects,
-pack files and refs, speaks the Git fetch/push protocol (v1 and v2), and handles Git LFS, all
-without a native `git` binary. It runs in browsers, Node.js and workers. Storage is pluggable:
-memory, a Git directory over any `FilesApi`, SQL, or a key-value store. A separate orchestration
-package combines it with rclone-style file synchronisation.
+Git, written in TypeScript against web APIs. It reads and writes git's objects, packs, indexes and
+refs byte for byte (SHA-1 and SHA-256, files and reftable ref storage), runs git's porcelain and
+plumbing commands with git's output, speaks the fetch and push protocols (v0, v1 and v2 over smart
+and dumb HTTP, `git://`, ssh, `ext::` and any `MessagePort`) as a client and as a server, and
+handles Git LFS, all without a native `git` binary. The same code runs in browsers, workers and
+Node.js: library code uses only web (WinterTC) APIs, and Node appears only in the adapters of
+`vcs-utils-node`. Storage is pluggable: memory, a `.git` directory over any `FilesApi`, SQL, or a
+key-value store. A separate orchestration package combines it with rclone-style file
+synchronisation. [ARCHITECTURE.md](ARCHITECTURE.md) explains how the pieces fit together.
 
 This repository is a pnpm workspace: the library packages under `packages/`, runnable examples,
 demos and benchmarks under `apps/`, a documentation site under `docs/`, and the project website
@@ -14,20 +18,22 @@ in the browser).
 ## The shape
 
 ```
-                       vcs-workspace  (file sync + versioning, via @statewalker/webrun-files-sync)
-                             |
- vcs-commands  ──────────────┤          vcs-transport-xet ──> vcs-transport-lfs
-   (Git API)                 |                 (large objects over @statewalker/webrun-content-store)
-     |            vcs-transport (+ vcs-transport-adapters)
-     |                       |
- vcs-store-files / -mem / -sql / -kv
-     |                       |
- vcs-working-tree  (index, checkout, worktree, status)
-     |
- vcs-core  (objects, refs, packs, history; storage over @statewalker/webrun-storage)
-     |
- vcs-utils  (hash, compression, diff, streams)  <──  vcs-utils-node (native zlib, Node files)
+ vcs-workspace        file sync + versioning, via @statewalker/webrun-files-sync
+      |
+ vcs-commands         the Git API
+      |
+ vcs-store-files / -mem / -sql / -kv          vcs-transport (+ -adapters, -lfs, -xet, -httpeers)
+      |                                            |
+ vcs-working-tree     index, checkout, worktree, conversion, status
+      |
+ vcs-core             objects, refs, packs, History; storage over @statewalker/webrun-storage
+      |
+ vcs-utils            hashing, compression, diff, regex, MessagePort and FilesApi helpers
+      ^
+ vcs-utils-node       Node adapters: FilesApi, sockets as MessagePorts, hooks, signing
 ```
+
+The exact edges are in [docs/package-dependencies.md](docs/package-dependencies.md).
 
 ### Packages
 
@@ -36,24 +42,26 @@ in the browser).
 | [`@statewalker/vcs-core`](packages/vcs-core) | Git object model (blobs, trees, commits, tags), refs, pack files, `History`. | [npm](https://www.npmjs.com/package/@statewalker/vcs-core) |
 | [`@statewalker/vcs-working-tree`](packages/vcs-working-tree) | Index/staging, checkout, worktree, status, ignore rules, merge/rebase state, `WorkingCopy`. | [npm](https://www.npmjs.com/package/@statewalker/vcs-working-tree) |
 | [`@statewalker/vcs-commands`](packages/vcs-commands) | Porcelain `Git` API: add, commit, branch, merge, rebase, stash, fetch, push, clone, ... | [npm](https://www.npmjs.com/package/@statewalker/vcs-commands) |
-| [`@statewalker/vcs-transport`](packages/vcs-transport) | Git protocol client and server over a duplex stream or HTTP. | [npm](https://www.npmjs.com/package/@statewalker/vcs-transport) |
+| [`@statewalker/vcs-transport`](packages/vcs-transport) | Git protocol client and server: smart and dumb HTTP, `git://`, ssh, `ext::`, any duplex or `MessagePort`; git daemon and the served HTTP handler. | [npm](https://www.npmjs.com/package/@statewalker/vcs-transport) |
 | [`@statewalker/vcs-transport-adapters`](packages/vcs-transport-adapters) | Connects `History` and storage to the transport's repository interfaces. | [npm](https://www.npmjs.com/package/@statewalker/vcs-transport-adapters) |
-| [`@statewalker/vcs-transport-lfs`](packages/vcs-transport-lfs) | Git LFS batch protocol with `basic` whole-object transfer. | [npm](https://www.npmjs.com/package/@statewalker/vcs-transport-lfs) |
+| [`@statewalker/vcs-transport-lfs`](packages/vcs-transport-lfs) | Git LFS batch protocol with `basic` whole-object transfer, the `filter=lfs` driver, locks. | [npm](https://www.npmjs.com/package/@statewalker/vcs-transport-lfs) |
 | [`@statewalker/vcs-transport-xet`](packages/vcs-transport-xet) | Hugging Face Xet read client (CDC, BLAKE3 hashes, xorbs, shards, reconstruction); `webrun-chunks` LFS transfer at `/webrun-chunks`. | [npm](https://www.npmjs.com/package/@statewalker/vcs-transport-xet) |
-| [`@statewalker/vcs-store-files`](packages/vcs-store-files) | Git `.git` layout over a `FilesApi`. | [npm](https://www.npmjs.com/package/@statewalker/vcs-store-files) |
+| [`@statewalker/vcs-transport-httpeers`](packages/vcs-transport-httpeers) | git smart HTTP and Git LFS between the peers of an httpeers mesh. | [npm](https://www.npmjs.com/package/@statewalker/vcs-transport-httpeers) |
+| [`@statewalker/vcs-store-files`](packages/vcs-store-files) | Git `.git` layout over a `FilesApi`: files and reftable refs, SHA-256, alternates, linked worktrees, gc and repack. | [npm](https://www.npmjs.com/package/@statewalker/vcs-store-files) |
 | [`@statewalker/vcs-store-mem`](packages/vcs-store-mem) | In-memory storage. | [npm](https://www.npmjs.com/package/@statewalker/vcs-store-mem) |
 | [`@statewalker/vcs-store-sql`](packages/vcs-store-sql) | SQL storage; sql.js adapter included (peer: `sql.js`). | [npm](https://www.npmjs.com/package/@statewalker/vcs-store-sql) |
 | [`@statewalker/vcs-store-kv`](packages/vcs-store-kv) | Storage over a key-value store (IndexedDB, LocalStorage and similar). | [npm](https://www.npmjs.com/package/@statewalker/vcs-store-kv) |
 | [`@statewalker/vcs-workspace`](packages/vcs-workspace) | Publish, update, checkpoint and restore: file sync combined with Git history. | [npm](https://www.npmjs.com/package/@statewalker/vcs-workspace) |
-| [`@statewalker/vcs-utils`](packages/vcs-utils) | SHA-1, CRC32, compression, text/binary diff, delta encoding, streams. | [npm](https://www.npmjs.com/package/@statewalker/vcs-utils) |
-| [`@statewalker/vcs-utils-node`](packages/vcs-utils-node) | Node.js native compression and file adapters. | [npm](https://www.npmjs.com/package/@statewalker/vcs-utils-node) |
+| [`@statewalker/vcs-utils`](packages/vcs-utils) | SHA-1 (sha1dc) and SHA-256, CRC32, compression, text/binary diff, delta encoding, POSIX regex, streams, `MessagePort` and `FilesApi` helpers. | [npm](https://www.npmjs.com/package/@statewalker/vcs-utils) |
+| [`@statewalker/vcs-utils-node`](packages/vcs-utils-node) | Node.js adapters: the Node `FilesApi`, sockets as `MessagePort`s, hook runner, gpg/ssh signer and verifier, host environment. | [npm](https://www.npmjs.com/package/@statewalker/vcs-utils-node) |
 | [`@statewalker/vcs-testing`](packages/vcs-testing) | Shared test suites for storage backends. Private. | |
+| [`@statewalker/vcs-testing-gitea`](packages/vcs-testing-gitea) | A pinned Gitea started as a test oracle for smart HTTP and LFS. Private. | |
 | [`@statewalker/vcs-integration-tests`](packages/vcs-integration-tests) | Cross-package tests built from the example apps. Private. | |
 
 Public packages ship built ESM and `.d.ts` files in `dist/` (what `exports` points at) and their
 TypeScript sources in `src/`. Other `@statewalker/*` dependencies (`webrun-files*`,
 `webrun-storage`, `webrun-content-store`, `webrun-content-transfer`, `webrun-files-sync`,
-`webrun-streams*`, `webrun-http-streams`) come from npm.
+`webrun-streams`, `webrun-http-streams`, `webrun-rpc`, `httpeers-*`) come from npm.
 
 ### Apps (all private)
 
@@ -62,7 +70,7 @@ TypeScript sources in `src/`. Other `@statewalker/*` dependencies (`webrun-files
 | [`apps/examples/`](apps/examples) | Eleven numbered Node.js tutorials, from the object model to delta strategies. | `pnpm --filter @statewalker/vcs-example-01-quick-start start` |
 | [`apps/demos/`](apps/demos) | Node.js and browser demos: HTTP server, P2P sync over WebRTC/LiveKit, offline PWA, versioned documents, LFS/xet against HuggingFace. | Node: `start`; browser: `dev` (Vite) |
 | [`apps/benchmarks/`](apps/benchmarks) | Delta compression, pack operations, realistic repository workloads. | `pnpm --filter @statewalker/vcs-benchmark-<name> start` |
-| [`docs/`](docs) | Observable Framework site: overview, example guide, dependency diagram, release notes. | `pnpm docs:dev` |
+| [`docs/`](docs) | Repository guides (example applications, dependency diagram, publishing, releasing) and a one-page Observable Framework overview published to GitHub Pages. | `pnpm docs:dev` |
 | [`site/`](site) | The project website: docs, architecture, live examples and a playground running the packages in the browser ([site/README.md](site/README.md)). | `pnpm --filter @statewalker/vcs-site dev` |
 
 See [docs/example-applications.md](docs/example-applications.md) for each app.
@@ -143,15 +151,15 @@ console.log(commit.id);
 - **`pnpm test` does not run the browser end-to-end tests.** `pnpm test:app` runs them (Playwright,
   through turbo, which builds first). Install the browsers once with
   `pnpm --filter @statewalker/vcs-demo-browser-app exec playwright install`.
-- **The SQL history rebuilds commits and tags from columns.** Every store uses Git's SHA-1 ids,
-  but `createHistory("sql")` keeps only the headers it models: a commit with `mergetag` or other
+- **The SQL history rebuilds commits and tags from columns.** It uses git's object ids, but
+  `createHistory("sql")` keeps only the headers it models: a commit with `mergetag` or other
   extra headers is not kept byte for byte. Use `vcs-store-files` or the `create*ObjectStores`
   factories when objects must stay byte-exact.
 - **The HuggingFace demos need network access** to `huggingface.co`.
 - **`pnpm lint` and `pnpm format` rewrite files.** Use `lint:check` and `format:check` to only
   report.
-- **`notes/` is not part of the workspace.** It is a separate Observable Framework app with its own
-  `package-lock.json`.
+- **`notes/` is not part of the workspace.** It is a separate Observable Framework app
+  (`@statewalker/vcs-notes`), not listed in `pnpm-workspace.yaml`.
 
 ## Reference
 
@@ -187,7 +195,7 @@ specifiers. Public packages are published to npm from CI with changesets and npm
 | `packages/*` | Library packages. |
 | `apps/{examples,demos,benchmarks}/*` | Runnable apps. |
 | `docs/` | Documentation site sources and [`docs/package-dependencies.md`](docs/package-dependencies.md). |
-| `ARCHITECTURE.md` | Background on the Git object model, storage and protocol layers. |
+| `ARCHITECTURE.md` | How the packages fit together: layers, FilesApi, MessagePorts, the host environment, transports, serving. |
 | `scripts/` | Dependency update script and debugging scripts for packs and GC. |
 | `pnpm-workspace.yaml` | Workspace globs and dependency catalogs. |
 | `turbo.json` | Task graph for `test:app`. |
