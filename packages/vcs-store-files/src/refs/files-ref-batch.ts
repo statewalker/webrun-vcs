@@ -1048,6 +1048,56 @@ export function createFilesRefOps(
     return { legacy, current, targets, slots };
   }
 
+  /**
+   * Where git's files_transaction_prepare takes each lock of a transaction, as positions in
+   * its (growing) update list, and the position at which each deletion is queued in the
+   * nested packed-refs transaction (sorted). split_head_update appends HEAD's log-only update
+   * for a branch named directly before the lock loop; the loop then locks each update's own
+   * name at its index (`lock_raw_ref`, before reading it) and, for a symbolic ref,
+   * split_symref_update appends the next level after everything appended so far, so a
+   * referent is locked after every command, a chain one level per appended update. A
+   * deletion through a symbolic ref is queued at its referent's slot (the symbolic ref's own
+   * update is log-only). A name these do not place (HEAD logging a branch reached through
+   * another symbolic ref) is left out: its lock counts as after every update.
+   */
+  function gitLockSlots(updates: Update[]): {
+    slotOf: Map<string, number>;
+    deletions: [string, number][];
+  } {
+    const slotOf = new Map<string, number>();
+    const deletions: [string, number][] = [];
+    let next = updates.length;
+    for (const u of updates) {
+      if (u.requested === u.name && u.reflogAlso.includes("HEAD") && !slotOf.has("HEAD")) {
+        slotOf.set("HEAD", next++);
+      }
+    }
+    // each update's levels after its own name: the symbolic refs on the way (HEAD pushed
+    // last by planRefBatch for HEAD's branch is no level), then the ref itself
+    const levels = updates.map((u) => {
+      if (u.requested === u.name) return [];
+      const via = u.reflogAlso.filter((n) => n !== u.requested);
+      if (via[via.length - 1] === "HEAD") via.pop();
+      return [...via, u.name];
+    });
+    const queue: [number, number][] = [];
+    for (const [i, u] of updates.entries()) {
+      slotOf.set(u.requested, i);
+      if (u.requested === u.name && u.newValue === null) deletions.push([u.name, i]);
+      if (levels[i]?.length) queue.push([i, 0]);
+    }
+    for (let k = 0; k < queue.length; k++) {
+      const [i, level] = queue[k] as [number, number];
+      const chain = levels[i] ?? [];
+      const slot = next++;
+      slotOf.set(chain[level] as string, slot);
+      if (level + 1 < chain.length) queue.push([i, level + 1]);
+      else if (updates[i]?.newValue === null) deletions.push([updates[i]?.name as string, slot]);
+    }
+    deletions.sort((a, b) => a[1] - b[1]);
+    return { slotOf, deletions: deletions.filter(([d]) => d.startsWith("refs/")) };
+  }
+
   /** The updates as the transaction hook is told them. */
   function transactionUpdates(updates: Update[]): RefTransactionUpdate[] {
     return updates.map((u) => ({
@@ -1155,8 +1205,9 @@ export function createFilesRefOps(
       for (const n of [u.name, ...extra]) {
         const r = await lock(n, refLockTimeout, n === u.name ? content : new Uint8Array(0));
         if (r !== "ok") {
-          const name = n === u.name ? u.requested : n;
-          return fail([{ name, reason: r === "held" ? "locked" : "df-conflict" }]);
+          // (git names the update as asked, whichever of its refs is locked:
+          // original_update_refname)
+          return fail([{ name: u.requested, reason: r === "held" ? "locked" : "df-conflict" }]);
         }
         held.push(n);
       }
@@ -1261,14 +1312,20 @@ export function createFilesRefOps(
       for (const n of lockOrder) {
         const r = await lock(n, refLockTimeout);
         if (r !== "ok") {
-          // the packed store's transaction, holding the deletions git would have locked
-          // before this ref (those ahead of it in the transaction), given up
-          const at = names.indexOf(n);
-          const before = deleting.filter((d) => names.indexOf(d) < at);
+          // the packed store's transaction, holding the deletions git queued before it got
+          // to this lock (gitLockSlots), given up
+          const slots = gitLockSlots(updates);
+          const at = slots.slotOf.get(n) ?? Number.POSITIVE_INFINITY;
+          const before = slots.deletions.filter(([, p]) => p < at).map(([d]) => d);
           if (before.length > 0) {
             await hook?.("aborted", packedUpdates(before), { packed: true });
           }
-          const name = updates.find((u) => u.name === n)?.requested ?? n;
+          // (git names the update as asked: original_update_refname)
+          const owner =
+            updates.find((u) => u.requested === n) ??
+            updates.find((u) => u.name === n) ??
+            updates.find((u) => u.reflogAlso.includes(n));
+          const name = owner?.requested ?? n;
           return fail([{ name, reason: r === "held" ? "locked" : "df-conflict" }]);
         }
         held.push(n);

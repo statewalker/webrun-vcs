@@ -16,6 +16,11 @@
  *   to the transaction, so it is queued only when the refusal comes after every update was
  *   locked (statewalker/webrun-vcs#681).
  *
+ * - A held lock: git locks each update's own name at its index (`lock_raw_ref`) before it
+ *   reads it, so a held `<symref>.lock` fails there, holding only the deletions before it,
+ *   while the referent of an update through a symbolic ref is locked at its appended slot,
+ *   after every command (statewalker/webrun-vcs#743).
+ *
  * Batches run through `git update-ref --stdin` (one start/prepare/commit transaction) and
  * our files store's `batch`.
  */
@@ -23,7 +28,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { git3, type NativeGit, PATH_GIT, RefTwins } from "./jgit-refs-native-support.js";
+import { git3, type NativeGit, PATH_GIT, RefTwins, refusalOf } from "./jgit-refs-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const gits = [PATH_GIT, git3()].filter((g): g is NativeGit => g !== undefined);
@@ -46,7 +51,7 @@ const create = (name: string): Step => ({ kind: "create", name, value: "A" });
 /**
  * Packed: b, d1, d2, p, pc/y, z (at A); loose: d3, q/y, refs/stash (at A), master (at B),
  * sym (`ref: refs/heads/d3`), chain (`ref: refs/heads/sym`), d4 (at A), sym4
- * (`ref: refs/heads/d4`).
+ * (`ref: refs/heads/d4`), symb (`ref: refs/heads/b`).
  */
 function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile(
@@ -63,7 +68,10 @@ function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile("refs/heads/chain", "ref: refs/heads/sym\n");
   t.writeGitFile("refs/heads/d4", `${ids.A}\n`);
   t.writeGitFile("refs/heads/sym4", "ref: refs/heads/d4\n");
+  t.writeGitFile("refs/heads/symb", "ref: refs/heads/b\n");
 }
+
+const update = (name: string): Step => ({ kind: "update", name, value: "B" });
 
 const CASES: Record<string, Step[]> = {
   "a new ref under a packed ref, deletions before and after it": [
@@ -201,6 +209,69 @@ const CASES: Record<string, Step[]> = {
   ],
 };
 
+/**
+ * Transactions refused on a held lock (an empty `<ref>.lock` left in both twins): the lock
+ * held, then the steps (statewalker/webrun-vcs#743).
+ *
+ * A name conflict on the symbolic ref's own name (a loose ref at an ancestor of its name, a
+ * directory of loose refs or of an earlier update's lock at its path) cannot occur: the
+ * symbolic ref is a loose file, so no loose file sits at an ancestor and nothing lives below
+ * it, and an earlier update below its name fails its own lock first (its directory is that
+ * file). Only its lock can fail at its own index.
+ */
+const LOCK_CASES: Record<string, { lock: string; steps: Step[] }> = {
+  "an update through a symbolic ref whose own lock is held": {
+    lock: "refs/heads/sym",
+    steps: [del("refs/heads/d1"), update("refs/heads/sym"), del("refs/heads/d2")],
+  },
+  "an update through a symbolic ref whose referent's lock is held": {
+    lock: "refs/heads/d3",
+    steps: [del("refs/heads/d1"), update("refs/heads/sym"), del("refs/heads/d2")],
+  },
+  "an update through a symbolic ref whose packed referent's lock is held": {
+    lock: "refs/heads/b",
+    steps: [del("refs/heads/d1"), update("refs/heads/symb"), del("refs/heads/d2")],
+  },
+  "a deletion through a symbolic ref whose own lock is held": {
+    lock: "refs/heads/sym",
+    steps: [del("refs/heads/d1"), del("refs/heads/sym"), del("refs/heads/d2")],
+  },
+  "a deletion through a symbolic ref whose referent's lock is held": {
+    lock: "refs/heads/d3",
+    steps: [del("refs/heads/d1"), del("refs/heads/sym"), del("refs/heads/d2")],
+  },
+  "an update through a chain whose first level's lock is held": {
+    lock: "refs/heads/chain",
+    steps: [del("refs/heads/d1"), update("refs/heads/chain"), del("refs/heads/d2")],
+  },
+  "an update through a chain whose middle level's lock is held": {
+    lock: "refs/heads/sym",
+    steps: [del("refs/heads/d1"), update("refs/heads/chain"), del("refs/heads/d2")],
+  },
+  "an update through a chain whose referent's lock is held": {
+    lock: "refs/heads/d3",
+    steps: [del("refs/heads/d1"), update("refs/heads/chain"), del("refs/heads/d2")],
+  },
+  "a deletion through a symbolic ref, then an update through one whose referent's lock is held": {
+    lock: "refs/heads/d3",
+    steps: [
+      del("refs/heads/d1"),
+      del("refs/heads/sym4"),
+      update("refs/heads/sym"),
+      del("refs/heads/d2"),
+    ],
+  },
+  "a plain ref whose lock is held, after a deletion through a symbolic ref": {
+    lock: "refs/heads/z",
+    steps: [
+      del("refs/heads/d1"),
+      del("refs/heads/sym4"),
+      update("refs/heads/z"),
+      del("refs/heads/d2"),
+    ],
+  },
+};
+
 for (const git of gits) {
   describe(`hook lines of refused transactions (${git.label})`, () => {
     let root = "";
@@ -220,7 +291,7 @@ for (const git of gits) {
             ? `delete ${s.name}${s.old ? ` ${ids[s.old]}` : ""}`
             : s.kind === "create"
               ? `create ${s.name} ${ids[s.value as keyof Ids]}`
-              : `update ${s.name} ${ids[s.value as keyof Ids]} ${ids[s.old as keyof Ids]}`;
+              : `update ${s.name} ${ids[s.value as keyof Ids]}${s.old ? ` ${ids[s.old]}` : ""}`;
         const line = (s: Step) => `${s.noDeref ? "option no-deref\n" : ""}${command(s)}`;
         const input = `start\n${steps.map(line).join("\n")}\nprepare\ncommit\n`;
         const theirs = twins.run(twins.theirs, ["update-ref", "--stdin"], input);
@@ -238,6 +309,35 @@ for (const git of gits) {
         expect(twins.ourHookLog).toEqual(twins.theirHookLog());
         expect(twins.packedRefs(twins.ours)).toBe(twins.packedRefs(twins.theirs));
         // (git leaves the directory of a refused lock behind, `refs/heads/p/`: refs compared)
+        expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
+      });
+    }
+
+    for (const [label, { lock, steps }] of Object.entries(LOCK_CASES)) {
+      it(`update-ref --stdin: ${label}`, async () => {
+        const twins = new RefTwins(root, git, "files");
+        const ids = twins.objects();
+        setup(twins, ids);
+        twins.writeGitFile(`${lock}.lock`, "");
+        twins.split();
+        const command = (s: Step) =>
+          s.kind === "delete"
+            ? `delete ${s.name}`
+            : `update ${s.name} ${ids[s.value as keyof Ids]}`;
+        const input = `start\n${steps.map(command).join("\n")}\nprepare\ncommit\n`;
+        const theirs = twins.run(twins.theirs, ["update-ref", "--stdin"], input);
+        const refs = await twins.oursRefs();
+        const ours = await refs.batch(
+          steps.map((s) => ({
+            name: s.name,
+            new: s.kind === "delete" ? null : ids[s.value as keyof Ids],
+          })),
+        );
+        expect(theirs.status, theirs.stderr).toBe(128);
+        expect(ours.ok).toBe(false);
+        expect(ours.rejected).toEqual([{ name: refusalOf(theirs.stderr)?.name, reason: "locked" }]);
+        expect(twins.ourHookLog).toEqual(twins.theirHookLog());
+        expect(twins.packedRefs(twins.ours)).toBe(twins.packedRefs(twins.theirs));
         expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
       });
     }
