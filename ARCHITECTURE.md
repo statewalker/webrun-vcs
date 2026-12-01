@@ -1,493 +1,301 @@
 # StateWalker VCS Architecture
 
-> **Superseded.** This document describes the original single-core design and is no longer
-> authoritative. The current architecture is the **two-axis** design pinned in the Architecture
-> Decision Records under [`docs/adr/`](https://github.com/statewalker/webrun-vcs/tree/4c61bd89dd7be3bca68442f4c3efbff25a9a36d1/docs/adr) — [ADR-0001 (two-axis
-> spine)](https://github.com/statewalker/webrun-vcs/blob/4c61bd89dd7be3bca68442f4c3efbff25a9a36d1/docs/adr/0001-two-axis-architecture.md), [ADR-0002 (transport
-> substrate)](https://github.com/statewalker/webrun-vcs/blob/4c61bd89dd7be3bca68442f4c3efbff25a9a36d1/docs/adr/0002-transport-substrate.md), and [ADR-0003 (large-object
-> plane)](https://github.com/statewalker/webrun-vcs/blob/4c61bd89dd7be3bca68442f4c3efbff25a9a36d1/docs/adr/0003-large-object-plane.md). Read ADR-0001..0003 for the authoritative,
-> as-implemented architecture; the sections below are retained for historical context only.
+StateWalker VCS is git written in TypeScript against web APIs. The same code opens a `.git`
+directory on a server, an in-memory repository in a browser tab, or a repository kept in
+IndexedDB, and talks to other git implementations over the wire. This document describes how the
+packages fit together today. The per-package READMEs hold the API detail, and
+[`docs/package-dependencies.md`](docs/package-dependencies.md) holds the exact dependency graph.
 
-This document explains the overall architecture of the StateWalker VCS monorepo, covering design philosophy, package organization, and how the components work together.
+## Two programs, one design
 
-## Design Philosophy
-
-### Git Compatibility Without Git Dependencies
-
-StateWalker VCS implements Git's object model and protocols entirely in TypeScript. Applications can read and write Git repositories without native Git binaries, making the library portable across Node.js, browsers, edge functions, and any JavaScript runtime.
-
-The implementation produces identical output to native Git: same object IDs, same pack file formats, same protocol messages. Repositories created with StateWalker VCS work with standard Git tools and vice versa.
-
-### Three-Part Architecture
-
-The VCS model separates concerns into three distinct layers:
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│  History (immutable)                                         │
-│  Content-addressed objects: blobs, trees, commits, tags      │
-│  References: branches, tags, HEAD                            │
-├─────────────────────────────────────────────────────────────┤
-│  Checkout (mutable local state)                              │
-│  Staging area, HEAD pointer, operation state                 │
-│  Stash, transformation state (merge, rebase, etc.)           │
-├─────────────────────────────────────────────────────────────┤
-│  Worktree (filesystem access)                                │
-│  Working directory read/write, file tracking                 │
-│  Ignore patterns, file modes                                 │
-└─────────────────────────────────────────────────────────────┘
-```
-
-This separation enables:
-- **Multiple worktrees**: Share history across working directories (like `git worktree`)
-- **Offline-first**: History can sync independently of checkout state
-- **Testing flexibility**: Swap filesystem for memory without affecting logic
-
-### Streaming by Default
-
-Large repositories can contain files of any size. Rather than loading entire files into memory, all content flows through `AsyncIterable<Uint8Array>` streams. This design keeps memory consumption bounded regardless of file size.
-
-### JGit-Inspired Implementation
-
-The type system and algorithms align with Eclipse JGit, a mature Java implementation of Git. This alignment provides proven patterns for Git compatibility and clear precedent for edge cases.
-
-## Package Dependency Graph
-
-```
-                    ┌──────────────────┐
-                    │    commands      │
-                    │   (Git API)      │
-                    └────────┬─────────┘
-                             │
-          ┌──────────────────┼──────────────────┐
-          │                  │                  │
-          ▼                  ▼                  ▼
-┌─────────────────┐  ┌──────────────┐  ┌──────────────┐
-│   transport     │  │  store-mem   │  │  store-sql   │
-│  (protocols)    │  │  (testing)   │  │  (persist)   │
-└────────┬────────┘  └──────┬───────┘  └──────┬───────┘
-         │                  │                 │
-         └──────────────────┼─────────────────┘
-                            │
-                            ▼
-                   ┌──────────────────┐
-                   │       core       │
-                   │ (history, stores,│
-                   │  workspace, packs)│
-                   └────────┬─────────┘
-                            │
-                            ▼
-                      ┌───────────┐
-                      │   utils   │
-                      │(algorithms)│
-                      └───────────┘
-```
-
-### Foundation Layer
-
-**@statewalker/vcs-utils** provides pure algorithmic implementations with zero VCS-specific dependencies:
-- Cryptographic hashing (SHA-1, CRC32, rolling checksums)
-- JGit-compatible rolling hash (16-byte blocks with T[]/U[] lookup tables)
-- Compression (zlib via pako, optional Node.js native)
-- Diff algorithms (Myers text diff, binary delta encoding)
-- Git delta format encoding/decoding
-- Varint encoding for pack files
-- Streaming utilities
-
-**@statewalker/vcs-core** defines the VCS contracts and object model:
-- History interface (Blobs, Trees, Commits, Tags, Refs)
-- Workspace interfaces (Staging, Checkout, Worktree)
-- Storage abstractions (RawStorage, ChunkAccess) and the object kernel (GitObjects)
-- Pack file format and delta compression
-- TransformationStore for operation state (merge, rebase, cherry-pick)
-- ResolutionStore for conflict management with rerere support
-
-### Storage Layer
-
-Storage backends implement core interfaces for different systems:
-
-| Package | Storage Target | Use Case |
-|---------|---------------|----------|
-| `@statewalker/vcs-store-files` | Git `.git/` directory over a FilesApi | Native Git compatibility |
-| `@statewalker/vcs-store-mem` | Memory | Testing, ephemeral repos |
-| `@statewalker/vcs-store-sql` | SQL (sql.js adapter included) | Server deployments |
-| `@statewalker/vcs-store-kv` | Key-value stores | Custom backends |
-
-### Protocol Layer
-
-**@statewalker/vcs-transport** implements Git's network protocols:
-- HTTP smart protocol (v1 and v2)
-- Pkt-line encoding
-- Capability negotiation
-- Pack transfer
-- Server-side handlers (UploadPack, ReceivePack)
-
-### Command Layer
-
-**@statewalker/vcs-commands** provides high-level operations:
-- Clone, fetch, push
-- Commit, checkout
-- Branch management
-- Merge, rebase, cherry-pick
-
-## History Interface
-
-The History interface provides unified access to all immutable repository objects:
+A browser keeps a repository in memory and commits to it:
 
 ```typescript
-interface History {
-  readonly blobs: Blobs;     // File content (streaming)
-  readonly trees: Trees;     // Directory snapshots
-  readonly commits: Commits; // Version history with ancestry
-  readonly tags: Tags;       // Annotated tags
-  readonly refs: Refs;       // Branch/tag pointers
-
-  initialize(): Promise<void>;
-  close(): Promise<void>;
-  collectReachableObjects(wants, exclude): AsyncIterable<ObjectId>;
-}
-```
-
-### ObjectStorage Base Interface
-
-All object stores share a common base interface:
-
-```typescript
-interface ObjectStorage<V> {
-  store(value: V): Promise<ObjectId>;      // Store and get content-addressed ID
-  load(id: ObjectId): Promise<V | undefined>;
-  has(id: ObjectId): Promise<boolean>;
-  remove(id: ObjectId): Promise<boolean>;
-  keys(): AsyncIterable<ObjectId>;
-}
-```
-
-### Semantic Stores
-
-Built on ObjectStorage, each store adds domain-specific operations:
-
-- **Blobs**: Raw file content with size queries
-- **Trees**: Directory snapshots with entry lookup and empty tree ID
-- **Commits**: Ancestry traversal, merge base detection, commit graph walking
-- **Tags**: Annotated tags with target resolution (peeling)
-- **Refs**: Named pointers with symbolic ref support
-
-## Workspace Architecture
-
-The workspace layer manages mutable local state:
-
-### Staging Interface
-
-```typescript
-interface Staging {
-  // Entry management
-  getEntry(path: string): StagingEntry | undefined;
-  setEntry(path: string, entry: StagingEntry): void;
-  removeEntry(path: string): boolean;
-
-  // Conflict handling
-  hasConflicts(): boolean;
-  getConflictedPaths(): string[];
-  resolveConflict(path: string, resolution: ConflictResolution): void;
-
-  // Tree operations
-  writeTree(): Promise<ObjectId>;
-  readTree(treeId: ObjectId): Promise<void>;
-}
-```
-
-### Checkout Interface
-
-```typescript
-interface Checkout {
-  readonly staging: Staging;
-
-  // HEAD management
-  getHead(): Promise<ObjectId | undefined>;
-  setHead(target: ObjectId | string): Promise<void>;
-  getCurrentBranch(): Promise<string | undefined>;
-  isDetached(): Promise<boolean>;
-
-  // Operation state
-  getOperationState(): Promise<CheckoutOperationState>;
-  hasOperationInProgress(): Promise<boolean>;
-  abortOperation(): Promise<void>;
-}
-```
-
-### Worktree Interface
-
-```typescript
-interface Worktree {
-  // File operations
-  readContent(path: string): AsyncIterable<Uint8Array>;
-  writeContent(path: string, content: AsyncIterable<Uint8Array>): Promise<void>;
-  exists(path: string): Promise<boolean>;
-  isIgnored(path: string): Promise<boolean>;
-
-  // Directory walking
-  walk(options?: WalkOptions): AsyncIterable<WalkEntry>;
-
-  // Checkout operations
-  checkoutTree(treeId: ObjectId): Promise<void>;
-  checkoutPaths(paths: string[], source: ObjectId): Promise<void>;
-}
-```
-
-## Transformation System
-
-The TransformationStore provides unified state management for multi-commit operations:
-
-```typescript
-interface TransformationStore {
-  readonly merge: MergeStateStore;
-  readonly rebase: RebaseStateStore;
-  readonly cherryPick: CherryPickStateStore;
-  readonly revert: RevertStateStore;
-  readonly sequencer: SequencerStore;
-  readonly resolution?: ResolutionStore;
-
-  getState(): Promise<TransformationState | undefined>;
-  getCapabilities(): Promise<TransformationCapabilities>;
-  hasOperationInProgress(): Promise<boolean>;
-  abortCurrent(): Promise<void>;
-}
-```
-
-### ResolutionStore
-
-Conflict tracking with git's rerere. The store records and replays through a
-`RerereEngine` (vcs-commands' rerere.c port, `git.rerere().engine()`), so `rr-cache/` holds
-git's own records; without an engine it records nothing:
-
-```typescript
-interface ResolutionStore {
-  // Conflict detection
-  getConflicts(): Promise<ConflictInfo[]>;
-  hasConflicts(): Promise<boolean>;
-
-  // Resolution workflow
-  markResolved(path: string, strategy: ResolutionStrategy): Promise<void>;
-  acceptOurs(path: string): Promise<void>;
-  acceptTheirs(path: string): Promise<void>;
-
-  // Rerere (reuse recorded resolution)
-  recordResolution(path: string): Promise<string | undefined>;
-  getSuggestedResolution(path: string): Promise<RecordedResolution | undefined>;
-  autoResolve(): Promise<string[]>;
-}
-```
-
-## Storage Architecture
-
-The `HistoryWithOperations` interface provides unified access to Git objects and storage operations:
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                   HistoryWithOperations                      │
-│  Unified entry point for all storage operations              │
-├─────────────────────────────────────────────────────────────┤
-│  History            │   DeltaApi      │   SerializationApi   │
-│  (object access)    │   (compression) │   (pack handling)    │
-├─────────────────────┼─────────────────┼─────────────────────┤
-│  blobs, trees       │   BlobDeltaApi  │   Pack encoding      │
-│  commits, tags      │   Batch ops     │   Object serializing │
-│  refs               │   Chain queries │   Import/export      │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Creating Storage
-
-Use factory functions to create storage:
-
-```typescript
-// From registered backend type
-const history = await createHistory("git-files", { path: ".git" });
-
-// Specific factories
-const history = createMemoryHistoryWithOperations();
-const history = createGitFilesHistory(config);
-```
-
-### RawStorage - The Backend Boundary
-
-The lowest layer provides key-value byte storage:
-
-```typescript
-interface RawStorage {
-  store(key: string, content: AsyncIterable<Uint8Array>): Promise<void>;
-  load(key: string, options?: { start?: number; end?: number }): AsyncIterable<Uint8Array>;
-  has(key: string): Promise<boolean>;
-  remove(key: string): Promise<boolean>;
-  keys(): AsyncIterable<string>;
-  size(key: string): Promise<number>;
-}
-```
-
-Implementations:
-- **MemoryRawStorage**: In-memory Map-based storage for testing
-- **FileRawStorage**: Git-compatible two-level directory structure (XX/XXXXXX)
-- **CompressedRawStorage**: Decorator adding zlib compression
-- **ChunkedRawStorage**: Splits large objects into fixed-size chunks
-
-### ChunkAccess - Chunked Storage
-
-For storage backends with size limits (like browser storage):
-
-```typescript
-interface ChunkAccess {
-  storeChunk(key: string, index: number, data: Uint8Array): Promise<void>;
-  loadChunk(key: string, index: number): Promise<Uint8Array>;
-  getChunkCount(key: string): Promise<number>;
-  removeChunks(key: string): Promise<void>;
-  hasKey(key: string): Promise<boolean>;
-  keys(): AsyncIterable<string>;
-}
-```
-
-## Content-Addressable Storage
-
-Every object's ID derives from its content via SHA-1:
-
-```
-SHA-1("<type> <size>\0<content>") = ObjectId
-```
-
-This provides:
-- **Automatic deduplication**: Identical files produce identical IDs
-- **Integrity verification**: Corrupted objects have wrong IDs
-- **Efficient sync**: Only transfer objects not already present
-- **Immutability**: Changing content changes the ID
-
-## Delta Compression
-
-Similar objects are stored as differences from a base object:
-
-```
-Source: [----A----][----B----][----C----]
-Target: [----B----][--new--][----A----]
-
-Delta:
-  COPY from source offset 10, length 10  (block B)
-  INSERT [--new--]                       (new data)
-  COPY from source offset 0, length 10   (block A)
-```
-
-### Blobs-Only Delta Strategy
-
-Delta compression is applied only to blob objects:
-
-**Rationale:**
-- **90%+ of storage is blobs**: File content dominates repository size
-- **Trees/commits are small**: Typically < 1KB, delta overhead exceeds savings
-- **Simpler GC**: No tree delta chains to manage during garbage collection
-- **Faster access**: Commits/trees don't require delta reconstruction
-
-## Transport Protocol
-
-The transport layer implements Git's smart HTTP protocol:
-
-```
-Client                          Server
-   │                               │
-   │ ── GET /info/refs ──────────► │  Discover refs
-   │ ◄── refs + capabilities ───── │
-   │                               │
-   │ ── POST git-upload-pack ────► │  Request objects
-   │    want <oid>                 │
-   │    have <oid>                 │
-   │    done                       │
-   │ ◄── pack data (sideband) ──── │  Receive pack
-   │                               │
-```
-
-Features:
-- Protocol v1 and v2 support
-- Capability negotiation (multi_ack, thin-pack, side-band-64k)
-- Shallow clone support
-- Server implementation using Web Standard APIs (Request/Response)
-
-## Extension Points
-
-### Custom Storage Backends
-
-Implement RawStorage for your storage system:
-
-```typescript
-class MyRawStorage implements RawStorage {
-  async store(key: string, content: AsyncIterable<Uint8Array>): Promise<void> {
-    // Your storage logic
-  }
-  // ... other methods
-}
-```
-
-Then create a History using factory functions:
-
-```typescript
-import { createHistoryWithOperations } from "@statewalker/vcs-core";
-
-const history = await createHistoryWithOperations({ backend: myBackend });
+import { Git } from "@statewalker/vcs-commands";
+import { createMemoryHistory } from "@statewalker/vcs-core";
+import {
+  createMemoryCheckout,
+  createMemoryGitStaging,
+  createMemoryWorkingCopy,
+  createMemoryWorktree,
+} from "@statewalker/vcs-working-tree";
+
+const history = createMemoryHistory();
 await history.initialize();
+await history.refs.setSymbolic("HEAD", "refs/heads/main");
+
+const checkout = createMemoryCheckout({ staging: createMemoryGitStaging() });
+const worktree = createMemoryWorktree({ blobs: history.blobs, trees: history.trees });
+const git = Git.fromWorkingCopy(createMemoryWorkingCopy({ history, checkout, worktree }));
+
+await worktree.writeContent("README.md", new TextEncoder().encode("# Hello\n"));
+await git.add().addFilepattern(".").call();
+await git.commit().setMessage("Initial commit").call();
 ```
 
-### Custom Compression
-
-Compression uses the Web `CompressionStream` API everywhere. `setCompressionUtils()` can swap in another implementation of the same contract, but the packages ship none: every package uses only portable APIs (files through `FilesApi`, no `node:*` modules).
-
-### Repository Resolution
-
-The HTTP server has no built-in authentication hooks. It resolves each request's repository
-through `resolveRepository`; returning `null` answers `404 Repository not found`. Put authentication in front of
-`handleRequest`:
+A Node.js tool opens the repository git would open from the current directory, with git's
+discovery rules, its environment variables and its hooks:
 
 ```typescript
-import { createGitHttpServer } from "@statewalker/vcs-transport";
+import { Git } from "@statewalker/vcs-commands";
+import { openRepositoryFromEnvironment } from "@statewalker/vcs-store-files";
+import {
+  createNodeFilesApi,
+  createNodeGitHostEnvironment,
+  createNodeHookRunner,
+} from "@statewalker/vcs-utils-node";
+import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 
-const server = createGitHttpServer({
-  resolveRepository: async (repoPath) => {
-    // Return { repository, refStore } for a known repository, or null.
-    return null;
-  },
+const environment = { ...createNodeGitHostEnvironment(), hookRunner: createNodeHookRunner() };
+const files = createNodeFilesApi({ rootDir: "/" });
+const { admin } = await openRepositoryFromEnvironment({ files, cwd: process.cwd(), environment });
+const git = Git.fromWorkingCopy(admin as WorkingCopy);
+const status = await git.status().call();
+console.log(status.isClean());
+```
+
+Everything after the first three lines of the second program is the same code that runs in the
+browser. The difference is what the host hands in: a `FilesApi` rooted at the host's `/`, and a
+`GitHostEnvironment` that knows the process's variables and can run hook programs. That split,
+portable library code below and a thin host layer on top, is the architecture.
+
+## Principles
+
+**Web APIs only.** Library and application code (`packages/*/src`, `apps/*/*/src`) uses only APIs
+that exist in browsers and on servers (WinterTC): Web Streams, Web Crypto, `fetch`,
+`MessageChannel`/`MessagePort`, `TextEncoder`, `CompressionStream`. There are no `node:*`
+imports, and Biome's `noNodejsModules` rule fails the lint if one appears. The exceptions are
+listed by name in `biome.json`: the Node `FilesApi`, the socket adapter, the hook runner and the
+signer in `vcs-utils-node`, which exist precisely to adapt Node to these interfaces. Tests may use
+Node freely, mostly to drive native git.
+
+**Every byte goes through a `FilesApi`.** Files, directories and symbolic links (`lstat`,
+`readlink`, `symlink` in the `PosixFilesApi` contract) are read and written through the
+`FilesApi` interface of `@statewalker/webrun-files`. On Node you get one from
+`createNodeFilesApi`; in a browser, an in-memory one, or one over OPFS or any other storage. Because
+nothing else touches storage, composite `FilesApi`s work everywhere: `createMountedFilesApi` and
+`createSymlinkFilesApi` (vcs-utils) splice trees together, and `createTreeFilesApi` (vcs-core)
+shows a commit or tree as a read-only file tree with no checkout at all.
+
+**Byte streams go through `MessagePort`s.** Anything shaped like a stream between two parties
+(a git protocol session, the fsmonitor daemon's IPC, `ext::` helpers) talks to a web-standard
+`MessagePort`. A `MessageChannel` connects two parts of one program (the tests and the site's
+live examples serve fetch and push this way), a worker or a WebSocket bridge connects two
+programs, and on Node `socketMessagePort`, `connectSocketPort` and `listenSocketPorts`
+(vcs-utils-node) turn TCP and Unix-domain sockets into ports. That adapter is the only socket
+code in the repository.
+
+**Real git compatibility.** Objects, packs, indexes, refs, reftables, commit-graphs, bitmaps and
+protocol messages are byte-compatible with git, and commands reproduce git's output, exit
+statuses and error lines. Behaviour is checked against native git, not against a reading of its
+documentation: most command tests are "native twins" that run the same scenario with native git
+and with this implementation and compare the results. Where git 2.43 and git 2.5x differ, commands
+take a compatibility setting and follow either. Where this implementation deliberately differs
+from git, the difference is documented (see [Deliberate differences](#deliberate-differences)).
+
+## Layers
+
+```
+ vcs-workspace          file sync + versioning (publish, update, checkpoint, restore)
+      │
+ vcs-commands           the Git facade: porcelain and plumbing commands, served repositories
+      │
+ ├── vcs-store-files    the .git layout over a FilesApi        ┐
+ ├── vcs-store-mem      in memory                              │ backends
+ │   (vcs-store-sql, vcs-store-kv: SQL and key-value)          ┘
+ ├── vcs-transport      protocol clients and servers, connectors, MessagePort duplexes
+ │        └── vcs-transport-adapters, -lfs, -xet, -httpeers
+      │
+ vcs-working-tree       index, checkout, worktree, conversion, status, events
+      │
+ vcs-core               objects, packs, refs, History, the tree FilesApi
+      │
+ vcs-utils              hashing (sha1dc, SHA-256), compression, diff, delta, regex, ports, FilesApi helpers
+      ▲
+ vcs-utils-node         Node adapters: FilesApi, sockets as MessagePorts, hooks, signing, host environment
+```
+
+Each layer depends only on the layers below it. `vcs-core` knows immutable objects and refs and
+nothing about an index. `vcs-working-tree` adds mutable local state. `vcs-commands` holds the
+multi-step workflows. A server that only stores and serves repositories needs a backend (which
+brings `vcs-core` and `vcs-working-tree`) and `vcs-transport`; serving with git's configuration
+and hooks (`servedRepositoryOf`) adds `vcs-commands`. The precise edges, including
+which backends `vcs-commands` itself depends on, are in
+[`docs/package-dependencies.md`](docs/package-dependencies.md).
+
+## History: objects and refs
+
+`History` (vcs-core) is the immutable side of a repository: `blobs`, `trees`, `commits`, `tags`
+and `refs`, with optional access to the raw object kernel (`objects`, a `GitObjects`), the pack set
+(`packs`) and the commit-graph. Typed stores parse and serialize git's object formats; the kernel
+stores and reads objects by id, as loose objects or in packs.
+
+The object format belongs to the store: a repository is SHA-1 or SHA-256 (`objectFormat`), and
+every parser, encoder and file format (pack trailers, `.idx` v2, `.rev`, `.mtimes`, commit-graphs,
+multi-pack-indexes, bitmaps, the index file) is told the width rather than guessing it. SHA-1
+ids are computed with git's collision-detecting sha1dc. A SHA-256 repository can also keep SHA-1
+compatibility ids for what it writes loose (`extensions.compatObjectFormat`), as git master does.
+
+Packs are read through 64 KiB windows and large blobs stream out of them, so a blob of any size
+is never held whole. Partial clones are first-class: a store wrapped with a promisor fetches an
+absent object from its promisor remote on first read (`GitObjects.promisor`), and gc, repack and
+fsck know which objects are promised rather than missing.
+
+## Backends
+
+A backend is a set of stores behind the `History` and working-tree interfaces. Pack formats,
+deltas and object serialization are shared, so the same repository logic runs over any of them.
+
+- **`vcs-store-files`** is git's own on-disk layout over a `FilesApi`, readable and writable by
+  native git: loose objects and packs, files and reftable ref storage, alternates, split and sparse
+  indexes, linked worktrees, shared repositories, config includes, and the maintenance that keeps
+  such a repository healthy (gc with cruft packs, repack including geometric and incremental
+  multi-pack-index modes, prune, commit-graphs, bitmaps, reflog expiry). It also opens
+  repositories as git does: `discoverRepository` with git's ownership (`safe.directory`),
+  `safe.bareRepository` and ceiling checks, and `openRepositoryFromEnvironment` for tools that run
+  where git runs (a hook sees `GIT_INDEX_FILE` and a quarantined `GIT_OBJECT_DIRECTORY`).
+- **`vcs-store-mem`** keeps everything in memory, for tests and short-lived repositories.
+- **`vcs-store-sql`** keeps objects in SQL tables (an adapter for sql.js is included), commits
+  and tags in queryable columns. A commit or tag stored from its bytes (a received pack) whose
+  columns would rebuild other bytes keeps its bytes in a `raw` column, so ids stay exact. It is
+  SHA-1 only.
+- **`vcs-store-kv`** keeps objects in any key-value store (IndexedDB, LocalStorage and similar).
+
+## The working tree
+
+A `WorkingCopy` (vcs-working-tree) is what commands operate on. It bundles the `History`, a
+`Checkout` (HEAD, the staging area and the state of a merge, rebase, cherry-pick or revert
+in progress), a `Worktree` (the files), the stash, the configuration and, for file-backed
+repositories, the list of linked worktrees.
+
+The staging area reads and writes git's index file exactly, including the extensions git writes:
+the cache-tree, resolve-undo, split and sparse indexes, the untracked cache, fsmonitor bits and the
+offset tables. The worktree side runs git's content conversion (`text`/`eol`, `ident`,
+`working-tree-encoding`, clean and smudge filters, including the long-running filter-process
+protocol), attributes, ignore rules and git's path rules. Sparse checkouts follow git's
+unpack-trees order. Listeners (`WorkingCopy.listeners`) report ref, index, config and worktree
+changes, as JGit's listener list does.
+
+## Commands
+
+`vcs-commands` is the API applications use. `Git.fromWorkingCopy(workingCopy)` returns a facade
+with one factory per git command: porcelain (`add`, `commit`, `merge`, `rebase`, `stash`,
+`switch`, `fetch`, `push`, `pull`, `clone`, ...), history tools (`history`, `replay`,
+`fast-export`/`fast-import`, `range-diff`), maintenance (`gc`, `repack`, `prune`, `maintenance`,
+`fsck`, `refs`), and plumbing (`cat-file`, `ls-tree`, `rev-list`, `update-index`, `merge-tree`,
+...). Each factory returns a `GitCommand` with setters that mirror git's options and a `call()`.
+Plumbing commands that git defines by their output return git's stdout, stderr and exit status,
+so a caller can stand in for the `git` binary.
+
+Commands resolve identities, configuration, revisions, pathspecs and merges as git does, and
+share engines for what git shares: one merge-ort, one diff pipeline (rename detection, word
+diff, colors, pickaxe), one revision walk, one ref filter, one trailer engine, one rerere.
+
+## The host: `GitHostEnvironment`
+
+Everything that is not portable, and everything git asks of the operating system, comes in
+through one object, `GitHostEnvironment` (vcs-working-tree). A working copy opened without one
+behaves like git in a clean, empty environment. Its main members:
+
+| Member | What git uses it for |
+| --- | --- |
+| `readFile`, `hostFilesOf`, `realPath`, `statFile` | Reading host files outside the repository: global and system config, `core.excludesFile`, `--add-file`, key files |
+| `commandLineConfig`, `home`, `globalConfig`, `systemConfig`, variables such as `gitDir`, `workTree`, `indexFile`, `namespace`, `noLazyFetch` | git's `-c`, its configuration files and its environment variables |
+| `hookRunner` | Running hooks and the programs git starts itself, such as the sequence editor, credential helpers, long-running filter processes (`filter.<d>.process`), `GIT_EXTERNAL_DIFF`, the fsmonitor hook, `gpg.ssh.defaultKeyCommand` |
+| `signer`, `verifier` | Signing commits, tags and push certificates (`gpg.format` openpgp, x509 and ssh), and checking signatures |
+| `fsmonitor`, `openIpcPort` | `core.fsmonitor`: a host callback, the configured hook program, or git's builtin daemon reached over a `MessagePort` |
+| `maintenanceScheduler` | `git maintenance start`/`stop`: handing a schedule to the operating system |
+| `effectiveUid`, `gcProcess`, `systemName` | Ownership checks, the gc lock, platform defaults such as `core.protectHFS` |
+
+Clean/smudge filters, textconv and merge drivers are not run through the hook runner: they are
+host callbacks registered on the working copy, `FilterDriver` (vcs-working-tree, through
+`filterDrivers`/`installContentFilter`), `TextconvRunner` (`installTextconvRunner`) and
+`MergeDriver` (`installMergeDrivers`, both vcs-commands). Each receives the command git would
+have run, so a host can run it exactly as git does or substitute an in-process implementation
+(`createLfsFilterDriver` in vcs-transport-lfs is one for `filter=lfs`). Without a registered
+textconv runner no textconv applies. A merge driver configured (`merge.<name>.*`) with no host
+driver dies as git does when it has no `merge.<name>.driver` (`custom merge driver <name> lacks
+command line.`), and otherwise merges as the builtin `text` driver, since nothing can run its
+command (where git would run it). `ext::` URLs run through the transports' `extExec`, below.
+
+On Node, `createNodeGitHostEnvironment` (vcs-utils-node) fills the environment from the process,
+and `createNodeHookRunner`, `createNodeSigner` and `createNodeVerifier` run programs as git
+runs them (gpg, gpgsm, ssh-keygen). `createSshSigner` and `createSshVerifier` (vcs-commands) sign and check Ed25519 ssh
+signatures in-process, so a browser can sign too.
+
+## Transports
+
+A remote command asks a `GitTransportRegistry` for a connector that matches the URL.
+`createDefaultTransports` registers smart HTTP over the global `fetch`, and `git://`, ssh and
+`ext::` when the host supplies a way to open a socket or run a command. Local paths and
+`file://` URLs are served in process. Connectors hand back a session over an HTTP client or a
+duplex byte stream, and that duplex is a `MessagePort` whenever the bytes cross a process
+boundary:
+
+```typescript
+import { connectSocketPort } from "@statewalker/vcs-utils-node";
+import { createDefaultTransports } from "@statewalker/vcs-transport";
+
+// git:// over TCP on Node: the socket becomes a MessagePort, the protocol code never sees it.
+const transports = createDefaultTransports({
+  openSocket: (host, port) => connectSocketPort({ host, port }),
 });
-// server.handleRequest(request) -> Promise<HttpResponse>
 ```
 
-## Browser Compatibility
+Over a session the client speaks protocol v0, v1 or v2 as the server offers, with git's
+capabilities: shallow and deepen, partial clone filters, `ref-in-want`, `sideband-all`, packfile
+URIs, `object-info`, bundle URIs, `promisor-remote`, push options, atomic pushes, push
+certificates and `--force-with-lease`. Dumb HTTP is read too; pushing to a dumb server is not
+supported. Bundles work as remotes, as files or as bytes.
 
-The core packages work in browsers without polyfills:
-- **@statewalker/vcs-utils**: Pure TypeScript algorithms
-- **@statewalker/vcs-core**: Interface definitions and format handling
-- **@statewalker/vcs-transport**: Web Standard APIs (fetch, Request/Response)
+`vcs-transport-adapters` connects stores to the transport's repository interfaces, and the
+adapters in `vcs-transport` carry sessions over a `MessagePort`, a WebSocket, a libp2p stream or
+webrun's RPC.
 
-Storage backends may have platform requirements:
-- **store-files (Git storage)**: Requires a FilesApi implementation
-- **store-sql**: Needs a SQL database client; the bundled sql.js adapter runs in browsers and Node.js
-- **store-mem**: Works everywhere
-- **store-kv**: Works with any key-value backend (IndexedDB, LocalStorage, etc.)
+## Serving repositories
 
-## Performance Considerations
+The server side is the same protocol code run the other way. `servedRepositoryOf` (vcs-commands)
+opens a repository for serving with git's rules: ownership checks, confined config includes,
+hidden refs, `receive.*` and `uploadpack.*` settings, receive hooks with a quarantine,
+`proc-receive`, and lazy fetches only when opted in. It is then served by
+`createServedFetchHandler` (smart and dumb HTTP, as git's http-backend), `serveOverDuplex` (any
+duplex, such as a `MessagePort`), or `createGitDaemon` (git daemon, with `--max-connections`,
+access hooks and `upload-archive`). Ref namespaces (`GIT_NAMESPACE`) are served as git serves
+them.
 
-### Streaming Everything
+## Large objects
 
-Never buffer entire objects in memory. Use async generators:
+Git LFS lives beside the object store, not in it. `vcs-transport-lfs` implements the LFS batch
+API and the `basic` transfer, the `filter=lfs` driver and the locks API, client and server;
+vcs-commands reads LFS's endpoint configuration (`lfs.url`, `.lfsconfig`) as git-lfs does. `vcs-transport-xet` adds content-defined chunking and the
+`webrun-chunks` transfer, and reads Hugging Face Xet storage. Both move large files through a
+chunked content store with its own ids, while the LFS pointer still carries the whole-file
+SHA-256. `vcs-transport-httpeers` serves git and LFS between the peers of an httpeers mesh, with
+membership tokens and per-ref push authorization.
 
-```typescript
-async function* processContent(input: AsyncIterable<Uint8Array>) {
-  for await (const chunk of input) {
-    yield transform(chunk);
-  }
-}
-```
+## File sync and versioning
 
-### Lazy Loading
+File synchronisation (`@statewalker/webrun-files-sync`, an rclone-style engine) knows nothing of
+git, and the git packages know nothing of sync. `vcs-workspace` is the only place they meet:
+`publish`, `update`, `checkpoint` and `restore` sequence a sync and a commit under an explicit
+policy, so either side can be used alone.
 
-Load objects only when needed. The `has()` method checks existence without loading content.
+## Deliberate differences
 
-### Delta Chain Limits
+Where this implementation does not do what git does, it says so in the code and in the package
+docs. The notable gaps and choices:
 
-Configure chain depth to balance compression ratio against reconstruction cost. Deep chains save space but slow random access.
+- **Not implemented:** delayed checkout in the filter-process protocol (`can-delay`); `git
+  maintenance run --detach` (the host runs background work); fast-import's `--stats` report and
+  crash reports; pushing over WebDAV (git's `http-push`); git's interactive terminal prompts
+  for credentials; starting the fsmonitor daemon (an already-running one is used).
+- **Safer than git:** a submodule's static credentials go only to the origin they were given for;
+  a served repository's config includes and skip lists stay inside its own directories; a
+  `GIT_NAMESPACE` symref never escapes its namespace; a multi-pack-index naming a missing pack is
+  refused rather than trusted; a ref store migration is crash-safe.
+- **Different bytes, same meaning:** deflated data comes from pako rather than the system zlib,
+  so compressed pack and archive bytes can differ while their contents are identical; repack's
+  object order is not git's `compute_write_order`.
 
-### Pack File Optimization
-
-Large repositories benefit from periodic repacking to optimize delta relationships and reduce file count.
+The full list, with the reasoning and the native-twin tests that pin each behaviour, is kept in
+the contributor guide ([`CLAUDE.md`](CLAUDE.md), "Common Pitfalls").

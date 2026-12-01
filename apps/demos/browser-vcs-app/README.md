@@ -42,13 +42,17 @@ tests/
 
 ### Choosing a file backend
 
+`showDirectoryPicker()` belongs to the File System Access API, which TypeScript's DOM library does not declare yet, so the app's `storage.ts` casts `window` to reach it.
+
 ```typescript
 import { BrowserFilesApi } from "@statewalker/webrun-files-browser";
 import { MemFilesApi } from "@statewalker/webrun-files-mem";
 
 const memoryFiles = new MemFilesApi();
 
-const rootHandle = await window.showDirectoryPicker();
+const rootHandle = await (
+  window as unknown as { showDirectoryPicker: () => Promise<FileSystemDirectoryHandle> }
+).showDirectoryPicker();
 const browserFiles = new BrowserFilesApi({ rootHandle });
 ```
 
@@ -92,7 +96,7 @@ History is read with `repository.commits.walkAncestry(headId, { limit: 10 })` an
 
 ## What will surprise you
 
-- **Commits are not saved to the chosen folder.** `Git.init()` always creates an in-memory history; `setFilesApi()` only backs the working tree. Your files and `.git/index` land on disk, but objects and refs do not. After a reload, **Open Repository** on a folder with `.git` starts an empty history again (the button label changes, the log says `Opened existing repository`, and the history shows `No commits yet`).
+- **The chosen folder holds a real Git repository.** With `setFilesApi()`, `Git.init()` writes a standard `.git` directory (objects, refs, config, index) through the FilesApi, and on a folder that already has one it reopens it as `git init` does in an existing repository. After a reload, **Open Repository** on that folder (the log says `Opened existing repository`) shows the commits made before, and native git reads the folder too. The in-memory backend keeps everything in a `MemFilesApi`, gone on reload.
 - **Browser Filesystem needs the File System Access API.** Chrome, Edge and Opera have it. In Firefox and Safari the page shows `Not Supported (in-memory only)` and the button is disabled. Calling it anyway fails with `File System Access API is not supported in this browser`.
 - **In-memory data is gone on reload or when switching backends.** Switching storage closes the current history.
 - **Errors appear in the activity log, not as exceptions,** for example `No repository initialized`, `Please enter a file name`, `Please enter a commit message`, `No files staged for commit`, `Failed to create commit: <reason>`.

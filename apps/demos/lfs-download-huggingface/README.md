@@ -86,9 +86,8 @@ if (actual.oid !== pointer.oid || actual.size !== pointer.size) throw new Error(
 
 - **No network, no run.** Without access to `huggingface.co`, `fetch` fails and the script prints `=== FAILED ===` followed by the error (for example `fetch failed`) and exits 1. It never fakes the download.
 - **An HTTP error on the pointer** prints `failed to read pointer: HTTP <status> (HF unreachable?)`. A response that is not an LFS pointer prints `not a Git-LFS pointer:` with the text received.
-- **The batch response is not status-checked.** `lfsDownload` parses the batch reply as JSON without looking at the HTTP status, so a rejected batch request shows up as a JSON parse error or a `TypeError` about `objects`, not as an HTTP status.
-- **The object is buffered whole.** The download is read with `arrayBuffer()` before hashing, so memory use equals the object size. Fine for 3.5 MB; not for multi-gigabyte weights.
-- **Per-object failures** are reported as `LFS transfer failed for <oid>: <reason>`, with reasons such as `download failed: <status>`, `no download action` or `sha256 mismatch`.
+- **A rejected batch request fails the whole download.** A batch reply that is not ok throws `lfs batch download failed: <status> <message>` (the server's JSON `message`, else its text), which the script prints after `=== FAILED ===`.
+- **Per-object failures** are reported as `LFS transfer failed for <oid>: <reason>`, with reasons such as `download failed: <status>`, `no download action`, `size mismatch` or `sha256 mismatch`.
 
 ## Reference
 

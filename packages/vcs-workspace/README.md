@@ -51,7 +51,7 @@ The package ships no adapter for these. Write one over `@statewalker/vcs-command
 ### Publish files and history
 
 ```typescript
-import { createHash } from "node:crypto";
+import { bytesToHex, createSha256 } from "@statewalker/vcs-utils/hash";
 import { MemFilesApi } from "@statewalker/webrun-files-mem";
 import {
   type ByteStream,
@@ -62,9 +62,9 @@ import {
 } from "@statewalker/vcs-workspace";
 
 async function sha256(input: ByteStream): Promise<string> {
-  const h = createHash("sha256");
+  const h = createSha256(); // incremental, portable (no Web Crypto one-shot, no node:crypto)
   for await (const chunk of input) h.update(chunk);
-  return h.digest("hex");
+  return bytesToHex(h.digest());
 }
 
 const ws: Workspace = {
@@ -138,7 +138,7 @@ One call does what `git add -A && git commit && git pull && git push` does for a
 The server side is the transport's own server. `createSyncServer` serves one repository over smart HTTP and over duplex streams, and tells subscribers which refs each push moved. receive-pack's post-receive hook does this once the push's report is written, so a workspace can pull as soon as another one pushes:
 
 ```typescript
-import { createSyncServer, syncWorkspace } from "@statewalker/vcs-workspace/net";
+import { createSyncServer, httpRemote, syncWorkspace } from "@statewalker/vcs-workspace/net";
 
 // a bare repository (vcs-transport facade); `requestPolicy: "REACHABLE_COMMIT"` refuses
 // fetches of objects no branch or tag reaches (git's v2 default serves any object)
@@ -400,6 +400,7 @@ A `WorkspaceCheckpoint` maps a working-tree manifest to the commit made from it,
 
 - `@statewalker/webrun-files-sync`: `plan` / `execute` for file mirroring, `buildAnchor` for manifests.
 - `@statewalker/webrun-content-store`: the `ContentStore` type for large objects.
+- `@statewalker/webrun-files`: the `FilesApi` type of the `./net` entry's folder.
 - `@statewalker/vcs-core`, `@statewalker/vcs-transport`, `@statewalker/vcs-utils`, `@statewalker/vcs-working-tree`: the `./net` entry only (objects and refs; the fetch and push clients and the server; the line merge; streamed blob hashing of folder files). The root entry imports none of them, and `tests/ban.test.ts` checks that it does not reach into `net/` in any import form.
 
 ## License

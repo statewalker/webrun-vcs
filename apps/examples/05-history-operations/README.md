@@ -55,7 +55,7 @@ Commits are staged with a helper, `addFileToStaging()`, that stores a blob and w
 
 **File:** [src/steps/01-log-traversal.ts](src/steps/01-log-traversal.ts)
 
-The step makes five commits, then reads them back. `git.log().call()` resolves to an async iterable of commit objects (`LogResult`), ordered from newest to oldest. The commit objects do not carry their id; the step gets it by hashing the commit again with `history.commits.store(commit)`, which returns the same id for the same content.
+The step makes five commits, then reads them back. `git.log().call()` resolves to an async iterable of commit objects (`LogResult`), ordered from newest to oldest. Each `LogResult` is the `Commit` plus its `id`. The step still gets the id by hashing the commit again with `history.commits.store(commit)`, which returns the same id for the same content; `commit.id` gives it directly.
 
 ```typescript
 // Basic log - iterate all commits
@@ -65,8 +65,7 @@ for await (const commit of await git.log().call()) {
 
 // Limited log - only the most recent commits
 for await (const commit of await git.log().setMaxCount(3).call()) {
-  const commitId = await history.commits.store(commit);
-  console.log(`${shortId(commitId)} ${commit.message}`);
+  console.log(`${shortId(commit.id)} ${commit.message}`); // the step hashes it again instead
 }
 
 // Low-level ancestry walk
@@ -189,14 +188,14 @@ Output of the run (ids differ on each run because commit timestamps are the curr
 ```
   Line | Commit  | Author        | Content
   ------------------------------------------------------------
-     1 | 47d828a | Unknown      | // Configuration file
-     2 | f0983de | Unknown      | // Updated for v2
-     3 | 47d828a | Unknown      | export const config = {
-     4 | 47d828a | Unknown      |   name: "MyApp",
-     5 | f0983de | Unknown      |   version: "2.0.0",
-     6 | 1667756 | Unknown      |   debug: false,
-     7 | f0983de | Unknown      |   features: ["auth", "api"],
-     8 | 47d828a | Unknown      | };
+     1 | 1b59da4 | webrun-vcs   | // Configuration file
+     2 | b148c99 | webrun-vcs   | // Updated for v2
+     3 | 1b59da4 | webrun-vcs   | export const config = {
+     4 | 1b59da4 | webrun-vcs   |   name: "MyApp",
+     5 | b148c99 | webrun-vcs   |   version: "2.0.0",
+     6 | cba63f0 | webrun-vcs   |   debug: false,
+     7 | b148c99 | webrun-vcs   |   features: ["auth", "api"],
+     8 | 1b59da4 | webrun-vcs   | };
 ```
 
 **Key APIs:**
@@ -243,7 +242,7 @@ The walk goes newest to oldest, so this loop records the newest commit of each r
 
 ## What will surprise you
 
-- **Commit ids and dates change on every run.** Commits have no author set, so `CommitCommand` uses `Unknown <unknown@example.com>` and the current time. Ids in your output will not match the ones shown here.
+- **Commit ids and dates change on every run.** Commits have no author set and the in-memory working copy has no host environment, so `CommitCommand` falls back to `webrun-vcs <vcs@localhost>` (`DEFAULT_IDENT`, vcs-commands `git-ident.ts`) and the current time. Ids in your output will not match the ones shown here.
 - **Step 5 lists the wrong commits for `src/main.ts`.** Because of the newest-to-oldest walk described in Step 5, the run prints `Add config import to main.ts`, `Add README` and `Add utils.ts`. The commits that changed the file are `Create main.ts`, `Update main.ts with import` and `Add config import to main.ts`. The blob contents it prints as earliest and latest are correct.
 - **The app's printed API summaries are partly stale.** Step 1 prints `.addPath(path) - Filter by path (not yet implemented)` and `.setStartCommit(id)`. `addPath()` is implemented, and `LogCommand` has no `setStartCommit()`; use `add(commitId)`.
 - **Blame entries are not one per commit.** Expect more entries than commits whenever a commit's lines are not contiguous.

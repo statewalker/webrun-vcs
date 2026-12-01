@@ -192,7 +192,7 @@ All stores can share one `KVStore` because each writes under its own prefix:
 | --- | --- |
 | `createKvObjectStores` (prefix `objects:`) / `KvRawStore` (prefix `raw`) | values up to one chunk: `<prefix>:raw:<key>` (bytes), `<prefix>:size:<key>` (4-byte little-endian length); longer values: `<prefix>:chunk:<token>:<seq>` (chunks) and `<prefix>:manifest:<key>` (JSON `{ size, chunkSize, count, token }`) |
 | `KvDeltaStore` (prefix `delta`) | `<prefix>:delta:<targetKey>` (JSON) |
-| `KVRefStore` | `ref:root` (every ref, see above) and `reflog:<name>` |
+| `KVRefStore` | `ref:root` (every ref, see above), `reflog:<name>`, and `shallow:root` (git's `shallow` file: `getShallow`) |
 | `KVStaging` | `staging:<path><NUL><stage>`, plus `staging:__meta__` |
 
 The default `objects:` prefix plus the `:` separator yields a double colon (`objects::raw:…`).
@@ -201,7 +201,9 @@ The default `objects:` prefix plus the `:` separator yields a double colon (`obj
 ### Object ids are git's
 
 `createKvObjectStores` serializes objects in Git format and hashes them with SHA-1 through the
-same `@statewalker/vcs-core` codecs as the other backends, so its ids match native Git.
+same `@statewalker/vcs-core` codecs as the other backends, so its ids match native Git. Paths that
+are not UTF-8 (`decodeGitPath`'s escapes) and ref names holding such bytes are written by
+`JSON.stringify` as `\udcXX` escapes and read back unchanged.
 
 ### Large values are chunked
 
@@ -235,8 +237,8 @@ written by older versions, always one entry, read unchanged.
 | `KvRawStore.size()` of a missing key | returns `-1` |
 | A symbolic ref chain deeper than 100 | `Symbolic ref chain too deep (> 100)` |
 | A nested annotated tag chain deeper than 100 with `getTarget(id, true)` | `Tag chain too deep (> 100)` |
-| `refs.compareAndSwap(name, expected, next)` where `name` is a symbolic ref (for example `HEAD`) | always `{ success: false, errorMessage: "Concurrent modification detected" }`. The stored value is `{"t":…}`, not the `{"oid":…}` the swap compares against. Update the target branch instead. |
-| `refs.compareAndSwap` with a stale `expected` | `{ success: false, errorMessage: "Expected <old>, found <current>" }` |
+| `refs.compareAndSwap(name, expected, next)` | a one-command `batch`: on a symbolic ref such as `HEAD` it checks and moves the branch the ref points to |
+| `refs.compareAndSwap` with a stale `expected` | `{ success: false, previousValue: <current>, errorMessage: "<name>: mismatch" }` |
 | `KVStaging.writeTree()` with conflict stages | `Cannot write tree with unresolved conflicts` |
 | `KVStaging.resolveConflict()` with no entry at the chosen stage | `No entry at stage <n> for path: <path>` |
 | Index builder `add()` without a mode / duplicate entry / stage 0 next to stages 1-3 | `FileMode not set for path <path>` / `Duplicate entry: <path> stage <n>` / `Invalid stages for <path>: stage 0 cannot coexist with other stages` |
