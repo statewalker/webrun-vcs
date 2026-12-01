@@ -3,9 +3,10 @@
  * wire protocol. Unlike the root entry, which reaches history only through structural
  * interfaces, this entry is built on the git engine (`@statewalker/vcs-core` objects and refs,
  * `@statewalker/vcs-transport` fetch/push clients and server), so the file-only workflows never
- * load it.
+ * load it. `commitFilesApi` reads a commit of any history as a read-only FilesApi.
  */
 
+export * from "./commit-files-api.js";
 export * from "./flat-tree.js";
 export * from "./folder-tree.js";
 export * from "./git-workspace.js";
