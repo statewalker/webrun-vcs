@@ -8,7 +8,7 @@ const stack = `History / HistoryWithOperations     typed objects + refs
   ├─ blobs, trees, commits, tags   parsed objects
   └─ refs                          get / resolve / set / setSymbolic / batch
         │
-GitObjects                          "<type> <size>\\0<content>", SHA-1, zlib
+GitObjects                          "<type> <size>\\0<content>", SHA-1 or SHA-256, zlib
         │
 StagingBlobStore                    bytes by an id known only after the last byte
         │
@@ -29,6 +29,7 @@ const layout = `.git/
   refs/tags/v1.0
   packed-refs                  many refs in one file
   logs/HEAD, logs/refs/…       reflogs
+  reftable/                    refs and reflogs instead, with extensions.refStorage=reftable
   index                        the staging area (binary index file)
   MERGE_HEAD, rebase-merge/…   state of an operation in progress`;
 ---
@@ -71,8 +72,10 @@ const layout = `.git/
   </ul>
   <p>
     Every backend applies <a href={conceptHref("branches-and-merging", "ref-updates")}>ref batches</a>
-    atomically, and every one uses git's SHA-1 ids, so objects move between them, and over
-    <a href={conceptHref("transport")}>the transport</a>, without changing ids.
+    atomically, and every one computes git's ids, so objects move between them, and over
+    <a href={conceptHref("transport")}>the transport</a>, without changing ids. SHA-1 is the
+    default; <code>vcs-store-files</code> and the memory history also hold SHA-256 repositories,
+    the SQL and KV stores SHA-1 only.
   </p>
 
   <h2 id="files-api">Files go through a FilesApi</h2>
@@ -91,13 +94,15 @@ const layout = `.git/
     <code>git status</code> and <code>git fsck</code> work on, and it reads what <code>git init</code>,
     <code>git commit</code>, <code>git pack-refs</code> and <code>git repack</code> produce. Reads try
     the <a href={conceptHref("object-model", "packs")}>packs</a> first, then loose objects, as git
-    does; new objects are always written loose, and <code>repack()</code> turns them into a pack, as
-    <code>git gc</code> does. Ref updates take git's <code>.lock</code> files and rename, so this code
-    and native git can share one repository.
+    does. Objects a command creates are written loose, a received pack is kept or exploded as
+    git's <code>unpackLimit</code> decides, and <code>repack()</code> and <code>gc()</code> pack
+    them as git does (with <code>.rev</code> files, bitmaps, multi-pack-indexes and commit-graphs).
+    Ref updates take git's <code>.lock</code> files and rename, and reftable repositories
+    (<code>git init --ref-format=reftable</code>) are read and written as git's reftable backend
+    writes them, so this code and native git can share one repository.
   </p>
   <p>
-    Known limits: <code>.git/config</code> includes (<code>[include]</code>, <code>[includeIf]</code>)
-    are not followed; ref locks are exclusive across processes only when the FilesApi has
+    Known limits: ref locks are exclusive across processes only when the FilesApi has
     <code>createExclusive</code>; deltas exist only in packs, so
     <code>history.delta.blobs.deltifyBlob()</code> throws on a git-files history.
   </p>

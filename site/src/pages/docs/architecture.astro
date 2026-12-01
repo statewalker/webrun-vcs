@@ -11,28 +11,109 @@ const workingCopy = `History (vcs-core)          immutable, content-addressed
 Checkout (vcs-working-tree) mutable local state
   staging (the index) · HEAD · merge/rebase/cherry-pick state · stash
 Worktree (vcs-working-tree) the files
-  read/write · walk · .gitignore · checkoutTree
+  read/write · walk · .gitignore · .gitattributes · checkoutTree
 
 WorkingCopy = History + Checkout + Worktree  →  Git.fromWorkingCopy(workingCopy)`;
+
+const host = `import { Git } from "@statewalker/vcs-commands";
+import { createGitFilesBackend, openGitLinkedWorktrees } from "@statewalker/vcs-store-files";
+import {
+  createNodeFilesApi,
+  createNodeGitHostEnvironment,
+  createNodeHookRunner,
+  createNodeSigner,
+  createNodeVerifier,
+} from "@statewalker/vcs-utils-node/files";
+
+const files = createNodeFilesApi({ rootDir: "/path/to/repo" });
+const environment = createNodeGitHostEnvironment({
+  hookRunner: createNodeHookRunner(), // .git/hooks and core.hooksPath, run as git runs them
+  signer: createNodeSigner(),         // gpg, gpgsm or ssh-keygen for commit -S, tag -s
+  verifier: createNodeVerifier(),     // verify-commit, log --show-signature
+});
+const { history } = await createGitFilesBackend({ files, gitDir: ".git", environment });
+const worktrees = await openGitLinkedWorktrees({ files, gitDir: ".git", history, environment });
+const git = Git.fromWorkingCopy(await worktrees.openCurrent());`;
 
 const storage = `// Every backend gives the same History; only where the bytes go differs.
 createMemoryHistory()                                    // vcs-core: tests, ephemeral repos
 createGitFilesBackend({ files, gitDir: ".git" })         // vcs-store-files: git's own layout
-createHistory("sql", { db: await SqlJsAdapter.create() }) // vcs-store-sql: rows and columns
+createHistory("sql", { db: await SqlJsAdapter.create() }) // vcs-store-sql (after registerSqlHistoryFactory())
+createKvObjectStores({ kv }) + new KVRefStore(kv)         // vcs-store-kv: object stores and refs on any key-value store
 createHistoryFromComponents({ … })                        // your own raw storage + object store`;
+
+const socket = `import { Git } from "@statewalker/vcs-commands";
+import { createDefaultTransports } from "@statewalker/vcs-transport";
+import { connectSocketPort } from "@statewalker/vcs-utils-node/files";
+
+// HTTP is built in; git:// needs a byte stream, here a Node socket behind a MessagePort.
+const transports = createDefaultTransports({
+  openSocket: (host, port) => connectSocketPort({ host, port }),
+});
+const git = Git.fromWorkingCopy(workingCopy, { transports });
+const remote = await git.lsRemote().setRemote("git://example.com/repo.git").call();`;
 ---
 
-<Docs title="Architecture" description="How StateWalker VCS is built: layered packages, a history/checkout/worktree split, small storage interfaces, one transport for HTTP and peers, and large objects outside the object store.">
+<Docs title="Architecture" description="How StateWalker VCS is built: layered packages, web APIs only, host callbacks for what a browser lacks, small storage interfaces, one transport over HTTP, git://, ssh and MessagePorts, and served repositories.">
   <h1>Architecture</h1>
   <p>
-    StateWalker VCS implements git's object model and protocols in TypeScript, with the same object
-    ids, pack format and protocol messages as git. It is a stack of small packages; an application
-    takes only the layers it needs. A server that stores and serves repositories needs
-    <code>vcs-core</code>, a store and <code>vcs-transport</code>, not the working tree or the
-    commands.
+    StateWalker VCS implements git's object model, repository layout and protocols in TypeScript,
+    with the same object ids, pack format, refs, index and protocol messages as git, so native git
+    and this code read each other's repositories and talk to each other over the wire. It is a
+    stack of small packages; an application takes only the layers it needs. A server that only stores
+    and serves repositories needs a store (which brings <code>vcs-core</code> and
+    <code>vcs-working-tree</code>) and <code>vcs-transport</code>; serving with git's
+    <code>uploadpack.*</code>/<code>receive.*</code> configuration and hooks
+    (<code>servedRepositoryOf</code>) adds <code>vcs-commands</code>.
   </p>
 
   <LayerDiagram />
+
+  <h2 id="portable">Web APIs only, Node behind one adapter</h2>
+  <p>
+    Library code uses only APIs that exist in browsers, workers and server runtimes alike (the
+    WinterTC common minimum): files through a <code>FilesApi</code>
+    (<code>@statewalker/webrun-files</code>), Web Streams, Web Crypto, <code>fetch</code> and
+    <code>MessagePort</code>. Every file operation goes through the <code>FilesApi</code>,
+    symbolic links and modes included (its optional <code>lstat</code>, <code>readlink</code>,
+    <code>symlink</code>, <code>chmod</code>), so a repository can live on a disk, in OPFS, in
+    memory or behind a composite of several. Every byte stream that is not HTTP (git://, ssh,
+    <code>ext::</code>, the fsmonitor daemon's IPC) is a <code>MessagePort</code> (or a
+    <code>Duplex</code>) the host hands over. Lint rejects <code>node:*</code> imports in library code; that is why the
+    <a href="/examples">live examples</a> run the packages in this page without shims.
+  </p>
+  <p>
+    Node appears in one package, <code>vcs-utils-node</code>, and in tests. Its adapters give a
+    Node process what the portable code asks of a host: <code>createNodeFilesApi</code> (a POSIX
+    <code>FilesApi</code> over the disk), <code>socketMessagePort</code>,
+    <code>connectSocketPort</code> and <code>listenSocketPorts</code> (a TCP or Unix-domain socket as
+    one end of a <code>MessageChannel</code>, with backpressure and half-close),
+    <code>createNodeHookRunner</code>, <code>createNodeSigner</code> and
+    <code>createNodeVerifier</code> (git's child processes), and
+    <code>createNodeGitHostEnvironment</code> (git's environment variables, home and system
+    configuration).
+  </p>
+
+  <h2 id="host">The host supplies what a browser does not have</h2>
+  <p>
+    git runs programs: hooks, gpg and ssh-keygen, filter and diff drivers, an fsmonitor daemon, the
+    operating system's scheduler. Here each of them is a callback of the host, gathered in a
+    <code>GitHostEnvironment</code> (<code>vcs-working-tree</code>):
+    <code>hookRunner</code> (every hook, plus credential helpers, the sequence editor, external
+    diffs and other programs git starts), <code>signer</code> and <code>verifier</code>
+    (signed commits, tags and pushes; signature checks), <code>fsmonitor</code> and
+    <code>openIpcPort</code> (a <code>core.fsmonitor</code> hook or daemon),
+    <code>maintenanceScheduler</code> (<code>git maintenance start</code>), plus git's environment
+    variables and configuration files. Content filters (<code>filter=&lt;driver&gt;</code>) are
+    given to the working copy (<code>filterDrivers</code>), merge drivers and textconv programs
+    through <code>installMergeDrivers</code> and <code>installTextconvRunner</code>.
+  </p>
+  <p>
+    Without a callback, nothing is started, and the command behaves as git does when it cannot run
+    the program: no hook runs, a request to sign fails with git's messages, a signature check
+    reports what git reports when gpg is missing. On Node, the adapters above provide them all:
+  </p>
+  <CodeBlock code={host} lang="ts" title="a repository on disk with hooks and signing" />
 
   <h2 id="history-checkout-worktree">History, checkout and worktree are separate</h2>
   <p>
@@ -46,7 +127,10 @@ createHistoryFromComponents({ … })                        // your own raw stor
     The split is what lets one history serve several worktrees (as <code>git worktree</code>
     does), sync independently of any checkout, and run every command over memory in tests and
     over a real directory in production. <a href={conceptHref("branches-and-merging", "checkout")}>Checkout</a>
-    is where the three meet.
+    is where the three meet. The commands are git's own, ported one by one and checked against
+    native git ("twin" tests run the same steps through both and compare the bytes): porcelain and
+    plumbing, from <code>add</code> and <code>commit</code> to <code>rebase</code>,
+    <code>fast-import</code>, <code>gc</code> and <code>maintenance</code>.
   </p>
 
   <h2 id="storage">Storage is a set of small interfaces</h2>
@@ -58,35 +142,87 @@ createHistoryFromComponents({ … })                        // your own raw stor
     walks the stack from typed objects down to bytes.
   </p>
   <CodeBlock code={storage} lang="ts" title="backends" />
-  <p>
-    Every store uses git's SHA-1 ids. <code>vcs-store-files</code> keeps objects byte for byte; the
-    SQL history rebuilds commits and tags from the columns it models, so a commit with extra
-    headers (a <code>mergetag</code>) is not kept byte-exact there
-    (<a href={docHref("packages/vcs-store-sql/README.md")}>vcs-store-sql</a>).
-  </p>
-
-  <h2 id="portable">Portable by construction</h2>
-  <p>
-    Library code uses only APIs that exist in browsers and on servers: files through a
-    <code>FilesApi</code> (<code>@statewalker/webrun-files</code>), Web Streams, Web Crypto,
-    <code>fetch</code>. Lint rejects <code>node:*</code> imports outside the Node adapter
-    (<code>vcs-utils-node</code>). That is why the <a href="/examples">live examples</a> run the
-    packages in this page without shims, and why a repository can live in OPFS, IndexedDB, S3 or
-    SQLite behind the same <code>FilesApi</code>.
-  </p>
+  <ul>
+    <li>
+      <a href={docHref("packages/vcs-store-files/README.md")}><code>vcs-store-files</code></a> is
+      git's repository format through a <code>FilesApi</code>: loose objects and packs with their
+      <code>.idx</code>, <code>.rev</code>, bitmaps, multi-pack-indexes and commit-graphs; loose and
+      packed refs or reftable (<code>extensions.refStorage</code>); SHA-1 and SHA-256 repositories
+      (<code>extensions.objectFormat</code>, <code>extensions.compatObjectFormat</code>); alternates,
+      linked worktrees, shared repositories, gc, repack and prune with git's locks, so native git
+      and this code can work on one repository at the same time.
+    </li>
+    <li>
+      <code>createMemoryHistory()</code> (vcs-core) and
+      <a href={docHref("packages/vcs-store-mem/README.md")}><code>vcs-store-mem</code></a> keep
+      everything in memory; the memory history takes SHA-256 too
+      (<code>createMemoryHistory(&#123; objectFormat &#125;)</code>).
+    </li>
+    <li>
+      <a href={docHref("packages/vcs-store-sql/README.md")}><code>vcs-store-sql</code></a> and
+      <a href={docHref("packages/vcs-store-kv/README.md")}><code>vcs-store-kv</code></a> use SHA-1
+      ids. The SQL history rebuilds commits and tags from the columns it models, so a commit with
+      extra headers (a <code>mergetag</code>, a <code>gpgsig-sha256</code>) is not kept byte-exact
+      there.
+    </li>
+  </ul>
 
   <h2 id="transport">One transport for servers and peers</h2>
   <p>
-    <code>vcs-transport</code> implements git's wire protocol, v1 and v2, as finite state machines
-    over a <code>Duplex</code>. Smart HTTP (<code>fetch</code>, <code>push</code>,
-    <code>lsRemote</code>) and duplex streams (<code>fetchOverDuplex</code>,
-    <code>pushOverDuplex</code>, <code>serveOverDuplex</code>) run the same client and server
-    machines, so a sync between two browser tabs uses the code path that talks to a git HTTP server.
-    <code>vcs-transport-adapters</code> connects a <code>History</code> to the transport's
-    <code>RepositoryFacade</code> and <code>RefStore</code>;
-    <code>vcs-transport-httpeers</code> serves git and LFS between the peers of an
-    <a href="https://github.com/statewalker/httpeers">httpeers</a> mesh.
-    <a href={conceptHref("transport")}>The transport</a> explains the protocol itself.
+    <code>vcs-transport</code> implements git's wire protocol (v0, v1 and v2; push is v0/v1, as in
+    git) for both ends: the clients, git's <code>fetch-pack</code> and <code>send-pack</code>, and the
+    servers, <code>upload-pack</code>, <code>receive-pack</code> and <code>upload-archive</code>,
+    written as state machines over a <code>Duplex</code>. A remote command picks its transport by
+    the URL:
+  </p>
+  <ul>
+    <li><strong>smart HTTP</strong>, built in, with git's <code>http.*</code> configuration, credential
+      helpers, Basic and Digest authentication; and the <strong>dumb HTTP</strong> protocol for
+      fetching (pushing to a dumb server, git's WebDAV <code>http-push</code>, is not supported);</li>
+    <li><strong>git://</strong>, <strong>ssh</strong> and <strong><code>ext::</code></strong>, once the
+      host gives the byte stream (<code>openSocket</code>, <code>exec</code>, <code>extExec</code> of
+      <code>createDefaultTransports</code>), as a <code>Duplex</code> or a <code>MessagePort</code>;</li>
+    <li><strong>local paths</strong> and <code>file://</code>, served in process (no child git), and
+      <strong>bundles</strong>, a file or bytes;</li>
+    <li>any scheme a registered connector serves: a <code>MessagePort</code> to a worker or another
+      tab (<code>createDuplexConnector</code>), a WebSocket, libp2p or an
+      <a href={docHref("packages/vcs-transport-httpeers/README.md")}>httpeers</a> mesh.</li>
+  </ul>
+  <CodeBlock code={socket} lang="ts" title="git:// over a Node socket" />
+  <p>
+    Because the machines only see a <code>Duplex</code>, a sync between two browser tabs runs the code
+    path that talks to a git server. <code>vcs-transport-adapters</code> connects any
+    <code>History</code> to the transport's <code>RepositoryFacade</code> and <code>RefStore</code>.
+    The <a href={docHref("packages/vcs-transport/docs/transports.md")}>transports guide</a> has a
+    client and a server example for each transport, and
+    <a href={conceptHref("transport")}>the transport</a> explains the protocol itself.
+  </p>
+
+  <h2 id="serving">Served repositories</h2>
+  <p>
+    The server side is the same machines behind a resolver that maps a request to a repository:
+    a repository opened with <code>Worktree.openRepository</code> (git's ownership checks) becomes
+    a served one through <code>servedRepositoryOf</code> (vcs-commands), which applies its
+    configuration (<code>uploadpack.*</code>, <code>receive.*</code>, hidden refs, the receive-side
+    hooks, push certificates), and <code>createServedFetchHandler</code> answers smart
+    and dumb HTTP as <code>git http-backend</code> does, in any runtime with a
+    <code>Request</code>/<code>Response</code> handler. <code>createGitDaemon</code> serves git://
+    over the ports <code>listenSocketPorts</code> hands it, and <code>serveOverDuplex</code> serves
+    any other duplex. A repository opened for serving can be confined to its own directories
+    (<code>openRepository(location, &#123; configIncludes: "files" &#125;)</code>), and settings that name a program for the server to run
+    (<code>uploadpack.packObjectsHook</code>) are read only from the server's own configuration,
+    as git reads them.
+  </p>
+
+  <h2 id="partial-clone">Partial clones and bundle URIs</h2>
+  <p>
+    A clone or fetch with <code>setFilter("blob:none")</code> (or any git filter spec) records a
+    promisor remote as git does; a missing object is then fetched on first read (a lazy fetch, in
+    batches where git batches: checkout, diff, merge), and <code>backfill()</code> fetches the rest.
+    Servers offer filters under <code>uploadpack.allowFilter</code> and can advertise
+    <code>promisor-remote</code> and packfile URIs. <code>clone().setBundleUri()</code>,
+    <code>transfer.bundleURI</code> and <code>fetch.bundleURI</code> seed a repository from bundles
+    before the fetch, as git's bundle URIs do.
   </p>
 
   <h2 id="large-objects">Large objects go around the object store</h2>
@@ -107,11 +243,20 @@ createHistoryFromComponents({ … })                        // your own raw stor
     alone.
   </p>
 
+  <h2 id="limits">What is deliberately left out</h2>
+  <p>
+    The aim is git's behaviour, byte for byte, and where this code differs the package READMEs and
+    tests name the difference. Some of git is not implemented: delayed checkout of long-running
+    filters (<code>can-delay</code>), pushing over WebDAV, <code>git maintenance run --detach</code>
+    (the host runs the background part), <code>fast-import --stats</code> and crash reports, and
+    git's terminal prompts (credentials come from helpers or the host).
+  </p>
+
   <h2 id="further-reading">Further reading</h2>
   <ul>
     <li><a href="/docs/concepts">Concepts</a>: the <a href={conceptHref("object-model")}>object model</a>, <a href={conceptHref("branches-and-merging")}>refs and merging</a>, <a href={conceptHref("storage")}>storage</a> and <a href={conceptHref("transport")}>the transport</a>.</li>
     <li><a href={repoFile("docs/package-dependencies.md")}>Package dependency diagram</a> (every runtime edge, as Mermaid).</li>
-    <li>The <a href={docHref("packages/vcs-core/README.md")}>vcs-core</a>, <a href={docHref("packages/vcs-transport/README.md")}>vcs-transport</a> and <a href={docHref("packages/vcs-store-files/README.md")}>vcs-store-files</a> references.</li>
-    <li><a href={repoFile("README.md")}>The repository README</a>: what will surprise you when building from source.</li>
+    <li>The <a href={docHref("packages/vcs-core/README.md")}>vcs-core</a>, <a href={docHref("packages/vcs-transport/README.md")}>vcs-transport</a>, <a href={docHref("packages/vcs-store-files/README.md")}>vcs-store-files</a> and <a href={docHref("packages/vcs-utils-node/README.md")}>vcs-utils-node</a> references.</li>
+    <li><a href={repoFile("ARCHITECTURE.md")}>ARCHITECTURE.md</a> and <a href={repoFile("README.md")}>the repository README</a>: what will surprise you when building from source.</li>
   </ul>
 </Docs>
