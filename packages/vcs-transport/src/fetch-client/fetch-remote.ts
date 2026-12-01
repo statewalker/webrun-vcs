@@ -251,6 +251,11 @@ export interface FetchClientOptions {
   /** Progress messages from the server */
   onProgress?: (message: string) => void;
   /**
+   * `sideband.allowControlCharacters` as it applies to the remote's URL (git 2.5x; see
+   * `SidebandRelayOptions`), for {@link FetchClientResult.remoteStderr}: ignored under 2.43
+   */
+  allowControlCharacters?: string | boolean;
+  /**
    * The local side's progress: index-pack's "Receiving objects" and "Resolving deltas" of a
    * kept pack (`git fetch --progress`, `git clone --progress`)
    */
@@ -442,6 +447,12 @@ export interface FetchClientResult {
   refTransactionError?: string;
   /** The fsck warnings index-pack printed (`fsckObjects`), in its order */
   packCheckMessages?: string[];
+  /**
+   * What git writes to its stderr for the server's side-band messages, over every round
+   * (sideband.c's `demultiplex_sideband`: `remote: <line>` plus eight spaces, its CR or LF;
+   * a band-3 error as `remote: <message>`); empty when the server said nothing
+   */
+  remoteStderr: string;
 }
 
 /** A remote ref a fetch took (see {@link FetchClientResult.fetched}). */
@@ -576,6 +587,7 @@ export async function fetchFromConnection(
     packBytes: 0,
     stats: { rounds: 0, haves: 0 },
     abbrevLengths: new Map(),
+    remoteStderr: "",
     summaryWidth: transportSummaryWidth([]),
   };
 
@@ -750,6 +762,15 @@ export async function fetchFromConnection(
       ...(options.uriProtocols?.length ? { uriProtocols: options.uriProtocols } : {}),
       includeTag: autoTags,
       onProgress: options.onProgress,
+      onRemoteStderr: (text) => {
+        result.remoteStderr += text;
+      },
+      sidebandRelay: {
+        compatibility: options.compatibility === "2.43" ? "2.43" : "2.56",
+        ...(options.allowControlCharacters !== undefined && options.compatibility !== "2.43"
+          ? { allowControlCharacters: options.allowControlCharacters }
+          : {}),
+      },
       // a dry run stores the objects too (git's fetch_refs runs; only the refs are left)
       importPack: (pack, info) =>
         repository.importPack(pack, {

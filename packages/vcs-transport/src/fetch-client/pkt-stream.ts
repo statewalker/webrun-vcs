@@ -4,6 +4,15 @@
  */
 
 import { ChunkQueue, PacketLineError, ServerError } from "../protocol/index.js";
+import type { SidebandPacket } from "../protocol/sideband-relay.js";
+
+/** What a {@link PktStream} does with side-band packets (see {@link PktStream.demultiplex}). */
+export interface SidebandOptions {
+  /** Band 2's text, decoded */
+  onProgress?: (message: string) => void;
+  /** Every band-2 and band-3 packet as read, band byte first */
+  onPacket?: (packet: SidebandPacket) => void;
+}
 
 /** One pkt-line: a data line (with its text, newline removed), or a special packet. */
 export type Pkt =
@@ -35,7 +44,7 @@ export class PktStream {
   private readonly stop: () => Promise<unknown>;
   private ended = false;
   /** Data packets carry a side-band designator (protocol v2's `sideband-all`) */
-  private bands: { onProgress?: (message: string) => void } | undefined;
+  private bands: SidebandOptions | undefined;
 
   constructor(
     /**
@@ -61,9 +70,9 @@ export class PktStream {
    * Reads every data packet as a side-band packet from now on, or no longer (`false`): git's
    * `packet_reader` with `use_sideband` (protocol v2's `sideband-all`). Band 1 is the packet,
    * band 2 goes to `onProgress`, band 3 throws a `ServerError`; flushes and delimiters stay as
-   * they are.
+   * they are. `onPacket` sees each band-2 and band-3 packet as read (a `SidebandRelay`'s input).
    */
-  demultiplex(on: false | { onProgress?: (message: string) => void }): void {
+  demultiplex(on: false | SidebandOptions): void {
     this.bands = on === false ? undefined : on;
   }
 
@@ -79,6 +88,7 @@ export class PktStream {
       const band = p.data[0] as number;
       const payload = p.data.subarray(1);
       if (band === 1) return dataPkt(payload);
+      if (band === 2 || band === 3) this.bands.onPacket?.({ type: "data", data: p.data });
       if (band === 2) this.bands.onProgress?.(decoder.decode(payload));
       else if (band === 3) throw new ServerError(decoder.decode(payload));
       else throw new PacketLineError(`protocol error: bad band #${band}`);
@@ -156,18 +166,27 @@ function dataPkt(data: Uint8Array): Pkt {
 /**
  * The pack of a side-band (side-band-64k, or protocol v2's packfile section) response: the
  * channel-1 payloads of the packets up to the flush that ends it, as they arrive. Channel 2
- * goes to `onProgress`, channel 3 throws a `ServerError`.
+ * goes to `onProgress`, channel 3 throws a `ServerError`. `onPacket` sees each channel-2 and
+ * channel-3 packet, the flush that ends the pack and the end of the stream (git's
+ * `recv_sideband`, a `SidebandRelay`'s input).
  */
 export async function* readSidebandPack(
   pkts: PktStream,
   onProgress?: (message: string) => void,
+  onPacket?: (packet: SidebandPacket) => void,
 ): AsyncGenerator<Uint8Array> {
   while (true) {
     const p = await pkts.read();
-    if (!p || p.type === "flush" || p.type === "end") return;
+    if (!p || p.type === "flush" || p.type === "end") {
+      onPacket?.(
+        p === undefined ? undefined : { type: p.type === "end" ? "response-end" : "flush" },
+      );
+      return;
+    }
     if (p.type !== "data") throw new PacketLineError(`Unexpected ${p.type} packet in the pack`);
     const channel = p.data[0];
     const payload = p.data.subarray(1);
+    if (channel === 2 || channel === 3) onPacket?.({ type: "data", data: p.data });
     if (channel === 1) {
       if (payload.length > 0) yield payload;
     } else if (channel === 2) {

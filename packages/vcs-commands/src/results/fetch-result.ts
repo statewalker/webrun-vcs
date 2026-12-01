@@ -83,6 +83,14 @@ export interface FetchResult {
    */
   messages: string[];
   /**
+   * What git writes to stderr for the server's side-band messages while the objects come
+   * (sideband.c's `demultiplex_sideband`, before the `From` and ref lines): each line as
+   * `remote: <line>` plus eight spaces and its own CR or LF, a band-3 error as
+   * `remote: <message>`; control characters masked as git 2.5x masks them
+   * (`sideband.allowControlCharacters`, matched against the URL), raw under 2.43
+   */
+  remoteStderr?: string;
+  /**
    * `--negotiate-only`: the commits the server acknowledged (git prints them on stdout, one
    * per line, in its object set's order: sort to compare)
    */

@@ -94,6 +94,13 @@ export interface PushResult {
   /** Server messages */
   messages: string[];
   /**
+   * What git writes to stderr for receive-pack's side-band messages (the hooks' output,
+   * send-pack's `recv_sideband`): each line as `remote: <line>` plus eight spaces and its own
+   * CR or LF, a band-3 error as `remote: <message>`; control characters masked as git 2.5x
+   * masks them (`sideband.allowControlCharacters`, matched against the URL), raw under 2.43
+   */
+  remoteStderr?: string;
+  /**
    * git's own warnings before the push, one message each: 2.5x's deprecation warning for a
    * remote read from `.git/remotes/` or `.git/branches/`; absent when there are none
    */

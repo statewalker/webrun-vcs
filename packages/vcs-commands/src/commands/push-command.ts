@@ -45,6 +45,7 @@ import { committerIdentOf, hostEnvironmentOf, localTimezoneOffset } from "./git-
 import { remoteHookSession } from "./local-transport.js";
 import { withRemoteReceivePack } from "./remote-transport.js";
 import { clientSessionIdOf } from "./session-id.js";
+import { sidebandAllowControlCharacters } from "./sideband-config.js";
 import {
   SIGNING_FAILED_LINES,
   SigningFailedError,
@@ -839,6 +840,16 @@ export class PushCommand extends TransportCommand<PushResult> {
         messages.push(message);
         this.progressMessageCallback?.(message);
       },
+      // the relay of receive-pack's side-band messages (transport.c's
+      // sideband_apply_url_config: the URL's sideband.allowControlCharacters, which only
+      // git 2.5x reads; the 2.43 relay writes control characters raw)
+      sidebandRelay: {
+        compatibility,
+        allowControlCharacters: sidebandAllowControlCharacters(
+          RemoteConfigStore.from(this._workingCopy),
+          remoteUrl,
+        ),
+      },
       abbrev: parseCoreAbbrev(RemoteConfigStore.from(this._workingCopy).value("core.abbrev")) ?? -1,
       ...((!this.noVerify && this.hooks.enabled) || recurseOnPush
         ? {
@@ -1079,6 +1090,7 @@ export class PushCommand extends TransportCommand<PushResult> {
       bytesSent: result.bytesSent,
       objectCount: result.packObjects,
       messages,
+      ...(result.remoteStderr ? { remoteStderr: result.remoteStderr } : {}),
       // git's order: the legacy-remote deprecation, receive-pack's startup warnings (a local
       // push), then send-pack's (an unsent push certificate)
       ...(legacyWarnings.length + receiveWarnings.length + (result.warnings?.length ?? 0) > 0
