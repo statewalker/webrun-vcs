@@ -1,5 +1,20 @@
 # @statewalker/vcs-transport
 
+## 0.17.0
+
+### Minor Changes
+
+- 703f7a0: Fetch and push give the server's side-band messages as git writes them to stderr (statewalker/webrun-vcs#761): `FetchResult.remoteStderr` and `PushResult.remoteStderr` (vcs-commands), `FetchClientResult.remoteStderr` and `PushClientResult.remoteStderr` (vcs-transport) carry sideband.c's `remote: <line>` text (on a thrown error, a band-3 one, `remoteStderrOf(error)` gives it), a line split across packets held until its end, control characters masked under git 2.5x's URL-matched `sideband.allowControlCharacters` and raw under 2.43. Our receive-pack now relays a hook's output as it comes (`ReceivePackHookContext.message` adds no newline, so an unfinished line runs on into the next hook's output) and no longer sends `Checking connectivity` progress, which git shows only after two seconds.
+
+### Patch Changes
+
+- 678e2d9: `git fetch --dry-run` prints a tag a refspec fetched under its own name a second time, as git's `backfill_tags` finds it again when no update was queued (statewalker/webrun-vcs#724). `FetchClientResult.refoundTags` carries those tags' updates. A tag auto-followed while a refspec mapped its remote ref to another name (`refs/tags/t:refs/tags/other`) is now printed with the not-for-merge refs, in git's order.
+- 8a3ef54: A tag backfill over a stateful protocol v0 connection (git://, ssh://, local paths, `ext::`) fetches the tags whose objects did not come with the first pack over a new connection, as git's `backfill_tags` does, instead of leaving them out (statewalker/webrun-vcs#732). New `FetchClientOptions.reconnect`, which `FetchCommand` supplies. `FetchClientResult.backfilledTags` is now in name order.
+- Updated dependencies
+- Updated dependencies
+  - @statewalker/vcs-core@0.15.1
+  - @statewalker/vcs-utils@0.12.2
+
 ## 0.16.0
 
 ### Minor Changes
