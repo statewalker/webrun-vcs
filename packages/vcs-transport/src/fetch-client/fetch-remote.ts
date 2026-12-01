@@ -88,6 +88,15 @@ export type TagMode =
 export interface FetchClientOptions {
   /** Where the objects go (pack import) and the local history is read (negotiation) */
   repository: RepositoryFacade;
+  /**
+   * Opens a new connection to the same remote and service and runs `run` over it, closing
+   * it after. A tag backfill over a stateful protocol v0 connection (git://, ssh://, a local
+   * path, `ext::`) uses it, as git's `backfill_tags` connects again (a builtin transport
+   * reopened after `fetch_refs_via_pack` closed it, a helper's secondary transport): upload-pack
+   * ends after its pack. Without it such a backfill fetches nothing and the tags are listed
+   * in {@link FetchClientResult.tagsNotFollowed}.
+   */
+  reconnect?: <T>(run: (connection: UploadPackConnection) => Promise<T>) => Promise<T>;
   /** The local refs (written after the fetch) and the shallow file (`getShallow`/`setShallow`) */
   refStore: RefStore;
   /**
@@ -487,9 +496,11 @@ export interface FetchedRef {
  * Throws on protocol and transport errors; rejected refs are in the result, not thrown.
  */
 export async function fetchFromConnection(
-  connection: UploadPackConnection,
+  initial: UploadPackConnection,
   options: FetchClientOptions,
 ): Promise<FetchClientResult> {
+  // the connection the rounds use: a v0 tag backfill's reconnection replaces it for its round
+  let connection = initial;
   const { repository, refStore } = options;
   const tags = options.tags ?? "auto";
   const given = options.refspecs ?? DEFAULT_FETCH_REFSPECS;
@@ -1210,58 +1221,80 @@ export async function fetchFromConnection(
       ).some((u) => u.status === "rejected");
     if (refused || backfill.length === 0) {
       // nothing to backfill, or a refusal: the tags found in the fetched history are left
-    } else if (!connection.stateless && connection.version !== 2) {
+    } else if (!connection.stateless && connection.version !== 2 && !options.reconnect) {
       result.tagsNotFollowed = backfill.map((r) => r.name);
     } else {
-      // backfill_tags passes every tag it found to fetch-pack as sought refs (the `.promisor`
-      // lines of a filtered round); add_wants skips those COMPLETE here: a tag of a tree or a
-      // blob already here is still wanted
-      const sent = found.filter((r) => !tagsOfTips.has(r.name));
-      const asked: RemoteRef[] = [];
-      for (const ref of sent) {
-        if (backfill.includes(ref) || !(await complete.isComplete(ref.oid as string))) {
-          asked.push(ref);
+      const backfillRound = async () => {
+        // backfill_tags passes every tag it found to fetch-pack as sought refs (the `.promisor`
+        // lines of a filtered round); add_wants skips those COMPLETE here: a tag of a tree or a
+        // blob already here is still wanted
+        const sent = found.filter((r) => !tagsOfTips.has(r.name));
+        const asked: RemoteRef[] = [];
+        for (const ref of sent) {
+          if (backfill.includes(ref) || !(await complete.isComplete(ref.oid as string))) {
+            asked.push(ref);
+          }
         }
-      }
-      const backfillWants = [...new Set(asked.map((r) => r.oid as string))];
-      promisorSought = sent;
-      // `want-ref <tag>` lines where the server takes them, in add_wants' order (by name)
-      const wantRefs: WantEntry[] = asked
-        .map((r) => ({ name: r.name, oid: r.oid as string }))
-        .sort((x, y) => compareRefNames(x.name, y.name));
-      // the backfill's fetch-pack (the same process) marks COMPLETE from the refs stored by
-      // then: git 2.43 has written each ref of the first round in its own transaction, so the
-      // remote refs they reach are told as known common; with one transaction (git 2.51+'s
-      // batched updates, 0e358de64a "fetch: use batched reference updates", or --atomic)
-      // committed after the backfill, or a dry run, only the refs from before the fetch count
-      const written =
-        !options.atomic && !options.batchNonAtomic && !options.dryRun
-          ? [
-              ...planned,
-              ...opportunistic,
-              ...followed.filter((p) => tagsOfTips.has(p.remoteRef)),
-            ].flatMap((p) => (p.localRef !== undefined ? [p.oid] : []))
-          : [];
-      // backfill_tags fetches over a new connection (a secondary transport, or the closed one
-      // reopened: fetch_refs_via_pack's handshake), whose v2 ls-refs names no prefix: every
-      // remote ref complete here is told as known common, not only those the fetch listed
-      const listed =
-        connection.version === 2
-          ? await lsRefs(connection, [], options.serverOptions, options.promisorRemote)
-          : undefined;
-      await runFetchPack(backfillWants, { wantRefs }, new Set([...localTips, ...written]), listed);
-      for (const ref of backfill) {
-        // a tag that moved since it was listed takes the id the server sent (update_wanted_refs)
-        const oid = answeredRefs.get(ref.name) ?? (ref.oid as string);
-        if (await followable(oid)) {
-          followed.push({
-            remoteRef: ref.name,
-            localRef: ref.name,
-            oid,
-            force: false,
-          });
+        const backfillWants = [...new Set(asked.map((r) => r.oid as string))];
+        promisorSought = sent;
+        // `want-ref <tag>` lines where the server takes them, in add_wants' order (by name)
+        const wantRefs: WantEntry[] = asked
+          .map((r) => ({ name: r.name, oid: r.oid as string }))
+          .sort((x, y) => compareRefNames(x.name, y.name));
+        // the backfill's fetch-pack (the same process) marks COMPLETE from the refs stored by
+        // then: git 2.43 has written each ref of the first round in its own transaction, so the
+        // remote refs they reach are told as known common; with one transaction (git 2.51+'s
+        // batched updates, 0e358de64a "fetch: use batched reference updates", or --atomic)
+        // committed after the backfill, or a dry run, only the refs from before the fetch count
+        const written =
+          !options.atomic && !options.batchNonAtomic && !options.dryRun
+            ? [
+                ...planned,
+                ...opportunistic,
+                ...followed.filter((p) => tagsOfTips.has(p.remoteRef)),
+              ].flatMap((p) => (p.localRef !== undefined ? [p.oid] : []))
+            : [];
+        // backfill_tags fetches over a new connection (a secondary transport, or the closed one
+        // reopened: fetch_refs_via_pack's handshake), whose v2 ls-refs names no prefix: every
+        // remote ref complete here is told as known common, not only those the fetch listed
+        const listed =
+          connection.version === 2
+            ? await lsRefs(connection, [], options.serverOptions, options.promisorRemote)
+            : connection !== initial
+              ? [...(connection.advertisedRefs ?? [])]
+              : undefined;
+        await runFetchPack(
+          backfillWants,
+          { wantRefs },
+          new Set([...localTips, ...written]),
+          listed,
+        );
+        for (const ref of backfill) {
+          // a tag that moved since it was listed takes the id the server sent (update_wanted_refs)
+          const oid = answeredRefs.get(ref.name) ?? (ref.oid as string);
+          if (await followable(oid)) {
+            followed.push({
+              remoteRef: ref.name,
+              localRef: ref.name,
+              oid,
+              force: false,
+            });
+          }
         }
-      }
+      };
+      if (!connection.stateless && connection.version !== 2 && options.reconnect) {
+        // upload-pack ended after its pack: backfill_tags connects again (fetch_refs_via_pack
+        // closed the builtin transport; a helper's is cannot_reuse, a secondary transport),
+        // and the round reads the new advertisement
+        await options.reconnect(async (next) => {
+          connection = next;
+          try {
+            await backfillRound();
+          } finally {
+            connection = initial;
+          }
+        });
+      } else await backfillRound();
     }
   }
 
@@ -1333,9 +1366,11 @@ export async function fetchFromConnection(
     }
   }
   result.followedTags = followed.map((p) => p.localRef as string);
+  // in name order (backfill_tags' sorted ref map), those fetched by its second round too
   result.backfilledTags = followed
     .filter((p) => !tagsOfTips.has(p.remoteRef))
-    .map((p) => p.localRef as string);
+    .map((p) => p.localRef as string)
+    .sort(compareRefNames);
   // each group by name, as find_non_local_tags lists them (a sorted string list)
   const byName = [...followed].sort((a, b) =>
     a.remoteRef < b.remoteRef ? -1 : a.remoteRef > b.remoteRef ? 1 : 0,
