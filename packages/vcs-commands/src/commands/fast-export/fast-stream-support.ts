@@ -44,6 +44,13 @@ export interface FastMarksFiles {
   read(path: string, options?: { relative?: boolean }): Promise<Uint8Array | undefined>;
   /** Writes the file (its leading directories created) */
   write(path: string, bytes: Uint8Array, options?: { relative?: boolean }): Promise<void>;
+  /**
+   * Opens the file to append as `fopen(path, "a")` does (`--export-pack-edges`): creates it
+   * empty when missing, its leading directories never; returns undefined, or the
+   * `strerror` text when it cannot be opened (`Is a directory`, `No such file or
+   * directory`, `Not a directory`). Without it the file is created through {@link write}.
+   */
+  openToAppend?(path: string): Promise<string | undefined>;
 }
 
 /** Bytes as a binary string, one character per byte. */
@@ -160,6 +167,24 @@ export function marksFilesOf(
     },
     write: async (path, bytes, opts) => {
       await files.write(resolve(path, opts?.relative), [bytes]);
+    },
+    openToAppend: async (path) => {
+      if (path === "") return "No such file or directory";
+      const full = resolve(path);
+      const kind = (await files.stats(full))?.kind;
+      if (kind === "directory" || path.endsWith("/")) return "Is a directory";
+      if (kind !== undefined) return undefined;
+      // every leading directory must exist (fopen creates none)
+      const parts = full.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        const dir = parts.slice(0, i).join("/");
+        if (dir === "" || dir === "." || dir === "..") continue;
+        const k = (await files.stats(dir))?.kind;
+        if (k === undefined) return "No such file or directory";
+        if (k !== "directory") return "Not a directory";
+      }
+      await files.write(full, [new Uint8Array(0)]);
+      return undefined;
     },
   };
 }
