@@ -653,15 +653,9 @@ const refused = (r: { result?: PushResult; error?: Error }) =>
     (u) => u.status !== PushStatus.OK && u.status !== PushStatus.UP_TO_DATE,
   );
 
-/** git's "remote: " lines of our result's server messages. */
-const remoteLinesOf = (messages: string[]) =>
-  messages
-    .join("")
-    .replace(/\r/g, "\n")
-    .split("\n")
-    // progress a client shows only on a terminal
-    .filter((l) => l.length > 0 && !l.startsWith("Checking connectivity") && !hookWriteRace(l))
-    .map((l) => `remote: ${l}`.trimEnd());
+/** git's "remote: " lines of our result's relayed side-band text (`PushResult.remoteStderr`). */
+const remoteLinesOf = (result: PushResult) =>
+  remoteOnly(clientLines(result.remoteStderr ?? "", "\0"));
 
 const remoteOnly = (lines: string[]) =>
   lines.filter((l) => l.startsWith("remote: ")).map((l) => l.trimEnd());
@@ -740,9 +734,7 @@ describeGit("proc-receive: a local push, native and ours", () => {
         expect(refused(ours), `${label}: failed (${String(ours.error)})`).toBe(native.status !== 0);
         const nativeStderr = clientLines(native.stderr, "\0");
         if (ours.result) {
-          expect(remoteLinesOf(ours.result.messages), `${label}: remote`).toEqual(
-            remoteOnly(nativeStderr),
-          );
+          expect(remoteLinesOf(ours.result), `${label}: remote`).toEqual(remoteOnly(nativeStderr));
           if (porcelain) {
             expect(ours.result.porcelain, `${label}: porcelain`).toEqual(
               clientLines(native.stdout, "\0"),
@@ -823,9 +815,7 @@ describeGit("proc-receive: our client pushing to native receive-pack", () => {
         expect(refused(ours), `${label}: failed (${String(ours.error)})`).toBe(native.status !== 0);
         if (ours.result) {
           const nativeStderr = clientLines(native.stderr, "<url>");
-          expect(remoteLinesOf(ours.result.messages), `${label}: remote`).toEqual(
-            remoteOnly(nativeStderr),
-          );
+          expect(remoteLinesOf(ours.result), `${label}: remote`).toEqual(remoteOnly(nativeStderr));
           if (porcelain) {
             expect(ours.result.porcelain, `${label}: porcelain`).toEqual(
               clientLines(native.stdout, "<url>"),
