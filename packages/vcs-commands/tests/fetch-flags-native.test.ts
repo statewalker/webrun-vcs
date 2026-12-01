@@ -488,6 +488,8 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
       advanceMain?: boolean;
       /** `treetag`, a tag of main's tree, added upstream after the first fetch */
       treeTag?: boolean;
+      /** annotated tags of main added upstream after the first fetch */
+      annotatedTags?: string[];
     },
   ): string {
     const dir = join(root, name);
@@ -513,6 +515,8 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     for (const b of extra.branches ?? []) git(join(dir, "up.git"), "branch", b, "main");
     for (const t of extra.tags ?? []) git(join(dir, "up.git"), "tag", t, "main");
     if (extra.treeTag) git(join(dir, "up.git"), "tag", "treetag", "main^{tree}");
+    for (const t of extra.annotatedTags ?? [])
+      git(join(dir, "up.git"), "tag", "-a", "-m", t, t, "main");
     installHooks(join(dir, ".git/hooks"), ["reference-transaction"]);
     return dir;
   }
@@ -521,7 +525,7 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     dir: string,
     args: string[],
     refuse = false,
-  ): Promise<{ native: { stderr: string }; result?: FetchResult }> {
+  ): Promise<{ native: { stderr: string; stdout: string }; result?: FetchResult }> {
     const [theirs, mine] = hookTwins(root, dir);
     if (refuse) {
       hookExit(theirs, "reference-transaction", 1);
@@ -534,6 +538,7 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
     if (args.includes("--prune")) fetch.setRemoveDeletedRefs(true);
     if (args.includes("--dry-run")) fetch.setDryRun(true);
     if (args.includes("--no-write-fetch-head")) fetch.setWriteFetchHead(false);
+    if (args.includes("--porcelain")) fetch.setPorcelain(true);
     // the refspecs after the remote's name
     const refspecs = args.slice(args.indexOf("origin") + 1);
     if (refspecs.length > 0) fetch.setRefSpecs(...refspecs);
@@ -668,7 +673,39 @@ describeGit("git fetch --atomic: the reference-transaction hook, as native git",
         const shown = displayOf(native.stderr).filter((l) => !l.startsWith("hook "));
         // (a dry run's display repeats the explicitly fetched tag, its backfill_tags finding it
         // still missing: statewalker/webrun-vcs#724)
-        if (result && !flags.includes("--dry-run")) expect(result.display ?? []).toEqual(shown);
+        if (result) expect(result.display ?? []).toEqual(shown);
+      });
+    }
+  }
+
+  // statewalker/webrun-vcs#724: a dry run queues no update, so backfill_tags'
+  // find_non_local_tags finds a tag a refspec fetched under its own name still missing (its
+  // object here now) and prints it again, with the auto-followed ones, in name order; a tag
+  // mapped to another name is auto-followed as itself in both rounds. Without --dry-run each
+  // tag is printed once.
+  for (const specs of [
+    ["refs/tags/ct:refs/tags/ct", "main:refs/heads/x"],
+    ["refs/tags/at:refs/tags/at", "main:refs/heads/x"],
+    ["refs/tags/ct:refs/tags/other", "main:refs/heads/x"],
+    ["refs/tags/*:refs/tags/*", "main:refs/heads/x"],
+  ]) {
+    for (const flags of [["--dry-run"], ["--dry-run", "--porcelain"], [], ["--porcelain"]]) {
+      it(`an explicitly fetched tag: fetch ${[...flags, ...specs].join(" ")}`, async () => {
+        const dir = repository(`explicit-tag-${counter++}`, {
+          tags: ["ct"],
+          annotatedTags: ["at"],
+          advanceMain: true,
+        });
+        const before = (d: string) => git(d, "for-each-ref", "--format=%(refname) %(objectname)");
+        const original = before(dir);
+        const { native, result } = await expectHookTwins(dir, [...flags, "origin", ...specs]);
+        const out = flags.includes("--porcelain") ? native.stdout : native.stderr;
+        const shown = displayOf(out).filter((l) => !l.startsWith("hook "));
+        expect(result?.display ?? []).toEqual(shown);
+        if (flags.includes("--dry-run")) {
+          expect(before(`${dir}-ours`)).toBe(original);
+          expect(before(`${dir}-native`)).toBe(original);
+        }
       });
     }
   }
