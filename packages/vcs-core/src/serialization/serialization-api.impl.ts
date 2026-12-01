@@ -5,7 +5,7 @@
  * Uses the History interface for accessing typed object stores.
  */
 
-import { collect, deflate } from "@statewalker/vcs-utils";
+import { collect, deflate, startProgress } from "@statewalker/vcs-utils";
 import type { ObjectId } from "../common/id/index.js";
 import type { Blobs } from "../history/blobs/blobs.js";
 import {
@@ -166,6 +166,8 @@ export class DefaultSerializationApi implements SerializationApi {
       !(options.thinPack && haveList.length > 0)
         ? await this.packs?.bitmap?.()
         : undefined;
+    // pack-objects' "Enumerating objects": no total, the objects counted as they are listed
+    const enumerating = startProgress(options.progress, "Enumerating objects");
     for await (const o of listObjects(this.objects, {
       ...(bitmap ? { bitmap } : {}),
       wants,
@@ -179,9 +181,13 @@ export class DefaultSerializationApi implements SerializationApi {
     })) {
       if (options.leaveOut?.(o.id)) continue;
       listed.push(o);
+      enumerating.update(listed.length);
     }
+    enumerating.stop();
     yield* writePack(this.objects, listed, {
       ...this.writeOptions(options),
+      ...(options.progress ? { progress: options.progress } : {}),
+      ...(options.onEntry ? { onEntry: options.onEntry } : {}),
       ...(options.thinPack && !bitmap ? { thin: true, haves: boundary } : {}),
     });
   }

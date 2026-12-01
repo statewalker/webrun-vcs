@@ -817,6 +817,9 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
         // `--not` with the haves (send_unshallow's extra_edge_obj)
         const haves = new Set([...state.commonBase, ...(state.serverUnshallow ?? [])]);
         const hook = config.uploadPack?.packObjectsHook;
+        // create_pack_file's --progress: pack-objects' phases go to band 2 as written
+        const relayProgress = useSideband && !noProgress && !hook;
+        let progressBuffer = "";
         const packShallow = state.packShallow ?? state.serverShallow;
         const packStream = hook
           ? // uploadpack.packObjectsHook: the host's command builds the pack (create_pack_file);
@@ -843,6 +846,15 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
               },
             )
           : repository.exportPack(wants, haves, {
+              // pack-objects' --progress (unless no-progress), relayed on band 2
+              ...(relayProgress
+                ? {
+                    onProgressText: (text: string) => {
+                      progressBuffer += text;
+                    },
+                    ...(config.uploadPackBefore245 ? { progressBefore244: true } : {}),
+                  }
+                : {}),
               thin,
               ofsDelta: state.capabilities.has("ofs-delta"),
               includeTag,
@@ -859,7 +871,12 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
           sideband: useSideband,
           ...(sideband64k ? {} : { maxPayload: SIDEBAND_MAX_PAYLOAD }),
           // with the hook, pack-objects' own progress is on its stderr
-          progress: !noProgress && !hook,
+          progress: relayProgress,
+          progressText: () => {
+            const text = progressBuffer;
+            progressBuffer = "";
+            return text;
+          },
           keepAliveMs: config.keepAliveMs,
         });
         if (sent.ok) {

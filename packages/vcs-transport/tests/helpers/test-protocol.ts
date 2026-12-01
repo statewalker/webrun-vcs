@@ -300,8 +300,15 @@ export function createMockRepository(): MockRepository {
       tagsImported: 0,
     })),
 
-    async *exportPack() {
+    async *exportPack(
+      _wants: Set<string>,
+      _haves: Set<string>,
+      options?: { onProgressText?: (text: string) => void },
+    ) {
+      // pack-objects' --progress, as the facade reports it
+      options?.onProgressText?.("Enumerating objects: 1, done.\n");
       yield new Uint8Array([0x50, 0x41, 0x43, 0x4b]); // "PACK"
+      options?.onProgressText?.("Total 1 (delta 0), reused 0 (delta 0), pack-reused 0 (from 0)\n");
     },
 
     has: vi.fn(async (oid: string) => objects.has(oid)),

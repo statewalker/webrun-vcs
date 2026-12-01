@@ -5,7 +5,12 @@
  * with git's progress.c rule that a phase never displayed prints nothing at its end.
  */
 import { describe, expect, it } from "vitest";
-import { type ProgressUpdate, startProgress, withProgress } from "../../src/progress/index.js";
+import {
+  type ProgressUpdate,
+  progressText,
+  startProgress,
+  withProgress,
+} from "../../src/progress/index.js";
 
 function recorder() {
   const updates: ProgressUpdate[] = [];
@@ -77,5 +82,55 @@ describe("startProgress", () => {
     ).rejects.toThrow("cancelled");
     expect(updates.map((u) => u.done)).toEqual([1, 2]);
     expect(updates.some((u) => u.finished)).toBe(false);
+  });
+});
+
+describe("progressText (progress.c's display, stderr no terminal)", () => {
+  it("writes a line per percent change, then the done line", () => {
+    let text = "";
+    const task = startProgress(
+      progressText((t) => {
+        text += t;
+      }),
+      "Counting objects",
+      3,
+    );
+    for (let i = 1; i <= 3; i++) task.update(i);
+    task.stop();
+    expect(text).toBe(
+      "Counting objects:  33% (1/3)\rCounting objects:  66% (2/3)\r" +
+        "Counting objects: 100% (3/3)\rCounting objects: 100% (3/3), done.\n",
+    );
+  });
+
+  it("skips updates that keep the percentage, and a phase never updated", () => {
+    let text = "";
+    const monitor = progressText((t) => {
+      text += t;
+    });
+    const quiet = startProgress(monitor, "Compressing objects", 5);
+    quiet.stop();
+    const task = startProgress(monitor, "Counting objects", 300);
+    task.update(1);
+    task.update(2);
+    task.update(3);
+    task.stop();
+    expect(text).toBe(
+      "Counting objects:   0% (1/300)\rCounting objects:   1% (3/300)\r" +
+        "Counting objects:   1% (3/300), done.\n",
+    );
+  });
+
+  it("without a total writes only the final count", () => {
+    let text = "";
+    const task = startProgress(
+      progressText((t) => {
+        text += t;
+      }),
+      "Enumerating objects",
+    );
+    for (let i = 1; i <= 15; i++) task.update(i);
+    task.stop();
+    expect(text).toBe("Enumerating objects: 15, done.\n");
   });
 });
