@@ -39,7 +39,7 @@ const storage = `// Every backend gives the same History; only where the bytes g
 createMemoryHistory()                                    // vcs-core: tests, ephemeral repos
 createGitFilesBackend({ files, gitDir: ".git" })         // vcs-store-files: git's own layout
 createHistory("sql", { db: await SqlJsAdapter.create() }) // vcs-store-sql (after registerSqlHistoryFactory())
-createKvObjectStores({ kv })                              // vcs-store-kv: any key-value store
+createKvObjectStores({ kv }) + new KVRefStore(kv)         // vcs-store-kv: object stores and refs on any key-value store
 createHistoryFromComponents({ … })                        // your own raw storage + object store`;
 
 const socket = `import { Git } from "@statewalker/vcs-commands";
@@ -60,9 +60,11 @@ const remote = await git.lsRemote().setRemote("git://example.com/repo.git").call
     StateWalker VCS implements git's object model, repository layout and protocols in TypeScript,
     with the same object ids, pack format, refs, index and protocol messages as git, so native git
     and this code read each other's repositories and talk to each other over the wire. It is a
-    stack of small packages; an application takes only the layers it needs. A server that stores
-    and serves repositories needs <code>vcs-core</code>, a store and <code>vcs-transport</code>,
-    not the working tree or the commands.
+    stack of small packages; an application takes only the layers it needs. A server that only stores
+    and serves repositories needs a store (which brings <code>vcs-core</code> and
+    <code>vcs-working-tree</code>) and <code>vcs-transport</code>; serving with git's
+    <code>uploadpack.*</code>/<code>receive.*</code> configuration and hooks
+    (<code>servedRepositoryOf</code>) adds <code>vcs-commands</code>.
   </p>
 
   <LayerDiagram />
@@ -76,8 +78,8 @@ const remote = await git.lsRemote().setRemote("git://example.com/repo.git").call
     symbolic links and modes included (its optional <code>lstat</code>, <code>readlink</code>,
     <code>symlink</code>, <code>chmod</code>), so a repository can live on a disk, in OPFS, in
     memory or behind a composite of several. Every byte stream that is not HTTP (git://, ssh,
-    <code>ext::</code>, the fsmonitor daemon's IPC) is a <code>MessagePort</code> the host hands
-    over. Lint rejects <code>node:*</code> imports in library code; that is why the
+    <code>ext::</code>, the fsmonitor daemon's IPC) is a <code>MessagePort</code> (or a
+    <code>Duplex</code>) the host hands over. Lint rejects <code>node:*</code> imports in library code; that is why the
     <a href="/examples">live examples</a> run the packages in this page without shims.
   </p>
   <p>
