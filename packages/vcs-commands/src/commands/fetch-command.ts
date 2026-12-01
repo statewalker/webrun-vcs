@@ -38,6 +38,7 @@ import {
   type TagMode,
   type FetchOptions as TransportFetchOptions,
   transportSummaryWidth,
+  type UploadPackConnection,
   unpackLimitOf,
 } from "@statewalker/vcs-transport";
 import { parseGitBool } from "@statewalker/vcs-utils";
@@ -1201,8 +1202,11 @@ export class FetchCommand extends TransportCommand<FetchResult> {
         // open (not with --no-write-fetch-head or --dry-run)
         classify: !this.dryRun && this.writeFetchHead,
       });
+    // backfill_tags over a stateful v0 connection connects again (statewalker/webrun-vcs#732)
+    const reconnect = <T>(run: (connection: UploadPackConnection) => Promise<T>) =>
+      withRemoteUploadPack(remote, sessionOptions, run);
     const result = await withRemoteUploadPack(remote, sessionOptions, (connection) =>
-      fetchFromConnection(connection, fetchOptions),
+      fetchFromConnection(connection, { ...fetchOptions, reconnect }),
     ).catch(async (error: unknown) => {
       // a refusing reference-transaction hook (git dies): without --atomic append_fetch_head
       // had written each line as the refs were stored, all of them before git 2.5x's one
