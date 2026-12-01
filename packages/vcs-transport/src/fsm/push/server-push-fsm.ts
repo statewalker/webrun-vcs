@@ -1459,6 +1459,21 @@ function receivedPushCertificate(
   return state.pushCertificateInfo;
 }
 
+/**
+ * The capabilities with `push-cert=<nonce>` (git's show_ref: before `push-options`), as they are
+ * without a nonce. The advertisement itself is built by `receivePackV0Capabilities`.
+ */
+export function withPushCertCapability(
+  capabilities: readonly string[],
+  nonce: string | undefined,
+): string[] {
+  const out = capabilities.filter((c) => !c.startsWith("push-cert"));
+  if (nonce === undefined) return out;
+  const at = out.findIndex((c) => c === "push-options" || c.startsWith("session-id="));
+  out.splice(at < 0 ? out.length : at, 0, `push-cert=${nonce}`);
+  return out;
+}
+
 function logError(ctx: ProcessContext, message: string, error: unknown): void {
   const logger = receivePackConfig(ctx).logger;
   if (logger) logger.error(message, error);
