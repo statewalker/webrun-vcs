@@ -117,8 +117,9 @@ from git, the difference is documented (see [Deliberate differences](#deliberate
 
 Each layer depends only on the layers below it. `vcs-core` knows immutable objects and refs and
 nothing about an index. `vcs-working-tree` adds mutable local state. `vcs-commands` holds the
-multi-step workflows. A server that only stores and serves repositories needs `vcs-core`, a
-backend and `vcs-transport`, not the working tree or the commands. The precise edges, including
+multi-step workflows. A server that only stores and serves repositories needs a backend (which
+brings `vcs-core` and `vcs-working-tree`) and `vcs-transport`; serving with git's configuration
+and hooks (`servedRepositoryOf`) adds `vcs-commands`. The precise edges, including
 which backends `vcs-commands` itself depends on, are in
 [`docs/package-dependencies.md`](docs/package-dependencies.md).
 

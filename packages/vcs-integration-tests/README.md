@@ -15,7 +15,7 @@ tests/
   transport/
     e2e/        clone, bidirectional sync, conflict resolution
     fetch/, push/   fetch and push over MessagePort
-    http/       smart-HTTP fetch and push; native-git/ against real git
+    http/       smart-HTTP fetch and push; native-git/ against real git (client, server, streamed fetch)
     protocol/   capability and protocol v2 negotiation
     helpers/    test repositories and adapters
 ```
@@ -26,7 +26,7 @@ From the repository root:
 
 ```bash
 pnpm install
-pnpm --filter @statewalker/vcs-integration-tests test         # vitest run, ~10 s, 19 files
+pnpm --filter @statewalker/vcs-integration-tests test         # vitest run, 21 files
 pnpm --filter @statewalker/vcs-integration-tests test:watch   # vitest in watch mode
 ```
 
@@ -40,8 +40,9 @@ Scenario suites run once per backend in `backends` (`tests/backend-factories.ts`
 
 ## What will surprise you
 
-- `tests/transport/http/native-git/native-git-server.test.ts` needs `git-http-backend` (found via `git --exec-path`). When it is missing, the whole suite is skipped (`describe.skip`), and the run still passes.
-- `native-git-client.test.ts` drives the `git` command line against an in-process VCS HTTP server, so it needs `git` on `PATH`.
+- The suites in `tests/transport/http/native-git/` (`native-git-server`, `native-git-client`, `streamed-fetch`) need `git-http-backend` (probed in `helpers/git-http-backend-server.ts`). When it is missing they are skipped (`describe.skip`), and the run still passes.
+- `native-git-client.test.ts` drives the `git` command line against an in-process VCS HTTP server, so it also needs `git` on `PATH`.
+- The MessagePort suites connect client and server through a `MessageChannel` in one process: the same web-standard port a worker, a WebSocket bridge or `@statewalker/vcs-utils-node`'s socket adapter would hand the transport.
 - Vitest's test timeout is 30 s (`vitest.config.ts`); the HTTP and native-git suites are the slow ones.
 
 ## Reference

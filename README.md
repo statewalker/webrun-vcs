@@ -124,7 +124,8 @@ console.log(commit.id);
 - **History, working tree and commands are separate packages.** `vcs-core` only knows immutable
   objects and refs. Mutable local state (index, checkout, worktree) lives in `vcs-working-tree`.
   Multi-step workflows live in `vcs-commands`. A server that only stores and serves repositories
-  does not need the working-tree or command packages.
+  needs a backend and `vcs-transport`, not `vcs-commands` (unless it wants git's `uploadpack.*`,
+  `receive.*` and hook handling, which `servedRepositoryOf` provides).
 - **File sync and versioning do not depend on each other.** File synchronisation
   (`@statewalker/webrun-files-sync`) knows nothing of Git, and the Git packages know nothing of
   sync. Only `vcs-workspace` combines them, so either can be used alone.
