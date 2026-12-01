@@ -1,6 +1,6 @@
 ---
 import { conceptHref, conceptPages } from "@/lib/concepts";
-import { guidePages, packagePages, pageHref, type RepoPage } from "@/lib/docs";
+import { guidePages, packagePages, pageHref, type RepoPage, testPackagePages } from "@/lib/docs";
 import { examples } from "@/lib/examples";
 import Base from "./base.astro";
 
@@ -42,6 +42,7 @@ const sections = [
     ],
   },
   { heading: "Packages", items: packagePages.map(navItem) },
+  { heading: "Test infrastructure", items: testPackagePages.map(navItem) },
 ];
 ---
 

@@ -77,7 +77,9 @@ const refStore = createTransportRefStore(history.refs);`;
   <p>
     In protocol v2 the server advertises commands instead of refs, and the client asks for what it
     needs: <code>ls-refs</code> lists refs (only the prefixes it asks for), <code>fetch</code> runs
-    the negotiation and sends the pack, and <code>object-info</code> answers object sizes. HTTP
+    the negotiation and sends the pack (with filters, <code>want-ref</code>, packfile URIs where
+    the server allows them), <code>object-info</code> answers object sizes and types, and
+    <code>bundle-uri</code> names bundles to start a clone from. HTTP
     <code>fetch</code> uses v2 when the server speaks it. Protocol v2 is fetch-only: a push always
     runs the v1 receive-pack exchange.
   </p>
@@ -107,8 +109,9 @@ const refStore = createTransportRefStore(history.refs);`;
   </p>
   <CodeBlock code={facade} lang="ts" title="connecting a History" />
   <p>
-    Failures differ by layer: HTTP operations throw (<code>Failed to get refs: 404 Not Found</code>,
-    an <code>AuthenticationError</code> for 401/403); duplex operations return
+    Failures differ by layer: HTTP operations throw with git's words
+    (<code>fatal: repository '&lt;url&gt;/' not found</code> for a 404, an
+    <code>AuthenticationError</code> for 401/403); duplex operations return
     <code>&#123; success: false, error &#125;</code>, which is why the example checks
     <code>fetched.success</code> and <code>pushed.success</code>. From a browser, an HTTP server must
     allow CORS.
@@ -116,10 +119,14 @@ const refStore = createTransportRefStore(history.refs);`;
 
   <h2 id="transports">The same protocol over any transport</h2>
   <p>
-    A remote command finds its transport by the URL's scheme: smart HTTP for <code>https://</code>,
-    git's native protocol for <code>git://</code>, ssh, <code>ws://</code>, <code>libp2p://</code>
-    and <code>httpeers://</code>, or any scheme a connector registered with
-    <code>Git.fromWorkingCopy(workingCopy, &#123; transports &#125;)</code> serves. The
+    A remote command finds its transport by the URL. Smart HTTP (and git's dumb HTTP protocol, for
+    fetching) is built in; local paths and <code>file://</code> are served in process.
+    <code>git://</code>, ssh and <code>ext::</code> run once the host supplies the byte stream
+    (<code>createDefaultTransports(&#123; openSocket, exec, extExec &#125;)</code>), as a
+    <code>MessagePort</code> or a <code>Duplex</code>: on Node, <code>connectSocketPort</code> from
+    <code>@statewalker/vcs-utils-node/files</code> turns a socket into one. Any other scheme
+    (<code>ws://</code>, <code>libp2p://</code>, <code>httpeers://</code>, a worker) is served by a
+    connector registered with <code>Git.fromWorkingCopy(workingCopy, &#123; transports &#125;)</code>. The
     <a href={docHref("packages/vcs-transport/docs/transports.md")}>transports guide</a> has a client
     and a server example for each, and the security notes for serving.
   </p>

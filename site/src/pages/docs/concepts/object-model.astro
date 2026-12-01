@@ -19,7 +19,7 @@ SHA-1 of those bytes = ce013625030ba8dba906f756967f9e9ca394464a   (the id)
 zlib(those bytes)    → .git/objects/ce/013625030ba8dba906f756967f9e9ca394464a`;
 
 const layers = `History            blobs · trees · commits · tags · refs   (typed, parsed)
-  └─ GitObjects    "<type> <size>\\0<content>", SHA-1 over the whole, zlib
+  └─ GitObjects    "<type> <size>\\0<content>", SHA-1 (or SHA-256) over the whole, zlib
        └─ store    bytes by id (loose files, packs, rows, keys…)`;
 ---
 
@@ -82,11 +82,15 @@ const layers = `History            blobs · trees · commits · tags · refs   (
     <code>ce013625…</code> and why the example can check its work with nothing but the browser's
     <code>DecompressionStream</code> and Web Crypto: inflate the stored bytes, hash them, compare
     with the id. An object received with its id (<code>putRaw</code>) is refused unless its bytes
-    hash to that id.
+    hash to that id (an id already stored is not written again). SHA-1 ids are computed with
+    git's collision detection (sha1dc), so a SHAttered-style object is refused as git refuses it.
   </p>
   <p>
-    Only SHA-1 is implemented. Asking for SHA-256 (<code>createVcsCore(deps, &#123; hash: "sha256" &#125;)</code>)
-    throws <code>sha256 not yet supported</code> instead of silently writing SHA-1 ids.
+    A SHA-256 repository (<code>git init --object-format=sha256</code>) works the same way with
+    64-digit ids: <code>createMemoryHistory(&#123; objectFormat: SHA256_OBJECT_FORMAT &#125;)</code>
+    (the format from <code>@statewalker/vcs-utils</code>) or a SHA-256 <code>.git</code> directory
+    opened by <code>vcs-store-files</code>, which also
+    keeps git's SHA-1/SHA-256 translation table (<code>extensions.compatObjectFormat</code>).
   </p>
 
   <h2 id="packs">Packs hold many objects, some as deltas</h2>
@@ -112,8 +116,8 @@ const layers = `History            blobs · trees · commits · tags · refs   (
   <p>
     Packs are how objects travel over <a href={conceptHref("transport", "upload-pack")}>the transport</a>,
     and the <code>.git</code> backend reads them before loose objects
-    (<a href={conceptHref("storage", "git-layout")}>storage</a>). Not supported:
-    <code>multi-pack-index</code>, <code>.rev</code> and bitmap files.
+    (<a href={conceptHref("storage", "git-layout")}>storage</a>), with the files git keeps beside
+    them: <code>.rev</code> reverse indexes, bitmaps, multi-pack-indexes and commit-graphs.
   </p>
 
   <h2 id="next">Where to go next</h2>
