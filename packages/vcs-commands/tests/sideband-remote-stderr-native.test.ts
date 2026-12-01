@@ -15,7 +15,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDefaultTransports } from "@statewalker/vcs-transport";
+import { createDefaultTransports, remoteStderrOf } from "@statewalker/vcs-transport";
 import {
   createNodeGitHostEnvironment,
   createNodeHookRunner,
@@ -114,12 +114,15 @@ describeGit("side-band messages as git writes them (remote: lines)", () => {
       git(work, "commit", "-q", "-m", `c${i}`);
     }
     git(root, "clone", "-q", "--bare", work, src);
+    git(root, "clone", "-q", "--bare", work, join(root, "fail.git"));
     // pack-objects' stderr reaches the client on band 2 whether or not it asked for progress
     const hook = join(root, "pack-hook");
     writeFileSync(
       hook,
       [
         "#!/bin/sh",
+        // a repository named fail.git: pack-objects dies, upload-pack aborts on band 3
+        "case \"$PWD\" in *fail.git) printf 'dying \\033[31mnow\\n' >&2; exit 1;; esac",
         "printf 'hook: \\033[31mred\\033[m bell\\007 del\\177 \\033[2Kerase\\n' >&2",
         "printf 'split ' >&2",
         "sleep 0.2",
@@ -216,6 +219,35 @@ describeGit("side-band messages as git writes them (remote: lines)", () => {
         expect(remotePieces(result.remoteStderr ?? "").join("")).toBe(result.remoteStderr);
       }, 60_000);
     }
+  }
+
+  for (const version of [0, 2] as const) {
+    it(`a band-3 abort after band-2 lines: remoteStderrOf(error) (v${version})`, async () => {
+      const failUrl = `git://127.0.0.1:${port}/fail.git`;
+      const nativeDir = twin(version, []);
+      const native = await gitAsync(root, nativeDir, [
+        "fetch",
+        failUrl,
+        "+refs/heads/*:refs/remotes/origin/*",
+      ]);
+      expect(native.status).not.toBe(0);
+      const mine = await oursAt(twin(version, []));
+      const error = await mine
+        .fetch()
+        .setRemote(failUrl)
+        .setRefSpecs("+refs/heads/*:refs/remotes/origin/*")
+        .setCompatibility(compatibility)
+        .setTransports(createDefaultTransports({ openSocket: openTcpSocket }))
+        .call()
+        .then(
+          () => undefined,
+          (e: unknown) => e,
+        );
+      expect(error).toBeDefined();
+      // the hook's line on band 2, upload-pack's abort on band 3
+      expect(native.stderr).toContain("remote: aborting due to possible repository corruption");
+      expect(remotePieces(remoteStderrOf(error) ?? "")).toEqual(remotePieces(native.stderr));
+    }, 60_000);
   }
 
   // ── push: receive hooks printing ────────────────────────────────────────────────────

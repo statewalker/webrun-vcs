@@ -87,7 +87,8 @@ export interface FetchResult {
    * (sideband.c's `demultiplex_sideband`, before the `From` and ref lines): each line as
    * `remote: <line>` plus eight spaces and its own CR or LF, a band-3 error as
    * `remote: <message>`; control characters masked as git 2.5x masks them
-   * (`sideband.allowControlCharacters`, matched against the URL), raw under 2.43
+   * (`sideband.allowControlCharacters`, matched against the URL), raw under 2.43. A fetch that
+   * throws (a band-3 error) carries the same text: vcs-transport's `remoteStderrOf(error)`
    */
   remoteStderr?: string;
   /**

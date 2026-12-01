@@ -16,6 +16,7 @@ import {
   type PromisorRemoteReply,
 } from "../protocol/promisor-remote.js";
 import { validSessionId } from "../protocol/session-id.js";
+import { noteRemoteStderr } from "../protocol/sideband-relay.js";
 import { type AbbrevLengths, abbrevLengthsOf, transportSummaryWidth } from "../summary/index.js";
 import { parseRefSpec, refnameMatch } from "../utils/index.js";
 import { Completeness } from "./completeness.js";
@@ -826,6 +827,10 @@ export async function fetchFromConnection(
         }
       },
       ...request,
+    }).catch((error: unknown) => {
+      // a band-3 error (or any failure): the remote lines relayed so far go with it
+      noteRemoteStderr(error, result.remoteStderr);
+      throw error;
     });
     // a ref asked for by name that moved since it was listed: its want is the id the server
     // sent (the pack holds that one), for the checks below and the completeness of the tips

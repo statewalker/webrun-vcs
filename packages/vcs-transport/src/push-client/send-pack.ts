@@ -23,7 +23,11 @@ import {
 import { formatOf, isNullId } from "../protocol/object-format.js";
 import { buildPushCertificate, isValidPushCertNonce } from "../protocol/push-cert.js";
 import { validSessionId } from "../protocol/session-id.js";
-import { SidebandRelay, type SidebandRelayOptions } from "../protocol/sideband-relay.js";
+import {
+  noteRemoteStderr,
+  SidebandRelay,
+  type SidebandRelayOptions,
+} from "../protocol/sideband-relay.js";
 import { type AbbrevLengths, abbrevLengthsOf, transportSummaryWidth } from "../summary/index.js";
 import { refnameMatch } from "../utils/index.js";
 import type { ReceivePackConnection } from "./connection.js";
@@ -623,10 +627,18 @@ async function sendPack(
   if (caps.has("side-band-64k")) result.remoteStderr = "";
   const report = caps.has("side-band-64k")
     ? new PktStream(
-        readSidebandPack(answer, options.onProgress, (packet) => {
-          relay.demultiplex(packet);
-          result.remoteStderr = (result.remoteStderr ?? "") + relay.takeText();
-        }),
+        (async function* () {
+          try {
+            yield* readSidebandPack(answer, options.onProgress, (packet) => {
+              relay.demultiplex(packet);
+              result.remoteStderr = (result.remoteStderr ?? "") + relay.takeText();
+            });
+          } catch (error) {
+            // a band-3 error: the remote lines relayed so far go with it
+            noteRemoteStderr(error, result.remoteStderr);
+            throw error;
+          }
+        })(),
       )
     : answer;
   // git's receive_status: a missing or unreadable unpack line is an error, the refs it did not

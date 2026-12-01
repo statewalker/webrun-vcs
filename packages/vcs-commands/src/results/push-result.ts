@@ -97,7 +97,8 @@ export interface PushResult {
    * What git writes to stderr for receive-pack's side-band messages (the hooks' output,
    * send-pack's `recv_sideband`): each line as `remote: <line>` plus eight spaces and its own
    * CR or LF, a band-3 error as `remote: <message>`; control characters masked as git 2.5x
-   * masks them (`sideband.allowControlCharacters`, matched against the URL), raw under 2.43
+   * masks them (`sideband.allowControlCharacters`, matched against the URL), raw under 2.43. A
+   * push that throws (a band-3 error) carries the same text: `remoteStderrOf(error)`
    */
   remoteStderr?: string;
   /**
