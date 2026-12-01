@@ -37,8 +37,9 @@ Typical setup:
 | Export | What it is |
 | --- | --- |
 | `DatabaseClient`, `ExecuteResult` (types) | Driver contract: `query`, `execute`, `transaction`, `close`. |
-| `initializeSchema(db)`, `getSchemaVersion(db)`, `rollbackMigration(db, version)`, `migrations` | Versioned schema (currently version 5). |
-| `createSqlNativeStores(db)` | `{ commits, trees, blobs, tags }` in normalized tables with **Git-compatible SHA-1 ids** and query methods. |
+| `initializeSchema(db)`, `getSchemaVersion(db)`, `rollbackMigration(db, version)`, `migrations` | Versioned schema (currently version 10). |
+| `createSqlNativeStores(db)` | `{ commits, trees, blobs, tags }` in normalized tables with **Git-compatible SHA-1 ids** and query methods; commits and tags whose bytes the columns cannot rebuild keep them (`storeRaw`). |
+| `toSqlPath`, `fromSqlPath` | The escaping of paths that are not UTF-8 in TEXT columns (drivers turn lone surrogates into U+FFFD). |
 | `SqlNativeCommitStoreImpl`, `SqlNativeTreeStoreImpl`, `SqlNativeBlobStoreImpl`, `SqlNativeTagStoreImpl` | The classes behind `createSqlNativeStores`. |
 | `SQLRefStore` | `Refs` in table `vcs_ref`; a batch of ref updates is planned and written in one transaction, with its reflog lines (table `vcs_reflog`, migration 5). |
 | `SQLStaging` | `Staging` (the index) in table `staging_entry`. |
@@ -110,14 +111,15 @@ for any run of characters, `_` for one character. `*` and `?` are matched litera
 ### Save the database and open it again
 
 ```ts
-import { readFile, writeFile } from "node:fs/promises";
 import { SQLRefStore } from "@statewalker/vcs-store-sql";
 import { SqlJsAdapter } from "@statewalker/vcs-store-sql/adapters/sql-js";
+import { readFile } from "@statewalker/vcs-utils/files";
 
-await writeFile("repo.sqlite", db.export()); // sql.js keeps the database in memory
+// any FilesApi: OPFS in the browser, createNodeFilesApi() on Node
+await files.write("repo.sqlite", [db.export()]); // sql.js keeps the database in memory
 await db.close();
 
-const reopened = await SqlJsAdapter.open(await readFile("repo.sqlite"));
+const reopened = await SqlJsAdapter.open(await readFile(files, "repo.sqlite"));
 await new SQLRefStore(reopened).resolve("HEAD");
 ```
 
@@ -128,11 +130,13 @@ In the browser, pass `{ wasmUrl }` to `create`/`open` to say where `sql-wasm.was
 
 ```ts
 import { createHistory } from "@statewalker/vcs-core";
-import { registerSqlHistoryFactory } from "@statewalker/vcs-store-sql";
+import { registerSqlHistoryFactory, type SQLStorageBackendConfig } from "@statewalker/vcs-store-sql";
 import { SqlJsAdapter } from "@statewalker/vcs-store-sql/adapters/sql-js";
 
 registerSqlHistoryFactory();
-const history = await createHistory("sql", { db: await SqlJsAdapter.create() });
+// createHistory takes vcs-core's BaseBackendConfig; the SQL config extends it with `db`
+const config: SQLStorageBackendConfig = { db: await SqlJsAdapter.create() };
+const history = await createHistory("sql", config);
 await history.initialize(); // runs initializeSchema
 // history.blobs / trees / commits / tags / refs / delta / serialization
 await history.close(); // closes the database
@@ -162,14 +166,17 @@ const copied = await importToNative(source, createSqlNativeStores(db), syncObjec
 import type { DatabaseClient } from "@statewalker/vcs-store-sql";
 
 class MyClient implements DatabaseClient {
-  async query<T>(sql: string, params?: unknown[]): Promise<T[]> { /* rows as objects */ }
+  async query<T>(sql: string, params?: unknown[]): Promise<T[]> {
+    throw new Error(`run ${sql} with ${params?.length ?? 0} params, return rows as objects`);
+  }
   async execute(sql: string, params?: unknown[]) {
     /* run statement */
     return { lastInsertRowId: 0, changes: 0 };
   }
   async transaction<T>(fn: (client: DatabaseClient) => Promise<T>): Promise<T> {
-    /* wait for the transaction in flight; BEGIN; const r = await fn(tx); COMMIT; return r
-       (ROLLBACK on throw); tx.transaction(inner) joins this transaction */
+    // wait for the transaction in flight; BEGIN; const r = await fn(tx); COMMIT; return r
+    // (ROLLBACK on throw); tx.transaction(inner) joins this transaction
+    return fn(this);
   }
   async close() {}
 }
@@ -198,6 +205,10 @@ each in its own transaction:
 | 4 | `extended_query_indexes` | indexes on author/committer email and time, message, tag name/tagger/type, `tree_entry.object_id` |
 | 5 | `reflog` | `vcs_reflog` |
 | 6 | `raw_store_chunks` | adds `chunk_count` and `chunk_token` to existing `raw_objects` / `raw_store` tables and creates their `<table>_chunk` tables |
+| 7 | `shallow_commits` | `vcs_shallow` (git's `shallow` file) |
+| 8 | `staging_meta` | `staging_meta` (the index time racy checks compare with) |
+| 9 | `sql_path_escape` | escapes `staging_entry.path` and `tree_entry.name` (`toSqlPath`) |
+| 10 | `raw_commit_tag_bytes` | adds `raw` to `vcs_commit` and `vcs_tag`: the bytes of a commit or tag the columns would rebuild otherwise |
 
 No store reads or writes the version 1 and 2 tables. Other tables are created on first use by the
 store that owns them: `vcs_blob` and `vcs_blob_chunk` (native blobs), `blob_delta`, `tree_delta`,
@@ -264,12 +275,12 @@ overwritten or removed may fail with `Missing chunk`. Git objects never meet thi
 ### What will surprise you
 
 - **`SQLHistoryFactory` (`createHistory("sql", …)`) keeps objects as rows, not Git bytes.** Trees,
-  commits and tags get Git's ids for what the columns model (it wires the native stores) and
-  are rebuilt from columns on read. Headers the columns do not model (`mergetag`,
-  `gpgsig-sha256`, custom headers) are dropped when an object is parsed, so such a commit gets a
-  different id than in Git, here and in every store that imports through
-  `DefaultSerializationApi`. Its capabilities report
-  `nativeGitFormat: false`.
+  commits and tags are rebuilt from columns on read. A commit or tag whose bytes the columns
+  would not rebuild exactly (an extra header such as `mergetag` or `change-id`, text that is not
+  UTF-8) keeps them in its row's `raw` column when it arrives as bytes (`storeRaw`, which received
+  packs go through), so its id is kept; one stored as a parsed model is encoded from the model.
+  Rows written before migration 10 lost such headers for good. Its capabilities report
+  `nativeGitFormat: false`. The SQL stores hold SHA-1 repositories only.
 - `SQLRefStore.compareAndSwap` is a one-command `batch`: on a symbolic ref such as `HEAD` it
   checks and moves the branch the ref points to, in one transaction.
 - `SqlDeltaApi.startBatch()` / `endBatch()` only count nesting; each write commits on its own and
@@ -300,7 +311,7 @@ overwritten or removed may fail with `Missing chunk`. Git objects never meet thi
 
 - `@statewalker/vcs-core`: store interfaces, Git object encoding, `HistoryImpl` /
   `HistoryWithOperationsImpl`, the backend registry, ancestry algorithms.
-- `@statewalker/vcs-utils`: SHA-1, block compression, the `Delta` type.
+- `@statewalker/vcs-utils`: SHA-1, block compression, the `Delta` type, git path encoding.
 - `@statewalker/vcs-working-tree`: the `Staging` interface.
 - `sql.js` (optional peer): only for `@statewalker/vcs-store-sql/adapters/sql-js`, loaded with a
   dynamic `import()` so the main entry does not pull it in.

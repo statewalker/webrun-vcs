@@ -161,9 +161,9 @@ const remote = await git.lsRemote().setRemote("git://example.com/repo.git").call
     <li>
       <a href={docHref("packages/vcs-store-sql/README.md")}><code>vcs-store-sql</code></a> and
       <a href={docHref("packages/vcs-store-kv/README.md")}><code>vcs-store-kv</code></a> use SHA-1
-      ids. The SQL history rebuilds commits and tags from the columns it models, so a commit with
-      extra headers (a <code>mergetag</code>, a <code>gpgsig-sha256</code>) is not kept byte-exact
-      there.
+      ids. The SQL history keeps commits and tags in columns, and a commit or tag stored from its
+      bytes (a received pack) that the columns would rebuild differently (a <code>mergetag</code>,
+      other extra headers) keeps those bytes in a <code>raw</code> column, so its id stays git's.
     </li>
   </ul>
 

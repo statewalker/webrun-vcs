@@ -11,10 +11,14 @@ and published to npm from CI. Nobody needs to version or publish by hand.
    a `0.x` package when one of its dependencies moved past a breaking version.
 3. The job opens (or updates) a pull request titled `chore: version packages` with the version
    bumps and `CHANGELOG.md` entries.
-4. Merging that pull request publishes the changed packages to npm, with provenance.
+4. Merging that pull request publishes the changed packages to npm with provenance. CI
+   authenticates to npm through trusted publishing (OIDC), so no npm token is stored in GitHub.
+   A trusted publisher can only be added to a package that already exists, so a new package's
+   first version is published by hand before the version pull request that releases it merges.
 
-Private packages (`@statewalker/vcs-testing`, `@statewalker/vcs-integration-tests`, the docs site
-and everything in `apps/`) are never published.
+Private packages (`@statewalker/vcs-testing`, `@statewalker/vcs-testing-gitea`,
+`@statewalker/vcs-integration-tests`, the docs package, the website in `site/` and everything in
+`apps/`) are never published to npm.
 
 ## Choosing the bump or the changelog text yourself
 
@@ -48,8 +52,10 @@ users of the package.
 
 ## Dependency updates
 
-Dependency updates arrive as pull requests from Renovate. They go through the same CI and release
-flow as any other change.
+Dependency updates arrive as weekly pull requests from Dependabot (`.github/dependabot.yml`),
+and newer `@statewalker/*` releases within the declared ranges as lockfile-only pull requests
+from the `Update @statewalker` workflow. They go through the same CI and release flow as any other
+change.
 
 ## Published packages
 
@@ -57,13 +63,14 @@ flow as any other change.
 |---------|-------------|
 | `@statewalker/vcs-core` | Git object model, refs, packs, history |
 | `@statewalker/vcs-utils` | Hashing, compression, diff, streams |
-| `@statewalker/vcs-utils-node` | Node.js compression and file adapters |
+| `@statewalker/vcs-utils-node` | Node.js adapters: files, sockets as MessagePorts, hooks, signing |
 | `@statewalker/vcs-working-tree` | Index, checkout, worktree, status |
 | `@statewalker/vcs-commands` | High-level Git operations |
 | `@statewalker/vcs-transport` | Git protocols (fetch, push, clone) |
 | `@statewalker/vcs-transport-adapters` | Core to transport adapters |
 | `@statewalker/vcs-transport-lfs` | Git LFS batch protocol, basic transfer |
 | `@statewalker/vcs-transport-xet` | Git LFS xet chunk transfer |
+| `@statewalker/vcs-transport-httpeers` | git and Git LFS over an httpeers mesh |
 | `@statewalker/vcs-store-files` | File-backed storage backend |
 | `@statewalker/vcs-store-mem` | In-memory storage backend |
 | `@statewalker/vcs-store-kv` | Key-value storage backend |

@@ -73,7 +73,7 @@ const workingCopy = createMemoryWorkingCopy({ history, checkout, worktree });
 const git = Git.fromWorkingCopy(workingCopy);
 ```
 
-Files are staged directly into the index rather than through a worktree on disk. `addFileToStaging()` stores the blob and adds an index entry:
+Files are staged directly into the index rather than through `git.add()`. `addFileToStaging()` stores the blob, adds an index entry and writes the same bytes into the in-memory worktree, as `git add` leaves it:
 
 ```typescript
 const data = new TextEncoder().encode(content);
@@ -92,6 +92,8 @@ editor.add({
   }),
 });
 await editor.finish();
+// as `git add` leaves it: the worktree holds the staged content (status compares them)
+await workingCopy.worktree?.writeContent(path, data, { createParents: true });
 ```
 
 Every command is created by a `git.*()` method, configured with setters, and executed once with `.call()`.
@@ -137,6 +139,8 @@ await git.checkout().setName("main").call();
 
 [src/steps/04-merge.ts](src/steps/04-merge.ts) builds two situations. It switches branches by pointing `HEAD` with `history.refs.setSymbolic()` and reloading the index with `staging.readTree(history.trees, commit.tree)`, then merges:
 
+> **Known issue: both merges in this step currently fail.** The hand-made branch switch reloads only the index; the files the other branch's commits wrote into the in-memory worktree stay there. Back on `main` they are untracked files, and the merge refuses as `git merge` does: status `failed`, `message` "error: The following untracked working tree files would be overwritten by merge: feature.ts ... Aborting" (`file-a.ts` for the three-way merge), `failingPaths` mapping the path to `dirty-worktree`. The snippets below show the intended calls; switching with `git.checkout()` (step 3) keeps the worktree in step and lets the merges run.
+
 ```typescript
 import { MergeStrategy } from "@statewalker/vcs-commands";
 
@@ -158,7 +162,8 @@ console.log(result.status); // "merged"
 | `MergeStrategy.RECURSIVE` | Three-way merge against the common ancestor (default)          |
 | `MergeStrategy.RESOLVE`   | Like recursive, single merge base                              |
 | `MergeStrategy.OURS`      | Records a merge commit but keeps our tree unchanged            |
-| `MergeStrategy.THEIRS`    | Records a merge commit but replaces our tree with theirs       |
+| `MergeStrategy.THEIRS`    | Records a merge commit but replaces our tree with theirs (JGit's; git has no `-s theirs`) |
+| `MergeStrategy.SUBTREE`   | git's `-s subtree`: their tree shifted to match ours           |
 
 `MergeStatus` values include `fast-forward`, `already-up-to-date`, `merged`, `conflicting`, `failed` and `aborted`. Other merge options: `setFastForwardMode()`, `setContentMergeStrategy()`, `setSquash()`, `setCommit()`, `setMessage()`.
 
@@ -192,7 +197,7 @@ console.log(status.isClean());
 console.log(status.added.size, status.changed.size, status.removed.size, status.conflicting.size);
 ```
 
-`added`, `changed`, `removed` and `conflicting` are `Set<string>` of paths. `git.status()` looks only at staged changes against `HEAD`; it does not scan a working directory. The script shows a clean repository, stages `new-file.ts` (status turns dirty, `added` contains it), commits, and is clean again.
+`added`, `changed`, `removed` and `conflicting` are `Set<string>` of paths; `modified`, `missing` and `untracked` compare the in-memory worktree with the index, and `isClean()` is false while any of them is non-empty. Run alone (`step:06`), the script shows a clean repository, stages `new-file.ts` (status turns dirty, `added` contains it), commits, and is clean again. In a full `start` run the files left behind by step 4's failed merges (`feature.ts`, `file-a.ts`) are untracked, so every status in this step reports `Clean: false`.
 
 ### Step 7: tags are lightweight unless annotated
 
@@ -221,7 +226,7 @@ for (const stash of await git.stashList().call()) {
 }
 ```
 
-The script only creates and lists stashes. The facade also has `git.stashApply()` (`setStashRef("stash@{0}")`) and `git.stashDrop()` (`setStashRef(0)`, a number, or `setAll(true)`). There is no `stashPop()` method; apply then drop.
+The script only creates and lists stashes. The facade also has `git.stashApply()` (`setStashRef("stash@{0}")`) and `git.stashDrop()` (`setStashRef(0)`, a number, or `setAll(true)`). `git.stashPop()` (`setStashRef("stash@{1}")`) applies and drops in one command, as `git stash pop`.
 
 ### What the output looks like
 
@@ -241,18 +246,18 @@ Abbreviated from a real `start` run (ids differ on each run):
 
 --- Step 4: Merge ---
 Merging 'merge-demo' into 'main' (fast-forward)...
-  Merge status: fast-forward
+  Merge status: failed
 Merging 'branch-a' into 'main' (three-way)...
-  Merge status: merged
+  Merge status: failed
 
 --- Step 5: Log and Diff ---
-  - Merge commit '8658745'
-    Author: Author <author@example.com>
   - Add file-main on main
-    Author: Unknown <unknown@example.com>
+    Author: webrun-vcs <vcs@localhost>
+  - Add utility functions
+    Author: webrun-vcs <vcs@localhost>
   ...
-  Comparing f84a9d7 -> d889ffd:
-    ADD: file-a.ts
+  Comparing 7abc77a -> f8d39a8:
+    ADD: file-main.ts
 
 --- Step 8: Stash ---
   Stash created: 9a0e1c6
@@ -263,16 +268,15 @@ Merging 'branch-a' into 'main' (three-way)...
 ## Why it is the way it is
 
 - **One shared repository for `start`, a fresh one per `step:NN`.** `getGit()` caches the `Git` instance, so the full run builds on earlier steps. Each step begins with an "ensure we have a commit" guard that creates a minimal history when it runs alone, so every `step:NN` script also works by itself.
-- **The staging area is filled directly.** The example stages content with `staging.createEditor()` instead of writing files and running `git.add()`. That keeps each step about the command it shows.
+- **The staging area is filled directly.** The example stages content with `staging.createEditor()` (and mirrors it into the worktree) instead of running `git.add()`. That keeps each step about the command it shows.
 - **History, checkout and worktree are separate objects.** `History` holds immutable objects and refs; `Checkout` holds HEAD-related state and the staging area; `Worktree` is file access. `createMemoryWorkingCopy()` composes them, and `Git.fromWorkingCopy()` needs that composite.
 - **Commands are single-use builders.** Calling `.call()` twice on one instance throws `Command <ClassName> has already been called`; create a new one with `git.*()` each time.
 
 ## What will surprise you
 
-- **Commit authors are placeholders.** No step sets an author, so commits are recorded as `Unknown <unknown@example.com>` and merge commits as `Author <author@example.com>`.
+- **Commit authors are placeholders.** No step sets an author and the in-memory working copy has no host environment, so commits fall back to `DEFAULT_IDENT`, `webrun-vcs <vcs@localhost>` (vcs-commands `git-ident.ts`).
 - **`branchList()` and `tagList()` return full ref names** (`refs/heads/feature`, `refs/tags/v1.0.0`), while `setName()` and `setBranchNames()` take short names.
 - **Iterating `git.log().call()` with plain `for ... of` fails**, because it is an async iterable.
-- **The closing summary in the script output lists `git.stashPop()`**, which the facade does not have.
 - **Errors are typed.** Re-creating an existing branch throws `RefAlreadyExistsError` ("Branch 'feature' already exists"), deleting a missing branch throws `RefNotFoundError` ("Branch 'x' not found"), and committing without a message throws `NoMessageError` ("Commit message is required"). Any error ends the run with `Error:` followed by the error and exit code 1.
 - **Nothing persists.** All storage is in memory and gone when the process exits.
 
