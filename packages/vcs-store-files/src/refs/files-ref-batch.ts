@@ -1051,14 +1051,14 @@ export function createFilesRefOps(
   /**
    * Where git's files_transaction_prepare takes each lock of a transaction, as positions in
    * its (growing) update list, and the position at which each deletion is queued in the
-   * nested packed-refs transaction (sorted). split_head_update appends HEAD's log-only update
-   * for a branch named directly before the lock loop; the loop then locks each update's own
-   * name at its index (`lock_raw_ref`, before reading it) and, for a symbolic ref,
-   * split_symref_update appends the next level after everything appended so far, so a
-   * referent is locked after every command, a chain one level per appended update. A
-   * deletion through a symbolic ref is queued at its referent's slot (the symbolic ref's own
-   * update is log-only). A name these do not place (HEAD logging a branch reached through
-   * another symbolic ref) is left out: its lock counts as after every update.
+   * nested packed-refs transaction (sorted). Its loop runs lock_ref_for_update on each
+   * update in turn: split_head_update first appends HEAD's log-only update when the update
+   * names HEAD's branch (not reached through HEAD), then the update's own name is locked
+   * (`lock_raw_ref`, before it is read), then, for a symbolic ref, split_symref_update
+   * appends the next level. Appended updates run through the same loop, so a referent is
+   * locked after every command, a chain one level per appended update. A deletion through
+   * a symbolic ref is queued at its referent's position (the symbolic ref's own update is
+   * log-only).
    */
   function gitLockSlots(updates: Update[]): {
     slotOf: Map<string, number>;
@@ -1066,35 +1066,38 @@ export function createFilesRefOps(
   } {
     const slotOf = new Map<string, number>();
     const deletions: [string, number][] = [];
-    let next = updates.length;
-    for (const u of updates) {
-      if (u.requested === u.name && u.reflogAlso.includes("HEAD") && !slotOf.has("HEAD")) {
-        slotOf.set("HEAD", next++);
-      }
-    }
-    // each update's levels after its own name: the symbolic refs on the way (HEAD pushed
-    // last by planRefBatch for HEAD's branch is no level), then the ref itself
-    const levels = updates.map((u) => {
-      if (u.requested === u.name) return [];
+    // HEAD's branch (planRefBatch adds HEAD last to the reflogs of the update of the branch
+    // HEAD names), and each update's levels after its own name: the symbolic refs on the
+    // way, then the ref itself
+    let headBranch: string | undefined;
+    const viaHead: boolean[] = [];
+    const levels = updates.map((u, i) => {
       const via = u.reflogAlso.filter((n) => n !== u.requested);
-      if (via[via.length - 1] === "HEAD") via.pop();
-      return [...via, u.name];
+      if (via[via.length - 1] === "HEAD" && u.requested !== "HEAD") {
+        via.pop();
+        headBranch = u.name;
+      }
+      viaHead[i] = u.requested === "HEAD" || via.includes("HEAD");
+      return u.requested === u.name ? [] : [...via, u.name];
     });
-    const queue: [number, number][] = [];
-    for (const [i, u] of updates.entries()) {
-      slotOf.set(u.requested, i);
-      if (u.requested === u.name && u.newValue === null) deletions.push([u.name, i]);
-      if (levels[i]?.length) queue.push([i, 0]);
-    }
-    for (let k = 0; k < queue.length; k++) {
-      const [i, level] = queue[k] as [number, number];
+    type Entry = { i: number; level: number; head?: boolean };
+    const list: Entry[] = updates.map((_, i) => ({ i, level: -1 }));
+    for (let p = 0; p < list.length; p++) {
+      const { i, level, head } = list[p] as Entry;
+      const u = updates[i] as Update;
+      if (head) {
+        if (!slotOf.has("HEAD")) slotOf.set("HEAD", p);
+        continue;
+      }
       const chain = levels[i] ?? [];
-      const slot = next++;
-      slotOf.set(chain[level] as string, slot);
-      if (level + 1 < chain.length) queue.push([i, level + 1]);
-      else if (updates[i]?.newValue === null) deletions.push([updates[i]?.name as string, slot]);
+      const name = level < 0 ? u.requested : (chain[level] as string);
+      // (a level past HEAD carries REF_UPDATE_VIA_HEAD: no second HEAD update)
+      const pastHead = viaHead[i] && (level >= 0 || u.requested === "HEAD");
+      if (name === headBranch && name !== "HEAD" && !pastHead) list.push({ i, level, head: true });
+      if (!slotOf.has(name)) slotOf.set(name, p);
+      if (level + 1 < chain.length) list.push({ i, level: level + 1 });
+      else if (u.newValue === null) deletions.push([u.name, p]);
     }
-    deletions.sort((a, b) => a[1] - b[1]);
     return { slotOf, deletions: deletions.filter(([d]) => d.startsWith("refs/")) };
   }
 

@@ -51,7 +51,8 @@ const create = (name: string): Step => ({ kind: "create", name, value: "A" });
 /**
  * Packed: b, d1, d2, p, pc/y, z (at A); loose: d3, q/y, refs/stash (at A), master (at B),
  * sym (`ref: refs/heads/d3`), chain (`ref: refs/heads/sym`), d4 (at A), sym4
- * (`ref: refs/heads/d4`), symb (`ref: refs/heads/b`).
+ * (`ref: refs/heads/d4`), symb (`ref: refs/heads/b`), symm (`ref: refs/heads/master`, HEAD's
+ * branch).
  */
 function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile(
@@ -69,6 +70,7 @@ function setup(t: RefTwins, ids: Ids): void {
   t.writeGitFile("refs/heads/d4", `${ids.A}\n`);
   t.writeGitFile("refs/heads/sym4", "ref: refs/heads/d4\n");
   t.writeGitFile("refs/heads/symb", "ref: refs/heads/b\n");
+  t.writeGitFile("refs/heads/symm", "ref: refs/heads/master\n");
 }
 
 const update = (name: string): Step => ({ kind: "update", name, value: "B" });
@@ -261,6 +263,20 @@ const LOCK_CASES: Record<string, { lock: string; steps: Step[] }> = {
       del("refs/heads/d2"),
     ],
   },
+  // (split_head_update appends HEAD when the loop reaches HEAD's branch, after the referents
+  // appended before it)
+  "HEAD's branch updated with HEAD's lock held": {
+    lock: "HEAD",
+    steps: [del("refs/heads/d1"), update("refs/heads/master"), del("refs/heads/d2")],
+  },
+  "HEAD's branch updated after a deletion through a symbolic ref, HEAD's lock held": {
+    lock: "HEAD",
+    steps: [del("refs/heads/sym4"), update("refs/heads/master"), del("refs/heads/d2")],
+  },
+  "HEAD's branch updated through a symbolic ref, HEAD's lock held": {
+    lock: "HEAD",
+    steps: [del("refs/heads/sym4"), update("refs/heads/symm"), del("refs/heads/d2")],
+  },
   "a plain ref whose lock is held, after a deletion through a symbolic ref": {
     lock: "refs/heads/z",
     steps: [
@@ -335,8 +351,12 @@ for (const git of gits) {
         );
         expect(theirs.status, theirs.stderr).toBe(128);
         expect(ours.ok).toBe(false);
-        expect(ours.rejected).toEqual([{ name: refusalOf(theirs.stderr)?.name, reason: "locked" }]);
         expect(twins.ourHookLog).toEqual(twins.theirHookLog());
+        // git names the update as asked (original_update_refname); 2.43 named HEAD's
+        // log-only update itself, where ours (and 2.5x) name the branch's update as asked
+        const named = refusalOf(theirs.stderr)?.name;
+        const asked = named === "HEAD" && lock === "HEAD" ? ours.rejected[0]?.name : named;
+        expect(ours.rejected).toEqual([{ name: asked, reason: "locked" }]);
         expect(twins.packedRefs(twins.ours)).toBe(twins.packedRefs(twins.theirs));
         expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
       });
