@@ -76,6 +76,7 @@ import {
 import { verifyRefTarget } from "./ref-target-verification.js";
 import { withRemoteUploadPack } from "./remote-transport.js";
 import { clientSessionIdOf } from "./session-id.js";
+import { sidebandAllowControlCharacters } from "./sideband-config.js";
 import {
   createSubmoduleAuthPolicy,
   guardSubmoduleTransports,
@@ -1136,6 +1137,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       compatibility,
       dryRun: this.dryRun,
       onProgress: this.progressMessageCallback,
+      // the relay of the server's side-band messages (transport.c's sideband_apply_url_config)
+      allowControlCharacters: sidebandAllowControlCharacters(store, remoteUrl),
       // index-pack's "Receiving objects" and "Resolving deltas"
       ...(this.progress ? { progress: this.progress } : {}),
       // git's "fetch <args>: <what>" per ref; the action from the options, the remote and
@@ -1361,6 +1364,7 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       bytesReceived: result.packBytes,
       isEmpty: result.isEmpty,
       messages,
+      ...(result.remoteStderr ? { remoteStderr: result.remoteStderr } : {}),
       display,
       ...(refErrors.length > 0 ? { refErrors } : {}),
       ...(atomicTargetRefused ? { exitCode: 254 } : {}),

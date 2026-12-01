@@ -170,6 +170,7 @@ export * from "./shortlog-command.js";
 export * from "./show-branch-command.js";
 export * from "./show-command.js";
 export * from "./show-ref-command.js";
+export * from "./sideband-config.js";
 export * from "./signature-check.js";
 export * from "./signing.js";
 export * from "./sparse-checkout-command.js";

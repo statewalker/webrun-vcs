@@ -76,8 +76,9 @@ export interface ReceivePackHookContext {
    */
   readonly quarantinePath?: string;
   /**
-   * Shows `text` to the pushing user (side-band channel 2, as git relays a hook's output;
-   * nothing without side-band).
+   * Shows `text` to the pushing user as it is (side-band channel 2, as git relays a hook's
+   * output: no newline added, an unfinished line runs on into the next text; nothing without
+   * side-band).
    */
   message(text: string): Promise<void>;
   /**
