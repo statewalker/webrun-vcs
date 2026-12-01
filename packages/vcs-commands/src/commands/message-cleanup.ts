@@ -273,3 +273,19 @@ export function tagMessageFromOption(
       throw new InvalidArgumentError("cleanup", mode, `fatal: Invalid cleanup mode ${mode}`);
   }
 }
+
+/**
+ * wt_status_append_cut_line: the scissors line and its explanation, commented.
+ *
+ * @example
+ * ```typescript
+ * cutLine("#"); // "# ------------------------ >8 ------------------------\n# Do not modify ..."
+ * ```
+ */
+export function cutLine(comment: string): string {
+  return (
+    `${comment} ------------------------ >8 ------------------------\n` +
+    `${comment} Do not modify or remove the line above.\n` +
+    `${comment} Everything below it will be ignored.\n`
+  );
+}

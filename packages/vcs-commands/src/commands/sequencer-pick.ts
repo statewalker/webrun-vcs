@@ -51,7 +51,7 @@ import {
   treeDelta,
   writeIndexAsTree,
 } from "./merge-support.js";
-import { stripspace } from "./message-cleanup.js";
+import { commentPrefixOf, stripspace } from "./message-cleanup.js";
 import { octopusMerge } from "./octopus-merge.js";
 import { type OrtConflict, ortResultEntries } from "./ort-merge.js";
 import { mergeStoredTrees, storedBase } from "./ort-recursive.js";
@@ -192,6 +192,12 @@ export interface PickOptions {
   /** `--ff`: a commit whose parent is HEAD is fast-forwarded to, not picked */
   allowFf?: boolean;
   /**
+   * `--cleanup=<mode>` (git's `get_cleanup_mode(cleanup_arg, 1)` into
+   * `opts->default_msg_cleanup`, `explicit_cleanup` set): wins over `commit.cleanup` and is
+   * saved in `sequencer/opts`; `default` is `strip`, as with an editor.
+   */
+  cleanup?: SequencerCleanup;
+  /**
    * `revert --reference` (or `revert.reference`): the reverted commit named as
    * `<abbrev> (<subject>, <date>)` under a `*** SAY WHY ...` comment for the title
    */
@@ -212,7 +218,7 @@ interface PickFlags {
 }
 
 /** commit.cleanup as the sequencer reads it (git_sequencer_config). */
-type SequencerCleanup = "whitespace" | "verbatim" | "scissors" | "strip";
+export type SequencerCleanup = "whitespace" | "verbatim" | "scissors" | "strip";
 
 /**
  * builtin/revert.c's verify_opt_compatible: the `fatal:` line refusing an option that cannot
@@ -341,7 +347,7 @@ export class PickSequencer {
       dropRedundant: !!options.dropRedundant,
       allowFf: !!options.allowFf,
     };
-    this.cleanup = configuredCleanup(deps.workingCopy);
+    this.cleanup = cleanupOf(options.cleanup) ?? configuredCleanup(deps.workingCopy);
     this.strategy = options.strategy;
     this.xopts = [...(options.strategyOptions ?? [])];
     this.rerereAutoUpdate = options.rerereAutoUpdate;
@@ -631,10 +637,19 @@ export class PickSequencer {
       if (!flags.noCommit || action === "revert") {
         await deps.state.setRef(HEAD_REF[action], item.id);
       }
-      // do_recursive_merge adds the conflicts hint; another strategy's MERGE_MSG has none
+      // do_recursive_merge adds the conflicts hint (append_conflicts_hint: comment_line_str,
+      // below the cut line under default_msg_cleanup scissors); another strategy's MERGE_MSG
+      // has none
       await deps.state.write(
         "MERGE_MSG",
-        ort ? `${message}${conflictsComment(paths, true)}` : message,
+        ort
+          ? `${message}${conflictsComment(
+              paths,
+              true,
+              commentPrefixOf(deps.workingCopy),
+              this.cleanup === "scissors",
+            )}`
+          : message,
       );
       const advice = flags.noCommit
         ? [

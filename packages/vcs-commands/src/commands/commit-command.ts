@@ -81,6 +81,7 @@ import {
   commentPrefixOf,
   commitCleanupMode,
   completeLine,
+  cutLine,
   editorCleanupMode,
   stripspace,
 } from "./message-cleanup.js";
@@ -101,7 +102,6 @@ import { applyAutostash } from "./sequencer-support.js";
 import { signCommit, signRequestOf } from "./signing.js";
 import {
   checkStatusConfig,
-  cutLine,
   StatusCommand,
   type StatusTextResult,
   type UntrackedFilesMode,

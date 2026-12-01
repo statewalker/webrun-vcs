@@ -62,7 +62,7 @@ import { coreBool, worktreeModeTrust } from "./core-config.js";
 import { DiffCommand } from "./diff-command.js";
 import { hostEnvironmentOf } from "./git-ident.js";
 import { OperationState } from "./merge-support.js";
-import { commentPrefixOf } from "./message-cleanup.js";
+import { commentPrefixOf, cutLine } from "./message-cleanup.js";
 import { canonicalObjectId } from "./object-id-input.js";
 import {
   DO_MATCH_DIRECTORY,
@@ -1727,22 +1727,6 @@ function cfgBool(config: RemoteConfigStore, key: string, fallback: boolean): boo
 /** The comment-line string of status's commented lines. */
 function commentLineString(workingCopy: WorkingCopy): string {
   return commentPrefixOf(workingCopy);
-}
-
-/**
- * wt_status_append_cut_line: the scissors line and its explanation, commented.
- *
- * @example
- * ```typescript
- * cutLine("#"); // "# ------------------------ >8 ------------------------\n# Do not modify ..."
- * ```
- */
-export function cutLine(comment: string): string {
-  return (
-    `${comment} ------------------------ >8 ------------------------\n` +
-    `${comment} Do not modify or remove the line above.\n` +
-    `${comment} Everything below it will be ignored.\n`
-  );
 }
 
 /**
