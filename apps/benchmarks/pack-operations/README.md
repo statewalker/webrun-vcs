@@ -12,7 +12,7 @@ One file, `src/main.ts`:
 for config in configurations:
   objects = blobs of the configured sizes (content from a fixed-seed generator,
             id = SHA-1 of "blob <size>\0<content>")
-  writePack(objects)                       -> packData, packChecksum, indexEntries   ("Write")
+  writePack(source, ids, { onEntry })      -> pack chunks (last = checksum), entries ("Write")
   writePackIndex(indexEntries, checksum)   -> index bytes                            (timed, not shown)
   readPackIndex(index); findOffset(id) for every entry                               ("Read")
 then: totals and throughput
@@ -39,7 +39,7 @@ pnpm install
 pnpm --filter @statewalker/vcs-benchmark-pack-operations start
 ```
 
-`start` runs `tsx src/main.ts`. A run takes about a second.
+`start` runs `tsx src/main.ts`. A run takes a few seconds.
 
 ## What the output means
 
@@ -75,7 +75,7 @@ Read throughput: 298.14 MB/s
 
 ## Why it is the way it is
 
-- **Whole objects only.** `writePack` stores each object either whole or as a `REF_DELTA` when the caller supplies `deltaBaseId` and `deltaData`. The benchmark supplies neither, so it measures header encoding, zlib compression of each object, CRC32 and the pack SHA-1, not delta search. Delta cost is measured by the delta-compression benchmark.
+- **Whole objects only.** `writePack(source, ids, options)` reads each listed object from `source` (anything with `get(id)` returning `{ type, size, content }`) and streams the pack; `onEntry` reports each entry's id, offset and CRC-32 for the index. Delta search (`deltaSearch`, git's find_deltas/try_delta) is off unless asked for, and the benchmark leaves it off, so it measures header encoding, zlib compression of each object, CRC32 and the pack SHA-1, not delta search. Delta cost is measured by the delta-compression benchmark.
 - **Real object ids.** Ids are computed as Git does, SHA-1 over `blob <size>\0<content>`, so the index is a valid Git index and lookups exercise realistic fan-out distribution.
 - **The index is version 1 here.** `writePackIndex` picks the oldest format that can hold the offsets; every pack in this benchmark is far below 4GB, so it writes V1: a 1KB fan-out table, 24 bytes per object (4-byte offset and 20-byte SHA-1), and a 40-byte trailer. That is why 10 objects give a 1.3KB index and 1000 objects give 24.5KB. V1 has no CRC32 table.
 - **Deterministic content.** A fixed-seed generator makes sizes and ratios repeatable between runs; only timings vary.
@@ -104,7 +104,7 @@ Edit `configurations` in `src/main.ts` (name and list of object sizes). There ar
 ### Files and APIs
 
 - `src/main.ts`: object generation, benchmark loop, table and summary
-- `writePack`, `PackWriterObject`, `PackObjectType`: [packages/vcs-core/src/pack/pack-writer.ts](../../../packages/vcs-core/src/pack/pack-writer.ts), [types.ts](../../../packages/vcs-core/src/pack/types.ts)
+- `writePack`, `WritePackOptions`, `WrittenPackEntry`: [packages/vcs-core/src/pack/write-pack.ts](../../../packages/vcs-core/src/pack/write-pack.ts); `GitObject`: [packages/vcs-core/src/history/objects/git-objects.ts](../../../packages/vcs-core/src/history/objects/git-objects.ts)
 - `writePackIndex`: [packages/vcs-core/src/pack/pack-index-writer.ts](../../../packages/vcs-core/src/pack/pack-index-writer.ts)
 - `readPackIndex`: [packages/vcs-core/src/pack/pack-index-reader.ts](../../../packages/vcs-core/src/pack/pack-index-reader.ts)
 - `sha1`, `bytesToHex`: `@statewalker/vcs-utils/hash/sha1`, `@statewalker/vcs-utils/hash/utils`

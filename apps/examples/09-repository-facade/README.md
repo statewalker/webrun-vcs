@@ -2,7 +2,7 @@
 
 ## What it is
 
-A runnable example that exposes an in-memory repository to the transport layer and fetches from it. It builds a server repository, inspects it through the `History` API and a `RepositoryFacade`, round-trips a pack with `exportPack` and `importPack`, adapts its core `Refs` to the transport `RefStore` contract, then serves it with `serveOverDuplex` and fetches it into a second repository with `fetchOverDuplex` over a Node `MessageChannel`. Everything runs in one process; nothing touches disk or the network.
+A runnable example that exposes an in-memory repository to the transport layer and fetches from it. It builds a server repository, inspects it through the `History` API and a `RepositoryFacade`, round-trips a pack with `exportPack` and `importPack`, adapts its core `Refs` to the transport `RefStore` contract, then serves it with `serveOverDuplex` and fetches it into a second repository with `fetchOverDuplex` over a web-standard `MessageChannel` (the global in browsers, workers and Node; no `node:` import). Everything runs in one process; nothing touches disk or the network.
 
 What you will learn:
 
@@ -183,7 +183,7 @@ Afterwards the example resolves `refs/heads/main` in the client repository, load
 
 Key APIs:
 - `serveOverDuplex({ duplex, repository, refStore, service })`: returns a `ServeResult` with `success`
-- `fetchOverDuplex({ duplex, repository, refStore })`: returns a `FetchResult` with `success` and `updatedRefs` (a `Map`)
+- `fetchOverDuplex({ duplex, repository, refStore, refspecs? })`: never throws; returns a `FetchResult` with `success`, `updatedRefs` (a `Map` of local ref to id), `objectsImported` and the full `report`
 
 ### What the run prints
 
@@ -249,9 +249,9 @@ The transport layer depends on a minimal `RefStore` (`get`, `update`, `listAll`,
 - **Commit ids change every run.** The commit timestamp is `Date.now() / 1000`, so the commit id differs between runs; the blob and tree ids are stable.
 - **`history.refs.list()` shows `HEAD` as symbolic, `RefStore.listAll()` as an id.** The core lists the ref as stored; the transport adapter resolves it.
 - **The pack header counts objects, the import result counts more finely.** `importPack` reports commits and trees separately; blobs are in `objectsImported` only.
-- **The client reports two updated refs.** The fetch updates `HEAD` and `refs/heads/main` in the client `RefStore`.
+- **The client reports one updated ref.** No refspecs are given, so the client takes the default ones (every branch and tag under its own name): `refs/heads/main` is written; the remote's `HEAD` is a symbolic ref, not a branch, and is not mapped.
 - **The process does not exit if ports stay open.** Setting `onmessage` keeps a Node `MessagePort` alive; the session closes both ports when it is over, and the example closes them again before finishing.
-- **Fetch assumes `refs/heads/main` locally.** `fetchOverDuplex` resolves `options.localHead ?? "refs/heads/main"` in the client `RefStore` to choose haves. Here the client is empty, so it sends none.
+- **Haves come from the client's own refs.** `fetchOverDuplex` runs the same client as the HTTP `fetch` (git's negotiator over every local ref). Here the client is empty, so it sends none.
 - **Missing objects answer, not throw.** `facade.has()` returns `false` and `getObjectSize()` returns `null` for an id the repository lacks.
 
 ## Reference

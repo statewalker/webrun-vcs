@@ -52,7 +52,7 @@ import {
   LOCAL_REPO_ENV,
   refTransactionHookOf,
 } from "./git-hooks.js";
-import { createPromisorFetcher, promisorOf } from "./promisor-remote.js";
+import { withServedPromisorFetcher } from "./promisor-remote.js";
 import { ReadTreeCommand } from "./read-tree-command.js";
 import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
 import { checkSignatureWith } from "./signature-check.js";
@@ -504,23 +504,27 @@ export async function pushToDeploy(
   } catch {
     return "Up-to-date check failed";
   }
-  // diff-files --quiet --ignore-submodules, then diff-index --quiet --cached HEAD
-  const status = await new StatusCommand(workingCopy)
-    .setUntrackedFiles("no")
-    .setIgnoreSubmodules("all")
-    .call();
-  if (status.modified.size > 0 || status.missing.size > 0 || status.conflicting.size > 0) {
-    return "Working directory has unstaged changes";
-  }
-  if (status.added.size > 0 || status.changed.size > 0 || status.removed.size > 0) {
-    return "Working directory has staged changes";
-  }
-  try {
-    await new ReadTreeCommand(workingCopy).addTree(newOid).setMerge(true).setUpdate(true).call();
-  } catch {
-    return "Could not update working tree to new HEAD";
-  }
-  return undefined;
+  // the served repository's configuration is someone else's (#725): a lazy fetch of the
+  // checkout asks no `credential.helper` it names, and no fetcher outlives the update
+  return withServedPromisorFetcher(workingCopy, async () => {
+    // diff-files --quiet --ignore-submodules, then diff-index --quiet --cached HEAD
+    const status = await new StatusCommand(workingCopy)
+      .setUntrackedFiles("no")
+      .setIgnoreSubmodules("all")
+      .call();
+    if (status.modified.size > 0 || status.missing.size > 0 || status.conflicting.size > 0) {
+      return "Working directory has unstaged changes";
+    }
+    if (status.added.size > 0 || status.changed.size > 0 || status.removed.size > 0) {
+      return "Working directory has staged changes";
+    }
+    try {
+      await new ReadTreeCommand(workingCopy).addTree(newOid).setMerge(true).setUpdate(true).call();
+    } catch {
+      return "Could not update working tree to new HEAD";
+    }
+    return undefined;
+  });
 }
 
 /**
@@ -852,18 +856,9 @@ function afterPushOf(
           worktreeAdminWorkingCopy(admin),
           hooks?.hostEnvironment,
         );
-        // the served repository's configuration is someone else's (#694): while the
-        // maintenance runs, a lazy fetch of the served store asks no `credential.helper` it
-        // names and carries no static credentials; installed before the commands are made
-        // (GitCommand installs the default fetcher on a store without one), and the store's
-        // previous fetcher (or none) comes back after, so nothing a push installed outlives it
-        const promisor = promisorOf(workingCopy);
-        const previous = promisor?.fetcher;
-        const fetcher = promisor
-          ? createPromisorFetcher(workingCopy, { configuredCredentialHelper: false })
-          : undefined;
-        if (fetcher) promisor?.setFetcher(fetcher);
-        try {
+        // the served repository's configuration is someone else's (#694): a lazy fetch of
+        // the maintenance asks no `credential.helper` it names, and no fetcher outlives it
+        await withServedPromisorFetcher(workingCopy, async () => {
           // the child's stderr reaches the pusher on the side-band
           let lines: string[];
           if (v243) {
@@ -885,9 +880,7 @@ function afterPushOf(
             lines = result.stderr.split("\n").filter((l) => l.length > 0);
           }
           if (lines.length > 0) await ctx.message(`${lines.join("\n")}\n`);
-        } finally {
-          if (fetcher && promisor?.fetcher === fetcher) promisor.setFetcher(previous);
-        }
+        });
       }
       const { files } = remote;
       const { objects, packs } = remote.history;

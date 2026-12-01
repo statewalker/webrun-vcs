@@ -79,7 +79,7 @@ git clone http://localhost:9000/remote.git
 pnpm --filter @statewalker/vcs-demo-http-server-scratch client http://localhost:9000/remote.git --dir ./my-clone
 ```
 
-`--push` additionally commits a file and pushes the current branch, but see the client failure below.
+`--push` additionally commits a file and pushes the current branch. The target directory must exist already; see the client failure below.
 
 ## The code that matters
 
@@ -164,6 +164,7 @@ for (const u of result.updates) console.log(u.summary, u.remoteRef); // "[new br
 - **`start` deletes `repos/` first.** Step 1 removes the whole `repos/` directory under the working directory, including anything you put there for `server` mode.
 - **Run through `pnpm --filter`, the working directory is the app folder,** so `repos/` and `cloned-repo/` are created in `apps/demos/http-server-scratch/` (`repos/` is in `.gitignore`).
 - **Step 4 reports the working tree as `(clean)`, but native `git status` in the clone shows `D  README.md` and `?? README.md`.** The library check compares the files with the HEAD tree. The demo writes no index, so native git sees the file as deleted from the index and untracked on disk.
+- **`client` fails when its target directory does not exist.** It roots a Node FilesApi at `--dir` (default `./cloned-repo`), and that FilesApi creates missing directories below its root but not the root itself: `ENOENT: no such file or directory, mkdir '<dir>/.git'`, exit 1. Create the directory first (`mkdir -p ./my-clone`); with it in place the clone, the commit and the `--push` succeed.
 - **Repositories served by `server` must hold loose objects.** A repository whose objects are packed (for example after `git gc`) cannot be read by its loose-only store (`createGitFilesBackend` reads packs through `withPacks`).
 
 ## Reference

@@ -6,7 +6,7 @@ A client and server for the standard Git LFS batch protocol (`POST /objects/batc
 
 ## Why it exists: talk to real LFS hosts from any runtime
 
-Large files are exchanged with Git LFS hosts through the batch API. This package implements that wire protocol on top of the content-store, using only `Request`/`Response`, Web Streams and a portable incremental SHA-256, so the same code runs in browsers, workers, Node and Deno. Objects are never held in memory whole: uploads send a streaming body, and every received object is hashed while it is stored. It does whole-object transfer only; chunk-level dedup is the `webrun-chunks` transfer of `@statewalker/vcs-transport-xet`, which falls back to this package. It builds and reads pointer files but knows nothing about git objects, the clean/smudge wiring or sync.
+Large files are exchanged with Git LFS hosts through the batch API. This package implements that wire protocol on top of the content-store, using only `Request`/`Response`, Web Streams and a portable incremental SHA-256, so the same code runs in browsers, workers, Node and Deno. Objects are never held in memory whole: uploads send a streaming body, and every received object is hashed while it is stored. It does whole-object transfer only; chunk-level dedup is the `webrun-chunks` transfer of `@statewalker/vcs-transport-xet`, which falls back to this package. It builds and reads pointer files and ships the `filter=lfs` driver (`createLfsFilterDriver`, which a working copy registers as `filterDrivers: { lfs }`), but knows nothing about git objects or sync. Where the endpoint comes from (git-lfs's reading of `lfs.url`, `.lfsconfig` and the remotes) is `@statewalker/vcs-commands`' `lfsEndpoint()`/`lfsConfig()`.
 
 ## How to use: a server handler and two client generators
 
@@ -21,7 +21,7 @@ No peer dependencies. One entry point, `@statewalker/vcs-transport-lfs` (ESM, wi
 | `serveLfs(store, resolver, opts?)`, `serveLfs(objects, opts?)` | Server: a `(Request) => Promise<Response>` handler for `POST {base}/objects/batch`, `PUT`/`GET`/`HEAD {base}/objects/<oid>` and `POST {base}/verify`, over a content-store and resolver or an `LfsObjectStore`. `opts`: `LfsServerOptions` (below) |
 | `lfsUpload(store, resolver, url, pointers, fetchImpl?, opts?)`, `lfsUpload(objects, url, pointers, fetchImpl?, opts?)` | Client: batch `upload`, then `PUT` each object the server asks for, as a streaming body whose `content-length` is the local object's size, then its `verify` action. Yields `TransportEvent`s |
 | `lfsDownload(store, resolver, url, pointers, fetchImpl?, opts?)`, `lfsDownload(objects, url, pointers, fetchImpl?, opts?)` | Client: batch `download`, then `GET` each object, hashing it while it is stored and checking oid and size at the end; resumes with `Range` into a store that keeps partials. Yields `TransportEvent`s |
-| `createFilesLfsStore(files, root?)` | An `LfsObjectStore` on a `FilesApi` in git-lfs's layout under `root` (`".git"` for a repository): objects at `lfs/objects/aa/bb/<oid>`, partial downloads at `lfs/incomplete/<oid>.part`, writes through `lfs/tmp/` then an atomic `move` |
+| `createFilesLfsStore(files, root?)` | An `LfsObjectStore` on a `FilesApi` in git-lfs's layout under `root` (`".git"` for a repository): objects at `lfs/objects/aa/bb/<oid>`, partial downloads at `lfs/incomplete/<oid>.part`, writes through `lfs/tmp/` then an atomic `move`. `LfsPartialChangedError` is what a resumed download throws when its `.part` changed under it |
 | `lfsLocks(url, fetchImpl?, opts?)` | Client of the File Locking API: `createLock(path, ref?)`, `listLocks({ path?, id?, cursor?, limit?, refspec? })`, `allLocks(query?)` (follows `next_cursor`, each lock once by id, until an empty page), `verifyLocks({ ref?, cursor?, limit? })` → `{ ours, theirs, nextCursor? }`, `unlock(id, { force?, ref? })`. Refusals throw `LfsLockError` (`status`, and `lock` on a 409) |
 | `createMemoryLockStore()`, `createFilesLockStore(files, root?)` | `LfsLockStore`s for `serveLfs`'s `locks` option: in memory, or one JSON file per lock under `<root>/lfs/locks/`, created exclusively |
 | `basicUserIdentity(request)` | The Basic user name, for `locks.identify`. It does not check the password: only safe behind an `authorize` that verifies Basic passwords |
@@ -162,7 +162,7 @@ The owner of a lock is whoever `identify(request)` names, and whoever it names m
 ```typescript
 import { createLfsPointer, formatLfsPointer, parseLfsPointer } from "@statewalker/vcs-transport-lfs";
 
-const pointer = await createLfsPointer(files.read(["weights.bin"])); // streamed, never collected
+const pointer = await createLfsPointer(files.read("weights.bin")); // streamed, never collected
 const text = formatLfsPointer(pointer);
 // version https://git-lfs.github.com/spec/v1
 // oid sha256:4fab47c1...
