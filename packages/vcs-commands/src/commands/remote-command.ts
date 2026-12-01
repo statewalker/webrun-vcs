@@ -1186,9 +1186,12 @@ export class RemoteSetHeadCommand extends TransportCommand<string | undefined> {
   }
 
   /**
-   * What `git remote set-head -a` prints on stderr while it asks the remote: transport-helper's
-   * `warning: setting remote service path not supported by protocol` for an `ext::` remote
-   * whose `remote.<name>.uploadpack` names a program. Empty before {@link call}.
+   * What `git remote set-head` prints on stderr: first, for a remote read from
+   * `.git/remotes/<name>` or `.git/branches/<name>`, git 2.5x's deprecation warning (every
+   * mode) and the default-branch hint (2.43: `-a` only); then, while `-a` asks the remote,
+   * transport-helper's `warning: setting remote service path not supported by protocol` for
+   * an `ext::` remote whose `remote.<name>.uploadpack` names a program. Empty before
+   * {@link call}.
    */
   getWarnings(): string[] {
     return [...this.warnings];
@@ -1214,6 +1217,12 @@ export class RemoteSetHeadCommand extends TransportCommand<string | undefined> {
     const remote = this.remoteName;
     if (!remote) {
       throw new MissingArgumentError("remoteName", "Remote name must be specified");
+    }
+    // remote_get reads a legacy remote file (2.x; 2.5x warns): 2.5x's set_head calls it
+    // first in every mode, 2.43's only through get_remote_ref_states (`-a`); git's remote
+    // cache makes `-a`'s second call print nothing
+    if (this.auto || this.hooks.compatibility !== "2.43") {
+      this.warnings.push(...(await this.loadLegacyRemote(remote)));
     }
     const top = `refs/remotes/${remote}/`;
     if (this.deleteHead) {
