@@ -33,8 +33,9 @@ No peer dependencies. Runs anywhere modern JavaScript runs (browser, Node, worke
 | `MemBinStore`, `createMemBinStore()` | `BinStore` combining a `MemoryRawStorage` and a `MemDeltaStore`. |
 | `MemDeltaStore` | `DeltaStore` that records base/target delta relationships. |
 
-Use `createMemoryObjectStores()` when ids must match what `git` produces (interop, transport,
-pack tests). Use the `Memory*Store` classes only where any stable, content-derived id is enough.
+`createMemoryObjectStores()` gives the same ids `git` produces (SHA-1), so its objects serve
+interop, transport and pack tests. For a whole in-memory `History` (refs included, SHA-256 too)
+use `createMemoryHistory({ objectFormat })` from `@statewalker/vcs-core`.
 
 ## Examples
 

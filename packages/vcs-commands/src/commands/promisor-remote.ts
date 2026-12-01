@@ -398,3 +398,29 @@ export function promisorOf(workingCopy: WorkingCopy): ObjectPromisor | undefined
     return undefined;
   }
 }
+
+/**
+ * Runs `run` while the store of `workingCopy` (a served repository's) holds a promisor fetcher
+ * that asks no `credential.helper` its configuration names and carries no static credentials:
+ * the served repository's configuration is someone else's (statewalker/webrun-vcs#688, #694,
+ * #725), so a lazy fetch during receive-pack's own work (the auto maintenance after a push,
+ * `receive.denyCurrentBranch=updateInstead`'s worktree update) runs none of it. Installed
+ * before `run` makes its commands (`GitCommand` installs the default fetcher on a store without
+ * one), and the store's previous fetcher (or none) is put back after, if the one installed
+ * here is still in place, so nothing a push installed outlives it.
+ */
+export async function withServedPromisorFetcher<T>(
+  workingCopy: WorkingCopy,
+  run: () => Promise<T>,
+): Promise<T> {
+  const promisor = promisorOf(workingCopy);
+  if (!promisor) return run();
+  const previous = promisor.fetcher;
+  const fetcher = createPromisorFetcher(workingCopy, { configuredCredentialHelper: false });
+  promisor.setFetcher(fetcher);
+  try {
+    return await run();
+  } finally {
+    if (promisor.fetcher === fetcher) promisor.setFetcher(previous);
+  }
+}

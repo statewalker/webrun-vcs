@@ -49,20 +49,32 @@ pnpm --filter @statewalker/vcs-example-03-object-model step:05  # deduplication
 ```typescript
 import { createMemoryHistory, type History, type ObjectId } from "@statewalker/vcs-core";
 
-const history = createMemoryHistory();
-await history.initialize();
+let sharedHistory: History | null = null;
 
-async function storeBlob(history: History, content: string): Promise<ObjectId> {
+export async function getHistory(): Promise<{ history: History }> {
+  if (!sharedHistory) {
+    sharedHistory = createMemoryHistory();
+    await sharedHistory.initialize();
+  }
+  return { history: sharedHistory };
+}
+
+export async function storeBlob(history: History, content: string): Promise<ObjectId> {
   return history.blobs.store([new TextEncoder().encode(content)]);
 }
 
-async function readBlob(history: History, id: ObjectId): Promise<string> {
+export async function readBlob(history: History, id: ObjectId): Promise<string> {
   const stream = await history.blobs.load(id);
   if (!stream) throw new Error(`Blob not found: ${id}`);
   const chunks: Uint8Array[] = [];
   for await (const chunk of stream) chunks.push(chunk);
-  // concatenate chunks, then decode
-  ...
+  const result = new Uint8Array(chunks.reduce((sum, c) => sum + c.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return new TextDecoder().decode(result);
 }
 ```
 

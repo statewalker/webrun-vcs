@@ -38,6 +38,7 @@ import {
   type TagMode,
   type FetchOptions as TransportFetchOptions,
   transportSummaryWidth,
+  type UploadPackConnection,
   unpackLimitOf,
 } from "@statewalker/vcs-transport";
 import { parseGitBool } from "@statewalker/vcs-utils";
@@ -1201,8 +1202,11 @@ export class FetchCommand extends TransportCommand<FetchResult> {
         // open (not with --no-write-fetch-head or --dry-run)
         classify: !this.dryRun && this.writeFetchHead,
       });
+    // backfill_tags over a stateful v0 connection connects again (statewalker/webrun-vcs#732)
+    const reconnect = <T>(run: (connection: UploadPackConnection) => Promise<T>) =>
+      withRemoteUploadPack(remote, sessionOptions, run);
     const result = await withRemoteUploadPack(remote, sessionOptions, (connection) =>
-      fetchFromConnection(connection, fetchOptions),
+      fetchFromConnection(connection, { ...fetchOptions, reconnect }),
     ).catch(async (error: unknown) => {
       // a refusing reference-transaction hook (git dies): without --atomic append_fetch_head
       // had written each line as the refs were stored, all of them before git 2.5x's one
@@ -1895,9 +1899,15 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       }
       if (entry) shown.push(entry);
     };
+    // an auto-followed tag is never for merge, even when a refspec took its remote ref too
+    // (`refs/tags/t:refs/tags/other`: git's ref map has a NOT_FOR_MERGE entry for `t`)
+    const followed = new Set(result.followedTags);
+    const merges = (f: (typeof result.fetched)[number]) =>
+      toMerge.has(f.remoteRef) &&
+      !(f.refspec === undefined && f.localRef !== undefined && followed.has(f.localRef));
     for (const merge of [true, false]) {
       for (const f of result.fetched) {
-        if (f.shallowRejected || toMerge.has(f.remoteRef) !== merge) continue;
+        if (f.shallowRejected || merges(f) !== merge) continue;
         if (f.localRef) {
           if (!backfilled.has(f.localRef)) lineOf(byLocal.get(f.localRef));
         } else if (
@@ -1921,11 +1931,19 @@ export class FetchCommand extends TransportCommand<FetchResult> {
     if (this.dryRun && !refusedUpdate(result, compatibility !== "2.43")) {
       // a dry run queues no update, so git's backfill_tags finds the tags of the ref map
       // (whose objects are here now) still missing and stores them again: their lines come
-      // twice, the backfill's in name order with those found in the fetched history
-      const again = [...result.followedTags.filter((t) => !backfilled.has(t)), ...backfilled];
-      for (const tag of again.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+      // twice, the backfill's in name order with those found in the fetched history and
+      // those a refspec fetched under their own name (statewalker/webrun-vcs#724)
+      const again = [
+        ...result.followedTags.filter((t) => !backfilled.has(t)),
+        ...backfilled,
+      ].flatMap((tag) => {
         const u = byLocal.get(tag);
-        const entry = u && fetchUpdateDisplay(u, verbose);
+        return u ? [u] : [];
+      });
+      again.push(...(result.refoundTags ?? []));
+      again.sort((a, b) => (a.localRef < b.localRef ? -1 : a.localRef > b.localRef ? 1 : 0));
+      for (const u of again) {
+        const entry = fetchUpdateDisplay(u, verbose);
         if (entry) shown.push(entry);
       }
     } else for (const tag of result.backfilledTags) lineOf(byLocal.get(tag));

@@ -2,7 +2,7 @@
 
 ## What it is
 
-Low-level building blocks for a Git-compatible VCS: SHA-1 and other checksums, zlib compression, binary deltas in Git and Fossil formats, text diff (Myers and Histogram) and Git patch parsing, varint and pack-header encoding, byte-stream helpers, caches, a `FilesApi` abstraction, and MessagePort RPC. Everything works on `Uint8Array` and `AsyncIterable<Uint8Array>`.
+Low-level building blocks for a Git-compatible VCS: object formats (SHA-1 with git's collision detection, SHA-256) and other checksums, zlib compression, binary deltas in Git and Fossil formats, text diff (Myers and Histogram) and Git patch parsing, varint and pack-header encoding, POSIX regular expressions as glibc runs them, git's date parsing, URL normalisation and matching (`urlmatch.c`), EWAH bitmaps, progress reporting, byte-stream helpers, caches, a `FilesApi` abstraction (with portable mounted, simulated-symlink and shared-permission wrappers), and MessagePort RPC. Everything works on `Uint8Array` and `AsyncIterable<Uint8Array>`.
 
 ## Why it exists
 
@@ -16,15 +16,15 @@ The output is byte-compatible with Git: object hashes, zlib streams and pack del
 pnpm add @statewalker/vcs-utils
 ```
 
-No peer dependencies. SHA-1 is this package's own (WebAssembly where the runtime compiles it, JavaScript elsewhere); SHA-256 uses `@noble/hashes`.
+No peer dependencies. SHA-1 is this package's own, a port of git's sha1dc (WebAssembly where the runtime compiles it, JavaScript elsewhere); SHA-256 and SHA-512/256 use `@noble/hashes`.
 
 | Import path | Contents |
 |-------------|----------|
-| `@statewalker/vcs-utils` | Re-exports `cache`, `compression`, `diff`, `encoding`, `hash`, `streams`, plus `insertSorted` / `insertByTimestamp`. Does not include `files`, `ports` or `pack`. |
+| `@statewalker/vcs-utils` | Re-exports `cache`, `compression`, `diff`, `encoding`, `hash`, `streams`, plus modules without a subpath of their own: collections (`OrderedMap`, `insertSorted`, `insertByTimestamp`), date (`parseGitDate`, `approxidateCareful`, `formatRfc2822Date`, `localTimeIsDst`, ...), EWAH bitmaps (`EwahBitmap`, `RawBitmap`), ids (`randomHexId`, `timestampedId`), progress (`ProgressMonitor`, `startProgress`, `withProgress`), regex (`compilePosixRegex`, `PosixRegexError`) and url (`urlParse`, `normalizeUrl`, `matchUrls`, `urlMatchedEntries`, ...). Does not include `files`, `ports` or `pack`. |
 | `@statewalker/vcs-utils/compression` | `deflate`, `inflate` (streams), `compressBlock`, `decompressBlock`, `decompressBlockPartial`, `createInflater`, `createInflaterPool`, `TruncatedStreamError`, `InflateError`, `setCompressionUtils`, `CompressionError`, pako and stream helpers |
-| `@statewalker/vcs-utils/hash` | All of the `hash/*` entries below, plus `fnv1aHash` |
-| `@statewalker/vcs-utils/hash/hasher` | `Hasher`, `createSha1`, `createSha256` |
-| `@statewalker/vcs-utils/hash/sha1` | `sha1` (async one-shot) |
+| `@statewalker/vcs-utils/hash` | All of the `hash/*` entries below, plus `fnv1aHash`, `sha256` (async one-shot), `md5`/`md5Hex` (HTTP Digest only), `sha256Hex`/`sha512_256Hex`, and the object formats: `ObjectFormat`, `SHA1_OBJECT_FORMAT`, `SHA256_OBJECT_FORMAT`, `objectFormatByName`, `isHexObjectId`, `isNullObjectId`, `UnsupportedObjectFormatError`, ... |
+| `@statewalker/vcs-utils/hash/hasher` | `Hasher`, `createSha1` (with collision detection), `createSha1Unsafe` (without, for file checksums), `createSha256`, `sha1Of`, `Sha1CollisionError` |
+| `@statewalker/vcs-utils/hash/sha1` | `sha1` (async one-shot, Web Crypto where present: no collision detection, so not for object ids) |
 | `@statewalker/vcs-utils/hash/crc32` | `crc32`, `CRC32` |
 | `@statewalker/vcs-utils/hash/fossil-checksum` | `FossilChecksum` |
 | `@statewalker/vcs-utils/hash/rolling-checksum` | `RollingChecksum`, `JgitRollingHash` and related helpers |
@@ -34,8 +34,8 @@ No peer dependencies. SHA-1 is this package's own (WebAssembly where the runtime
 | `@statewalker/vcs-utils/encoding` | Git varints: `readVarint`, `writeVarint`, `readOfsVarint`, `writeOfsVarint`, `readPackHeader`, `writePackHeader` |
 | `@statewalker/vcs-utils/streams` | `collect`, `toArray`, `concat`, `mapStream`, `toLines`, `toChunks`, `splitStream`, `slice`, `readHeader` (with a required `maxLength`), `readPrefix`, `BufferedByteReader`, streaming request bodies (`requestBody`, `fetchWithRequestBody`, `shouldStreamRequestBody`, `toReadableStream`, ...), port streams (`writeStream`, `readStream`, `createPortStream`, ...) |
 | `@statewalker/vcs-utils/cache` | `LRUCache` |
-| `@statewalker/vcs-utils/files` | `FilesApi` type, `createInMemoryFilesApi`, `AtomicFiles` and `atomicFilesOver` (lock-file primitives), `readFile`, `readText`, `tryReadText`, `readAt`, `readRange`, path helpers, `FileMode` |
-| `@statewalker/vcs-utils/ports` | Request/response over `MessagePort`: `callPort`, `listenPort`, `callBidi`, `listenBidi`, `send`, `receive`, ... |
+| `@statewalker/vcs-utils/files` | `FilesApi` type, `createInMemoryFilesApi`, `AtomicFiles` and `atomicFilesOver` (lock-file primitives), `readFile`, `readText`, `tryReadText`, `readAt`, `readRange`, path helpers, `FileMode`, `createSubtreeFilesApi` and `createMountedFilesApi`, `createSymlinkFilesApi` (simulated links over any FilesApi), `withSharedPerm` and `parseSharedRepository` (`core.sharedRepository`), `withReadOnlyObjectFiles` (object and pack files written 0444, as git writes them) |
+| `@statewalker/vcs-utils/ports` | Request/response over `MessagePort`: `callPort`, `listenPort`, `callBidi`, `listenBidi`, `send`, `receive`, `sendIterator`, `receiveIterator`, `ioSend`, `ioHandle`, ... |
 | `@statewalker/vcs-utils/pack` | Pack helpers: `parsePackHeader`, `computeObjectId`, `computeObjectIdFromStream`, `SizeMismatchError`, `packTypeToString`, async varint readers |
 
 ## Examples
@@ -65,7 +65,7 @@ import { createSha1 } from "@statewalker/vcs-utils/hash/hasher";
 await computeObjectIdFromStream("blob", size, files.read(path), createSha1);
 ```
 
-`computeObjectId` hashes small objects with the portable hasher and objects of 64 KiB and more with Web Crypto, where the runtime has it: each is the faster path for its size.
+`computeObjectId` takes an optional third argument, the object format (`SHA256_OBJECT_FORMAT` from `@statewalker/vcs-utils/hash`; SHA-1 by default). A SHA-1 id is always computed with this package's sha1dc hasher, never Web Crypto, because Web Crypto's SHA-1 detects no collision attack; a SHA-256 id of 64 KiB or more goes through Web Crypto where the runtime has it.
 
 ### Incremental SHA-1
 
@@ -78,7 +78,28 @@ h.update(part2);
 bytesToHex(h.digest());
 ```
 
-`createSha1()` returns a `Hasher`: `update(bytes)` (chainable), `digest()` and `clone()`. Read `digest()` once; the hasher is spent after it and every later call throws, so `clone()` first if the state is still needed. For a buffer already in memory, `await sha1(bytes)` from `@statewalker/vcs-utils/hash/sha1` uses Web Crypto where the runtime has it and the portable hasher elsewhere.
+`createSha1()` returns a `Hasher`: `update(bytes)` (chainable), `digest()` and `clone()`. Read `digest()` once; the hasher is spent after it and every later call throws, so `clone()` first if the state is still needed. For a buffer already in memory, `await sha1(bytes)` from `@statewalker/vcs-utils/hash/sha1` uses Web Crypto where the runtime has it and the portable hasher elsewhere; Web Crypto detects no collision, so use it for checksums, not object ids.
+
+### Collision detection and object formats
+
+```typescript
+import { createSha1, SHA256_OBJECT_FORMAT, Sha1CollisionError } from "@statewalker/vcs-utils/hash";
+
+declare const shattered: Uint8Array; // one of the SHAttered PDFs
+try {
+  createSha1().update(shattered).digest();
+} catch (error) {
+  if (error instanceof Sha1CollisionError) console.log(error.message);
+  // "SHA-1 appears to be part of a collision attack: 38762cf7..."
+}
+
+SHA256_OBJECT_FORMAT.hexLength;   // 64
+SHA256_OBJECT_FORMAT.emptyTreeId; // "6ef19b41..."
+```
+
+`createSha1()` is a port of git's sha1dc: its `digest` throws `Sha1CollisionError`, with git's message, when the data carries the blocks of a known collision attack (SHAttered, Shambles). Object ids are hashed with it. `createSha1Unsafe()` skips the detection; it is meant for checksums of files whose content is not an object id (pack, idx, index and commit-graph trailers), which a default git build also checks, so using the unsafe hash there is a deliberate divergence for speed.
+
+An `ObjectFormat` is git's `struct git_hash_algo`: the raw and hex id lengths, the null id, the empty tree and blob ids, the commit signature header, `createHasher()` (sha1dc for SHA-1), `createUnsafeHasher()`, `hashObject(header, body)` and a one-shot `digest`. Code that a SHA-256 repository reaches asks its repository's format for these instead of hard-coding 40 or 20.
 
 ### Incremental SHA-256
 
@@ -95,7 +116,13 @@ Web Crypto's `subtle.digest` is one-shot: it needs the whole input in one buffer
 ### Compress and decompress
 
 ```typescript
-import { compressBlock, decompressBlock, deflate, inflate } from "@statewalker/vcs-utils/compression";
+import {
+  compressBlock,
+  decompressBlock,
+  deflate,
+  inflate,
+  streamFromBuffer,
+} from "@statewalker/vcs-utils/compression";
 import { collect } from "@statewalker/vcs-utils/streams";
 
 const input = new TextEncoder().encode("Some content to compress");
@@ -104,8 +131,8 @@ const input = new TextEncoder().encode("Some content to compress");
 const packed = await compressBlock(input);
 const restored = await decompressBlock(packed);
 
-// Streams
-const packedStream = deflate([input]);
+// Streams (any AsyncIterable<Uint8Array>)
+const packedStream = deflate(streamFromBuffer(input));
 const restored2 = await collect(inflate(packedStream));
 ```
 
@@ -329,7 +356,7 @@ Matching compares bytes where git does. The literal prefix and `*suffix` shortcu
 
 Files that name git directories are paths too: a `.git` file's `gitdir:` (worktrees and submodules), a `.git` symbolic link's target, `commondir`, and the `gitdir` back-pointer a new worktree gets are read and written as their bytes. A configuration file is read and written the same way, so a value that is no UTF-8 (`core.worktree = /srv/caf\xe9`) keeps its bytes when the file is rewritten.
 
-Ref names are not covered. git's `check_refname_format` allows bytes from 0x80 up, so a branch named in latin-1 is legal there, but here ref names are text: loose and packed refs, reflogs, symbolic refs and the transport's ref advertisements decode them as UTF-8 (a byte that is no UTF-8 becomes U+FFFD), ref-name validation refuses lone surrogates, and the SQL and key-value ref stores keep them as plain text. A repository with such a ref reads that ref under another name.
+Ref names are git bytes too. git's `check_refname_format` allows bytes from 0x80 up, so a branch named in latin-1 is legal there, and the git-format ref stores (`@statewalker/vcs-store-files`: loose refs, packed-refs, symbolic refs, reftables, reflogs) read names through `decodeGitPath` and write them through `encodeGitPath`. `isValidRefName` (`@statewalker/vcs-core`) accepts the escapes U+DC80..U+DCFF and refuses any other lone surrogate, and `compareRefNames` sorts by bytes. Two places still read ref names as UTF-8 text: the transport's pkt-line decoder (a ref advertised with such a name arrives with U+FFFD in it) and the SQL ref store, whose drivers turn lone surrogates into U+FFFD.
 
 ### RPC over a MessagePort
 
@@ -370,21 +397,21 @@ Delta creation is split into two steps. A range generator (`createDeltaRanges`, 
 ### What breaks, and the error you see
 
 - Compression: `CompressionError` with `Compression failed: ...`, `Decompression failed: ...` or `Partial decompression failed: ...`, wrapping `Web compression failed: ...` or `Pako ... failed: ...` from the underlying implementation.
-- Git deltas: `applyGitDelta` throws `Delta base length mismatch: expected N, got M` when the base is the wrong object, and `Delta result size mismatch: ...` for a corrupt delta. `applyDelta` throws `Checksum mismatch: expected X, got Y` when the rebuilt bytes do not match.
+- Git deltas: `applyGitDelta` throws `DeltaError`: `delta base length mismatch: expected N, got M` when the base is the wrong object; `copy [a, b) beyond base of N`, `insert truncated`, `delta instruction 0 is reserved`, `delta result longer than declared` and the like for a corrupt delta. `applyDelta` throws `Checksum mismatch: expected X, got Y` when the rebuilt bytes do not match.
 - Varints and pack headers: `Truncated varint`, `Truncated pack header`, `Invalid pack signature: 0x...`, `Unsupported pack version: N`.
 - `callPort` rejects with `Call timeout. CallId: "..."` after `timeout` ms (default 1000). `callPort` and `listenPort` attach listeners with `addEventListener`, which does not start a native `MessagePort`: call `port.start()` yourself, or every call ends in that timeout.
 - Port streams: `Timeout waiting for acknowledgement` when the receiver does not ACK within `ackTimeout`.
 
 ### The diff, patch and delta code follows JGit
 
-Line diffs, the unified diff and line merges follow git's xdiff (`xdiff`, `unifiedDiff`, `mergeLines`). The generic sequence diff (`MyersDiff`, `RawText`, `RawTextComparator`, `Edit`), the patch parser and applier, `applyGitDelta` and the rolling hash follow Eclipse JGit's implementations, so edge cases (whitespace modes, binary hunks, delta limits) behave as JGit does.
+Line diffs, the unified diff and line merges follow git's xdiff (`xdiff`, `unifiedDiff`, `mergeLines`). The generic sequence diff (`MyersDiff`, `RawText`, `RawTextComparator`, `Edit`), the patch parser and applier and the rolling hash follow Eclipse JGit's implementations, so their edge cases (whitespace modes, binary hunks) behave as JGit does. Git pack deltas follow git itself: `encodeGitDelta` is diff-delta.c byte for byte and `applyGitDelta` makes patch-delta.c's checks.
 
 ### Dependencies
 
-- `@noble/hashes`: incremental SHA-256 (audited, dependency-free, runs in every JavaScript runtime). SHA-1 is implemented here (`hash/hasher/sha1-fast.ts`, `sha1-wasm.ts`) behind the same `Hasher` interface.
+- `@noble/hashes`: incremental SHA-256 and SHA-512/256 (audited, dependency-free, runs in every JavaScript runtime). SHA-1 with collision detection is implemented here (`hash/hasher/sha1-fast.ts`, `sha1-wasm.ts`, `sha1dc.ts`; tables generated from git's `sha1dc/ubc_check.c` by `scripts/generate-sha1dc.mjs`) behind the same `Hasher` interface, and so is MD5 (`hash/md5`, used only by HTTP Digest authentication).
 - `pako`: partial zlib decompression with byte accounting (see above), and an alternative pure-JS compression set (`createPakoCompression`, whose `deflate` and `inflate` push each chunk through pako's `Deflate` / `Inflate` and yield its output as it comes, never holding a whole stream).
 - `@statewalker/webrun-files-mem`: backs `createInMemoryFilesApi`. The `FilesApi` interface itself is declared in this package (`src/files/files-api.ts`) and matches the one implemented by the `@statewalker/webrun-files*` packages.
-- `@statewalker/webrun-files` is listed in `package.json`, but no source file imports it.
+- `@statewalker/webrun-files`: path normalisation for the in-memory FilesApi and the ordered merge of listings in `createMountedFilesApi`.
 
 Tests: `pnpm --filter @statewalker/vcs-utils test` (Node) and `pnpm --filter @statewalker/vcs-utils test:browser` (Playwright).
 

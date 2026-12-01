@@ -2,11 +2,13 @@
 
 ## What it is
 
-Git transport protocol (wire protocol v1 and v2) built on finite state machines. It provides fetch, push and ls-remote over smart HTTP, and fetch/push/serve over any bidirectional byte stream (MessagePort, `@statewalker/webrun-streams` channels, or your own). It uses Web platform APIs only (`fetch`, `Request`/`Response`, `MessagePort`, async iterables), so it runs in browsers, workers and Node.
+Git's transport protocols (wire protocol v0, v1 and v2) on both ends: the fetch client (git's fetch-pack), the push client (send-pack), and servers for upload-pack, receive-pack and upload-archive built on finite state machines. It reaches remotes over smart and dumb HTTP, and over any bidirectional byte stream: a `MessagePort`, a WebSocket, a `@statewalker/webrun-streams` channel, a libp2p stream, or a socket the host hands over as a `MessagePort` (`git://`, ssh, `ext::`). It uses Web platform APIs only (`fetch`, `Request`/`Response`, `MessagePort`, Web Streams, async iterables), so it runs in browsers, workers and on servers; it never opens a socket or a process itself.
 
 ## Why it exists: Git sync without a git binary or a socket
 
-Browser and worker code cannot spawn `git` or open raw TCP sockets, yet repositories built with `@statewalker/vcs-core` still need to exchange objects with real Git servers and with each other. This package speaks the Git wire protocol directly over whatever channel is available: an HTTP `fetch`, a `MessagePort` between tabs or workers, or an in-process webrun-streams channel. The same client and server state machines serve every channel, so a peer-to-peer sync between two browser tabs uses exactly the code path that talks to a Git HTTP server.
+Browser and worker code cannot spawn `git` or open raw TCP sockets, yet repositories built with `@statewalker/vcs-core` still need to exchange objects with real Git servers and with each other. This package speaks the Git wire protocol directly over whatever channel is available: an HTTP `fetch`, a `MessagePort` between tabs or workers, or an in-process webrun-streams channel. The same client and server code serves every channel, so a peer-to-peer sync between two browser tabs uses exactly the code path that talks to a Git HTTP server.
+
+Where git needs the operating system (a TCP socket for `git://` and `git daemon`, a process for ssh and `ext::`), the host supplies it as a `MessagePort`: on Node, `@statewalker/vcs-utils-node/files` turns sockets into ports (`connectSocketPort`, `listenSocketPorts`, `socketMessagePort`), and the connectors and `createGitDaemon` take those ports. In a browser, a `MessageChannel`, a worker or a WebSocket bridge serves the same way.
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [src/README.md](./src/README.md) for the FSM internals. [docs/transports.md](./docs/transports.md) is the guide to reaching remotes over HTTP, git://, ssh, a MessagePort, a WebSocket, libp2p or an httpeers mesh, with client and server examples for each.
 
@@ -14,9 +16,11 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [src/README.md](./sr
 
 The package has three layers:
 
-1. **HTTP operations**: `fetch`, `push`, `lsRemote` (smart-HTTP client).
-2. **Duplex operations**: `fetchOverDuplex`, `pushOverDuplex`, `serveOverDuplex`, `p2pSync` (any `Duplex`).
-3. **Fetch and push clients, FSM primitives**: the fetch client (`fetchFromConnection`, `fetchPack`, `Negotiator`, the HTTP and duplex connections), the push client (`pushToConnection`, `matchPushRefs`, `setPushStatus`, the HTTP and duplex receive-pack connections) and the `Fsm` engine with the server transition and handler tables.
+1. **HTTP operations**: `fetch`, `push`, `lsRemote` (the HTTP client, smart or dumb).
+2. **Duplex operations and servers**: `fetchOverDuplex`, `pushOverDuplex`, `serveOverDuplex`, `p2pSync` (any `Duplex`); `serveGitConnection` and `createGitDaemon` (git daemon over ports), `createFetchHandler` and `createServedFetchHandler` (smart and dumb HTTP, as git's http-backend).
+3. **Fetch and push clients, FSM primitives**: the fetch client (`fetchFromConnection`, `fetchPack`, `createNegotiator`, the HTTP and duplex connections), the push client (`pushToConnection`, `matchPushRefs`, `setPushStatus`, the HTTP and duplex receive-pack connections) and the `Fsm` engine with the server transition and handler tables.
+
+Remote commands in `@statewalker/vcs-commands` pick a connector by URL from a `GitTransportRegistry` (`createDefaultTransports()`: HTTP always, `git://` with `openSocket`, ssh with `exec`, `ext::` with `extExec`, each a host callback). Serving a repository from disk goes through vcs-commands' `servedRepositoryOf`, which turns an opened repository into the `ServedRepository` these servers take (its config, hooks, hidden refs and namespaces). [docs/transports.md](./docs/transports.md) covers both with examples.
 
 ### Install
 
@@ -34,7 +38,7 @@ To get a `RepositoryFacade` and `RefStore` for a VCS store, use [`@statewalker/v
 |-------------|----------|
 | `@statewalker/vcs-transport` | Everything: operations, adapters, API interfaces, context, factories, FSMs, protocol, utils |
 | `@statewalker/vcs-transport/protocol` | Wire format only: pkt-line codec, sideband, capabilities, ACK/NAK, report-status, request parser, constants, errors, protocol types |
-| `@statewalker/vcs-transport/operations` | Operations only: `fetch`, `push`, `lsRemote`, `fetchOverDuplex`, `pushOverDuplex`, `serveOverDuplex`, `p2pSync` |
+| `@statewalker/vcs-transport/operations` | Operations only: `fetch`, `push`, `lsRemote`, `fetchOverDuplex`, `pushOverDuplex`, `serveOverDuplex`, `p2pSync`, `serveGitConnection`, `serveGitService`, `createGitDaemon`, `createBasePathResolver` |
 
 All entry points are ESM with type declarations.
 
@@ -67,11 +71,22 @@ All entry points are ESM with type declarations.
 
 | Export | Description |
 |--------|-------------|
-| `createMessagePortDuplex`, `messagePortFetch`, `messagePortServe` | MessagePort transport |
-| `webrunClientDuplex`, `serveRepoOverWebrun` | Git protocol over a webrun-streams `Duplex` |
+| `messagePortDuplex`, `serveOverPort`, `serveGitOverPort`, `serveGitOverPortMux`, `connectGitOverPortMux` | MessagePort transport: one session per port, backpressure, half-close (the deprecated `createMessagePortDuplex`, `messagePortFetch`, `messagePortServe` remain) |
+| `serveGitOverWebSocket`, `createWebSocketConnector` | Git sessions over a WebSocket |
+| `serveGitOverLibp2pStream`, `libp2pStreamDuplex`, `createLibp2pConnector` | Git sessions over a libp2p stream |
+| `webrunClientDuplex`, `webrunServerDuplex`, `serveRepoOverWebrun`, `serveGitOverWebrun` | Git protocol over a webrun-streams `Duplex` |
 | `serveGitOverWebrunHttp`, `webrunHttpFetch` | Smart HTTP over a webrun-streams `Duplex` |
 | `createSimpleDuplex` | Low-level HTTP helper |
-| `createFetchHandler`, `createHttpHandler`, `createGitHttpServer` | Smart-HTTP server |
+| `createFetchHandler`, `createHttpHandler`, `createGitHttpServer` | Smart-HTTP server over a facade and a ref store |
+| `createServedFetchHandler`, `createServedHttpHandler`, `servedGitFilesOf` | git's http-backend over `ServedRepository` resolvers: smart and dumb routes, `http.*` service rules |
+
+#### Connectors
+
+| Export | Description |
+|--------|-------------|
+| `GitTransportRegistry`, `createDefaultTransports(options)` | URL scheme to connector; HTTP always, `git://`, ssh and `ext::` when the host gives `openSocket`, `exec`, `extExec` |
+| `createHttpConnector`, `createGitDaemonConnector`, `createSshConnector`, `createExtConnector` | git's own transports |
+| `createMessagePortConnector`, `createWebrunConnector`, `createDuplexConnector` | Custom schemes over ports and duplexes |
 
 #### Factories
 
@@ -114,7 +129,11 @@ Protocol constants (`PKT_FLUSH`, `CAPABILITY_*`, `ZERO_OID`, `SERVICE_UPLOAD_PAC
 `fetch` (smart HTTP) and `fetchOverDuplex` (any duplex) run the same client, the one vcs-commands' `FetchCommand` and `CloneCommand` use. It writes into a repository: the pack goes into `repository.importPack` as it arrives (never held whole), the refs into `refStore`.
 
 ```typescript
+import { createMemoryHistory } from "@statewalker/vcs-core";
 import { createRepositoryFacade, createTransportRefStore, fetch, lsRemote } from "@statewalker/vcs-transport";
+
+const history = createMemoryHistory();
+await history.initialize();
 
 const refs = await lsRemote("https://example.com/user/repo.git");
 
@@ -134,9 +153,9 @@ What it does, as git does it:
 - **Negotiation** (`Negotiator`, git's default negotiator): local ref tips are walked newest commit first; haves go in batches (16, then doubling; on a stateful v0 connection +32 past 32); an `ACK` makes the commit and its ancestors common (they are never offered); `done` when nothing is left, when the server is `ready`, or once 256 haves went unacknowledged after the first `ACK` (v0: without a new common commit). Stateless requests repeat the wants and the common commits. Remote tips already here are offered once (git's known-common). An incremental fetch therefore downloads only the new objects.
 - **Shallow.** `refStore.getShallow()` is sent (`shallow <id>`); `depth`, `deepenRelative`, `deepenSince`, `deepenNot` and `unshallow` ask for a cut; the server's `shallow`/`unshallow` answer is written with `refStore.setShallow(after, before)` once the pack is in, refused when the shallow commits changed meanwhile (git's check_shallow_file_for_update). A store without `setShallow` refuses shallow fetches.
 - **Completeness.** A want is skipped, and a remote tip offered as known-common, only when it is reachable from the local refs (git's `mark_complete`), not merely present: an interrupted fetch leaves commits behind without their trees and blobs, and the next fetch asks for them again.
-- **Tags** (`tags`: `auto` default, `all`, `none`). `auto` (only when a refspec has a destination, as git's autotags: fetching `HEAD` or `main` alone creates no tag) asks for `include-tag` and creates the remote tags whose objects are here; tags of fetched objects whose tag objects did not come (a server that ignores `include-tag`, like ours) are fetched in a second request.
+- **Tags** (`tags`: `auto` default, `all`, `none`). `auto` (only when a refspec has a destination, as git's autotags: fetching `HEAD` or `main` alone creates no tag) asks for `include-tag` and creates the remote tags whose objects are here; tags of fetched objects whose tag objects did not come (a server that does not take `include-tag`) are fetched in a second request: over a stateful v0 connection, whose upload-pack ends after its pack, through a new connection that `reconnect` opens, as git's `backfill_tags` connects again.
 - **Refspecs.** An exact source the remote does not have fails the fetch (`couldn't find remote ref <src>`) unless `missingRefsOk` (configured refspecs) or the remote is empty. A `RefspecResolver` (`{ prefixes, resolve(remoteRefs) }`) picks the refspecs once the remote refs are listed: a clone of the remote HEAD's branch, or a tag.
-- **Refs.** Each update is `new`, `up-to-date`, `fast-forward`, `forced` (a `+` refspec, or `force`) or `rejected` (`non-fast-forward`, `would clobber existing tag`, or the ref store's refusal), with git's summary (`[new branch]`, `abc1234..def5678`, `+ abc1234...def5678`, `[rejected]`). Each ref is written in its own `refStore.batch` transaction with its old value checked (`atomic`: one for all); a rejected ref does not stop the others. `dryRun` negotiates and reads the pack but stores nothing.
+- **Refs.** Each update is `new`, `up-to-date`, `fast-forward`, `forced` (a `+` refspec, or `force`) or `rejected` (`non-fast-forward`, `would clobber existing tag`, or the ref store's refusal), with git's summary (`[new branch]`, `abc1234..def5678`, `+ abc1234...def5678`, `[rejected]`). Each ref is written in its own `refStore.batch` transaction with its old value checked (`atomic`: one for all); a rejected ref does not stop the others. `dryRun` negotiates and reads the pack but stores nothing; since no update is queued, git's tag backfill finds the tags a refspec fetched under their own name again, and `refoundTags` lists them (git prints them twice).
 
 `fetch` throws on transport and protocol errors (HTTP status, `ERR`, a missing pack: wants were sent, so a pack must follow, an empty one when everything is here). `timeout` bounds each wait for the server, not the whole fetch. `fetchOverDuplex` never throws: it returns `success: false` with the error, or `success: true` with `updatedRefs`, `objectsImported` and the full `report`.
 
@@ -174,7 +193,7 @@ The commands and the pack go out in the POST body. Outside browsers (Node, Deno,
 
 ### Smart-HTTP server
 
-`createFetchHandler` returns a `(Request) => Promise<Response>` that serves `/info/refs`, `/git-upload-pack` and `/git-receive-pack`. It works with any Fetch-API server.
+`createFetchHandler` returns a `(Request) => Promise<Response>` that serves `/info/refs`, `/git-upload-pack` and `/git-receive-pack` for a facade and a ref store you resolve. It works with any Fetch-API server. To serve repositories from disk as git's http-backend does (dumb routes, `http.receivepack`/`http.uploadpack`/`http.getanyfile`, the repository's own config and hooks), use `createServedFetchHandler` with a resolver returning vcs-commands' `servedRepositoryOf` (see [docs/transports.md](./docs/transports.md#serving-repositories-on-disk-as-git-http-backend-does)).
 
 ```typescript
 import { createFetchHandler } from "@statewalker/vcs-transport";
@@ -205,6 +224,8 @@ The handler speaks protocol v2 to clients that ask for it, as git's http-backend
 | `"ANY"` | any object it has | `uploadpack.allowAnySHA1InWant`, and git's v2 always |
 
 ```ts
+import { createFetchHandler } from "@statewalker/vcs-transport";
+
 // refuse objects no branch or tag reaches, over v2 as well: a refused push's leftovers,
 // history a ref was rewound past
 createFetchHandler({ resolveRepository, requestPolicy: "REACHABLE_COMMIT" });
@@ -225,7 +246,7 @@ Each POST runs one command (`ls-refs`, `fetch` or `object-info`) through the v2 
 
 `handleUploadPack` streams its response: `HttpResponse.body` is then a `ReadableStream`, returned as soon as the negotiation starts writing, and each pack chunk waits until the reader took the previous one. A failure before the first byte is still a 500; after it, the status is out and every failure still reaches the client: on sideband channel 3 as `ERR <message>` inside a side-band pack (protocol v0/v1 and the v2 `packfile` section), otherwise as an `ERR <message>` pkt-line (an `ls-refs` or `object-info` that fails half way, for example), and without side-band, where raw pack bytes may be out, or when the state machine throws, the response stream is aborted, so the client never takes a truncated answer for a complete one. The pack goes in band-1 packets as full as the side-band allows (65515 payload bytes with side-band-64k), whatever the chunking of `exportPack`; a partial packet is sent when `exportPack` stalls for `keepAliveMs`. While the pack is prepared (listing objects, reading headers, the delta search) and side-band is on, upload-pack sends git's keep-alive, an empty band-1 packet `0005\x01`, every `keepAliveMs` (default 5000, as git's `uploadpack.keepAlive`; 0 turns it off; `HttpServerOptions.keepAliveMs`, `ProcessConfiguration.keepAliveMs`) until the first pack byte, so proxies do not time the connection out; the fetch client skips these packets. `httpResponseToFetchResponse` passes a stream body through; a Node server should write it chunk by chunk and wait for `drain`, and cancel the body's reader when the response closes early (`res.on("close")` before the body ended: the client disconnected), so the pack source is finalized instead of left waiting on a dead socket. The pack follows the capabilities the client asked for in its first `want` line, and only those (possibly none), limited to the advertised ones: a thin pack only with `thin-pack`, OFS deltas only with `ofs-delta`, side-band only with `side-band-64k`. Capabilities on later `want` lines are ignored, and the advertised set is kept apart (`ProtocolState.advertisedCapabilities`). In protocol v2 these are arguments of the `fetch` command (`thin-pack`, `ofs-delta`, `no-progress`), and the packfile section is always side-band. Received packs (`handleReceivePack`, the push state machine) go through vcs-core's `importPack` as before.
 
-Every writer in the transport awaits `Duplex.write`: a duplex may return a Promise to apply backpressure (the upload-pack response and `createGitSocketClient` do), or nothing when it has no flow control (the MessagePort and webrun adapters queue).
+Every writer in the transport awaits `Duplex.write`: a duplex may return a Promise to apply backpressure (the upload-pack response and `messagePortDuplex` do), or nothing when it has no flow control.
 
 ### Smart-HTTP without a network port
 
@@ -273,6 +294,8 @@ Over a `MessagePort`, wrap each end with `createMessagePortDuplex(port)`. Call `
 ### Receiving pushes
 
 ```typescript
+import { createFetchHandler } from "@statewalker/vcs-transport";
+
 const handleGit = createFetchHandler({
   resolveRepository,
   receivePack: {
@@ -295,6 +318,8 @@ receive-pack follows git's `receive-pack.c`. The order is: read the commands (an
 The proc-receive hook takes the commands `procReceiveRefs` matches (git's `receive.procReceiveRefs`; `serverSettingsFromConfig` reads it), so a server can turn a push to `refs/for/main` into a review instead of a ref:
 
 ```ts
+import { serveOverDuplex } from "@statewalker/vcs-transport";
+
 await serveOverDuplex({
   duplex, repository, refStore, service: "git-receive-pack",
   procReceiveRefs: ["refs/for"],
@@ -332,7 +357,11 @@ const result = await fetchOverDuplex({ duplex: messagePortDuplex(port1), reposit
 
 `serveOverPort` runs a server on one end of a port and `messagePortDuplex` is the client's end, with
 backpressure both ways and a half-close; they replace the deprecated `createMessagePortDuplex`.
-For remote commands, register a connector instead ([docs/transports.md](./docs/transports.md)).
+`messagePortDuplex` is also the end that speaks over a socket the host turned into a port
+(`connectSocketPort` or `listenSocketPorts` from `@statewalker/vcs-utils-node/files`), on the client
+side as on the daemon side (`createGitDaemon`'s `serve(port, peer)`): the socket code lives only in
+that Node adapter. For remote commands, register a connector instead
+([docs/transports.md](./docs/transports.md)).
 
 ## Internals
 
@@ -363,7 +392,7 @@ The transport never touches storage directly. It needs only a `RepositoryFacade`
 - `fetch` and `fetchOverDuplex` import into the given `RepositoryFacade` and update the `RefStore`; a clone is a fetch into an empty repository (`CloneCommand` in vcs-commands adds the local branch, HEAD and checkout).
 - HTTP `fetch`, `push` and `lsRemote` send Basic auth. With `auth.token`, the token is the password and the username is `auth.username`, defaulting to `x-access-token` (GitHub and GitLab accept any username with a token; Bitbucket expects `x-token-auth`, passed as `username`). Without a token they use `auth.username` and `auth.password`.
 - The fetch client gives up as git does: v0 counts haves "in vain" from the last newly common commit; v2 (git's `do_fetch_pack_v2`) resets the count on any `ACK`, re-sent commons included, so after the first `ACK` the first request that adds 256 haves says `done`.
-- A v0 fetch over a duplex cannot follow tags in a second request (upload-pack ends the session after the pack); `include-tag` still brings the tags of the objects sent when the server honours it, and the tags it could not follow are listed in `tagsNotFollowed`.
+- A v0 fetch over a duplex follows tags in a second request only over a new connection (upload-pack ends the session after the pack): without `reconnect`, `include-tag` still brings the tags of the objects sent when the server honours it, and the tags it could not follow are listed in `tagsNotFollowed`.
 - Pkt-lines are limited to 65520 bytes (`MAX_PACKET_SIZE`). Larger packets fail with `Packet too large: <n> bytes (max 65520)`.
 - `pktLineReader` and `parsePacket` return the three special packets typed: `0000` as `flush`, `0001` as `delim`, and `0002` as `response-end` (protocol v2's end of a stateless response; this packet type was named `end` before). `demuxSideband` and `parseReportStatus` stop at `response-end` as at a flush. `TransportApi.readPktLine` rejects `0002` with `Unexpected response-end packet (0002)`: none of the exchanges it drives uses it.
 - The readers keep received bytes as a queue of chunks and copy each byte once, so a packet that arrives in many small chunks is read in linear time: `pktLineReader`, `TransportApi.readPktLine` and `readGitProtocolRequest`.
@@ -379,9 +408,10 @@ The transport never touches storage directly. It needs only a `RepositoryFacade`
 ### Dependencies
 
 - `@statewalker/vcs-core`: object, ref and history types; `createRepositoryFacade` builds on its `HistoryWithOperations`.
-- `@statewalker/vcs-utils`: hashing and compression for pack handling.
+- `@statewalker/vcs-utils`: hashing, compression, URL matching and byte helpers for pack handling.
 - `@statewalker/webrun-streams`: the functional `Duplex` type used by the webrun adapters.
 - `@statewalker/webrun-http-streams`: runs Fetch `Request`/`Response` over a webrun `Duplex` for the smart-HTTP-without-a-port adapter.
+- `@statewalker/webrun-rpc`: `duplexOverPort` and `serveDuplexOverPort`, the byte streams over a `MessagePort` that `messagePortDuplex`, `serveOverPort` and `serveGitOverPort` are built on.
 
 ### Commands
 

@@ -4,24 +4,27 @@ A TypeScript implementation of Git-compatible version control for browsers and N
 
 ## About
 
-StateWalker VCS is a Git-compatible version control system that runs entirely in
-JavaScript/TypeScript. It needs no native Git binary. Storage backends include in-memory,
-file-backed (Git on-disk layout over a `FilesApi`), SQL (sql.js) and key-value stores (IndexedDB,
-LocalStorage and similar).
+StateWalker VCS is git written in TypeScript against web APIs. It needs no native git binary, and
+the same code runs in browsers, workers and Node.js. Storage backends include in-memory,
+file-backed (git's on-disk layout over a `FilesApi`), SQL (sql.js) and key-value stores
+(IndexedDB, LocalStorage and similar).
 
 ## Features
 
-- Full Git object model (blobs, trees, commits, tags, refs)
-- Delta compression and pack files
-- Index, checkout, status, merge, rebase, stash
-- Git protocol v1/v2 fetch, push and clone over HTTP or any duplex stream (WebSocket, WebRTC)
+- git's object model and file formats, byte for byte: objects, packs, indexes, commit-graphs,
+  bitmaps, files and reftable refs, SHA-1 and SHA-256
+- git's porcelain and plumbing commands with git's output: add, commit, merge, rebase, stash,
+  log, diff, gc, repack, fsck, fast-import, archive and many more
+- Fetch, push and clone as client and server: protocol v0/v1/v2 over smart and dumb HTTP,
+  `git://`, ssh, `ext::` and any `MessagePort` (WebSocket, WebRTC, workers)
 - Git LFS batch protocol with whole-object and chunk-dedup (xet) transfer
 - Multiple storage backends
 
 ## Links
 
+- [Website, with live examples](https://vcs.statewalker.com)
 - [GitHub Repository](https://github.com/statewalker/webrun-vcs)
-- [Architecture Documentation](https://github.com/statewalker/webrun-vcs/blob/main/ARCHITECTURE.md)
+- [Architecture](https://github.com/statewalker/webrun-vcs/blob/main/ARCHITECTURE.md)
 
 ## Quick Start
 
