@@ -145,6 +145,9 @@ function hcStr(name: string): number {
   return r;
 }
 
+/** git's exit status when SIGPIPE killed it (as a shell reports it). */
+const SIGPIPE_EXIT = 141;
+
 /** Thrown to end the run where git dies (its message, without `fatal: `; or whole lines). */
 class FastImportDeath extends Error {
   constructor(
@@ -154,6 +157,12 @@ class FastImportDeath extends Error {
     super(message);
   }
 }
+
+/**
+ * Thrown when a write to the frontend (the output or `--cat-blob-fd`'s stream) is refused:
+ * the closed pipe that kills git by SIGPIPE before `die_errno("write to frontend failed")`.
+ */
+class FrontendGone extends Error {}
 
 /**
  * Writes the objects and refs a fast-import stream describes (`git fast-import`).
@@ -177,16 +186,20 @@ class FastImportDeath extends Error {
  * the same mark in its `to` marks, the files read through {@link setMarksFiles}.
  *
  * The answers to `cat-blob`, `ls` and `get-mark` go where git writes them: to
- * `--cat-blob-fd`'s descriptor, here {@link setCatBlobOutput}'s Web Stream (each answer
- * one chunk, awaited before the next command is read, so a frontend may read it before it
- * writes on), else to the output with the rest (`progress` lines).
+ * `--cat-blob-fd`'s descriptor, here {@link setCatBlobOutput}'s Web Stream (each answer's
+ * parts awaited before the next command is read, so a frontend may read it before it
+ * writes on), else to the output with the rest (`progress` lines). A write either stream
+ * refuses (a frontend that cancelled its reader) is git's closed pipe: git is killed by
+ * SIGPIPE, so the run ends at once with exit status 141, nothing more read, no marks
+ * exported and no ref moved.
  *
  * Objects are written loose through the store, never into packs, so the pack options
  * ({@link setMaxPackSize}, {@link setDepth}, {@link setBigFileThreshold},
  * {@link setActiveBranches}, and `option git` in the stream) are checked as git checks
  * them, warnings included, and otherwise ignored; `--export-pack-edges`
  * ({@link setExportPackEdges}, or the stream's option) creates its file as git opens it
- * (`a`), which stays empty: no pack, no edges.
+ * (`a`), which stays empty: no pack, no edges; a path that cannot be opened (a directory,
+ * a missing leading directory) is git's `could not open '<path>' for writing` death.
  *
  * Not supported: the statistics report (`--stats`; ours prints none, as `--quiet`) and the
  * crash report file.
@@ -308,7 +321,8 @@ export class FastImportCommand extends PlumbingCommand {
 
   /**
    * `--export-pack-edges=<file>`: the file is created (through {@link setMarksFiles}, as
-   * git opens it to append) and stays empty, since no pack is written.
+   * git opens it to append: no leading directories) and stays empty, since no pack is
+   * written; one that cannot be opened dies as git's `xfopen`.
    */
   setExportPackEdges(path: string): this {
     return this.addCliOption(`export-pack-edges=${path}`);
@@ -501,7 +515,7 @@ export class FastImportCommand extends PlumbingCommand {
         } else if (cmd === "done") break;
         else if (cmd === "alias") await this.parseAlias();
         else if (cmd.startsWith("progress ")) {
-          await this.write(latin1Bytes(`${cmd}\n`));
+          await this.toFrontend(() => this.write(latin1Bytes(`${cmd}\n`)));
           await this.skipOptionalLf();
         } else if (cmd.startsWith("feature ")) await this.parseFeature(cmd.slice(8));
         else if (cmd.startsWith("option git ")) await this.parseOption(cmd.slice(11));
@@ -512,6 +526,8 @@ export class FastImportCommand extends PlumbingCommand {
       if (!this.seenDataCommand) await this.parseArgv();
       if (this.requireDone && this.eof) this.die("stream ends early");
     } catch (e) {
+      // killed by SIGPIPE (common-main.c restores its default): no marks, no ref, no output
+      if (e instanceof FrontendGone) return SIGPIPE_EXIT;
       if (!(e instanceof FastImportDeath)) throw e;
       // die_nicely: the objects stay, the marks are dumped, no ref moves
       await this.dumpMarks().catch(() => undefined);
@@ -807,9 +823,15 @@ export class FastImportCommand extends PlumbingCommand {
    * line per pack it closes; ours writes no pack, so the file is only created.
    */
   private async openPackEdges(path: string): Promise<void> {
-    if (!this.marksFiles) return;
-    if ((await this.marksFiles.read(path)) === undefined) {
-      await this.marksFiles.write(path, new Uint8Array(0));
+    const files = this.marksFilesOrDie();
+    if (files.openToAppend) {
+      const error = await files.openToAppend(path);
+      if (error !== undefined) {
+        const message = `could not open '${path}' for writing: ${error}`;
+        this.die(message, message);
+      }
+    } else if ((await files.read(path)) === undefined) {
+      await files.write(path, new Uint8Array(0));
     }
   }
 
@@ -1942,22 +1964,25 @@ export class FastImportCommand extends PlumbingCommand {
   // ---------------------------------------------------------------- queries
 
   /**
-   * cat_blob_write: one answer, to `--cat-blob-fd`'s stream when set (one chunk, as git's
-   * single write or writev), else to the output.
+   * cat_blob_write: one answer, to `--cat-blob-fd`'s stream when set, else to the output.
+   * Each part is a chunk of its own (git's single `writev` is split by a pipe anyway), so a
+   * blob is never copied to join it with its header.
    */
   private async catBlobWrite(...parts: (string | Uint8Array)[]): Promise<void> {
-    const chunks = parts.map((p) => (typeof p === "string" ? latin1Bytes(p) : p));
-    let bytes = chunks[0] as Uint8Array;
-    if (chunks.length > 1) {
-      bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-      let at = 0;
-      for (const c of chunks) {
-        bytes.set(c, at);
-        at += c.length;
-      }
+    for (const part of parts) {
+      const bytes = typeof part === "string" ? latin1Bytes(part) : part;
+      const writer = this.catBlobWriter;
+      await this.toFrontend(() => (writer ? writer.write(bytes) : this.write(bytes)));
     }
-    if (this.catBlobWriter) await this.catBlobWriter.write(bytes);
-    else await this.write(bytes);
+  }
+
+  /** A write to the frontend; a refused one is the closed pipe ({@link FrontendGone}). */
+  private async toFrontend(write: () => Promise<void>): Promise<void> {
+    try {
+      await write();
+    } catch {
+      throw new FrontendGone();
+    }
   }
 
   private async parseGetMark(p: string): Promise<void> {
