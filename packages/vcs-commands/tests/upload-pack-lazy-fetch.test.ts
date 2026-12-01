@@ -173,6 +173,14 @@ describeGit("upload-pack's lazy fetch of absent promisor objects", () => {
   });
   afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
+  /**
+   * The band-2 messages less pack-objects' progress phases ("Enumerating objects", "Counting
+   * objects"), which come first since upload-pack relays its --progress (git dies inside
+   * "Counting objects", at the missing object's check_object; ours once the phase is done).
+   */
+  const withoutPhases = (messages: string[]) =>
+    messages.filter((m) => !/^(Enumerating|Counting|Compressing) objects/.test(m));
+
   describe("served (servedRepositoryOf)", () => {
     it("without lazyFetch: pack-objects dies as git's under GIT_NO_LAZY_FETCH", async () => {
       seen = [];
@@ -192,7 +200,7 @@ describeGit("upload-pack's lazy fetch of absent promisor objects", () => {
       // pack-objects' death on the progress band, upload-pack's abort as the error
       expect(error).toContain("aborting due to possible repository corruption");
       // pack-objects' stderr on the progress band, as git's promisor_remote_get_direct
-      expect(progress).toEqual([
+      expect(withoutPhases(progress)).toEqual([
         "warning: lazy fetching disabled; some objects may not be available",
         `fatal: could not fetch ${largeOid} from promisor remote`,
       ]);
@@ -285,7 +293,7 @@ describeGit("upload-pack's lazy fetch of absent promisor objects", () => {
         );
       expect(error).toContain("aborting due to possible repository corruption");
       // pack-objects' stderr on the progress band, as git's promisor_remote_get_direct
-      expect(progress).toEqual([
+      expect(withoutPhases(progress)).toEqual([
         "warning: lazy fetching disabled; some objects may not be available",
         `fatal: could not fetch ${largeOid} from promisor remote`,
       ]);
@@ -375,7 +383,7 @@ describeGit("upload-pack's lazy fetch of absent promisor objects", () => {
           .setProgressMessageCallback((m) => progress.push(m))
           .call()
           .catch(() => undefined);
-        expect(progress).toEqual([
+        expect(withoutPhases(progress)).toEqual([
           "warning: lazy fetching disabled; some objects may not be available",
           `fatal: could not fetch ${largeOid} from promisor remote`,
         ]);
