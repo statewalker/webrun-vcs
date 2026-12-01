@@ -410,6 +410,14 @@ export interface FetchClientResult {
    */
   backfilledTags: string[];
   /**
+   * A dry run's tags that backfill_tags' second find_non_local_tags finds again although a
+   * refspec fetched them (`refs/tags/X` mapped to `refs/tags/X`, missing here, its object
+   * here now): a dry run queues no update, so git stores and prints them a second time.
+   * Each with the update git's backfill round would print; empty unless `dryRun` and tags
+   * are auto-followed.
+   */
+  refoundTags: FetchRefUpdate[];
+  /**
    * Tags auto-follow would have created but could not fetch: annotated tags of fetched
    * objects whose tag objects did not come with the pack, over a connection that allows no
    * second request (protocol v0 over a duplex: upload-pack ends after the pack)
@@ -571,6 +579,7 @@ export async function fetchFromConnection(
     })),
     followedTags: [],
     backfilledTags: [],
+    refoundTags: [],
     tagsNotFollowed: [],
     shallow: { before: shallowBefore, after: shallowBefore },
     imports: [],
@@ -1318,6 +1327,30 @@ export async function fetchFromConnection(
     }),
     options,
   );
+  // a dry run queues no update: backfill_tags' second find_non_local_tags also finds the
+  // tags a refspec fetched under their own name (auto-follow skipped them as mapped)
+  if (autoTags && options.dryRun) {
+    const mapped = new Set(planned.map((p) => p.localRef));
+    const refound: PlannedRef[] = [];
+    const seen = new Set<string>();
+    for (const ref of remoteRefs) {
+      if (!ref.oid || !ref.name.startsWith("refs/tags/") || !mapped.has(ref.name)) continue;
+      if (seen.has(ref.name) || (await refStore.get(ref.name))) continue;
+      seen.add(ref.name);
+      if (
+        (await present(ref.oid)) ||
+        (ref.peeled && ref.peeled !== ref.oid && (await present(ref.peeled)))
+      ) {
+        refound.push({ remoteRef: ref.name, localRef: ref.name, oid: ref.oid, force: false });
+      }
+    }
+    if (refound.length > 0) {
+      result.refoundTags = await planRefUpdates(refound, repository, refStore, {
+        force: options.force,
+        lengths,
+      });
+    }
+  }
   // fetch.c do_fetch: a ref update refused (update_local_ref: a non-fast-forward, a tag it
   // would clobber) ends the fetch before backfill_tags: the tags found in the fetched
   // history are neither written nor listed in FETCH_HEAD
