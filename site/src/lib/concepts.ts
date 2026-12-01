@@ -29,7 +29,7 @@ export const conceptPages: ConceptPage[] = [
     slug: "transport",
     label: "The transport",
     summary:
-      "Git's wire protocol v1 and v2: upload-pack and receive-pack as state machines over HTTP or any duplex.",
+      "Git's wire protocol v0, v1 and v2: upload-pack and receive-pack as state machines over HTTP, git://, ssh or any MessagePort or duplex.",
   },
 ];
 
