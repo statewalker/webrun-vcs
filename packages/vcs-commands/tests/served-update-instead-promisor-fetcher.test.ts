@@ -226,7 +226,8 @@ describeGit("a served updateInstead push and the served store's promisor fetcher
 
     // ours refuses that push before the worktree update (statewalker/webrun-vcs#783: its
     // connectivity check does not take promised objects as git's `--exclude-promisor-objects`
-    // does), so the worktree update is run here directly, its objects written into the clone as receive-pack would have
+    // does), so the worktree update is run here directly, its objects written into the clone
+    // as receive-pack would have
     it(`the worktree update itself (${compatibility}): its lazy fetch asks no helper`, async () => {
       const t = setup(true);
       const tree = git(t.src, "rev-parse", "HEAD^{tree}");
