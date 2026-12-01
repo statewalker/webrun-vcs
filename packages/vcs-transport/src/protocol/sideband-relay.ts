@@ -283,3 +283,36 @@ export class SidebandRelay {
     this.scratch = [];
   }
 }
+
+const REMOTE_STDERR = Symbol.for("@statewalker/vcs-transport:remote-stderr");
+
+/**
+ * Records on a failure what the side-band relay had written by then (the server's `remote:`
+ * lines, a band-3 `remote: <message>` last), so a caller can print it before the error as git
+ * does. Only the first note counts; nothing is recorded for empty text or a non-object.
+ */
+export function noteRemoteStderr(error: unknown, text: string | undefined): void {
+  if (!text || typeof error !== "object" || error === null) return;
+  const holder = error as { [REMOTE_STDERR]?: string };
+  if (holder[REMOTE_STDERR] === undefined) holder[REMOTE_STDERR] = text;
+}
+
+/**
+ * What a fetch or push that threw `error` had relayed of the server's side-band messages, as
+ * git writes them to stderr (`FetchResult.remoteStderr` of a run that ended in a band-3
+ * error, say); undefined when there was none.
+ *
+ * @example
+ * ```ts
+ * try { await git.fetch().call(); } catch (e) { stderr.write(remoteStderrOf(e) ?? ""); throw e; }
+ * ```
+ */
+export function remoteStderrOf(error: unknown): string | undefined {
+  // the error itself, or one it wraps (`cause`): commands rethrow transport errors wrapped
+  for (let e = error, depth = 0; typeof e === "object" && e !== null && depth < 8; depth++) {
+    const text = (e as { [REMOTE_STDERR]?: string })[REMOTE_STDERR];
+    if (text !== undefined) return text;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return undefined;
+}

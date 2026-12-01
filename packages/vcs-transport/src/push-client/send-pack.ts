@@ -23,6 +23,11 @@ import {
 import { formatOf, isNullId } from "../protocol/object-format.js";
 import { buildPushCertificate, isValidPushCertNonce } from "../protocol/push-cert.js";
 import { validSessionId } from "../protocol/session-id.js";
+import {
+  noteRemoteStderr,
+  SidebandRelay,
+  type SidebandRelayOptions,
+} from "../protocol/sideband-relay.js";
 import { type AbbrevLengths, abbrevLengthsOf, transportSummaryWidth } from "../summary/index.js";
 import { refnameMatch } from "../utils/index.js";
 import type { ReceivePackConnection } from "./connection.js";
@@ -117,6 +122,11 @@ export interface PushClientOptions {
   quiet?: boolean;
   /** Progress and hook messages from the server (side-band channel 2) */
   onProgress?: (message: string) => void;
+  /**
+   * How {@link PushClientResult.remoteStderr}'s relay masks control characters: git's version
+   * and the remote URL's `sideband.allowControlCharacters` (see `SidebandRelayOptions`)
+   */
+  sidebandRelay?: SidebandRelayOptions;
   /**
    * `core.abbrev` as `parseCoreAbbrev` of vcs-core reads it: the length the summaries'
    * ids start from (-1, the default, for git's automatic length; 40 for full ids). Each is
@@ -241,6 +251,13 @@ export interface PushClientResult {
    * `ok`): the push fails (git exits 1) whatever the refs' statuses say
    */
   reportFailed?: boolean;
+  /**
+   * What git writes to its stderr for the server's side-band messages (send-pack's
+   * `recv_sideband`, sideband.c's `demultiplex_sideband`: each line of a hook's output as
+   * `remote: <line>` plus eight spaces and its CR or LF, a band-3 error as
+   * `remote: <message>`); absent without a side-band answer
+   */
+  remoteStderr?: string;
 }
 
 /**
@@ -606,8 +623,23 @@ async function sendPack(
     result.ok = updates.every((u) => isPushSuccess(u.status));
     return result;
   }
+  const relay = new SidebandRelay("send-pack", options.sidebandRelay);
+  if (caps.has("side-band-64k")) result.remoteStderr = "";
   const report = caps.has("side-band-64k")
-    ? new PktStream(readSidebandPack(answer, options.onProgress))
+    ? new PktStream(
+        (async function* () {
+          try {
+            yield* readSidebandPack(answer, options.onProgress, (packet) => {
+              relay.demultiplex(packet);
+              result.remoteStderr = (result.remoteStderr ?? "") + relay.takeText();
+            });
+          } catch (error) {
+            // a band-3 error: the remote lines relayed so far go with it
+            noteRemoteStderr(error, result.remoteStderr);
+            throw error;
+          }
+        })(),
+      )
     : answer;
   // git's receive_status: a missing or unreadable unpack line is an error, the refs it did not
   // report stay "[remote failure] (remote failed to report status)"

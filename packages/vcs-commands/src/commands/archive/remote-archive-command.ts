@@ -11,12 +11,12 @@ import {
   requestRemoteArchive,
   serveUploadArchive,
 } from "@statewalker/vcs-transport";
-import { isUrlNormalizeError, normalizeUrl, urlMatchedEntries } from "@statewalker/vcs-utils";
 import { GitApiError } from "../../errors/index.js";
 import { RemoteConfigStore } from "../../remote-config/index.js";
 import { TransportCommand } from "../../transport-command.js";
 import { createDuplexPair } from "../local-transport.js";
 import { withRemoteSession } from "../remote-transport.js";
+import { sidebandAllowControlCharacters } from "../sideband-config.js";
 import { ArchiveCommand } from "./archive-command.js";
 import { uploadArchiveWriterOf } from "./upload-archive-writer.js";
 
@@ -185,27 +185,4 @@ export class RemoteArchiveCommand extends TransportCommand<RemoteArchiveResult> 
       },
     );
   }
-}
-
-/**
- * `sideband.allowControlCharacters` as transport.c's `sideband_apply_url_config` reads it for
- * the remote's URL (`sideband.<url>.allowControlCharacters` by urlmatch, the plain key too):
- * the last value read wins, a key without a value is true.
- */
-function sidebandAllowControlCharacters(
-  config: RemoteConfigStore,
-  url: string,
-): string | boolean | undefined {
-  const entries = config.entriesWithPrefix("sideband.") ?? [];
-  const normalized = normalizeUrl(url);
-  const matched = isUrlNormalizeError(normalized)
-    ? entries
-        .filter((e) => e.key.indexOf(".", 9) < 0)
-        .map((entry) => ({ name: entry.key.slice(9), entry }))
-    : [...urlMatchedEntries(entries, "sideband", normalized)];
-  let value: string | boolean | undefined;
-  for (const { name, entry } of matched) {
-    if (name === "allowcontrolcharacters") value = entry.value ?? true;
-  }
-  return value;
 }
