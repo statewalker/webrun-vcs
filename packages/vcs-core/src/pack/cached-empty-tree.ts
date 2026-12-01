@@ -18,13 +18,16 @@ function emptyTreeObject(): GitObject {
   };
 }
 
-type CachedSource = Pick<GitObjects, "get"> & Partial<Pick<GitObjects, "getNow" | "objectFormat">>;
+type CachedSource = Pick<GitObjects, "get" | "has"> &
+  Partial<Pick<GitObjects, "getNow" | "objectFormat">>;
 
 /**
  * `objects` with the format's empty tree readable as git's cached object when the store does
  * not hold it: `get` and `getNow` answer a zero-length tree for it (`header` and `objectType`
  * answer nothing for an absent object, which sends their callers to `get`); everything else,
- * `has` included, is the store's (fsck and gc never see it).
+ * `has` included, is the store's (fsck and gc never see it). As git's `oid_object_info_extended`
+ * finds the cached object before the packs and any promisor fetch, an unstored empty tree is
+ * answered without asking the store's `get` (a lazy-fetch view would fetch, or refuse, it).
  * For pack writing only (`listObjects` + `writePack` of an export).
  *
  * @example
@@ -38,18 +41,22 @@ type CachedSource = Pick<GitObjects, "get"> & Partial<Pick<GitObjects, "getNow" 
 export function withCachedEmptyTree<T extends CachedSource>(objects: T): T {
   const emptyTreeId: ObjectId = objectFormatOf(objects).emptyTreeId;
   const getNow = objects.getNow?.bind(objects);
+  // `has` never fetches: only a stored empty tree is read from the store
+  const cachedUnlessStored = async () =>
+    (await objects.has(emptyTreeId)) ? undefined : emptyTreeObject();
   const overrides: Partial<CachedSource> = {
     async get(id, options) {
-      const o = await objects.get(id, options);
-      return o ?? (id === emptyTreeId ? emptyTreeObject() : undefined);
+      if (id === emptyTreeId) {
+        const cached = await cachedUnlessStored();
+        if (cached) return cached;
+      }
+      return objects.get(id, options);
     },
     ...(getNow
       ? {
           getNow(id, options) {
             if (id !== emptyTreeId) return getNow(id, options);
-            const o = getNow(id, options);
-            if (o instanceof Promise) return o.then((x) => x ?? emptyTreeObject());
-            return o ?? emptyTreeObject();
+            return cachedUnlessStored().then((cached) => cached ?? getNow(id, options));
           },
         }
       : {}),

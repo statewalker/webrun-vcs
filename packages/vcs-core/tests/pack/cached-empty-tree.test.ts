@@ -112,4 +112,25 @@ describe("the cached empty tree in pack exports", () => {
     expect(o?.type).toBe("tree");
     expect(await source.has(stored)).toBe(true);
   });
+
+  // git finds the cached object before the packs and any promisor fetch: a lazy-fetch view's
+  // `get` of the absent empty tree is never asked (it would fetch, or refuse to)
+  it("answers the unstored empty tree without asking the store's get", async () => {
+    const { objects } = repository(SHA1_OBJECT_FORMAT);
+    const asked: string[] = [];
+    const lazy = {
+      objectFormat: SHA1_OBJECT_FORMAT,
+      has: (id: string) => objects.has(id),
+      get: async (id: string) => {
+        asked.push(id);
+        if (!(await objects.has(id))) throw new Error(`could not fetch ${id} from promisor remote`);
+        return objects.get(id);
+      },
+      getNow: (id: string) => lazy.get(id),
+    };
+    const source = withCachedEmptyTree(lazy);
+    expect((await source.get(SHA1_OBJECT_FORMAT.emptyTreeId))?.type).toBe("tree");
+    expect((await source.getNow(SHA1_OBJECT_FORMAT.emptyTreeId))?.size).toBe(0);
+    expect(asked).toEqual([]);
+  });
 });
