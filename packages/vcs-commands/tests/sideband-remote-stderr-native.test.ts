@@ -224,25 +224,36 @@ describeGit("side-band messages as git writes them (remote: lines)", () => {
   for (const version of [0, 2] as const) {
     it(`a band-3 abort after band-2 lines: remoteStderrOf(error) (v${version})`, async () => {
       const failUrl = `git://127.0.0.1:${port}/fail.git`;
-      const nativeDir = twin(version, []);
-      const native = await gitAsync(root, nativeDir, [
-        "fetch",
-        failUrl,
-        "+refs/heads/*:refs/remotes/origin/*",
-      ]);
+      // a v0 upload-pack dies while the client may still be writing: the reset can drop its
+      // last packets (native git then says only "unexpected disconnect"), so the native run is
+      // retried until they come, as lostRefusal does in upload-pack-config-native
+      let native = { status: 0 as number | null, stdout: "", stderr: "" };
+      for (let attempt = 0; attempt < 10; attempt++) {
+        native = await gitAsync(root, twin(version, []), [
+          "fetch",
+          failUrl,
+          "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        if (native.stderr.includes("remote: aborting")) break;
+      }
       expect(native.status).not.toBe(0);
-      const mine = await oursAt(twin(version, []));
-      const error = await mine
-        .fetch()
-        .setRemote(failUrl)
-        .setRefSpecs("+refs/heads/*:refs/remotes/origin/*")
-        .setCompatibility(compatibility)
-        .setTransports(createDefaultTransports({ openSocket: openTcpSocket }))
-        .call()
-        .then(
-          () => undefined,
-          (e: unknown) => e,
-        );
+      // ours meets the same race: retried alike
+      let error: unknown;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const mine = await oursAt(twin(version, []));
+        error = await mine
+          .fetch()
+          .setRemote(failUrl)
+          .setRefSpecs("+refs/heads/*:refs/remotes/origin/*")
+          .setCompatibility(compatibility)
+          .setTransports(createDefaultTransports({ openSocket: openTcpSocket }))
+          .call()
+          .then(
+            () => undefined,
+            (e: unknown) => e,
+          );
+        if (remoteStderrOf(error)?.includes("remote: aborting")) break;
+      }
       expect(error).toBeDefined();
       // the hook's line on band 2, upload-pack's abort on band 3
       expect(native.stderr).toContain("remote: aborting due to possible repository corruption");
