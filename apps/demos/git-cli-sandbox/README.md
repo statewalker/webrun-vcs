@@ -1,5 +1,7 @@
 # Git CLI Sandbox
 
+> **This demo is stale and unmaintained.** It is kept for reference only: it is not updated when the library changes, its known failures are ignored (CLAUDE.md, "Common Pitfalls"), and what this README says about its behaviour may no longer hold. For a maintained tour of the porcelain API over a real `.git` directory see [git-workflow-complete](../git-workflow-complete/) and [02-porcelain-commands](../../examples/02-porcelain-commands/).
+
 ## What it is
 
 A small `git`-like command-line tool (`vcs-git`) built on the porcelain API of `@statewalker/vcs-commands`. It reads and writes a real `.git` directory on disk through `@statewalker/vcs-store-files` and talks to remotes over smart HTTP through `@statewalker/vcs-transport`. It is a sandbox for trying the library against the file system, not a replacement for git.

@@ -36,6 +36,21 @@ export const packagePages: RepoPage[] = [
   pkg("vcs-workspace", "vcs-workspace"),
 ];
 
+/** The private packages that test the public ones (never published), after the public ones. */
+export const testPackagePages: RepoPage[] = [
+  { file: "packages/vcs-testing/README.md", slug: "packages/vcs-testing", label: "vcs-testing" },
+  {
+    file: "packages/vcs-testing-gitea/README.md",
+    slug: "packages/vcs-testing-gitea",
+    label: "vcs-testing-gitea",
+  },
+  {
+    file: "packages/vcs-integration-tests/README.md",
+    slug: "packages/vcs-integration-tests",
+    label: "vcs-integration-tests",
+  },
+];
+
 /** Guides kept in docs/ (Markdown beside the Observable site; package-dependencies.md is a
  * Mermaid diagram, which this site does not render, so the architecture page links to it) and in
  * a package's own docs/ folder. */
@@ -50,9 +65,24 @@ export const guidePages: RepoPage[] = [
     slug: "transports",
     label: "Transports",
   },
+  {
+    file: "packages/vcs-utils/docs/PORT-STREAM.md",
+    slug: "port-stream",
+    label: "Port streams",
+  },
+  {
+    file: "docs/publishing.md",
+    slug: "publishing",
+    label: "Publishing",
+  },
+  {
+    file: "docs/releasing.md",
+    slug: "releasing",
+    label: "Releasing",
+  },
 ];
 
-export const repoPages = [...packagePages, ...guidePages];
+export const repoPages = [...packagePages, ...testPackagePages, ...guidePages];
 
 export const pageHref = (page: RepoPage) => `/docs/${page.slug}`;
 

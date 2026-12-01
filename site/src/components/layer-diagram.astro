@@ -1,44 +1,66 @@
 ---
-// The packages as layers, bottom first: each one depends only on the layers below it
-// (README.md, "The shape"; docs/package-dependencies.md has every edge).
+// The packages as layers, bottom first. `uses` is each package's runtime workspace
+// dependencies, exactly as its package.json lists them (`dependencies`, not devDependencies):
+// keep it in sync when one changes. Every edge points beside or below, never up.
 import { docHref } from "@/lib/docs";
 
 const layers = [
   {
-    name: "Orchestration",
-    items: [
-      {
-        pkg: "vcs-workspace",
-        note: "file sync + versioning: publish, update, checkpoint, restore",
-      },
-    ],
-  },
-  {
-    name: "Commands",
+    name: "API",
     items: [
       {
         pkg: "vcs-commands",
-        note: "the Git API: add, commit, merge, rebase, stash, fetch, push, clone…",
+        note: "the Git API: add, commit, merge, rebase, stash, fetch, push, clone, gc…",
+        uses: ["core", "store-files", "store-mem", "transport", "utils", "working-tree"],
+      },
+      {
+        pkg: "vcs-workspace",
+        note: "file sync + versioning: publish, update, checkpoint, restore",
+        uses: ["core", "transport", "utils", "working-tree"],
       },
     ],
   },
   {
     name: "Transport",
     items: [
-      { pkg: "vcs-transport", note: "wire protocol v1/v2 over HTTP or any duplex" },
-      { pkg: "vcs-transport-adapters", note: "history ↔ transport" },
-      { pkg: "vcs-transport-lfs", note: "Git LFS" },
-      { pkg: "vcs-transport-xet", note: "large objects in chunks" },
-      { pkg: "vcs-transport-httpeers", note: "git over an httpeers mesh" },
+      {
+        pkg: "vcs-transport",
+        note: "wire protocol v0/v1/v2 over HTTP, git://, ssh, ext::, MessagePorts; serving",
+        uses: ["core", "utils"],
+      },
+      {
+        pkg: "vcs-transport-adapters",
+        note: "History → RepositoryFacade, RefStore",
+        uses: ["core", "transport", "utils"],
+      },
+      { pkg: "vcs-transport-lfs", note: "Git LFS", uses: ["utils"] },
+      {
+        pkg: "vcs-transport-xet",
+        note: "Hugging Face Xet, webrun-chunks",
+        uses: ["transport-lfs"],
+      },
+      {
+        pkg: "vcs-transport-httpeers",
+        note: "git and LFS over an httpeers mesh",
+        uses: ["core", "transport", "transport-lfs", "utils"],
+      },
     ],
   },
   {
     name: "Storage",
     items: [
-      { pkg: "vcs-store-files", note: ".git over a FilesApi" },
-      { pkg: "vcs-store-mem", note: "memory" },
-      { pkg: "vcs-store-sql", note: "SQL (sql.js)" },
-      { pkg: "vcs-store-kv", note: "key-value (IndexedDB…)" },
+      {
+        pkg: "vcs-store-files",
+        note: ".git over a FilesApi",
+        uses: ["core", "utils", "working-tree"],
+      },
+      { pkg: "vcs-store-mem", note: "memory", uses: ["core", "utils", "working-tree"] },
+      { pkg: "vcs-store-sql", note: "SQL (sql.js)", uses: ["core", "utils", "working-tree"] },
+      {
+        pkg: "vcs-store-kv",
+        note: "key-value (IndexedDB…)",
+        uses: ["core", "utils", "working-tree"],
+      },
     ],
   },
   {
@@ -46,19 +68,28 @@ const layers = [
     items: [
       {
         pkg: "vcs-working-tree",
-        note: "index, checkout, worktree, status, ignore, merge/rebase state",
+        note: "index, checkout, worktree, status, ignore, attributes, operation state",
+        uses: ["core", "utils"],
       },
     ],
   },
   {
     name: "Core",
-    items: [{ pkg: "vcs-core", note: "objects, refs, packs, History" }],
+    items: [{ pkg: "vcs-core", note: "objects, refs, packs, History", uses: ["utils"] }],
   },
   {
     name: "Utilities",
     items: [
-      { pkg: "vcs-utils", note: "SHA-1, CRC32, zlib, diff, delta, streams" },
-      { pkg: "vcs-utils-node", note: "native zlib, Node files" },
+      {
+        pkg: "vcs-utils",
+        note: "SHA-1, SHA-256, CRC32, zlib, diff, delta, streams, FilesApi helpers",
+        uses: [],
+      },
+      {
+        pkg: "vcs-utils-node",
+        note: "Node adapters: FilesApi, socket ↔ MessagePort, hook runner, signer",
+        uses: ["utils"],
+      },
     ],
   },
 ];
@@ -76,19 +107,24 @@ const layers = [
             href={docHref(`packages/${item.pkg}/README.md`)}
             class:list={[
               "min-w-40 flex-1 rounded-lg border px-3 py-2 text-foreground no-underline transition-colors hover:border-primary/60",
-              i === 1 ? "border-primary/40 bg-primary/10" : "bg-card",
+              i === 0 ? "border-primary/40 bg-primary/10" : "bg-card",
             ]}
           >
             <span class="block font-mono text-[13px] font-medium">{item.pkg}</span>
             <span class="block text-xs text-muted-foreground">{item.note}</span>
+            <span class="mt-1 block font-mono text-[10px] text-muted-foreground/80">
+              {item.uses.length ? `uses ${item.uses.join(", ")}` : "no workspace dependencies"}
+            </span>
           </a>
         ))}
       </div>
     </div>
   ))}
   <figcaption class="pt-2 text-xs text-muted-foreground">
-    Each layer depends only on the layers below it. Files come in through{" "}
-    <code class="font-mono">@statewalker/webrun-files</code> (a <code class="font-mono">FilesApi</code>),
-    so no package touches <code class="font-mono">node:fs</code> except the Node adapter.
+    Each box lists the packages it depends on at run time (<code class="font-mono">vcs-</code>
+    left out); every dependency is in the same layer or below. Files come in through{" "}
+    <code class="font-mono">@statewalker/webrun-files</code> (a <code class="font-mono">FilesApi</code>)
+    and byte streams through <code class="font-mono">MessagePort</code>s, so only
+    <code class="font-mono">vcs-utils-node</code> imports <code class="font-mono">node:*</code>.
   </figcaption>
 </figure>

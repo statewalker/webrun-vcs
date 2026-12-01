@@ -6,7 +6,7 @@ High-level Git commands (add, commit, checkout, merge, rebase, stash, fetch, pus
 
 `@statewalker/vcs-core` and `@statewalker/vcs-working-tree` give you objects, refs, an index and a worktree. A Git operation such as "commit" or "merge" touches all of them in a fixed order: resolve HEAD, write a tree from the index, store a commit, move a branch, update the index and the files. This package holds those multi-step workflows so applications do not re-implement them.
 
-Commands talk only to the `WorkingCopy` interfaces (history, checkout/staging, worktree). The same command code runs over memory, file, or SQL storage, in the browser, Node or a worker. The API copies JGit's command pattern, so names and option sets map to Git and JGit concepts you already know.
+Commands talk only to the `WorkingCopy` interfaces (history, checkout/staging, worktree) and to web APIs (Web Streams, Web Crypto, `fetch`, `MessagePort`). The same command code runs over memory, file, KV or SQL storage, in the browser, Node or a worker. Whatever git would hand to the operating system (running a hook, gpg or ssh-keygen, a credential helper, an fsmonitor daemon) goes through a host callback on the `GitHostEnvironment` (`hookRunner`, `signer`, `verifier`, `fsmonitor`, `openIpcPort`, ...): `@statewalker/vcs-utils-node` provides the Node versions (`createNodeGitHostEnvironment`, `createNodeHookRunner`, `createNodeSigner`, `createNodeVerifier`), and without one the command behaves as git does when the program cannot run. Clean/smudge filters, textconv and merge drivers are callbacks registered on the working copy instead (`filterDrivers`/`installContentFilter`, `installTextconvRunner`, `installMergeDrivers`; a long-running `filter.<d>.process` filter goes through `hookRunner`); without a textconv runner no textconv applies, where git would fail to run the command. The API copies JGit's command pattern, so names and option sets map to Git and JGit concepts you already know; the output, exit statuses and on-disk results follow native git (2.5x by default, 2.43 through `setCompatibility` where the two differ).
 
 ## How to use it: build a `WorkingCopy`, wrap it in `Git`
 
@@ -56,24 +56,50 @@ console.log("Clean:", (await git.status().call()).isClean());
 git.close(); // or `using git = ...`: Git implements Disposable
 ```
 
-For a Git-compatible on-disk repository, build the `WorkingCopy` from the file-backed classes in `@statewalker/vcs-store-files` (for example `GitWorkingCopy`).
+For a Git-compatible on-disk repository, open it with `@statewalker/vcs-store-files` over a `FilesApi`. On Node, `openRepositoryFromEnvironment` finds it as git's setup does (discovery from a directory, or `$GIT_DIR` and the other variables) and gives its worktrees:
 
-`Git` methods:
+```typescript
+import { Git } from "@statewalker/vcs-commands";
+import { openRepositoryFromEnvironment } from "@statewalker/vcs-store-files";
+import {
+  createNodeFilesApi,
+  createNodeGitHostEnvironment,
+  createNodeHookRunner,
+} from "@statewalker/vcs-utils-node/files";
+
+const files = createNodeFilesApi({ rootDir: "/" });
+const environment = createNodeGitHostEnvironment({ hookRunner: createNodeHookRunner() });
+const { worktrees } = await openRepositoryFromEnvironment({ files, cwd: process.cwd(), environment });
+const git = Git.fromWorkingCopy(await worktrees.openCurrent());
+console.log((await git.status().call()).isClean());
+```
+
+`Git.init().setFilesApi(files).setWorktree(true).call()` creates a new on-disk repository the same way `git init` lays it out; without `setFilesApi` it creates an in-memory one.
+
+`Git` methods (each returns a new command object):
 
 | Area | Methods |
 |------|---------|
-| Staging | `add()`, `rm()`, `status()`, `clean()` |
-| Commits | `commit()`, `log()`, `reflog()`, `blame()` |
-| Branches | `branchCreate()`, `branchDelete()`, `branchList()`, `branchRename()`, `branchCopy()`, `checkout()`, `switch()` |
-| Tags | `tag()`, `tagDelete()`, `tagList()` |
-| History | `reset()`, `merge()`, `rebase()`, `cherryPick()`, `revert()` |
+| Staging and worktree | `add()`, `rm()`, `mv()`, `status()`, `clean()`, `restore()`, `sparseCheckout()` |
+| Commits | `commit()`, `log()`, `show()`, `reflog()`, `blame()`, `shortlog()`, `notes(ref?)` |
+| Branches | `branchCreate()`, `branchDelete()`, `branchList()`, `branchRename()`, `branchCopy()`, `branchSetUpstream()`, `branchUnsetUpstream()`, `branchShowCurrent()`, `branchEditDescription()`, `checkout()`, `switch()`, `showBranch()` |
+| Tags | `tag()`, `tagDelete()`, `tagList()`, `verifyTag()`, `mktag()` |
+| Merging and rewriting | `reset()`, `merge()`, `mergeBase()`, `mergeTree()`, `rebase()`, `cherryPick()`, `revert()`, `replay()`, `rerere()`, `fmtMergeMsg()`, `replace()`, `historyReword()`, `historySplit()`, `historyDrop()`, `historyFixup()`, `historySquash()` |
+| Patches | `diff()`, `apply()`, `am()`, `formatPatch()`, `rangeDiff()`, `cherry()`, `patchId()`, `requestPull()` |
 | Bisect | `bisect()`, `bisectStart()`, `bisectState(term)`, `bisectSkip()`, `bisectNext()`, `bisectReset()`, `bisectTerms()`, `bisectLog()`, `bisectReplay()`, `bisectRun()` |
-| Inspection | `diff()`, `describe()` |
-| Remotes | `fetch()`, `push()`, `pull()`, `clone()`, `lsRemote()`, `remoteAdd()`, `remoteRemove()`, `remoteList()`, `remoteSetUrl()` |
-| Stash | `stashCreate()`, `stashApply()`, `stashDrop()`, `stashList()` |
-| Maintenance | `gc()`, `packRefs()`, `fsck()`, `verifyPack()`, `refsMigrate()` (files ⇄ reftable), `refsVerify()`, `refsExists()`, `refsList()`, `refsOptimize()` |
-| Static | `Git.fromWorkingCopy(wc)`, `Git.init()` |
+| Stash | `stashCreate()`, `stashApply()`, `stashPop()`, `stashDrop()`, `stashList()`, `stashShow()`, `stashBranch()`, `stashStore()`, `stashExport()`, `stashImport()` |
+| Worktrees | `worktreeAdd()`, `worktreeList()`, `worktreePrune()`, `worktreeLock()`, `worktreeUnlock()`, `worktreeRemove()`, `worktreeMove()`, `worktreeRepair()` |
+| Submodules | `submoduleAdd()`, `submoduleUpdate()`, `submoduleStatus()`, `submoduleInit()`, `submoduleDeinit()`, `submoduleAbsorbGitDirs()`, `submoduleSync()`, `submoduleSetUrl()`, `submoduleSetBranch()`, `submoduleForeach()`, `submoduleSummary()` |
+| Inspection | `revParse()`, `revList()`, `describe()`, `nameRev()`, `grep()`, `lastModified()`, `forEachRef()`, `showRef()`, `lsTree()`, `lsFiles()`, `catFile()`, `checkIgnore()`, `checkAttr()`, `checkMailmap()`, `checkRefFormat()`, `formatRev()`, `repoInfo()`, `repoStructure()`, `verifyCommit()`, `var()`, `column()`, `stripspace()`, `urlParse()`, `interpretTrailers()` |
+| Plumbing | `readTree()`, `writeTree()`, `checkoutIndex()`, `updateIndex()`, `mergeIndex()`, `mergeOneFile()`, `diffTree()`, `diffIndex()`, `diffFiles()`, `diffPairs()`, `unpackObjects()`, `fastExport()`, `fastImport()`, `archive()` |
+| Remotes | `fetch()`, `fetchMultiple()`, `push()`, `pull()`, `clone()`, `lsRemote()`, `backfill()`, `archiveRemote()`, `remoteObjectInfo()`, `remoteAdd()`, `remoteRemove()`, `remoteRename()`, `remoteList()`, `remoteGetUrl()`, `remoteSetUrl()`, `remoteSetHead()`, `remoteSetBranches()`, `remoteShow()`, `remotePrune()`, `remoteUpdate()` |
+| Bundles | `bundleCreate()`, `bundleVerify()`, `bundleListHeads()`, `bundleUnbundle()` |
+| Repository maintenance | `gc()`, `repack()`, `prune()`, `packRefs()`, `countObjects()`, `showIndex()`, `fsck()`, `verifyPack()`, `maintenanceRun()`, `maintenanceRegister()`, `maintenanceUnregister()`, `maintenanceStart()`, `maintenanceStop()`, `refsMigrate()` (files to reftable and back), `refsVerify()`, `refsExists()`, `refsList()`, `refsOptimize()` |
+| Configuration and hooks | `config()`, `hookRun(name?)`, `hookList(name?)`, `lfsEndpoint()`, `lfsConfig()` |
+| Static | `Git.fromWorkingCopy(wc, { transports? })`, `Git.fromWorktreeAdmin(admin)` (bare repositories, for the `worktree*()` commands and index-only plumbing), `Git.init()` |
 | Components | `workingCopy`, `history`, `checkoutState`, `worktree` |
+
+A few things git has are deliberately left out: the delayed checkout of long-running filters (`can-delay`), `maintenance run --detach` and `git for-each-repo` (the host schedules and backgrounds runs), `fast-import --stats`, git's terminal credential prompt, and pushing to a dumb HTTP server (git's WebDAV `http-push`).
 
 ## Examples
 
@@ -151,7 +177,7 @@ await git.revParse().setPrefix("src").setRevision("HEAD:./a.ts").call(); // rela
 
 Ref names follow git's dwim rules; `@` is HEAD, `@{-N}` the branch left N switches ago, `<ref>@{<n>}` the reflog's nth entry, `<ref>@{<date>}` the ref at that time, `<rev>^{/<regex>}` and `:/<regex>` search commit messages with POSIX extended regexes (`!-` negates). Where git dies, `RevisionError` carries its line (`fatal: no upstream configured for branch 'x'`, `fatal: HEAD does not point to a branch`, `fatal: log for 'main' only has 2 entries`); `revParse()` also returns git's warnings (`warning: log for 'main' only goes back to ...`).
 
-An abbreviated id is looked up as git's `get_short_oid` does it, through the object store's prefix lookup (one loose fan-out directory and a binary search in each pack's idx for the files backend; a prefix scan or key range for the KV and SQL stores). Of several objects sharing the prefix, the one the context needs wins: a committish for `~`, `^`, `^{commit}`, `A..B` and commands that take a commit, a treeish for `<rev>:<path>` and `^{tree}`, else what `core.disambiguate` names (`commit`, `committish`, `tree`, `treeish`, `blob`, `none`). An ambiguity is reported in git's words, its candidates listed as git lists them (tags, commits, trees, blobs), and a ref that is also a short id warns `refname 'x' is ambiguous.` A `describe` name, `<ref>-<n>-g<abbrev>`, reads its abbreviation as a commit (as git 2.5x does, not 2.43, only after a valid ref name and a count). `abbreviateId(workingCopy, id)` abbreviates as git prints ids (`core.abbrev`, auto from the object count, lengthened until unique).
+An abbreviated id is looked up as git's `get_short_oid` does it, through the object store's prefix lookup (one loose fan-out directory and a binary search in each pack's idx for the files backend; a prefix scan or key range for the KV and SQL stores). Of several objects sharing the prefix, the one the context needs wins: a committish for `~`, `^`, `^{commit}`, `A..B` and commands that take a commit, a treeish for `<rev>:<path>` and `^{tree}`, else what `core.disambiguate` names (`commit`, `committish`, `tree`, `treeish`, `blob`, `none`). An ambiguity is reported in git's words, its candidates listed as git lists them (tags, commits, trees, blobs), and a ref that is also a short id warns `refname 'x' is ambiguous.` A `describe` name, `<ref>-<n>-g<abbrev>`, reads its abbreviation as a commit (as git 2.5x does, not 2.43, only after a valid ref name and a count). Printed ids are abbreviated as git prints them (`core.abbrev`, auto from the object count, lengthened until unique).
 
 ```text
 error: short object ID 1a2b is ambiguous
@@ -171,7 +197,7 @@ const { entries } = await git.revList().addRevision("v1.0..HEAD").addRevision("^
 const { lines } = await git.revParse().addArgument("main..feature").call(); // [<feature>, "^<main>"]
 ```
 
-`revList()` walks with `log()`, so its commits come in `log()`'s order, which is not yet git's date order. Arguments are revisions only, as before git's `--` (a name that resolves to nothing is `fatal: bad revision 'x'`).
+`revList()` walks with `log()`, so its commits come in `git log`'s order (newest commit date first, `limit_list` when revisions are excluded; `setOrder()` for `--topo-order` and the others). Arguments are revisions only, as before git's `--` (a name that resolves to nothing is `fatal: bad revision 'x'`).
 
 ### Log and reset
 
@@ -236,6 +262,8 @@ The bisect commands run git 2.5x's `builtin/bisect.c` and `bisect.c`: the weight
 ### Diff and blame output as git prints it
 
 ```typescript
+import { formatBlame, formatBlamePorcelain } from "@statewalker/vcs-commands/results";
+
 // git diff (the index against the worktree), git diff --cached --stat, git diff A B -w -U1
 const patch = await git.diff().callText();
 const stat = await git.diff().setCached(true).callText("stat");
@@ -244,24 +272,25 @@ const ws = await git.diff().setOldTree(a).setNewTree(b)
 
 // git blame --porcelain, and the default output
 const blame = await git.blame().setFilePath("src/main.ts").call();
-process.stdout.write(formatBlamePorcelain(blame));
-process.stdout.write(formatBlame(blame));
+const porcelain = formatBlamePorcelain(blame);
+const text = formatBlame(blame);
 ```
 
 `callText()` prints the patch, `--stat`, `--numstat`, `--shortstat`, `--name-only` or `--name-status` byte for byte as `git diff` does: `diff --git` headers with mode, rename and `index` lines, quoted paths, "Binary files ... differ", hunks from git's xdiff with function lines (default and `diff=<driver>` builtin patterns), renames (`diff.renames`), and the configuration `git diff` reads (`diff.algorithm`, `diff.indentHeuristic`, `diff.context`, `core.quotePath`, ...). Without trees it compares the index with the worktree (`git diff`); with only an old tree, that tree with the worktree. `formatNoIndexDiff` prints `git diff --no-index` for two files. `call()` still returns the changed paths, with renames only on `setRenames(true)`.
 
 A conflicted path is shown as `git diff` shows it: the combined diff of "ours" and "theirs" against the worktree file (`diff --cc`) in the patch, an unmerged entry and stage 2 against the worktree in the other formats, and the plain worktree file against a tree (`git diff A`). A submodule with tracked changes inside reads `Subproject commit <id>-dirty`. Ids are abbreviated as git abbreviates them (`core.abbrev`, the number of packed objects, and lengthened while another object shares the prefix). A revision that names nothing throws, as git refuses it.
 
-`blame()` runs git's blame algorithm: commits newest first, lines passed to the parents through the same xdiff diff, whole-file renames followed (`setFollowRenames(false)` is `--no-follow`), root commits as boundaries unless `setShowRoot(true)`, `-w` and `-L` ranges. `-M`/`-C`, `--reverse` and ignored revisions are not supported. For git's id width in the default output, pass `formatBlame(blame, { autoAbbrev: await blame.autoAbbrev?.() })`.
+`blame()` runs git's blame algorithm: commits newest first, lines passed to the parents through the same xdiff diff, whole-file renames followed (`setFollowRenames(false)` is `--no-follow`), root commits as boundaries unless `setShowRoot(true)`, `-w`, `-L` ranges, moved and copied lines (`setDetectMoves`, `setDetectCopies`: `-M`, `-C`), `--reverse`, `--first-parent`, ignored revisions (`setIgnoreRevs`, `setIgnoreRevsFiles`), `--contents` and textconv (on by default, `setTextconv(false)`). For git's id width in the default output, pass `formatBlame(blame, { autoAbbrev: await blame.autoAbbrev?.() })`.
 
-Remaining differences from `git diff`: `diff.noprefix`, `diff.mnemonicPrefix`, `diff.orderFile`, textconv drivers and `submodule.<name>.ignore` are not read.
+The diff side reads the rest of git's diff configuration too: `diff.noprefix`, `diff.mnemonicPrefix`, `diff.orderFile` (`-O`), `diff.ignoreSubmodules`, textconv (through a runner registered with `installTextconvRunner`; without one no textconv applies) and external diff commands (`GIT_EXTERNAL_DIFF`, `diff.external`, run through the host's `hookRunner`), colors, word diff, `-M`/`-C`/`-B`, pickaxe (`-S`, `-G`) and the plumbing formats of `diffTree()`, `diffIndex()`, `diffFiles()` and `diffPairs()`.
 
 ### Big and binary files in diff, merge and blame
 
 ```typescript
 import { DiffFormatter } from "@statewalker/vcs-commands";
+import { ContentMergeStrategy } from "@statewalker/vcs-commands/results";
 
-const formatter = new DiffFormatter(history.blobs, { bigFileThreshold: 10 * 2 ** 20 });
+const formatter = new DiffFormatter(workingCopy.history.blobs, { bigFileThreshold: 10 * 2 ** 20 });
 const diff = await formatter.format(entry);
 console.log(formatter.toString(diff)); // "Binary files a/video.mp4 and b/video.mp4 differ"
 
@@ -295,19 +324,23 @@ if (!isPushSuccessful(pushed)) console.log(pushed.messages);
 await git.pull().setRemote("origin").setRemoteBranchName("main").call();
 ```
 
-`setRemote()` takes a configured remote name or a URL. Clone writes into the `WorkingCopy` that the `Git` instance wraps, so start from an empty one:
+`setRemote()` takes a configured remote name or a URL. `pull()` is git's: one fetch, then a merge or rebase of what FETCH_HEAD names for merging; diverged histories need `setRebase(...)` or `pull.rebase`/`pull.ff`, as git refuses to guess. Clone writes into the `WorkingCopy` that the `Git` instance wraps, so start from an empty one:
 
 ```typescript
+import { Git } from "@statewalker/vcs-commands";
+
 const cloned = await Git.fromWorkingCopy(emptyWorkingCopy)
   .clone()
   .setURI("https://github.com/user/repo.git")
   .setCredentials({ token: "github_pat_xxx" })
-  .setProgressMonitor((p) => console.log(p.stage, p.current, p.total))
+  .setProgress(({ phase, done, total }) => console.log(phase, done, total))
   .call();
 console.log(cloned.defaultBranch, cloned.headCommit);
 ```
 
-All transport commands share `setCredentials({ username?, password?, token? })`, `setCredentialsProvider(username, password)`, `setHeaders()`, `setTimeout(ms)`, `setProgressMonitor(cb)` and `setProgressMessageCallback(cb)`.
+All transport commands share `setTransports(registry)`, `setCredentials({ username?, password?, token? })`, `setCredentialsProvider(username, password)`, `setCredentialHelper(helper)` (git's `credential.helper` protocol: asked on a 401, told `approve`/`reject`; without one, the configuration's `credential.helper` programs run through the host's `hookRunner`), `setHeaders()`, `setTimeout(ms)`, `setGzipRequests(bool)`, `setWarningCallback(cb)` and `setProgressMessageCallback(cb)` (the server's `remote:` progress lines). `setProgress(monitor)`, which every command has, reports git's own phases (`Receiving objects`, `Resolving deltas`, `Updating files`, ...) with their counts; `setProgressMonitor(cb)` is still accepted but no longer reports anything.
+
+Commands that may reach several remotes named by configuration (`pull()`, `fetchMultiple()`, `remoteShow()`, `remotePrune()`, `remoteUpdate()`, `maintenanceRun()`'s prefetch) extend `GuardedTransportCommand`: static credentials and headers go only to the origins they were given for (those added with `addCredentialOrigin`, else the default remote's), never to another host a remote list names. The submodule commands apply the same rule to the URLs a `.gitmodules` names (`setCredentialsForUrl`/`setHeadersForUrl` answer per URL).
 
 ### Stash
 
@@ -321,9 +354,10 @@ for (const entry of await git.stashList().call()) {
 await git.stashApply().setStashRef("stash@{0}").call(); // StashApplyResult
 await git.stashDrop().setStashRef(0).call(); // a 0-based index, not a ref string
 await git.stashDrop().setAll(true).call();
+await git.stashPop().call(); // apply, then drop when it applied cleanly
 ```
 
-There is no `stashPop()`: call `stashApply()`, then `stashDrop()`.
+`stashPop()`, `stashShow()`, `stashBranch()` and `stashStore()` follow `git stash pop|show|branch|store` (git's stdout through `getOutput()`), and `stashExport()`/`stashImport()` write and read git 2.51's exported stash chain byte for byte. `refs/stash` lives in the common git directory, so linked worktrees share one stash, as in git.
 
 ### Tags
 
@@ -344,15 +378,17 @@ await git.tagDelete().setTags("v0.9.0").call();
 
 ```typescript
 const result = await git.fsck().setRepositoryFiles({ files }).setUnreachable(true).call();
-process.stdout.write(result.output); // "dangling commit 1234…", "missing blob 5678…"
-process.stderr.write(result.errorOutput); // "error in tree 9abc…: duplicateEntries: …"
-process.exitCode = result.exitCode; // git's bits: 1 objects, 2 reachability, 4 packs, 8 refs
+console.log(result.output); // "dangling commit 1234…", "missing blob 5678…"
+console.error(result.errorOutput); // "error in tree 9abc…: duplicateEntries: …"
+console.log(result.exitCode); // git's bits: 1 objects, 2 reachability, 4 packs, 8 refs
 
 const packs = await git.verifyPack().setRepositoryFiles({ files })
   .addPack(".git/objects/pack/pack-1234….idx").setVerbose(true).call();
 ```
 
-`fsck()` prints what `git fsck` prints, in git's order: the object checks use git's message ids and severities (`fsck.<msg-id>` config, `setStrict`), and `missing`, `dangling` and `unreachable` objects come out in the order of git's object hash table. With `setRepositoryFiles` it also reads loose objects from their files and verifies packs (checksums, CRC-32s, hashes); without it, it checks the objects of `history.objects` (memory, KV and SQL stores). By default it reproduces `git fsck --no-references` of git 2.45 and later (HEAD's own checks moved to `git refs verify`, which is not implemented); `setCompatibility("2.43")` reproduces git 2.43, HEAD checks included.
+`fsck()` prints what `git fsck` prints, in git's order: the object checks use git's message ids and severities (`fsck.<msg-id>` config, `setStrict`), and `missing`, `dangling` and `unreachable` objects come out in the order of git's object hash table. With `setRepositoryFiles` it also reads loose objects from their files and verifies packs (checksums, CRC-32s, hashes); without it, it checks the objects of `history.objects` (memory, KV and SQL stores). By default it reproduces `git fsck --no-references` of git 2.45 and later: the ref database checks plain `git fsck` runs first are `git refs verify`, which is `refsVerify()` here; `setCompatibility("2.43")` reproduces git 2.43, HEAD checks included. Over a files repository it also verifies the commit-graph and the multi-pack-index as git's fsck does.
+
+The rest of git's housekeeping is here too, over a files repository: `gc()` is `git gc` (reflog expiry, pack-refs, cruft packs, prune, `worktree prune`, `rerere gc`, the commit-graph, and git's `gc.pid` lock), `repack()` covers `-a`/`-A`/`-d`/`-k`, `--cruft`, `--geometric`, `--write-midx` (incremental layers too), bitmaps and delta islands, `prune()`, `countObjects()` and `showIndex()` are the plumbing of the same names, and `maintenanceRun()` runs git's maintenance tasks in the foreground (`maintenanceStart()`/`maintenanceStop()` hand the schedule to the host's `maintenanceScheduler`). `refsMigrate()` switches a repository between the files and reftable ref storages.
 
 ### Errors
 
@@ -398,39 +434,48 @@ Every command extends `GitCommand<T>`. Remote commands extend `TransportCommand<
 
 A command records options in fields and `call()` acts on them. Running it twice would reuse half-consumed state (a resolved upstream, a parsed refspec list), so `call()` marks it spent. A second call throws `Command CommitCommand has already been called`. After `git.close()`, every factory method throws `Git instance is closed`. Closing `Git` does not close the underlying stores.
 
-### How refs are resolved
+### How revisions are resolved
 
-`resolveRef()` tries, in order: the name as given (`refs/heads/main`, `HEAD`), `refs/heads/<name>`, `refs/tags/<name>`, `refs/remotes/<name>`, `refs/remotes/<name>/HEAD`, then a full commit id. A leading `@{-N}` is the branch (or detached commit) the Nth most recent `checkout: moving from` line of HEAD's reflog left, as git's `interpret_nth_prior_checkout` reads it (`@{-1}~1` works too). Names containing `~` or `^` are walked through parents (`HEAD~2`, `HEAD^2`). Annotated tags are peeled to commits. Abbreviated commit ids are not resolved; they fail with `Ref not found: <name>`.
+Every command resolves names through one revision resolver, git's `get_oid`: dwim ref names, abbreviated ids (with `core.disambiguate` and git's ambiguity lines), `@{-N}`, `@{u}`, `@{push}`, reflog selectors, `~`, `^`, peeling, `:/<regex>` and `<rev>:<path>` (see [Revisions](#revisions)). A command that wants a commit peels tags and refuses a tree or blob with git's lines (`error: object <id> is a tree, not a commit`, `fatal: ...`); a name that resolves to nothing throws `RefNotFoundError` or the command's own git line.
 
-### Remote commands use smart HTTP only
+### How remote commands reach a remote
 
-`fetch`, `push`, `pull`, `clone` and `lsRemote` call the Git smart HTTP client in `@statewalker/vcs-transport`, which uses the global `fetch`. Received packs are imported into `workingCopy.history`. Remotes are stored as `[remote "<name>"]` entries in `WorkingCopy.config` (`.git/config` for a file-backed working copy), so `remoteAdd()` must run on the same `WorkingCopy` before `setRemote("origin")` can resolve. A name that is not configured is passed to the transport as if it were a URL, so a typo shows up as a network error, not as `Invalid remote: <name>`.
+`fetch`, `push`, `pull`, `clone`, `lsRemote` and the other remote commands pick a transport by the URL (after `url.<base>.insteadOf` and `protocol.<name>.allow`): paths and `file://` URLs use git's local transport, served in process; a regular file holding a bundle is a bundle remote; anything else goes through the `GitTransportRegistry` of `setTransports()` or `Git.fromWorkingCopy(wc, { transports })`. `createDefaultTransports()` from `@statewalker/vcs-transport` registers smart and dumb HTTP over the global `fetch`; give it `openSocket` for `git://`, `exec` for SSH and `extExec` for `ext::`, each a host callback returning a `MessagePort` or duplex (on Node, `connectSocketPort` from `@statewalker/vcs-utils-node/files`). The client speaks protocol v0, v1 and v2 (`protocol.version`), reads `http.*` settings per URL, and handles shallow and partial clones (`setFilter`, with lazy fetches of promised objects through `installPromisorFetcher`), bundle URIs, packfile URIs, push certificates (`setSigned`) and SHA-256 repositories.
+
+Received packs are imported into `workingCopy.history`. Remotes are stored as `[remote "<name>"]` entries in `WorkingCopy.config` (`.git/config` for a file-backed working copy), so `remoteAdd()` must run on the same `WorkingCopy` before `setRemote("origin")` can resolve. A name that is not configured is taken as a URL, as git takes it, so a typo shows up as a transport error.
+
+### Serving a repository
+
+`servedRepositoryOf(opened, options?)` turns a repository opened with `Worktree.openRepository` into the `ServedRepository` that `@statewalker/vcs-transport`'s servers take (`serveGitConnection`, `createGitDaemon`, `createServedFetchHandler` for smart and dumb HTTP): its config's `receive.*`, `uploadpack.*` and hidden refs, the branches its worktrees have checked out, its receive hooks (`options.hooks`), and `git upload-archive`. A served upload-pack never fetches promised objects lazily unless `options.lazyFetch` allows it.
 
 ### What breaks, and how it looks
 
 - `push().call()` does not throw on rejection. Check `isPushSuccessful(result)` or each `remoteUpdates[i].status`. `push().callOrThrow()` throws `NonFastForwardError` or `PushRejectedException` instead.
 - Merge conflicts are not thrown: `merge()` returns `status: MergeStatus.CONFLICTING` with `conflicts`. Only some merges throw, for example `Cannot fast-forward merge; branches have diverged` with `FastForwardMode.FF_ONLY`, or `No merge base found`.
 - A `WorkingCopy` without history or staging fails at first use with `WorkingCopy.history is required for commands` or `WorkingCopy.checkout.staging is required for commands`.
-- Writing files with no worktree fails with `Worktree not available for file writes`.
+- A command that needs a worktree, run on a bare repository's working copy (`Git.fromWorktreeAdmin`), fails as git does: `fatal: this operation must be run in a work tree`.
 - Commands that need a commit in an empty repository fail with `HEAD cannot be resolved` (`NoHeadError`).
 - `commit()` without a message fails with `Commit message is required`; with unresolved conflicts, `Cannot commit with unresolved conflicts`.
+- Where git dies, many commands throw a `GitApiError` whose message is git's own stderr lines; plumbing commands (`catFile()`, `lsFiles()`, `lsTree()`, `showRef()`, ...) and the helpers returning `PlumbingTextOutput` give git's exit status and stderr instead of throwing.
 
 ### Constraints
 
-- `status()` reads as `git status` does: HEAD against the index, the worktree against the index (`modified`, `missing`, `untracked`), renames (`renamed`, as `status.renames=true`; `setRenames(false)` is `--no-renames`) and the content of populated submodules (`setIgnoreSubmodules()`). `formatStatusPorcelain(status, 1 | 2)` prints `--porcelain[=v2] --untracked-files=all`. Copies (`status.renames=copies`) are detected as renames only.
+- `status()` reads as `git status` does: HEAD against the index, the worktree against the index (`modified`, `missing`, `untracked`), renames (`renamed`, as `status.renames=true`; `setRenames(false)` is `--no-renames`; `status.renames=copies` gives copies), the content of populated submodules (`setIgnoreSubmodules()`), and the untracked files in git's `normal` mode unless `setUntrackedFiles("all")`. `formatStatusPorcelain(status, 1 | 2)` prints `--porcelain[=v2]`, `callText()` the long format.
 - `stashCreate()` on a working copy with an index and a worktree uses a built-in provider; `setWorkingTreeProvider(provider)` replaces it.
-- `merge()` with several heads (`include("a").include("b")`) is an octopus, as git's octopus strategy; with several merge bases it builds git's virtual merge base. Merge drivers named by the `merge` attribute are callbacks registered with `installMergeDrivers(workingCopy, { name: createMergeDriver(fn) })`: git's `merge.<driver>.driver` shell command is not run.
-- `fetch()` passes only `setProgressMessageCallback()` to the transport; `setProgressMonitor()` has effect on `clone()` only.
-- `Git.init()` (an `InitCommand`) always creates an in-memory history. `setFilesApi()` only backs the worktree when `setWorktree(true)` is set. Its `InitResult` has `git`, `workingCopy`, `repository`, `initialBranch`, `bare` and `gitDir`.
+- `merge()` with several heads (`include("a").include("b")`) is an octopus, as git's octopus strategy; with several merge bases it builds git's virtual merge base. Merge drivers named by the `merge` attribute are host callbacks registered with `installMergeDrivers(workingCopy, { name: createMergeDriver(fn) })`; each gets git's configured `merge.<driver>.driver` as `command`, for a host that runs commands to run it. Filter and textconv drivers work the same way (`installContentFilter`, `installTextconvRunner`), and a `filter.<driver>.process` long-running filter is spoken to through the hook runner's `start`.
+- `FetchResult.remoteStderr` and `PushResult.remoteStderr` hold the server's side-band messages as git writes them to stderr (`remote: <line>` plus eight spaces, each line's own CR or LF, control characters masked as git 2.55+ masks them under `sideband.allowControlCharacters`, raw under 2.43 compatibility). A fetch or push that throws (a band-3 error) carries the same text, read with `remoteStderrOf(error)` (vcs-transport). `PushResult.messages` keeps the raw payloads, and `fetchOutputText`/`pushOutputText` leave the remote lines out.
+- `Git.init()` (an `InitCommand`) creates an in-memory repository, or with `setFilesApi()` one on disk laid out as `git init` lays it out (`setBare`, `setInitialBranch`, `setObjectFormat("sha256")`, `setRefFormat("reftable")`, `setShared`, `setTemplate`, `setSeparateGitDir`). Its `InitResult` has `git`, `workingCopy`, `repository`, `initialBranch`, `bare`, `gitDir`, and git's `hints`, `warnings`, `reinitialized` and `shared`.
 - `stashDrop().setStashRef(n)` takes an index; without reflog support only index 0 is valid.
 
 ### Dependencies and why
 
-- `@statewalker/vcs-core`: object stores, refs, commit/tree serialization.
-- `@statewalker/vcs-working-tree`: `WorkingCopy`, `Checkout`, `Staging`, `Worktree` interfaces and memory implementations.
-- `@statewalker/vcs-transport`: smart HTTP fetch, push, clone, ls-remote.
-- `@statewalker/vcs-store-files`, `@statewalker/vcs-store-mem`: used by `InitCommand` to build a default worktree and staging.
-- `@statewalker/vcs-utils`: hashing and byte helpers.
+- `@statewalker/vcs-core`: object stores, refs, packs, commit/tree serialization.
+- `@statewalker/vcs-working-tree`: `WorkingCopy`, `Checkout`, `Staging`, `Worktree` interfaces, the `GitHostEnvironment` and memory implementations.
+- `@statewalker/vcs-transport`: the fetch, push and serve protocols and their connectors.
+- `@statewalker/vcs-store-files`: the git-compatible files backend (configuration, refs, index, packs, gc) the commands drive over a `FilesApi`.
+- `@statewalker/vcs-store-mem`: in-memory staging for `InitCommand` and the temporary indexes some commands build.
+- `@statewalker/vcs-utils`: hashing, compression, regexes, dates and byte helpers.
+- `@statewalker/webrun-rpc`: `duplexOverPort`, the stream over a `MessagePort` that the fsmonitor daemon client speaks.
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the class hierarchy and extension points.
 
