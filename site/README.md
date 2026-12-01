@@ -23,12 +23,12 @@ changing one (the README's "What will surprise you" applies here too).
 | --- | --- |
 | `src/styles/global.css` | Design tokens (shadcn/ui variable contract), light + dark: cellb.dev's structure, a Git orange |
 | `src/components/ui/` | shadcn-style primitives as Astro components: `button`, `badge`, `card`, `tabs` |
-| `src/components/` | `header`, `footer`, `logo`, `theme-toggle`, `icon`, `code-block` (Shiki + copy), `layer-diagram` (the packages as layers) |
+| `src/components/` | `header`, `footer`, `logo`, `theme-toggle`, `icon`, `code-block` (Shiki + copy), `layer-diagram` (the packages as layers, each with its runtime workspace dependencies: update its `uses` lists when a package's `dependencies` change) |
 | `src/layouts/` | `base` (theme bootstrap, header/footer) and `docs` (sidebar) |
 | `src/pages/` | Home, `/docs` (getting started), `/docs/architecture`, `/docs/concepts/…` (what the examples show, explained), `/docs/examples` (the repository's apps and demos), `/docs/[...slug]` (the repository's Markdown), `/examples` and `/examples/<name>` (live examples), `/examples/playground` |
 | `src/examples/` | The live examples: one module per example (`export default async function (out: Output)`), and `runner.ts`, the pages' client that imports and runs them |
 | `src/playground/` | The playground: `repository.ts` (an in-memory working copy behind a few verbs) and `playground.ts` (the page) |
-| `src/lib/docs.ts` | Which repository Markdown files become which `/docs/…` pages (the packages' READMEs, `docs/example-applications.md`) |
+| `src/lib/docs.ts` | Which repository Markdown files become which `/docs/…` pages: the public packages' READMEs, the private test packages' READMEs (a "Test infrastructure" sidebar group), and the guides (`docs/example-applications.md`, `docs/publishing.md`, `docs/releasing.md`, `packages/vcs-transport/docs/transports.md`, `packages/vcs-utils/docs/PORT-STREAM.md`) |
 | `src/lib/examples.ts`, `src/lib/apps.ts` | The live examples' titles, notes and the concept sections each links to; the repository's tutorials and demos |
 | `src/lib/concepts.ts` | The concept pages, for the sidebar and the concepts index |
 | `scripts/check-examples.mjs` | Serves `dist/`, opens each example page in Chromium, presses Run and fails on a failed run or a page error; then drives the playground through a branch, two commits and a merge (run in `site.yml`) |
