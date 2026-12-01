@@ -21,7 +21,7 @@ No peer dependencies. One entry point, `@statewalker/vcs-transport-adapters` (ES
 | `BlobStore` + `KvStore` from `@statewalker/webrun-storage` | `createStorageRepositoryFacade({ objects, refs })` | `{ facade, refStore }` ready for fetch/push/serve |
 | A `History` and a `SerializationApi` | `createVcsRepositoryFacade({ history, serialization })` | `RepositoryFacade` |
 
-`VcsRepositoryFacade` is the class behind `createVcsRepositoryFacade`. For refs over a core `Refs`, use `createTransportRefStore(refs)` from `@statewalker/vcs-transport`.
+`VcsRepositoryFacade` is the class behind `createVcsRepositoryFacade`. For refs over a core `Refs`, use `createTransportRefStore(refs)` from `@statewalker/vcs-transport`. For a git repository on disk, `@statewalker/vcs-transport`'s own `createRepositoryFacade({ history })` (or vcs-commands' `servedRepositoryOf` for a served one) is the fuller facade (partial clone filters, `sparse:oid`, promisor packs and objects); the adapters here are the small bridge for other stores.
 
 ## Examples
 
@@ -51,9 +51,11 @@ const result = await fetchOverDuplex({
 ### RepositoryFacade from a History
 
 ```typescript
-import { DefaultSerializationApi } from "@statewalker/vcs-core";
+import { createMemoryHistory, DefaultSerializationApi } from "@statewalker/vcs-core";
 import { createVcsRepositoryFacade } from "@statewalker/vcs-transport-adapters";
 
+const history = createMemoryHistory();
+await history.initialize();
 const serialization = new DefaultSerializationApi({ history });
 const facade = createVcsRepositoryFacade({ history, serialization });
 
@@ -77,7 +79,8 @@ for await (const chunk of facade.exportPack(new Set([tipOid]), new Set())) {
 ### Constraints
 
 - `createVcsRepositoryFacade` returns only a `RepositoryFacade`. For its refs, wrap the core `Refs` with `createTransportRefStore` from `@statewalker/vcs-transport`; `createStorageRepositoryFacade` returns both.
-- `VcsRepositoryFacade.exportPack` passes `thin`, `shallow` and `ofsDelta` on to the `SerializationApi` and ignores `includeTag` and `filterSpec`.
+- `VcsRepositoryFacade.exportPack` passes `thin`, `shallow`, `ofsDelta` and `includeTag` (the candidates upload-pack gives, else the repository's `refs/tags/*`) on to the `SerializationApi`, and ignores `filterSpec`: a server that offers partial clones uses vcs-transport's `createRepositoryFacade`.
+- `createVcsRepositoryFacade({ history, serialization, bare })`: `bare: false` makes receive-pack refuse to update the checked-out branch (`branch is currently checked out`), as git's non-bare repositories do.
 
 ### What failures look like
 

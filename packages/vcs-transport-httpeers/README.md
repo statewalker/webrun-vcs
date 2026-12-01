@@ -76,6 +76,8 @@ the token sent only to that peer. `call(peer)` returns a webrun caller `Duplex` 
 member whose own `fetch` already reaches peers passes `fetchImpl` and `peerUrl` instead:
 
 ```typescript
+import { createHttpeersConnector } from "@statewalker/vcs-transport-httpeers";
+
 createHttpeersConnector({ token, fetchImpl: member.fetch, peerUrl: (peer) => `http://local/${edgeKey}/${peer}` });
 ```
 
@@ -126,6 +128,7 @@ give `guard` httpeers-access's `guardStream`; it is called with each authorized 
 
 ```typescript
 import { createRevocations, guardStream } from "@statewalker/httpeers-access";
+import { meshGitDuplexHandler } from "@statewalker/vcs-transport-httpeers";
 
 const revocations = createRevocations(); // the hub's revocations, kept in sync
 meshGitDuplexHandler({
@@ -149,6 +152,7 @@ token: without `issuedAt` a peer revoked once stays refused, even with a token m
 ### Download one LFS object from several peers
 
 ```typescript
+import { createFilesLfsStore } from "@statewalker/vcs-transport-lfs";
 import { lfsSwarmDownload, meshRemoteFetch } from "@statewalker/vcs-transport-httpeers";
 
 const result = await lfsSwarmDownload(
@@ -277,3 +281,15 @@ verified object, or a copy it sent whole that failed to verify.
   (`Content-Range`, resumable across peers) are not implemented, because the LFS stores keep
   partials only as an appended prefix.
 - tus uploads are not supported.
+
+## Dependencies
+
+- `@statewalker/vcs-transport`: the smart-HTTP server (`createFetchHandler`), the native server (`serveGitConnection`), the fetch and push clients and the connector types.
+- `@statewalker/vcs-transport-lfs`: `serveLfs`, the LFS stores and the download client the swarm builds on.
+- `@statewalker/httpeers-access`: verifying membership tokens and evaluating the rules.
+- `@statewalker/httpeers-core`: the mesh's header names (`x-httpeers-token`, the bound peer).
+- `@statewalker/webrun-http-streams`, `@statewalker/webrun-streams`: Fetch exchanges over a webrun `Duplex` (`servePeerConnection`, `peerFetch`).
+- `@statewalker/vcs-core`: ref name validation for the own-namespace check.
+- `@statewalker/vcs-utils`: the incremental SHA-256 that verifies swarm downloads.
+
+`@statewalker/httpeers-libp2p` is not a dependency: `meshGitDuplexHandler` and `openStream` only match its shapes.

@@ -4,6 +4,8 @@
 
 The port-stream module provides bidirectional streaming over `MessagePortLike` with byte-based sub-stream ACK backpressure. Blocks are sent until `chunkSize` bytes are reached, then acknowledgment is requested before continuing. This reduces round-trip overhead while still preventing memory exhaustion.
 
+It lives in `@statewalker/vcs-utils/streams` and uses only web APIs (`MessageChannel`, `MessagePort`, `ArrayBuffer`), so it runs in browsers, workers and servers alike. The git transports do not use it: their byte streams over a `MessagePort` (git://, the fsmonitor daemon's IPC, the Node socket adapter `socketMessagePort` in `@statewalker/vcs-utils-node/files`) go through `@statewalker/webrun-rpc`'s `duplexOverPort`. This module is a smaller, self-contained protocol for application code that wants a byte stream with backpressure over any `MessagePortLike` (a native port, a WebRTC data channel, a WebSocket adapter).
+
 ## API Reference
 
 ### MessagePortLike Interface
@@ -42,13 +44,13 @@ type MessagePortEventType = "message" | "close" | "error";
 Core functions for streaming data over MessagePort:
 
 ```typescript
-async function writeStream(
+declare function writeStream(
   port: MessagePortLike,
   stream: AsyncIterable<Uint8Array>,
   options?: PortStreamOptions
 ): Promise<void>;
 
-function readStream(port: MessagePortLike): AsyncGenerator<Uint8Array>;
+declare function readStream(port: MessagePortLike): AsyncGenerator<Uint8Array>;
 
 interface PortStreamOptions {
   /** Byte threshold for sub-stream splitting (default: 64KB) */
@@ -65,7 +67,7 @@ interface PortStreamOptions {
 Create a bidirectional stream over a MessagePortLike:
 
 ```typescript
-function createPortStream(
+declare function createPortStream(
   port: MessagePortLike,
   options?: PortStreamOptions
 ): PortStream;
@@ -87,7 +89,7 @@ interface PortStream {
 Factory for creating ACK wait functions:
 
 ```typescript
-function createAwaitAckFunction(
+declare function createAwaitAckFunction(
   port: MessagePortLike,
   options?: { ackTimeout?: number; signal?: AbortSignal }
 ): () => Promise<void>;
@@ -100,7 +102,7 @@ If no ACK arrives within `ackTimeout`, the returned promise rejects with `Timeou
 Transform stream that splits into byte-based sub-streams and awaits ACK between them:
 
 ```typescript
-async function* sendWithAcknowledgement(
+declare function sendWithAcknowledgement(
   stream: AsyncIterable<Uint8Array>,
   awaitAck: () => Promise<void>,
   options?: { chunkSize?: number }
@@ -112,7 +114,7 @@ async function* sendWithAcknowledgement(
 Wrap a native `MessagePort` as `MessagePortLike`:
 
 ```typescript
-function wrapNativePort(port: MessagePort): MessagePortLike;
+declare function wrapNativePort(port: MessagePort): MessagePortLike;
 ```
 
 ### createPortStreamPair
@@ -120,9 +122,17 @@ function wrapNativePort(port: MessagePort): MessagePortLike;
 Create a connected pair of PortStreams for testing:
 
 ```typescript
-function createPortStreamPair(
+declare function createPortStreamPair(
   options?: PortStreamOptions
 ): [PortStream, PortStream];
+```
+
+### sendEndMessage
+
+Send END on a port, for a graceful close while a `writeStream` may still be running (the receiver's `readStream` ends):
+
+```typescript
+declare function sendEndMessage(port: MessagePortLike): void;
 ```
 
 ## Binary Protocol Specification

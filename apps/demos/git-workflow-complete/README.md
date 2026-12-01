@@ -105,19 +105,19 @@ for (const entry of diff) {
 
 ### Maintenance, checkout and verification
 
-Step 07 runs `git.gc().setPackRefs(true).call()` and prints loose-object and pack-file counts before and after. Step 08 checks out the first commit by id (`git.checkout().setName(firstCommit.id)`) and lists the staging entries. Step 09 loads each staged blob, compares it with the content written in step 02, calls `git.status()`, and checks out `main` again.
+Step 07 runs `git.gc().setPackRefs(true).call()` and prints loose-object and pack-file counts before and after: the 60 loose objects go into one pack and the refs into `packed-refs`. Step 08 checks out the first commit by id (`git.checkout().setName(firstCommit.id)`), which detaches HEAD, rewrites the changed files and removes the ones the first commit lacks, and lists the staging entries. Step 09 loads each staged blob, compares it with the content written in step 02, calls `git.status()`, and checks out `main` again.
 
 ## Why it is the way it is
 
-- **Porcelain only.** The demo exists to show the command builder API (`git.<command>().setX().call()`) end to end, so it uses no low-level store calls and no native git.
+- **Porcelain only.** The demo exists to show the command builder API (`git.<command>().setX().call()`) end to end, so it uses no low-level store calls and no native git. Storage still goes through the portable `FilesApi`; the Node one (`createNodeFilesApi`) is the only Node-specific piece.
 - **Steps share in-process state.** Each step reads `git`, `files` and the recorded commits from the `state` object in `shared/index.ts`. That keeps every step file short, at the cost that steps cannot run on their own (see below).
 - **`FileStagingStore` for the index.** The index is written to `.git/index` in Git's binary format rather than held in memory.
 
 ## What will surprise you
 
-- **`test-workflow-repo/` is not a Git repository on disk.** `Git.init()` always creates an in-memory history; `setFilesApi()` only backs the working tree. After a run the directory contains the working files and `.git/index`, nothing else. `git log` inside it fails with `fatal: not a git repository`.
-- **Step 07 finds nothing to pack.** Because objects never reach disk, it prints `Loose objects: 0`, `Pack files: 0` and `Refs packed: no`, then a note that full object packing is not done by `git.gc()`.
-- **Step 08 does not rewrite the files on disk.** The checkout reports `Files updated: 0`; it changes HEAD and the staging area. Step 09 verifies staged blobs, not files on disk.
+- **`test-workflow-repo/` is a real Git repository.** `Git.init().setFilesApi(files)` writes a standard `.git` directory (objects, refs, config, index) through the FilesApi, so native git reads the result: `git -C test-workflow-repo log --oneline` shows the merge on top, and `git fsck` is clean.
+- **Step 07's closing note is stale.** After a gc that packed every object (`Loose objects: 0`, `Pack files: 1`), the script still prints "git.gc() currently focuses on packing refs. Full object packing requires native git or extended GCController." `git.gc()` is git gc: it packs refs, repacks objects, prunes and writes the commit-graph.
+- **Step 09 verifies staged blobs, not files on disk.** It compares the blobs the index names with the contents step 02 wrote, then checks out `main` again.
 - **`step:NN` scripts other than `step:01` fail on their own.** Each runs in a fresh process with empty state, so step 02 and later throw `Repository not initialized. Run step 01 first.` and the script prints `✗ Step NN failed:` and exits 1. Use `start` to run the full sequence.
 - **Each run deletes `test-workflow-repo/` first.** Step 01 removes the directory recursively before re-creating it.
 - **Run through `pnpm --filter`, the directory lands in the app folder.** pnpm runs the script with the package directory as the working directory, so the output is `apps/demos/git-workflow-complete/test-workflow-repo/`.

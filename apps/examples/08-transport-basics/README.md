@@ -57,7 +57,7 @@ for (const [name, id] of refs) {
 Output of the run (GitHub advertises every pull request as `refs/pull/<n>/head` and `refs/pull/<n>/merge`, so the list is long):
 
 ```
-Found 3734 refs:
+Found 4156 refs:
 
 Branches:
   master                         7fd1a60b
@@ -69,8 +69,6 @@ Other:
   refs/pull/1/head               7044a8a0
   ...
 ```
-
-The `HEAD` id in this output is wrong; see "What will surprise you".
 
 **Key APIs:**
 - `lsRemote(url, options?)` - `Promise<Map<string, string>>`
@@ -95,7 +93,8 @@ Output of the run:
 ```
 Checking: https://github.com/nonexistent-user-12345/nonexistent-repo.git
   Accessible: false
-  Error: HTTP error 401: Unauthorized
+  Error: remote: Repository not found.
+fatal: Authentication failed for 'https://github.com/nonexistent-user-12345/nonexistent-repo.git/'
 ```
 
 ### A clone is a fetch into an empty repository
@@ -132,6 +131,8 @@ for (const update of result.refUpdates) console.log(`  ${update.summary} ${updat
 The same call against the same repository offers the local refs' history as `have` lines (git's negotiator: newest commits first, in growing batches), so the server sends only the objects the repository lacks. Right after the clone that is none, and every ref is `[up to date]`.
 
 ```typescript
+import { fetch } from "@statewalker/vcs-transport";
+
 const again = await fetch({ url: REPO_URL, ...local, refspecs: ["+refs/heads/*:refs/remotes/origin/*"] });
 console.log(`Haves sent: ${again.stats.haves}, objects received: ${again.packObjects}`);
 ```
@@ -161,8 +162,8 @@ The client speaks the Git smart-HTTP protocol to the server's upload-pack servic
 ## What will surprise you
 
 - **No network, no results.** Offline, every operation prints `[!] <name> failed: <message>` followed by `(This may be a network or transport layer issue)`, the run ends with `Example finished with 0/5 operations successful.`, and the exit code is still 0. Behind a proxy, `globalThis.fetch` must be able to reach github.com.
-- **A missing repository looks like an auth failure.** GitHub answers 401 for repositories that do not exist, so `lsRemote()` throws `HTTP error 401: Unauthorized`, not 404. Other HTTP failures throw `HTTP error <status>: <statusText>`; a `timeout` throws `Request timeout`.
-- **The ref listing is long, the clone is not.** `lsRemote()` lists all 3734 refs (mostly `refs/pull/*`); `fetch()` asks only for the refspecs' refs (branches, and tags), so pull-request objects are not downloaded.
+- **A missing repository looks like an auth failure.** GitHub answers 401 for repositories that do not exist, so `lsRemote()` throws git's remote-curl lines: the server's `text/plain` body as `remote: ` lines, then `fatal: Authentication failed for '<url>/'` (an `AuthenticationError`), not a 404. A 404 gives `fatal: repository '<url>/' not found`, other statuses `fatal: unable to access '<url>/': The requested URL returned error: <code>`; a `timeout` throws `Request timeout`.
+- **The ref listing is long, the clone is not.** `lsRemote()` lists every advertised ref (4156 when this was written) (mostly `refs/pull/*`); `fetch()` asks only for the refspecs' refs (branches, and tags), so pull-request objects are not downloaded.
 - **The banner mentions push.** The banner reads "Clone, fetch, and push operations", but the example does not push.
 
 ## Reference
