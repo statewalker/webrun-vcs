@@ -117,6 +117,7 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
 
 /** How git names a bare repository's index file in its messages (repo->index_file). */
 function indexDisplayPath(admin: WorktreeAdmin): string {
+  if (admin.indexFileName !== undefined) return admin.indexFileName;
   const location = admin.staging?.indexLocation?.()?.path;
   const gitDir = admin.bareRepository?.getGitDir?.();
   if (location === undefined || gitDir === undefined) return "./index";

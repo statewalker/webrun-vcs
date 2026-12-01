@@ -9,7 +9,15 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -612,4 +620,76 @@ describeGit("a corrupt index in a bare repository against native git", () => {
       expect(outcome, reader.args.join(" ")).toBeDefined();
     }
   });
+});
+
+// statewalker/webrun-vcs#756: the fatal line names the index as setup spelled it (git's
+// repo_get_index_file): `$GIT_INDEX_FILE` verbatim, else the git directory as setup set it
+// plus `/index` (`.` at the bare directory, the absolute path once discovery climbed or for
+// an absolute `$GIT_DIR`, `$GIT_DIR` as given otherwise)
+describeGit("the corrupt bare index's path as git's setup spells it", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "bare-index-display-native-"));
+  });
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  interface Setup {
+    title: string;
+    /** where git runs, relative to the fixture's directory */
+    cwd: string;
+    /** the variables, given the side's absolute fixture directory */
+    env: (dir: string) => Record<string, string>;
+  }
+  const setups: Setup[] = [
+    { title: "at the bare directory", cwd: "bare.git", env: () => ({}) },
+    {
+      title: "GIT_INDEX_FILE=my.index",
+      cwd: "bare.git",
+      env: () => ({ GIT_INDEX_FILE: "my.index" }),
+    },
+    {
+      title: "GIT_INDEX_FILE=./my.index",
+      cwd: "bare.git",
+      env: () => ({ GIT_INDEX_FILE: "./my.index" }),
+    },
+    { title: "discovered from sub/", cwd: "bare.git/sub", env: () => ({}) },
+    {
+      title: "GIT_DIR absolute",
+      cwd: ".",
+      env: (dir) => ({ GIT_DIR: join(dir, "bare.git") }),
+    },
+    { title: "GIT_DIR=bare.git", cwd: ".", env: () => ({ GIT_DIR: "bare.git" }) },
+    { title: "GIT_DIR=.. from sub/", cwd: "bare.git/sub", env: () => ({ GIT_DIR: ".." }) },
+    {
+      title: "GIT_INDEX_FILE=my.index from sub/",
+      cwd: "bare.git/sub",
+      env: () => ({ GIT_INDEX_FILE: "my.index" }),
+    },
+  ];
+
+  for (const setup of setups) {
+    it(`ls-files -s: ${setup.title}`, async () => {
+      const fixtureDir = fixture();
+      const outcomes: Record<string, Outcome> = {};
+      for (const side of ["native", "ours"] as const) {
+        const dir = `${fixtureDir}-${side}`;
+        execFileSync("cp", ["-a", fixtureDir, dir]);
+        const bare = join(dir, "bare.git");
+        mkdirSync(join(bare, "sub"));
+        for (const file of ["index", "my.index", "sub/my.index", "sub/index"]) {
+          writeFileSync(join(bare, file), "garbage\n");
+        }
+        const cwd = join(dir, setup.cwd);
+        const vars = setup.env(dir);
+        const outcome =
+          side === "native"
+            ? run(cwd, ["ls-files", "-s"], vars)
+            : await lsFilesStage((await openOursFromEnvironment(root, cwd, vars)).git);
+        const at = (text: string) =>
+          text.split(realpathSync(dir)).join("<dir>").split(dir).join("<dir>");
+        outcomes[side] = { ...outcome, stdout: at(outcome.stdout), stderr: at(outcome.stderr) };
+      }
+      expect(outcomes.ours).toEqual(outcomes.native);
+      expect(outcomes.native?.status).toBe(128);
+    });
+  }
 });
