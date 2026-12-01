@@ -152,10 +152,11 @@ console.log(commit.id);
 - **`pnpm test` does not run the browser end-to-end tests.** `pnpm test:app` runs them (Playwright,
   through turbo, which builds first). Install the browsers once with
   `pnpm --filter @statewalker/vcs-demo-browser-app exec playwright install`.
-- **The SQL history rebuilds commits and tags from columns.** It uses git's object ids, but
-  `createHistory("sql")` keeps only the headers it models: a commit with `mergetag` or other
-  extra headers is not kept byte for byte. Use `vcs-store-files` or the `create*ObjectStores`
-  factories when objects must stay byte-exact.
+- **The SQL history keeps commits and tags in columns.** A commit or tag stored from its bytes
+  (a received pack) that the columns would rebuild differently (`mergetag`, other extra headers,
+  text that is not UTF-8) keeps its bytes in a `raw` column (migration 10); objects stored as
+  parsed models, and rows written before migration 10, are rebuilt from the columns. The SQL and
+  KV stores are SHA-1 only; use `vcs-store-files` or `vcs-store-mem` for SHA-256.
 - **The HuggingFace demos need network access** to `huggingface.co`.
 - **`pnpm lint` and `pnpm format` rewrite files.** Use `lint:check` and `format:check` to only
   report.

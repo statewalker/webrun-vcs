@@ -235,8 +235,8 @@ const worktree = createMemoryWorktree({ blobs, trees, newHasher: createSha1 });
 
 Checkout writes stream the same way: `checkoutTree`, `reset --hard`, `stash apply` and the
 conflict resolution store hand the blob's content stream to `writeContent` / `FilesApi.write`.
-When a worktree has a content filter installed (`installContentFilter`, which every command of
-`@statewalker/vcs-commands` does through `GitContentFilter`), checkout and add convert as git's
+When a worktree has a content filter installed (`installContentFilter`, which `GitWorkingCopy` and
+`createMemoryWorkingCopy` install), checkout and add convert as git's
 convert.c does: eol conversion (`text`, `eol`, `core.autocrlf`, `core.eol`), `ident`,
 `working-tree-encoding`, and filter drivers. A driver is a host callback (`FilterDriver`, by name
 in a `FilterDriverRegistry`) given the configured command; with no host driver for a

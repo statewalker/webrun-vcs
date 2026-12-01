@@ -155,9 +155,10 @@ deltas and object serialization are shared, so the same repository logic runs ov
   `safe.bareRepository` and ceiling checks, and `openRepositoryFromEnvironment` for tools that run
   where git runs (a hook sees `GIT_INDEX_FILE` and a quarantined `GIT_OBJECT_DIRECTORY`).
 - **`vcs-store-mem`** keeps everything in memory, for tests and short-lived repositories.
-- **`vcs-store-sql`** keeps objects in SQL tables (an adapter for sql.js is included); it rebuilds
-  commits and tags from columns, so objects with headers it does not model are not kept byte
-  for byte.
+- **`vcs-store-sql`** keeps objects in SQL tables (an adapter for sql.js is included), commits
+  and tags in queryable columns. A commit or tag stored from its bytes (a received pack) whose
+  columns would rebuild other bytes keeps its bytes in a `raw` column, so ids stay exact. It is
+  SHA-1 only.
 - **`vcs-store-kv`** keeps objects in any key-value store (IndexedDB, LocalStorage and similar).
 
 ## The working tree
@@ -200,16 +201,20 @@ behaves like git in a clean, empty environment. Its main members:
 | --- | --- |
 | `readFile`, `hostFilesOf`, `realPath`, `statFile` | Reading host files outside the repository: global and system config, `core.excludesFile`, `--add-file`, key files |
 | `commandLineConfig`, `home`, `globalConfig`, `systemConfig`, variables such as `gitDir`, `workTree`, `indexFile`, `namespace`, `noLazyFetch` | git's `-c`, its configuration files and its environment variables |
-| `hookRunner` | Running hooks, and every other program git runs: editors, credential helpers, filter processes, textconv and merge drivers configured as commands, `ext::` helpers, `GIT_EXTERNAL_DIFF` |
+| `hookRunner` | Running hooks and the programs git starts itself: the sequence editor, credential helpers, long-running filter processes (`filter.<d>.process`), `GIT_EXTERNAL_DIFF`, the fsmonitor hook, `gpg.ssh.defaultKeyCommand` |
 | `signer`, `verifier` | Signing commits, tags and push certificates (`gpg.format` openpgp, x509 and ssh), and checking signatures |
 | `fsmonitor`, `openIpcPort` | `core.fsmonitor`: a host callback, the configured hook program, or git's builtin daemon reached over a `MessagePort` |
 | `maintenanceScheduler` | `git maintenance start`/`stop`: handing a schedule to the operating system |
 | `effectiveUid`, `gcProcess`, `systemName` | Ownership checks, the gc lock, platform defaults such as `core.protectHFS` |
 
-Filter, textconv and merge drivers can also be host callbacks rather than configured commands:
-`FilterDriver` (vcs-working-tree), `TextconvRunner` and `MergeDriver` (vcs-commands). Each
-receives the command git would have run, so a host can run it exactly as git does or substitute
-an in-process implementation (the LFS packages provide one for `filter=lfs`).
+Clean/smudge filters, textconv and merge drivers are not run through the hook runner: they are
+host callbacks registered on the working copy, `FilterDriver` (vcs-working-tree, through
+`filterDrivers`/`installContentFilter`), `TextconvRunner` (`installTextconvRunner`) and
+`MergeDriver` (`installMergeDrivers`, both vcs-commands). Each receives the command git would
+have run, so a host can run it exactly as git does or substitute an in-process implementation
+(`createLfsFilterDriver` in vcs-transport-lfs is one for `filter=lfs`). Without a registered
+textconv runner no textconv applies; a configured merge driver with no host driver dies as git
+does for a driver without a command. `ext::` URLs run through the transports' `extExec`, below.
 
 On Node, `createNodeGitHostEnvironment` (vcs-utils-node) fills the environment from the process,
 and `createNodeHookRunner`, `createNodeSigner` and `createNodeVerifier` run programs as git
