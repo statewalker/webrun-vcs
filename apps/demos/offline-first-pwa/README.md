@@ -88,7 +88,7 @@ VitePWA({
 ## What will surprise you
 
 - **"Persistent" storage is not persistent.** `createPersistentStorage()` checks for the Origin Private File System and creates a `vcs-pwa` directory in it, but then returns an in-memory `MemFilesApi` (the OPFS adapter is not implemented). The label reads `Persistent (OPFS - limited)`. On browsers without OPFS it falls back to `In-Memory (OPFS not available)` and the button is disabled. Either way, all data is lost on reload.
-- **The history lives in memory regardless of backend.** `Git.init()` always creates an in-memory history.
+- **The repository lives in memory whichever button you press.** `Git.init().setFilesApi(files)` writes the whole repository (`.git` objects, refs, index) into the FilesApi it is given, and both backends hand it a `MemFilesApi`.
 - **Offline does not work under `dev`.** `vite-plugin-pwa` only generates and registers the service worker in a build; use `build` + `preview`.
 - **The manifest icons are missing.** The manifest points at `/icons/icon-192.png` and `/icons/icon-512.png`, and there is no `public/icons/` directory, so the browser reports icon fetch errors and may refuse to offer installation.
 - **Errors are shown in the repository status line** (`Initialize repository first`, `No files staged`, `Error: <reason>`) or only in the console (`Failed to add file:`). An empty file name or commit message is silently ignored.

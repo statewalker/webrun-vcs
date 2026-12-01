@@ -23,8 +23,8 @@ Package names follow `@statewalker/vcs-example-<name>`, `@statewalker/vcs-demo-<
 | [09-repository-facade](#09-repository-facade) | example | Serving repositories over transport |
 | [10-custom-storage](#10-custom-storage) | example | Building storage backends from components |
 | [11-delta-strategies](#11-delta-strategies) | example | Storage optimization with the DeltaApi |
-| [browser-vcs-app](#browser-vcs-app) | demo | Browser VCS with swappable storage |
-| [git-cli-sandbox](#git-cli-sandbox) | demo | Git CLI over the porcelain API |
+| [browser-vcs-app](#browser-vcs-app) | demo | Browser VCS over memory or a picked folder |
+| [git-cli-sandbox](#git-cli-sandbox) | demo | Git CLI over the porcelain API (stale, unmaintained) |
 | [git-workflow-complete](#git-workflow-complete) | demo | End-to-end porcelain workflow |
 | [http-server-scratch](#http-server-scratch) | demo | Git HTTP server from scratch |
 | [livekit-p2p-sync](#livekit-p2p-sync) | demo | LiveKit peer-to-peer sync |
@@ -58,7 +58,7 @@ pnpm --filter @statewalker/vcs-example-01-quick-start start
 
 **Location:** [apps/examples/02-porcelain-commands](../apps/examples/02-porcelain-commands)
 
-The complete Git workflow through the porcelain `Git` facade (`@statewalker/vcs-commands`) over an in-memory working copy: init and commit, branching, checkout, merge, log/diff, status, tag, and stash — one `step:NN` per topic.
+The complete Git workflow through the porcelain `Git` facade (`@statewalker/vcs-commands`) over an in-memory working copy: init and commit, branching, checkout, merge, log/diff, status, tag, and stash — one `step:NN` per topic. Known issue: step 4's merges currently fail (its hand-made branch switch leaves the other branch's files in the worktree, and the merge refuses them as untracked, as `git merge` would); see the app's README.
 
 ```bash
 pnpm --filter @statewalker/vcs-example-02-porcelain-commands start
@@ -99,7 +99,7 @@ pnpm --filter @statewalker/vcs-example-05-history-operations start
 
 **Location:** [apps/examples/06-internal-storage](../apps/examples/06-internal-storage)
 
-Low-level object and pack operations for application integration: loose objects, pack files, garbage collection, direct content-addressable storage, and delta internals.
+Low-level object and pack operations on a real `.git` directory: loose objects, pack files, garbage collection, direct content-addressable storage, and delta internals. Known issue: the run currently fails in step 01 (its Node FilesApi is rooted at a `test-repo/` directory it has just deleted); see the app's README.
 
 ```bash
 pnpm --filter @statewalker/vcs-example-06-internal-storage start
@@ -129,7 +129,7 @@ pnpm --filter @statewalker/vcs-example-08-transport-basics start
 
 **Location:** [apps/examples/09-repository-facade](../apps/examples/09-repository-facade)
 
-Exposing a repository for transport: build a `RepositoryFacade` from a `History`, round-trip a pack with `exportPack`/`importPack`, read refs through the `History` API, adapt core `Refs` to the transport `RefStore`, and serve/fetch over a duplex channel with `serveOverDuplex`/`fetchOverDuplex`.
+Exposing a repository for transport: build a `RepositoryFacade` from a `History`, round-trip a pack with `exportPack`/`importPack`, read refs through the `History` API, adapt core `Refs` to the transport `RefStore`, and serve/fetch over a web-standard `MessageChannel` with `serveOverPort` + `serveOverDuplex` and `messagePortDuplex` + `fetchOverDuplex`.
 
 ```bash
 pnpm --filter @statewalker/vcs-example-09-repository-facade start
@@ -165,7 +165,7 @@ Scenario-driven applications. Node demos print to the console; browser demos are
 
 **Location:** [apps/demos/browser-vcs-app](../apps/demos/browser-vcs-app) — **browser**
 
-A browser-based VCS application with swappable storage backends, demonstrating the library running fully in-page.
+A browser VCS app that initializes a repository, stages, commits and lists history entirely in-page, over an in-memory `FilesApi` or a folder picked through the File System Access API (a real `.git` repository there). Playwright tests cover both backends.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-browser-app dev
@@ -175,7 +175,7 @@ pnpm --filter @statewalker/vcs-demo-browser-app dev
 
 **Location:** [apps/demos/git-cli-sandbox](../apps/demos/git-cli-sandbox) — **node**
 
-A Git CLI sandbox (init, clone, add, rm, status, commit, branch, checkout, merge, log, diff, remote, and fetch/pull/push over HTTP) built on the VCS porcelain API over a file-backed store (`@statewalker/vcs-store-files`).
+**Stale and unmaintained:** kept for reference only, not updated with the library, and its test failures are ignored. A Git CLI sandbox (init, clone, add, rm, status, commit, branch, checkout, merge, log, diff, remote, and fetch/pull/push over HTTP) built on the VCS porcelain API over a file-backed store (`@statewalker/vcs-store-files`).
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-git-cli-sandbox start
@@ -185,7 +185,7 @@ pnpm --filter @statewalker/vcs-demo-git-cli-sandbox start
 
 **Location:** [apps/demos/git-workflow-complete](../apps/demos/git-workflow-complete) — **node**
 
-An end-to-end workflow using **only** porcelain commands: `Git.init`, `add`, `commit`, `checkout`, `merge`, `log`, `diff`, `gc`, and `status` — no low-level or native Git. Nine `step:NN` scripts break it down.
+An end-to-end workflow using **only** porcelain commands: `Git.init`, `add`, `commit`, `checkout`, `merge`, `log`, `diff`, `gc`, and `status` — no low-level or native Git. It writes a real `.git` repository (`test-workflow-repo/`) through a Node `FilesApi` that native git can read. `start` runs all nine steps; the `step:NN` scripts other than `step:01` need the earlier steps' in-process state and fail on their own.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-git-workflow-complete start
@@ -195,7 +195,7 @@ pnpm --filter @statewalker/vcs-demo-git-workflow-complete start
 
 **Location:** [apps/demos/http-server-scratch](../apps/demos/http-server-scratch) — **node**
 
-Builds a Git HTTP server from scratch (no `git http-backend`) and drives a full roundtrip: create a remote with VCS, serve it, clone with VCS transport, verify with native git, commit + branch, push, and verify again. Listens on port 8080 by default (`start -- --port 9000` to change it) and needs native `git` on `PATH` for the verification steps.
+Builds a Git smart-HTTP server from scratch (no `git http-backend`: `createFetchHandler` from `@statewalker/vcs-transport` behind Hono) and drives a full roundtrip: create a remote with VCS, serve it, clone with VCS transport, verify, commit on a new branch, push, and verify again. Verification reads both repositories back through the library (`createGitFilesBackend`), so no native `git` is needed. Listens on port 8080 by default (`start --port 9000` to change it); `server` and `client` scripts run each side alone.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-http-server-scratch start
@@ -205,7 +205,7 @@ pnpm --filter @statewalker/vcs-demo-http-server-scratch start
 
 **Location:** [apps/demos/livekit-p2p-sync](../apps/demos/livekit-p2p-sync) — **browser**
 
-Browser VCS with LiveKit peer-to-peer synchronization between clients.
+In-memory repositories synced between browsers in one LiveKit room: each participant pair gets a multiplexed `webrun-rpc` channel over LiveKit data messages, every participant serves upload-pack and receive-pack, and **Sync** fetches, fast-forwards or merges, and pushes over the Git wire protocol. Needs a LiveKit server (`livekit-server --dev` locally).
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-livekit-p2p-sync dev
@@ -215,7 +215,7 @@ pnpm --filter @statewalker/vcs-demo-livekit-p2p-sync dev
 
 **Location:** [apps/demos/offline-first-pwa](../apps/demos/offline-first-pwa) — **browser**
 
-An offline-first Progressive Web App performing Git operations entirely in the browser.
+An offline-first Progressive Web App (`vite-plugin-pwa`) that initializes a repository, stages and commits in the browser and lists history; after the first load of a production build (`build` + `preview`) the service worker serves it offline. The repository lives in memory.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-offline-pwa dev
@@ -225,7 +225,7 @@ pnpm --filter @statewalker/vcs-demo-offline-pwa dev
 
 **Location:** [apps/demos/vcs-webrtc-sync](../apps/demos/vcs-webrtc-sync) — **browser**
 
-Browser VCS with WebRTC peer-to-peer synchronization.
+A repository over a picked folder or memory, synced between two windows over a WebRTC data channel with copy-paste signaling and a `webrun-rpc` port stack. Known gap: no side registers a Git server for the peer (`servePeer()` is never called), so push and fetch currently fail; see the app's README.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-webrtc-sync dev
@@ -235,7 +235,7 @@ pnpm --filter @statewalker/vcs-demo-webrtc-sync dev
 
 **Location:** [apps/demos/versioned-documents](../apps/demos/versioned-documents) — **browser**
 
-Document versioning in the browser, decomposing DOCX/ODF files so their internal parts version and diff meaningfully.
+Document versioning in the browser: a `.docx` or `.odt` is unzipped into its parts, each version is a commit in an in-memory repository, and versions can be listed, restored, downloaded rebuilt and compared part by part (`git.diff()`).
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-versioned-documents dev
@@ -245,7 +245,7 @@ pnpm --filter @statewalker/vcs-demo-versioned-documents dev
 
 **Location:** [apps/demos/webrtc-p2p-sync](../apps/demos/webrtc-p2p-sync) — **browser**
 
-WebRTC peer-to-peer Git synchronization with QR-code signaling for connecting peers.
+WebRTC peer-to-peer Git synchronization with PeerJS signaling (session id, share URL or QR code). Every peer serves upload-pack and receive-pack; **Sync** fetches into `refs/remotes/peer/*`, merges with the `UNION` content strategy when histories diverged, and pushes `main`. Repositories live in memory or in a picked folder in Git's on-disk format (loose objects only).
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-webrtc-p2p-sync dev

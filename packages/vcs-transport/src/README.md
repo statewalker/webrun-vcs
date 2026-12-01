@@ -1,6 +1,6 @@
 # FSM-based Git Protocol Implementation
 
-This module provides a finite state machine (FSM) based implementation of the Git transport protocol, enabling cleaner separation of concerns and easier testing.
+The servers in this package (upload-pack v0/v1, receive-pack, protocol v2) are finite state machines: tables of transitions plus a handler per state. This page describes that engine and the source layout. The clients are not state machines: the fetch client (`fetch-client/`, git's fetch-pack) and the push client (`push-client/`, git's send-pack) are plain async code over a connection. The public API and its examples are in the [package README](../README.md) and [docs/transports.md](../docs/transports.md).
 
 ## Architecture Overview
 
@@ -34,7 +34,7 @@ This module provides a finite state machine (FSM) based implementation of the Gi
 The FSM executes state handlers and follows transitions based on events:
 
 ```typescript
-import { Fsm } from "@statewalker/vcs-transport";
+import { Fsm, type FsmTransition } from "@statewalker/vcs-transport";
 
 // Define transitions
 const transitions: FsmTransition[] = [
@@ -70,15 +70,13 @@ await fsm.run(context);
 | `"*"` | `"ERROR"` | `"HANDLE_ERROR"` | Any state → HANDLE_ERROR (wildcard) |
 | `"RECOVER"` | `"OK"` | `"*"` | RECOVER → Previous state (return) |
 
-### Stop States
+### Stop States and Starting States
 
-Stop states allow pausing FSM execution at specific points:
+`run(context, ...stopStates)` returns when the machine reaches one of the stop states, and a later `run` resumes from there. `setState(state)` starts a fresh machine part way through, which is how the smart-HTTP server runs each POST: the advertisement already went out with `GET /info/refs`, so the upload-pack machine starts at `READ_WANTS`:
 
 ```typescript
-// HTTP GET /info/refs - run until NEGOTIATION state
-await fsm.run(context, "NEGOTIATION");
-
-// Later: HTTP POST /git-upload-pack - resume
+const fsm = new Fsm(serverFetchTransitions, serverFetchHandlers);
+fsm.setState("READ_WANTS");
 await fsm.run(context);
 ```
 
@@ -101,7 +99,7 @@ type ProcessContext = {
 
 ### TransportApi
 
-Handles Git wire protocol I/O:
+Handles Git wire protocol I/O (`createTransportApi(duplex, state)` builds it over a `Duplex`):
 
 ```typescript
 interface TransportApi {
@@ -119,37 +117,43 @@ interface TransportApi {
   readSideband(): Promise<SidebandResult>;
   writeSideband(channel: 1 | 2 | 3, data: Uint8Array): Promise<void>;
 
-  // Pack streaming
+  // Pack streaming (side-band or raw)
   readPack(): AsyncGenerator<Uint8Array>;
+  readRawPack(hashSize?: number): AsyncGenerator<Uint8Array>;
   writePack(data: AsyncIterable<Uint8Array>): Promise<void>;
+  writeRawPack(data: AsyncIterable<Uint8Array>): Promise<void>;
+
+  close?(): Promise<void>;
 }
 ```
 
 ### RepositoryFacade
 
-Repository operations for the transport layer:
+Repository operations for the transport layer. Four methods are required; the many optional ones (`getObjectType`, `getTreeEntries`, `isReachableFrom`, `computeShallowBoundaries`, `resolvePrefix`, `updateShallow`, `alternateRefs`, ...) turn on connectivity checks, request policies, shallow serving and the rest. `createRepositoryFacade({ history })` implements them over a vcs-core `History`:
 
 ```typescript
 interface RepositoryFacade {
-  importPack(packStream: AsyncIterable<Uint8Array>): Promise<PackImportResult>;
-  exportPack(wants: Set<string>, exclude: Set<string>): AsyncIterable<Uint8Array>;
+  importPack(packStream: AsyncIterable<Uint8Array>, options?: PackImportOptions): Promise<PackImportResult>;
+  exportPack(wants: Set<string>, exclude: Set<string>, options?: ExportPackOptions): AsyncIterable<Uint8Array>;
   has(oid: string): Promise<boolean>;
   walkAncestors(startOid: string): AsyncGenerator<string>;
+  // ...optional capabilities
 }
 ```
 
 ### ProtocolState
 
-Accumulated state during protocol execution:
+Accumulated state during protocol execution (an excerpt: it also holds the shallow, deepen, filter, wanted-ref and packfile-URI state of a request):
 
 ```typescript
-class ProtocolState {
-  refs = new Map<string, string>();      // Discovered refs
-  wants = new Set<string>();             // Objects to fetch
-  haves = new Set<string>();             // Objects client has
-  commonBase = new Set<string>();        // Common ancestor objects
-  capabilities = new Set<string>();      // Negotiated capabilities
-  protocolVersion?: number;              // 1 or 2
+declare class ProtocolState {
+  refs: Map<string, string>;             // Discovered refs
+  wants: Set<string>;                    // Objects to fetch
+  haves: Set<string>;                    // Objects client has
+  commonBase: Set<string>;               // Common ancestor objects
+  capabilities: Set<string>;             // Capabilities the client asked for
+  advertisedCapabilities: Set<string>;   // What the server advertised
+  protocolVersion?: number;              // 0, 1 or 2
 
   // Checkpoint support for error recovery
   createCheckpoint(): void;
@@ -175,9 +179,12 @@ await serverFsm.run(context);
 
 **Server Push States:**
 ```
-"" → ADVERTISE_REFS → READ_COMMANDS → READ_PACK → VALIDATE_COMMANDS
-   → EXECUTE_COMMANDS → SEND_STATUS → ""
+"" → SEND_ADVERTISEMENT → READ_COMMANDS → READ_PUSH_OPTIONS → AUTHORIZE
+   → RECEIVE_PACK → [UNPACK] → CHECK_CONNECTIVITY → RUN_PRE_RECEIVE_HOOK
+   → VALIDATE_COMMANDS → APPLY_UPDATES → SEND_STATUS → RUN_POST_RECEIVE_HOOK → ""
 ```
+
+The proc-receive hook (`proc-receive.ts`) runs between the pre-receive hook and the ref updates for the commands `receive.procReceiveRefs` matches; `connectivity.ts` is git's `check_connected` over the received objects.
 
 ### Fetch FSM
 
@@ -196,8 +203,9 @@ await serverFsm.run(context);
 **Server Fetch States:**
 ```
 "" → SEND_ADVERTISEMENT → READ_WANTS → VALIDATE_WANTS
-   → READ_SHALLOW_INFO → COMPUTE_SHALLOW → SEND_SHALLOW_UPDATE
-   → READ_HAVES → SEND_ACKS → SEND_NAK → SEND_PACK → ""
+   → READ_SHALLOW_INFO → [COMPUTE_SHALLOW → SEND_SHALLOW_UPDATE]
+   → READ_HAVES ⇄ SEND_ACKS → [SEND_FINAL_ACK] → SEND_PACK → ""
+                                  (SEND_ERROR on a refused request)
 ```
 
 **Fetch Features:**
@@ -205,7 +213,8 @@ await serverFsm.run(context);
 - Shallow clone support (`deepen`, `deepen-since`, `deepen-not`)
 - Partial clone filtering (`filter`)
 - Sideband multiplexing for progress/errors
-- Request policy validation (ADVERTISED, TIP, REACHABLE_COMMIT, ANY)
+- Request policy validation (ADVERTISED, TIP, REACHABLE_COMMIT, REACHABLE_COMMIT_TIP, ANY)
+- `include-tag`, `uploadpack.packObjectsHook` (`pack-objects-hook.ts`), keep-alives while the pack is prepared
 
 ### Protocol V2 FSM
 
@@ -215,14 +224,23 @@ Git Protocol V2 server implementation (the v2 client is the fetch client):
 import { serverV2Transitions, serverV2Handlers } from "@statewalker/vcs-transport";
 ```
 
+**Protocol V2 States:**
+```
+"" → SEND_CAPABILITIES → READ_COMMAND → HANDLE_LS_REFS | HANDLE_FETCH | HANDLE_OBJECT_INFO | HANDLE_BUNDLE_URI
+HANDLE_FETCH → PARSE_FETCH → VALIDATE_FETCH_WANTS → PROCESS_HAVES → CHECK_READY_TO_SEND
+   → SEND_ACKS_ONLY | SEND_FETCH_RESPONSE → [SEND_ACKNOWLEDGMENTS] → SEND_SHALLOW_INFO
+   → SEND_WANTED_REFS → SEND_PACKFILE → READ_COMMAND
+```
+
 **Protocol V2 Commands:**
-- `ls-refs`: List refs with filtering and symref/peel info
-- `fetch`: Fetch objects with shallow clone and partial clone support
-- `object-info`: Get object sizes without fetching
+- `ls-refs`: List refs with `ref-prefix`, `symrefs`, `peel` and `unborn`
+- `fetch`: negotiation, shallow and partial clones (`filter`), `ref-in-want`, `sideband-all`, `packfile-uris`, `wait-for-done`
+- `object-info`: object sizes and types without fetching (under `transfer.advertiseObjectInfo`)
+- `bundle-uri`: the repository's bundle list (under `uploadpack.advertiseBundleURIs`)
 
 ### Error Recovery FSM
 
-Composable error handling that merges with any protocol FSM:
+Composable error handling that can be merged with a protocol FSM. It is exported for custom machines and tested on its own, but none of the package's servers uses it: they report failures to the client in git's words and end the session.
 
 ```typescript
 import {
@@ -241,7 +259,7 @@ const handlers = withErrorRecoveryHandlers(serverV2Handlers);
 const fsm = new Fsm(transitions, handlers);
 ```
 
-**Error Categories:**
+**Error Categories** (`classifyError`):
 - `TIMEOUT`: Request/response timeout (retryable)
 - `TRANSPORT_ERROR`: Connection issues (reconnectable)
 - `PACK_ERROR`: Pack parsing/creation failed (fatal)
@@ -268,59 +286,38 @@ if (context.state.restoreCheckpoint()) {
 
 ## Usage Examples
 
-### Serve with Error Recovery
+### Running a server machine by hand
+
+`serveOverDuplex` does this for you; a custom server builds the context and runs the table itself:
 
 ```typescript
+import type { History } from "@statewalker/vcs-core";
 import {
-  Fsm,
-  type ProcessContext,
-  ProtocolState,
-  HandlerOutput,
-  ProcessConfiguration,
-  createTransportApi,
   createRepositoryFacade,
-  withErrorRecovery,
-  withErrorRecoveryHandlers,
-  serverV2Transitions,
-  serverV2Handlers,
+  createTransportApi,
+  createTransportRefStore,
+  type Duplex,
+  Fsm,
+  HandlerOutput,
+  type ProcessContext,
+  ProcessConfiguration,
+  ProtocolState,
+  serverFetchHandlers,
+  serverFetchTransitions,
 } from "@statewalker/vcs-transport";
 
-// Create context
-const state = new ProtocolState();
-const context: ProcessContext = {
-  transport: createTransportApi(duplex, state),
-  repository: createRepositoryFacade({ history }),
-  refStore,
-  state,
-  output: new HandlerOutput(),
-  config: new ProcessConfiguration(),
-};
-
-// Configure
-context.config.maxRetries = 3;
-context.config.allowReconnect = true;
-context.config.reconnect = async () => createNewConnection();
-
-// Create FSM with error recovery
-const transitions = withErrorRecovery(serverV2Transitions);
-const handlers = withErrorRecoveryHandlers(serverV2Handlers);
-const fsm = new Fsm(transitions, handlers);
-
-// Run
-await fsm.run(context);
-```
-
-### HTTP Smart Protocol Adaptation
-
-The FSM supports stop states for HTTP's request/response model:
-
-```typescript
-// GET /info/refs
-const fsm = new Fsm(serverTransitions, serverHandlers);
-await fsm.run(context, "WAIT_FOR_REQUEST");  // Stop after ref advertisement
-
-// POST /git-upload-pack
-await fsm.run(context);  // Resume and complete
+async function serveUploadPack(duplex: Duplex, history: History): Promise<boolean> {
+  const state = new ProtocolState();
+  const context: ProcessContext = {
+    transport: createTransportApi(duplex, state),
+    repository: createRepositoryFacade({ history }),
+    refStore: createTransportRefStore(history.refs),
+    state,
+    output: new HandlerOutput(),
+    config: new ProcessConfiguration(),
+  };
+  return new Fsm(serverFetchTransitions, serverFetchHandlers).run(context);
+}
 ```
 
 ### Custom FSM Composition
@@ -346,9 +343,12 @@ const myHandlers = new Map([
 
 A remote URL becomes a session through a connector in a `GitTransportRegistry`. Smart HTTP
 is built in (`createDefaultTransports`); every other transport carries git's own native
-protocol over a byte stream (a `Duplex`), with git-daemon's request line first
-(`git-upload-pack /repo.git\0host=<host>\0`) so one server serves any repository its
-resolver finds. On the serving side, every adapter ends in `serveGitConnection`:
+protocol over a byte stream (a `Duplex`, or a `MessagePort` the host hands over), with
+git-daemon's request line first (`git-upload-pack /repo.git\0host=<host>\0`) so one server
+serves any repository its resolver finds; `git://`, ssh and `ext::` get their streams from host
+callbacks (`openSocket`, `exec`, `extExec`), and on Node the sockets become ports through
+vcs-utils-node's `connectSocketPort`/`listenSocketPorts`. On the serving side, every adapter ends
+in `serveGitConnection`:
 
 ```ts
 const serve = {
@@ -388,7 +388,7 @@ transports.register(createWebSocketConnector({ connectTimeout: 10_000 })); // ws
 await git.clone().setURI("wss://git.example.com/repo.git").setTransports(transports).call();
 
 new WebSocketServer({ port: 8080, maxPayload: DEFAULT_WEBSOCKET_MAX_FRAME_SIZE })
-  .on("connection", (socket) => serveGitOverWebSocket(socket, serve));
+  .on("connection", (socket) => serveGitOverWebSocket(socket as unknown as WebSocketLike, serve));
 ```
 
 One session per socket, binary frames. A WebSocket has no half-close, so **an empty binary
@@ -437,56 +437,56 @@ await serveGitConnection({ ...serve, duplex });
 
 ## Testing
 
-Each FSM module has unit tests:
+The FSM unit tests live with the package's other tests, which `pnpm --filter @statewalker/vcs-transport test` runs (`vitest.config.ts` includes `tests/**/*.test.ts`):
 
 ```
-packages/vcs-transport/src/tests/unit/
-├── fsm.test.ts                  # Core FSM tests (12 tests)
-├── push-fsm.test.ts             # Push FSM tests (21 tests)
-├── fetch-fsm.test.ts            # Fetch FSM tests (45 tests)
-├── protocol-v2-fsm.test.ts      # Protocol V2 tests (44 tests)
-└── error-recovery-fsm.test.ts   # Error recovery tests (36 tests)
+packages/vcs-transport/tests/unit/
+├── fsm.test.ts                  # Core FSM
+├── push-fsm.test.ts             # receive-pack machine
+├── fetch-fsm.test.ts            # upload-pack machine
+├── protocol-v2-fsm.test.ts      # protocol v2 machine
+└── error-recovery-fsm.test.ts   # error recovery tables
 ```
 
-Note: the package's `vitest.config.ts` only includes `tests/**/*.test.ts`, so
-`pnpm --filter @statewalker/vcs-transport test` does not currently run these
-files. The package-level tests live in `packages/vcs-transport/tests/`.
+`src/tests/unit/` still holds older copies of three of them (`fsm`, `push-fsm`, `error-recovery-fsm`), which no test run includes.
 
 ## Module Structure
 
 ```
 packages/vcs-transport/src/
 ├── adapters/
-│   ├── http/                # smart HTTP client and server
+│   ├── http/                # smart-HTTP server (createFetchHandler) and git's http-backend
+│   │                        #   over ServedRepository resolvers (createServedFetchHandler)
 │   ├── libp2p-stream/       # git over a libp2p stream (duck-typed)
-│   ├── messageport/         # git over a MessagePort (webrun-rpc)
+│   ├── messageport/         # git over a MessagePort (webrun-rpc): messagePortDuplex,
+│   │                        #   serveOverPort, serveGitOverPort, the port multiplexer
 │   ├── webrun/              # webrun-streams Duplex bridge, serveGitOverWebrun
 │   ├── webrun-http/         # smart HTTP over a webrun Duplex
 │   └── websocket/           # git over a WebSocket (binary frames)
-├── api/
-│   ├── duplex.ts            # Duplex stream interface
-│   ├── repository-facade.ts # Repository operations facade
-│   └── transport-api.ts     # Transport I/O interface
-├── connect/
-│   ├── git-url.ts           # parseGitUrl: remote URLs as git's transport_get reads them
-│   ├── connector.ts         # GitTransportConnector, GitSession (native or smart HTTP)
-│   ├── duplex-connector.ts  # createDuplexConnector: a connector over any byte stream
-│   ├── registry.ts          # GitTransportRegistry, createDefaultTransports
-│   └── open-session.ts      # openUploadPack / openReceivePack over a session
-├── context/
-│   ├── handler-output.ts    # Handler result accumulator
-│   ├── process-config.ts    # FSM configuration options
-│   ├── process-context.ts   # Complete context type
-│   └── protocol-state.ts    # Protocol negotiation state
+├── api/                     # Duplex, RepositoryFacade, TransportApi, credentials, results
+├── connect/                 # parseGitUrl, connectors (HTTP, git://, ssh, ext::, duplex),
+│                            #   GitTransportRegistry, createDefaultTransports, open-session
+├── context/                 # ProtocolState, ProcessConfiguration, HandlerOutput,
+│                            #   the RefStore over vcs-core refs, namespaced ref stores
+├── factories/               # createRepositoryFacade, createTransportApi
+├── fetch-client/            # git's fetch-pack: negotiators, shallow, tags, ref updates,
+│                            #   dumb HTTP walker, object-info, packfile URIs
 ├── fsm/
-│   ├── fsm.ts               # Core FSM implementation
-│   ├── types.ts             # FSM type definitions
-│   ├── push/                # Push FSM (client + server)
-│   ├── fetch/               # Fetch FSM (client + server)
-│   ├── protocol-v2/         # Protocol V2 FSM (client + server)
-│   └── error-recovery/      # Error recovery FSM
-└── tests/
-    └── unit/                # Unit tests
+│   ├── fsm.ts, types.ts     # Core FSM
+│   ├── fetch/               # upload-pack v0/v1 server, filters, pack-objects hook
+│   ├── push/                # receive-pack server, connectivity check, proc-receive
+│   ├── protocol-v2/         # protocol v2 server
+│   └── error-recovery/      # error recovery tables (not used by the servers)
+├── http-client/             # SmartHttpClient: http.* settings, redirects, credential
+│                            #   helpers, Digest authentication, post buffers
+├── operations/              # fetch, push, lsRemote, *OverDuplex, p2pSync, serveGitConnection,
+│                            #   git daemon, base-path resolver, server config, upload-archive
+├── protocol/                # pkt-line, side-band, capabilities, report-status, push
+│                            #   certificates, hidden refs, namespaces, object formats
+├── push-client/             # git's send-pack: refspecs, per-ref status, leases, the pack
+├── summary/                 # transport summaries
+├── utils/                   # byte queues, idle timeouts, pack stream reader
+└── tests/unit/              # stale copies (see Testing)
 ```
 
 ## Related Documentation
