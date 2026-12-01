@@ -96,6 +96,8 @@ import { openUntrackedCache } from "./untracked-cache-support.js";
 import { shortenUnambiguousRef } from "./worktree-list-command.js";
 
 export type { SubmoduleIgnoreMode } from "./submodule-config.js";
+/** wt_status_append_cut_line (defined beside the other message helpers). */
+export { cutLine };
 
 /** The porcelain `XY` of an unmerged path, by which of stages 1-3 it has. */
 const UNMERGED_CODES: Record<number, [StatusCode, StatusCode]> = {
