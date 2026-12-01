@@ -8,7 +8,12 @@
 import { ObjectType } from "@statewalker/vcs-core";
 import { describe, expect, it } from "vitest";
 
-import { fetchOverDuplex, serveOverDuplex } from "../src/index.js";
+import {
+  fetchOverDuplex,
+  openDuplexConnection,
+  serveOverDuplex,
+  type UploadPackConnection,
+} from "../src/index.js";
 import { commitInRepo, createTransportRepo, type TransportRepo } from "./interop/helpers.js";
 
 function channel() {
@@ -135,6 +140,125 @@ describe("tags of a stateful v0 fetch", () => {
       expect(result.report?.followedTags).toEqual(["refs/tags/v1"]);
       expect(result.report?.tagsNotFollowed ?? []).toEqual([]);
       expect(await client.refStore.get("refs/tags/v1")).toBe(tag);
+      await within(lb.served, 2000);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+});
+
+/**
+ * {@link loopback} whose advertisement lacks `include-tag` (as a server that does not take
+ * it): the pack leaves out the tag objects of the objects it sends.
+ */
+function loopbackWithoutIncludeTag(server: TransportRepo) {
+  const toServer = channel();
+  const toClient = channel();
+  let pending: Uint8Array | undefined = new Uint8Array(0);
+  const write = (data: Uint8Array) => {
+    if (!pending) return toClient.push(data);
+    const joined = new Uint8Array(pending.length + data.length);
+    joined.set(pending);
+    joined.set(data, pending.length);
+    pending = joined;
+    if (pending.length < 4) return;
+    const len = Number.parseInt(new TextDecoder().decode(pending.subarray(0, 4)), 16);
+    if (pending.length < len) return;
+    const line = new TextDecoder().decode(pending.subarray(4, len));
+    const stripped = new TextEncoder().encode(line.replace(" include-tag", ""));
+    const head = new TextEncoder().encode((stripped.length + 4).toString(16).padStart(4, "0"));
+    const rest = pending.subarray(len);
+    pending = undefined;
+    toClient.push(head);
+    toClient.push(stripped);
+    if (rest.length > 0) toClient.push(rest);
+  };
+  const served = serveOverDuplex({
+    duplex: { [Symbol.asyncIterator]: () => toServer.iterator(), write },
+    repository: server.facade,
+    refStore: server.refStore,
+    service: "git-upload-pack",
+    protocolVersion: "1",
+  }).finally(() => toClient.end());
+  return {
+    served,
+    duplex: {
+      [Symbol.asyncIterator]: () => toClient.iterator(),
+      write: toServer.push,
+      close: async () => toServer.end(),
+    },
+  };
+}
+
+// statewalker/webrun-vcs#732: backfill_tags connects again (upload-pack ended after its pack)
+describe("a stateful v0 tag backfill without include-tag", () => {
+  async function setup() {
+    const server = await createTransportRepo();
+    const client = await createTransportRepo();
+    const c1 = await commitInRepo(server, "c1", { "a.txt": "1" });
+    const c2 = await commitInRepo(server, "c2", { "a.txt": "2" }, [c1]);
+    await server.refStore.update("refs/heads/main", c2);
+    // a tag of an ancestor: its commit comes with main's history, its tag object does not
+    const tag = await server.history.tags.store({
+      object: c1,
+      objectType: ObjectType.COMMIT,
+      tag: "v1",
+      tagger: { name: "T", email: "t@example.com", timestamp: 1112911993, tzOffset: "+0000" },
+      message: "v1\n",
+    });
+    await server.refStore.update("refs/tags/v1", tag);
+    return { server, client, tag };
+  }
+
+  it("fetches the tag over the connection reconnect opens", async () => {
+    const { server, client, tag } = await setup();
+    try {
+      let connections = 1;
+      const reconnect = async <T>(run: (c: UploadPackConnection) => Promise<T>): Promise<T> => {
+        connections++;
+        const lb = loopbackWithoutIncludeTag(server);
+        const connection = await openDuplexConnection(lb.duplex);
+        try {
+          return await run(connection);
+        } finally {
+          await connection.close();
+          await within(lb.served, 2000);
+        }
+      };
+      const lb = loopbackWithoutIncludeTag(server);
+      const result = await fetchOverDuplex({
+        duplex: lb.duplex,
+        repository: client.facade,
+        refStore: client.refStore,
+        refspecs: ["+refs/heads/*:refs/remotes/peer/*"],
+        reconnect,
+      });
+      expect(result.success, result.error).toBe(true);
+      expect(connections).toBe(2);
+      expect(result.report?.backfilledTags).toEqual(["refs/tags/v1"]);
+      expect(result.report?.tagsNotFollowed).toEqual([]);
+      expect(await client.refStore.get("refs/tags/v1")).toBe(tag);
+      await within(lb.served, 2000);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("without reconnect, lists the tag as not followed", async () => {
+    const { server, client } = await setup();
+    try {
+      const lb = loopbackWithoutIncludeTag(server);
+      const result = await fetchOverDuplex({
+        duplex: lb.duplex,
+        repository: client.facade,
+        refStore: client.refStore,
+        refspecs: ["+refs/heads/*:refs/remotes/peer/*"],
+      });
+      expect(result.success, result.error).toBe(true);
+      expect(result.report?.tagsNotFollowed).toEqual(["refs/tags/v1"]);
+      expect(await client.refStore.get("refs/tags/v1")).toBeUndefined();
       await within(lb.served, 2000);
     } finally {
       await client.close();
