@@ -90,7 +90,7 @@ for await (const entry of workingCopy.checkout.staging.entries()) {
 
 **File:** [src/steps/02-staging-changes.ts](src/steps/02-staging-changes.ts)
 
-To stage content without a worktree, store the blob and add an entry. An editor edit names a path and an `apply` function that receives the existing entry (or `undefined`) and returns the new one.
+To stage content without `git.add()`, store the blob and add an entry (the step's `addFileToStaging()` helper in `shared.ts` also writes the bytes into the in-memory worktree). An editor edit names a path and an `apply` function that receives the existing entry (or `undefined`) and returns the new one.
 
 ```typescript
 import { FileMode } from "@statewalker/vcs-core";
@@ -162,7 +162,7 @@ if (head?.objectId) {
 
 **File:** [src/steps/04-status.ts](src/steps/04-status.ts)
 
-`git.status()` compares the staging area with the HEAD tree and returns sets of paths. It does not look at the worktree, so there is no untracked or modified-in-worktree set.
+`git.status()` compares the staging area with the HEAD tree (`added`, `changed`, `removed`, `conflicting`) and the in-memory worktree with the staging area (`modified`, `missing`, `untracked`), all as sets of paths. `addFileToStaging()` writes each staged file into the in-memory worktree too, as `git add` leaves it, so the worktree sets stay empty here.
 
 ```typescript
 const status = await git.status().call();
@@ -189,8 +189,8 @@ Output of the run, after staging a new file, changing one and dropping another:
 ```
 
 **Key APIs:**
-- `git.status().call()` - `Status` with `added`, `changed`, `removed`, `conflicting` (all `Set<string>`)
-- `status.isClean()` - true when all four sets are empty
+- `git.status().call()` - `Status` with `added`, `changed`, `removed`, `conflicting`, `modified`, `missing`, `untracked` (all `Set<string>`)
+- `status.isClean()` - true when no change is staged or unstaged and nothing is untracked
 - `git.status().addPath(path)` - limit status to a path
 
 ### Step 5: Restoring a file means pointing its entry at an older blob
@@ -268,7 +268,7 @@ The step makes three commits and performs each reset by hand, so the effect of e
 |------|------------|---------|----------|----------------------|
 | soft | Moves | Unchanged | Unchanged | `history.refs.set("refs/heads/main", commit2)` |
 | mixed (default) | Moves | Reset | Unchanged | the same, then `staging.readTree(trees, commit2.tree)` |
-| hard | Moves | Reset | Reset | the same; the in-memory worktree has nothing to reset |
+| hard | Moves | Reset | Reset | the same; the step leaves the in-memory worktree alone |
 
 After the soft reset to commit 2, staging still holds the commit 3 version of `src/index.ts`; after the mixed reset it holds the commit 2 version.
 
@@ -306,15 +306,15 @@ During a merge conflict one path can have up to three entries at different stage
 ## Why it is the way it is
 
 - **In-memory repository.** No setup, nothing left behind, identical behaviour on every run.
-- **Staging is edited directly.** With no files in the worktree, the porcelain commands that read or write files have nothing to act on. Editing staging and refs by hand shows exactly what those commands change, one layer down.
+- **Staging is edited directly.** Editing staging and refs by hand shows exactly what the porcelain commands change, one layer down; the in-memory worktree only mirrors what was staged.
 - **Each step starts fresh.** `resetState()` at the top of every step keeps steps independent, so `step:NN` runs alone.
 
 ## What will surprise you
 
 - **Some porcelain shown in the output is never executed.** `git.add()`, `git.checkout()`, `git.reset()` and `git.clean()` appear only as printed code. The executed calls are `git.commit()`, `git.status()`, `git.branchCreate()` and `git.branchList()`.
-- **The printed API text has mistakes.** Step 4 lists `status.untracked`, which does not exist. Step 7 prints `setMode("soft")` (the method takes `ResetMode.SOFT`) and `setForce(true)` / `setDirectories(true)` for clean; `CleanCommand` has neither (use `setCleanDirectories()`). Step 3 prints `staging.builder()`; the method is `createBuilder()`. The snippets in this README use the real API.
+- **The printed API text has mistakes.** Step 7 prints `setMode("soft")` (the method takes `ResetMode.SOFT`) and `setForce(true)` / `setDirectories(true)` for clean; `CleanCommand` has neither (use `setCleanDirectories()`). Step 3 prints `staging.builder()`; the method is `createBuilder()`. The snippets in this README use the real API.
 - **The builder drops everything you did not add.** In step 2 the commit `Add source files` contains `src/config.ts` and `src/version.ts` only; `README.md` was removed by the builder.
-- **Ids and dates change on every run.** Commits use the default `Unknown <unknown@example.com>` identity and the current time.
+- **Ids and dates change on every run.** Commits use the fallback identity `webrun-vcs <vcs@localhost>` (`DEFAULT_IDENT`, vcs-commands `git-ident.ts`) and the current time.
 - **A failing step exits with code 1.** `main.ts` and each standalone step print `Error:` followed by the error and call `process.exit(1)`.
 
 ## Reference

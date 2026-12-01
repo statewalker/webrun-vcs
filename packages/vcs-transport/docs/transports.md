@@ -24,7 +24,11 @@ protocol over the session the connector returns. A connector returns one of two 
   finds.
 
 Local paths and `file://` URLs never reach the registry: git's local transport serves them in
-process.
+process, and a path naming a bundle file is read as a bundle remote. The connectors themselves
+never open a socket or a process: `git://`, ssh and `ext::` get their byte streams from host
+callbacks, which return a `Duplex` or a `MessagePort` (on Node, sockets come through
+`@statewalker/vcs-utils-node/files`' `connectSocketPort`), so the same code runs in a browser, a
+worker and on a server.
 
 ## Choosing a transport
 
@@ -33,6 +37,7 @@ process.
 | A git server (GitHub, Gitea, `git http-backend`, our `createFetchHandler`) | the built-in HTTP connector | `https://host/repo.git` |
 | A TCP socket opener (Node, Deno, a WebSocket-to-TCP relay) | `createGitDaemonConnector` / `openSocket` | `git://host/repo.git` |
 | A way to run `ssh` (Node `child_process`, a shell service) | `createSshConnector` / `exec` | `ssh://user@host/repo.git`, `host:repo.git` |
+| A way to run a command (git's `ext::` remote helper) | `createExtConnector` / `extExec` | `ext::ssh -p 2222 %S example.com:repo.git` |
 | A Worker, an iframe, another tab | `createMessagePortConnector`, `connectGitOverPortMux` | any scheme you register, e.g. `worker://local/repo.git` |
 | A browser talking to your server without HTTP round trips | `createWebSocketConnector` | `wss://host/repo.git` |
 | A libp2p node | `createLibp2pConnector` | `libp2p://<peer-id>/repo.git` |
@@ -46,10 +51,15 @@ cheaper on a peer-to-peer link and the only option where there is no HTTP at all
 ## Registering connectors
 
 ```typescript
+import { Git } from "@statewalker/vcs-commands";
+import { createDefaultTransports } from "@statewalker/vcs-transport";
+import { connectSocketPort } from "@statewalker/vcs-utils-node/files";
+
 const transports = createDefaultTransports({
   fetchImpl: (request) => fetch(request),                    // the HTTP connector's fetch
   openSocket: (host, port) => connectSocketPort({ host, port }), // adds git:// (a MessagePort)
   exec: (target, command, env) => runSsh(target, command, env), // adds ssh
+  extExec: ({ argv, env, cwd }) => runCommand(argv, env, cwd),  // adds ext::
 });
 transports.register(myConnector, { priority: 10 });          // asked before the defaults
 
@@ -83,6 +93,8 @@ transports.register({
 
 ```typescript
 // client: built in
+import { createDefaultTransports } from "@statewalker/vcs-transport";
+
 const transports = createDefaultTransports({ headers: { "user-agent": "notes-app" } });
 await git.clone().setURI("https://example.com/notes.git").setTransports(transports).call();
 ```
@@ -154,10 +166,18 @@ smart-HTTP client as `HttpClientSettings`. The client then behaves as git's remo
   once past `http.maxRetryTime`; `GIT_HTTP_MAX_RETRIES`, `GIT_HTTP_RETRY_AFTER` and
   `GIT_HTTP_MAX_RETRY_TIME` override them. Under git 2.43 compatibility a 429 fails at once.
 
+- Digest authentication is answered as curl answers it for git (MD5, SHA-256 and SHA-512-256,
+  their `-sess` variants, `qop=auth`), preferred over Basic when the server offers both.
+- `http.proactiveAuth` (git 2.46+) asks the credential helper before the first request.
+- `http.postBuffer` decides which POSTs are held whole (and re-sent after a 401) and which are
+  streamed once, after an empty probe request, as remote-curl's `post_rpc` does.
+- With `GIT_SMART_HTTP=0`, or a server whose `info/refs` is a plain file, the client speaks the
+  dumb protocol (walker.c): loose objects and packs fetched as files. Pushing to a dumb server
+  (git's WebDAV `http-push`) is not supported.
+
 What stays with the host's `fetch`: TLS (`http.sslVerify`, CA files, client certificates),
 proxies (`http.proxy`, `HTTPS_PROXY`), cookies, HTTP versions, speed limits and the
-Negotiate/NTLM schemes; none of those keys is read. Digest authentication and
-`http.proactiveAuth` are not implemented. In a browser a redirect that is not followed is
+Negotiate/NTLM schemes; none of those keys is read. In a browser a redirect that is not followed is
 opaque: it fails as git's redirect error (reported as 302, the real status being hidden).
 
 ### Serving repositories on disk as `git http-backend` does
@@ -307,6 +327,8 @@ Four differences from http-backend keep a server of many tenants' repositories s
 
   ```ts
   // hidden refs, and the dumb protocol's files served anyway (their objects included)
+  import { createServedFetchHandler } from "@statewalker/vcs-transport";
+
   createServedFetchHandler({ resolveRepository, settings: { hideRefs: ["refs/internal"] }, getAnyFile: true });
   ```
 
@@ -332,6 +354,7 @@ unreachable object a client must not fetch by id) turns the dumb protocol off wi
 
 ```typescript
 // client (Node): each git:// session a socket's MessagePort (vcs-utils-node's adapter)
+import { createDefaultTransports } from "@statewalker/vcs-transport";
 import { connectSocketPort } from "@statewalker/vcs-utils-node/files";
 
 const transports = createDefaultTransports({
@@ -372,11 +395,14 @@ serve the same way. The end of a client's request is the socket's FIN (the port'
 the daemon's answer is flushed before the socket closes (`GitDaemon.serve` closes its port
 with `messagePortDuplex`'s `drainTimeout`), and a reset or a closed port fails the other side.
 
-`tcpDuplex` is yours: a Node socket's data events as an async iterable, `write`, `end` as
-`socket.end()` (the half-close git uses after a request) and `close` as `socket.destroy()`. Both
-ends need `allowHalfOpen: true`, or the client's half-close also ends the server's answer.
+The adapter opens every socket half-open (`allowHalfOpen: true`) and reads it only as fast as
+the session pulls, so never wire a `net.Socket` to a duplex by hand: a socket without half-open
+ends the server's answer at the client's half-close.
 
 ## ssh
+
+The connector never runs a program: `exec` is the host's. A Node host might spawn the system
+`ssh` client (a browser host would ask a shell service over a WebSocket instead):
 
 ```typescript
 import { spawn } from "node:child_process";
@@ -401,6 +427,25 @@ host or user that starts with `-`, so a URL cannot smuggle an ssh option in. On 
 channel already names the service and the path; serve it with `serveGitService({ duplex, service,
 path, gitProtocol, resolveRepository })` (`parseGitServiceCommand` reads the command an ssh server
 was asked to run).
+
+## ext::
+
+```typescript
+import { createDefaultTransports } from "@statewalker/vcs-transport";
+
+const transports = createDefaultTransports({
+  // argv as remote-ext expanded it (%S, %s, %G, %V), env with GIT_EXT_SERVICE
+  extExec: async ({ argv, env, cwd }) => runWithoutShell(argv, { env, cwd }), // a Duplex or MessagePort
+});
+await git.fetch().setRemote("ext::ssh -p 2222 %S example.com:notes.git").setTransports(transports).call();
+```
+
+`createExtConnector` is git's `git-remote-ext`: it expands the command line as remote-ext does
+(arguments end at an unescaped space, `%S`, `%s`, `% `, `%%`; `%G`/`%V` pass a git:// request's
+repository and virtual host), and hands `{ argv, env, cwd }` to the host, which runs it without a
+shell. The session is v0, and `--upload-pack`/`remote.<name>.uploadpack` are ignored with git's
+warning. Without `extExec` an `ext::` URL is git's "unable to find remote helper for 'ext'", and
+`protocol.ext.allow` (default `never` for git, as for us) must allow it first.
 
 ## MessagePort: same page and Worker
 
@@ -464,11 +509,21 @@ await git.clone().setURI("wss://git.example.com/notes.git").setTransports(transp
 ```typescript
 // Node server with the `ws` package
 import { WebSocketServer } from "ws";
-import { DEFAULT_WEBSOCKET_MAX_FRAME_SIZE, serveGitOverWebSocket } from "@statewalker/vcs-transport";
+import {
+  DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
+  serveGitOverWebSocket,
+  type WebSocketLike,
+} from "@statewalker/vcs-transport";
 
 new WebSocketServer({ port: 8080, maxPayload: DEFAULT_WEBSOCKET_MAX_FRAME_SIZE }).on(
   "connection",
-  (socket) => serveGitOverWebSocket(socket, { resolveRepository, initTimeout: 10_000, timeout: 60_000 }),
+  (socket) =>
+    // `ws`'s typings do not name the event shape the adapter reads; the object has it
+    serveGitOverWebSocket(socket as unknown as WebSocketLike, {
+      resolveRepository,
+      initTimeout: 10_000,
+      timeout: 60_000,
+    }),
 );
 ```
 
@@ -607,6 +662,8 @@ once then stays refused, even with a token minted after.
 ## Any other stream
 
 ```typescript
+import { createDuplexConnector, serveGitConnection } from "@statewalker/vcs-transport";
+
 transports.register(
   createDuplexConnector({
     name: "tunnel",
@@ -626,6 +683,32 @@ still opens is closed.
 For a webrun-streams channel (WebRTC, LiveKit), register `serveGitOverWebrun(serve)` with the
 channel's `serve` and reach it with `createWebrunConnector({ call: () => call })`.
 
+## What every transport carries
+
+The protocol on top is the same whatever carries it, so these work over HTTP, git://, ssh,
+`ext::`, a port or a WebSocket alike, on the client and on our servers:
+
+- **Protocol versions.** v0, v1 and v2 (`protocol.version`; a push is always v0, as git has no v2
+  push). Servers answer what the client asks; `ext::` sessions are v0.
+- **Shallow and partial clones.** `--depth`, `--shallow-since`, `--shallow-exclude`, `--unshallow`;
+  `--filter` (servers offer it under `uploadpack.allowFilter` and `uploadpackfilter.*`), lazy
+  fetches of promised objects, `--negotiate-only` and git's three negotiators.
+- **Extensions of v2.** `object-info` (under `transfer.advertiseObjectInfo`), `bundle-uri`
+  (`uploadpack.advertiseBundleURIs`), packfile URIs (`uploadpack.blobPackfileUri`, with
+  `uploadpack.allowSidebandAll`), `ref-in-want` (`uploadpack.allowRefInWant`), `sideband-all`,
+  `promisor-remote`, `session-id` (`transfer.advertiseSID`).
+- **Pushes.** `report-status-v2`, atomic pushes, push options, `--force-with-lease` and
+  `--force-if-includes`, signed pushes (`push --signed`, with `receive.certNonceSeed` on the
+  receiving side), the proc-receive hook, and `receive.*` limits.
+- **Namespaces.** A served repository's `settings.namespace` (git's `GIT_NAMESPACE`) shows a
+  client only `refs/namespaces/<ns>/...`, stricter than git where a namespace's symbolic ref
+  points out of it.
+- **SHA-256.** Servers advertise `object-format=sha256`; clients read the server's format, and a
+  fetch or push across formats is refused as git refuses it.
+
+`git upload-archive` (`git archive --remote`) runs over git:// (with the daemon's
+`enableUploadArchive` or `daemon.uploadarch`), ssh and local paths; smart HTTP has none, as in git.
+
 ## Security notes
 
 - **Map paths with `createBasePathResolver`.** The path in a request line is client input. Every
@@ -637,8 +720,9 @@ channel's `serve` and reach it with `createWebrunConnector({ call: () => call })
 - **Pushes are off by default.** `serveGitConnection`, `serveGitService` and every adapter's
   server serve upload-pack only, until `enableReceivePack: true`. A repository's
   `daemon.receivepack` can turn it on for git:// (`allowOverride`, as git-daemon); the httpeers
-  native handler never lets it. The HTTP handler decides per request (`resolveRepository`,
-  `receivePack.hooks.authorize`).
+  native handler never lets it. `createFetchHandler` decides per request (`resolveRepository`,
+  `receivePack.hooks.authorize`); `createServedFetchHandler` serves receive-pack only to a
+  request with a `remoteUser`, as http-backend does.
 - **Bound the waiting.** Without limits a client may hold a server's session open forever: give
   `initTimeout` (git-daemon's `--init-timeout`, until the request line) and `timeout` (its
   `--timeout`, each wait for the client), and `connectTimeout` on the client's connectors.
