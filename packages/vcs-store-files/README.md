@@ -1,9 +1,14 @@
 # @statewalker/vcs-store-files
 
 StateWalker VCS storage that reads and writes a standard `.git` directory: zlib-compressed loose
-objects, pack files with their `.idx`, loose and packed refs, reflogs, the binary index file, and
-the state files of merge, rebase, cherry-pick, revert and stash. All I/O goes through a `FilesApi`,
-so the same code runs against the Node filesystem or any other `FilesApi` implementation.
+objects, pack files with their `.idx`, `.rev`, `.mtimes` and `.bitmap`, multi-pack-indexes and
+commit-graphs, loose and packed refs or reftables, reflogs, alternates, the binary index file, and
+the state files of merge, rebase, cherry-pick, revert and stash, in SHA-1 and SHA-256 repositories
+(with `extensions.compatObjectFormat` too). It also holds the maintenance git runs on such a
+directory (gc, repack, prune, reflog expire, multi-pack-index, `refs migrate`/`verify`) and git's
+repository setup (discovery, `$GIT_DIR` and friends, `safe.directory`, `safe.bareRepository`). All
+I/O goes through a `FilesApi`, so the same code runs against the Node filesystem, a browser file
+system or any other `FilesApi` implementation; no source file imports `node:*`.
 
 ## Why it exists
 
@@ -32,13 +37,16 @@ Main exports:
 
 | Export | What it is |
 | --- | --- |
-| `createGitFilesBackend({ files, gitDir?, create?, defaultBranch? })` | `{ history, objects, packs, looseStorage, files, gitDir }` over a `.git` directory: `objects` reads packs first, then loose objects; `packs` is the `PackSet` it reads from. `create: true` writes `HEAD`, `config`, `objects/`, `refs/heads`, `refs/tags`. The result is what `repack()` and `FileGcStrategy` take. |
+| `createGitFilesBackend({ files, gitDir?, create?, defaultBranch?, objectFormat?, refFormat?, environment?, configIncludes?, alternates?, ... })` | `{ history, objects, packs, looseStorage, files, gitDir }` over a `.git` directory: `objects` reads packs first, then loose objects, then alternates; `packs` is the `PackSet` it reads from. The repository's format is checked first (`core.repositoryformatversion`, `extensions.*`: `objectFormat`, `refStorage`, `compatObjectFormat`, `partialClone`, ...), and the ref store is a `FileRefStore` or, under `extensions.refStorage = reftable`, a `ReftableRefStore`. `create: true` writes `HEAD`, `config`, `objects/`, `refs/heads`, `refs/tags` (SHA-256 with `objectFormat`, a reftable with `refFormat: "reftable"`). With `environment` (a `GitHostEnvironment`) its own settings are read through the whole config chain, `git -c` last. The result is what `repack()` and `FileGcStrategy` take. |
 | `createGitFilesHistoryFromFiles(options)` | Same options, returns a `HistoryWithOperations` (adds `serialization`, and `delta`: a read-only view of which packed objects are deltas). |
 | `FileStagingStore(files, indexPath)` | `Staging` stored in Git's binary index format (`.git/index`). |
 | `createFileWorktree({ files, rootPath, blobs, trees, gitDir?, newHasher? })` / `FileWorktree` | `Worktree` over the working directory, with `.gitignore` support and `checkoutTree`. `computeHash` streams the file through `newHasher` (SHA-1 by default) with its size from stat; `checkoutTree` streams each blob into `FilesApi.write`. Neither holds a whole file in memory. |
-| `gc({ history, files, gitDir?, dryRun?, pruneExpireMs?, tmpExpiryMs?, orphanPackExpiryMs?, packRefs?, repack?, writeCommitGraph?, environment? })` | `git gc`: under a `gc.pid` lock, repacks everything reachable into one pack (`repack -A -d`: unreachable packed objects younger than two weeks are loosened), packs refs, prunes unreachable loose objects older than two weeks, sweeps stale temporaries and orphaned `.pack` files, then writes the commit-graph (`gc.writeCommitGraph`, default true; a failure is reported in `commitGraphError`, as git's gc goes on). |
+| `gc({ history, files, gitDir?, dryRun?, pruneExpireMs?, cruftPacks?, expireReflogs?, packRefs?, repack?, writeCommitGraph?, aggressive?, auto?, environment?, ... })` | `git gc`: under `gc.pid` (taken as git's `lock_repo_for_gc`), packs refs, expires reflogs (`gc.reflogExpire*`), repacks everything reachable into one pack (`repack -d -l`; unreachable objects into a cruft pack, `gc.cruftPacks` default true, or loosened with `cruftPacks: false`), runs `update-server-info`, prunes unreachable loose objects older than `gc.pruneExpire` (two weeks), sweeps stale temporaries and orphaned `.pack` files, then writes the commit-graph (`gc.writeCommitGraph`, default true; a failure is reported in `commitGraphError`, as git's gc goes on). `auto: true` is `gc --auto`. |
 | `writeCommitGraph({ files, objects, refs, commitGraph?, reachable?, commits?, append?, split?, ... })` | `git commit-graph write --reachable` (or from given commits; `--append`, `--split[=no-merge\|replace]`, `--changed-paths`): files byte-identical to git's. The backend's `history.commitGraph` reads the graph on first use (settings from the global and system config too with the backend's `environment`), and again after this process changes the `shallow` file or a replace ref; walks take parents, trees, dates and generations from it. |
-| `repack({ ...backend, all?, unpackUnreachable?, deltaSearch?, dryRun? })` | `git repack -a -d` (default), `git repack -A -d` with `unpackUnreachable: true`, or, with `all: false`, `git repack -d`: one streamed pack, `.keep` packs honoured, replaced packs and loose copies removed after the install; only packs present before the walk are replaced. |
+| `repack({ ...backend, all?, deleteRedundant?, unpackUnreachable?, cruft?, keepUnreachable?, filter?, local?, maxPackSize?, writeBitmaps?, writeMidx?, deltaIslands?, deltaSearch?, dryRun?, ... })` | `git repack` and its options: `-a -d` (default), `-A -d` (`unpackUnreachable`), `--cruft`, `-k`, `--filter`, `-l`, `--max-pack-size`, `-b`, `--write-midx[=incremental]`, `-i`; with `all: false`, `git repack -d`. One streamed pack (or several, split), `.keep` packs honoured, replaced packs and loose copies removed after the install; only packs present before the walk are replaced. `geometricRepack` is `--geometric`, `writeIncrementalMidx` the incremental multi-pack-index steps. |
+| `prune({ ... })` | `git prune` without the rest of gc (`--expire`, `-n`, prune-packed, shallow commits nothing reaches). |
+| `expireReflogs`, `dropReflogs`, `writeReflogEntry` | `git reflog expire` / `delete` / `drop` / `write`, the engine gc uses. |
+| `multiPackIndexWrite`, `multiPackIndexVerify`, `multiPackIndexExpire`, `multiPackIndexCompact`, ... | `git multi-pack-index write` / `verify` / `expire` / `repack` / `compact`, bitmaps and incremental chains included. |
 | `FileGcStrategy(backend)` | `GcStrategy` for `@statewalker/vcs-core`: `prune`, `compact` (= `repack` with `all: false`), `getStats`. |
 | `listReachableObjects` / `collectReachabilityRoots` | What repack and gc keep: objects reachable from every ref, HEAD, the reflogs, the index and every linked worktree's HEAD, index and reflogs. Refs are read strictly: an unreadable or malformed ref throws. |
 
@@ -49,8 +57,13 @@ Lower-level building blocks, also exported:
 | Object kernel store | `filesStagingStore(files, objectsDir, { freshenMaxAgeMs? })`: git's loose layout as a `StagingBlobStore` for `createGitObjects`, written through `tmp_obj_*` and a rename (a write over a loose file older than an hour renews it); `spool(content)` writes content of unknown size to a `tmp_obj_*` file so `putUnsized` can hash it in a second pass without holding it; `isFresh(id)` says whether a loose object exists and needs no freshening; `sweepStaged(olderThanMs)` removes stale temporaries as `git prune` does; `withPacks(objects, packs)`: a `GitObjects` that reads the packs of a `PackSet` (`openPackSet` from `@statewalker/vcs-core`) first, then loose objects; `skipPacked(store, packs)`: a staging store that does not write objects already packed (in a pack still on storage, in a copy not found corrupt) |
 | Loose objects | `FileRawStorage` (`compress` option, default `true`); `prunePacked(looseStorage, packs)` removes loose copies of packed objects (`git prune-packed`) |
 | Refs | `FileRefStore` / `createFileRefStore(files, gitDir, { atomicFiles?, refLockTimeoutMs?, packedLockTimeoutMs?, logAllRefUpdates?, reflogIdentity? })` with atomic `batch` and locked `packRefs`; `createFilesRefBatch(atomicFiles)`, `createFilesRefOps(atomicFiles)` (`batch`, `packRefs`, `updatePackedRefs`, `writeLoose`, `removeRef`, `deleteReflogEntry`, `sweepTemporaries`), `PackedRefsLockedError`, `RefUpdateRejectedError`; functions `readRef`, `resolveRef`, `readAllRefs`, `getRefsByPrefix`, `readPackedRefs`, `writePackedRefs`, `packRefs`, `createReflogReader`, `hasReflog`, and the parsers `parseRefContent`, `parsePackedRefs`, `parseReflogLine` |
+| Reftable | `ReftableRefStore`, `createReftableStackReader`, `createReftableStackWriter`, `openReftable`, `writeReftable` (git's `reftable/` byte for byte, except the deflate of log blocks: pako picks other back references than the system zlib), geometric auto-compaction |
+| Alternates | `openObjectAlternates`, `withAlternates`, `parseAlternates`: `objects/info/alternates` and `$GIT_ALTERNATE_OBJECT_DIRECTORIES` read in odb.c's order through the FilesApi, git's error lines kept |
+| Compatibility object format | `withCompatWrites` and the `loose-object-idx` map of `extensions.compatObjectFormat`: every object written loose gets its id in the other format |
+| Repository setup and safety | `setupGitDirectory` and `discoverRepository` (setup.c: `$GIT_DIR`, `$GIT_WORK_TREE`, `core.worktree`, `core.bare`, `$GIT_CEILING_DIRECTORIES`, filesystem boundaries), `openRepositoryFromEnvironment` (the repository a hook's environment names, `$GIT_INDEX_FILE` and `$GIT_OBJECT_DIRECTORY` included), `readRepositoryFormat`/`checkRepositoryFormat`, `ensureValidOwnership` (`safe.directory`), `allowedBareRepository` (`safe.bareRepository`), `readProtectedConfig` (system, global and command-line config only) |
+| Quarantine | `beginFilesQuarantine` (`objects/tmp_objdir-incoming-*`, as receive-pack's), `sweepQuarantines` |
 | Ref storage migration and checks | `migrateRefStorage({ files, gitDir, to, dryRun?, skipReflog?, reftable? })`: `git refs migrate` between files and reftable, the new storage written beside the old one and the config renamed over as the commit point (a run killed at any step leaves one complete format); `verifyRefStorage({ files, gitDir, refStorage, worktrees, report, verbose? })`: the checks of `git refs verify` (loose refs, root refs, packed-refs, reftable names and values); `editConfigFile(location, edits)`: several config sets under one lock |
-| Working copy | `GitWorkingCopy`, `GitWorkingCopyFactory` / `createGitWorkingCopyFactory`, `GitWorkingCopyConfig` / `createWorkingCopyConfig` (reads and writes `.git/config`), `GitCheckout` / `createGitCheckout`, `GitStashStore` / `createGitStashStore` (`refs/stash` and its reflog, through `history.refs`, as `git stash` keeps them) |
+| Working copy | `GitWorkingCopy`, `GitWorkingCopyFactory` / `createGitWorkingCopyFactory`, `GitWorkingCopyConfig` / `createWorkingCopyConfig` (reads and writes `.git/config`; includes, `includeIf`, `git -c` and the system and global files in git's order), `setConfigMultivarInFile` / `renameConfigSectionInFile` (config.c's byte-offset edits under `<file>.lock`), `GitCheckout` / `createGitCheckout`, `GitStashStore` / `createGitStashStore` (`refs/stash` and its reflog, through `history.refs`, as `git stash` keeps them), `GitLinkedWorktrees` / `openGitLinkedWorktrees` (`git worktree`'s administrative files, per-worktree refs and config) |
 | Operation state | `GitTransformationStore` / `createTransformationStore(files, gitDir)`, the merge/rebase/cherry-pick/revert/sequencer stores, `GitResolutionStore`, `detectRepositoryState(files, gitDir, hasConflicts)` and `readMergeState` / `readRebaseState` / `readCherryPickState` / `readRevertState` |
 
 ## Examples
@@ -272,13 +285,21 @@ or fails in turn, and we wait for and fail on its locks.
 
 ```
 History (blobs / trees / commits / tags / refs)
-  └─ withPacks               packs first, then loose objects
-       ├─ GitObjects         adds and strips the "type size\0" header, computes SHA-1
-       │    └─ skipPacked         drops a write whose object is already packed
-       │         └─ filesStagingStore   read/write  .git/objects/ab/cdef...   (zlib)
-       └─ PackSet (vcs-core)       read-only   .git/objects/pack/*.pack + *.idx
+  └─ withLazyFetch           a partial clone's promisor fetch (vcs-core)
+       └─ withAlternates     then objects/info/alternates
+            └─ withPacks     packs first, then loose objects
+                 ├─ withCompatWrites   extensions.compatObjectFormat's loose-object-idx (when set)
+                 │    └─ GitObjects    adds and strips the "type size\0" header, computes the id
+                 │         └─ skipPacked   drops a write whose object is already packed
+                 │              └─ filesStagingStore   .git/objects/ab/cdef...   (zlib)
+                 └─ PackSet (vcs-core)  .git/objects/pack/*.pack + .idx (.rev, .bitmap, midx)
   └─ FileRefStore            .git/HEAD, .git/refs/**, .git/packed-refs, .git/logs/**
+     or ReftableRefStore     .git/reftable/tables.list + *.ref
 ```
+
+Below all of it the FilesApi is wrapped once: `withReadOnlyObjectFiles` writes loose objects and
+pack-family files mode 0444, as git does, and in a repository with `core.sharedRepository`
+`withSharedPerm` gives every file and directory git's shared mode instead.
 
 Reads try the packs first, then the loose objects, as git and JGit do: a packed object is
 streamed from its pack (a large blob arrives in many chunks), and `getRaw` is its header followed
@@ -307,8 +328,8 @@ within that second after the pack was deleted are skipped and not retried. An ob
 file is older than an hour (`freshenMaxAgeMs` of `openPackSet`, git's freshen window) is written
 loose again: git would touch the pack's mtime so a concurrent gc does not expire the object with
 it, FilesApi cannot set mtimes, and the fresh loose copy does that job instead. An object
-skipped because its pack is younger is safe too: gc loosens the unreachable objects of young
-packs instead of dropping them.
+skipped because its pack is younger is safe too: gc keeps the unreachable objects of young
+packs (in a cruft pack, or loose) instead of dropping them.
 
 Writing an object that is already loose keeps the existing file, unless it was last modified
 more than an hour ago (`freshenMaxAgeMs` of `filesStagingStore` and `createGitFilesBackend`):
@@ -319,9 +340,11 @@ trusts a pack of unknown age.
 `gc()` and `repack()` work on the `packs` and `looseStorage` the backend returns, and ignore
 files in `objects/` that are not objects (such as git's `objects/ab/tmp_obj_*` while it writes).
 
-New objects are always written loose. Packs are only read, until `repack()` turns objects into a
-pack. This keeps writes simple (one file per object, no pack index to rewrite) and matches how
-`git` itself behaves between `git gc` runs.
+Objects written one by one (commits, `git add`, fast-import) are always written loose. Packs come
+from received data (fetch, clone and push install a pack of 100 objects or more as git's
+`transfer.unpackLimit` decides, with its `.idx` and `.rev`) and from `repack()`/`gc()`. This keeps
+writes simple (one file per object, no pack index to rewrite) and matches how `git` itself behaves
+between `git gc` runs.
 
 ### How `repack` works
 
@@ -334,7 +357,7 @@ snapshot packs ─► listObjects (refs, HEAD, reflogs, index, worktrees) ─►
 `listObjects` keeps only ids, types and paths; `writePack` reads one object at a time, copies
 stored entries (whole objects and deltas) from the existing packs and searches deltas for the
 rest; `PackSet.install` (index-pack) stores the stream in a temporary file as it arrives, checks
-and indexes it, and renames `pack-<id>.pack`, then `pack-<id>.idx`, into place. No pack is ever
+and indexes it, and renames `pack-<id>.pack`, then `pack-<id>.rev`, then `pack-<id>.idx`, into place. No pack is ever
 held in memory: a 60 MiB blob goes through with no write larger than the stream's chunks.
 
 Only then are things deleted, so a concurrent reader always finds each object somewhere: the
@@ -342,7 +365,7 @@ packs the new one replaces go first (`.idx` before `.pack`), then the loose obje
 holds (`git prune-packed`). Packs with a `.keep` file are never removed, and their objects are
 not copied into the new pack (git's `--honor-pack-keep`). Unreachable objects inside the
 replaced packs are dropped, exactly as `git repack -a -d` drops them, unless
-`unpackUnreachable` is set (`git repack -A -d`, what `gc()` uses): each of them is then streamed
+`unpackUnreachable` is set (`git repack -A -d`, what `gc({ cruftPacks: false })` uses) or `cruft` is (`git repack --cruft`, what `gc()` uses by default: they go into a cruft pack instead). With `unpackUnreachable` each of them is then streamed
 from its pack into a loose object (temporary file and rename) before the pack is removed, unless
 the pack was last modified more than `unpackUnreachableExpireMs` ago (two weeks); a pack whose
 mtime is unknown is always loosened. An object that is already loose is rewritten if its loose
@@ -362,49 +385,58 @@ packed: they stay loose for `gc()` to prune when they are old enough.
 ### What `gc` keeps
 
 `gc()` treats as reachable every object reachable from a ref, HEAD, any reflog entry (old and new
-ids, `logs/HEAD` and `logs/refs/**`), an index entry, and, for each linked worktree
-(`.git/worktrees/<name>/`), its HEAD (detached or symbolic), its index and its reflogs, as
-`git gc` does. The trees of the index's cache-tree (TREE) extension and the blobs of its
-resolve-undo (REUC) extension are not read (git counts them too): a tree only the cache-tree
-names can be pruned, and git then rebuilds that part of the cache-tree; a blob only resolve-undo
-names (a conflict resolved since) can be pruned, and `git checkout -m` then cannot recreate that
-conflict. A split index (a `link` extension) makes gc and repack throw before anything is
-changed: its entries live partly in a shared index file, which is not read, so the blobs staged
-there would silently stop being roots (`git update-index --no-split-index` undoes it). Refs are listed strictly: a ref file that cannot be read, an empty or malformed ref
-or a broken `packed-refs` makes gc throw before anything is changed, as `git gc` refuses to run.
+ids), an index entry (a split index read with its shared index, a sparse index's directories as
+their trees), and, for each linked worktree (`.git/worktrees/<name>/`), its HEAD (detached or
+symbolic), per-worktree refs, index and reflogs, as `git gc` does; under git 2.44+ also what
+`rebase-apply/` and `rebase-merge/` name (`autostash`, `orig-head`). Pseudo-refs (`ORIG_HEAD`,
+`FETCH_HEAD`, `MERGE_HEAD`, ...) are no roots, as `rev-list --all` lists none. Refs are listed
+strictly (`GIT_REF_PARANOIA` on, git's default): a ref file that cannot be read, a malformed ref,
+a ref name git refuses or a broken `packed-refs` makes gc throw before anything is changed, as
+`git gc` refuses to run.
 
-gc repacks with `repack -A -d`: unreachable objects of the replaced packs are written loose,
-unless their pack is older than `pruneExpireMs`, so a branch deleted with its reflog
-(`git branch -D`) keeps its packed commits for the grace period. FilesApi cannot set mtimes, so
+Before it walks, gc expires reflog entries as `git reflog expire --all` does (`gc.reflogExpire`,
+90 days, and `gc.reflogExpireUnreachable`, 30 days, also per ref pattern), unless both are `never`
+or `expireReflogs: false`. Then it repacks with `repack -d -l`: unreachable objects of the
+replaced packs, and unreachable loose objects, go into a cruft pack with their times in its
+`.mtimes` (`gc.cruftPacks`, default true), dropped once older than `pruneExpireMs` (git's
+`gc.pruneExpire`, two weeks) unless a younger unreachable object reaches them; `--prune=now`
+(`pruneExpireMs: 0`) keeps none. With `cruftPacks: false` they are written loose instead
+(`repack -A`), unless their pack is older than `pruneExpireMs`; FilesApi cannot set mtimes, so
 these loose copies get the current time and live up to `pruneExpireMs` longer than under git.
-Then gc removes, except the objects the repack just left loose, each remaining loose object that is unreachable and was last modified more than
-`pruneExpireMs` ago (git's `gc.pruneExpire`, two weeks). Younger unreachable objects are kept,
-because another process may be writing a commit that will reference them; an object whose age is
-unknown is kept too unless `pruneExpireMs` is 0 (`--prune=now`).
+Then gc removes each remaining unreachable loose object older than `pruneExpireMs` that no younger
+unreachable object reaches. Younger ones are kept, because another process may be writing a commit
+that will reference them; an object whose age is unknown is kept too unless `pruneExpireMs` is 0.
+In a partial clone the promisor objects are left out of the walk and kept in a promisor pack of
+their own.
 
-Temporaries left by a crashed write (`objects/**/tmp_obj_*` and `objects/pack/tmp_*`) are
-removed once older than `tmpExpiryMs` (two weeks). `.pack` files whose `.idx` is gone (a crash
-while a pack was removed) are removed once older than `orphanPackExpiryMs`, which defaults to
-`tmpExpiryMs` but never less than an hour: a pack being installed is moved into place before its
-`.idx`, with its temporary's mtime, so a young one may still be arriving. git never removes such
-files.
+Temporaries left by a crashed write (`objects/**/tmp_obj_*`, `objects/pack/tmp_*` and receive-pack
+quarantines) are removed once older than `tmpExpiryMs` (two weeks). `.pack` files whose `.idx` is
+gone (a crash while a pack was removed) are removed once older than `orphanPackExpiryMs`, which
+defaults to `tmpExpiryMs` but never less than an hour: a pack being installed is moved into place
+before its `.idx`, with its temporary's mtime, so a young one may still be arriving. git never
+removes such files; this is a deliberate divergence.
 
-gc takes `.git/gc.pid` with an exclusive create first, writing a random token into it; while
-another gc holds it, gc returns `skipped: true` and does nothing. A `gc.pid` older than 12 hours
-is taken over, as git does: one takeover at a time (under `gc.pid.takeover`), the stale lock is
-removed and created again exclusively, then read back to check it holds our token. Without
-`lastModified` from the FilesApi a lock's age is unknown and it is never taken over: remove
-`gc.pid` by hand after a crash. gc releases the lock only while it still holds its token. The
-lock excludes gcs in other processes when the FilesApi has `createExclusive`, and otherwise
-only gcs over the same FilesApi instance. A dry run takes no lock and changes nothing: it does not pack refs, repack or sweep, and
-reports what it would prune.
+gc locks as git's `lock_repo_for_gc`: it creates `gc.pid.lock` exclusively, reads `gc.pid`, and
+unless another gc holds it (a file younger than 12 hours reading `<pid> <host>` of another host or
+of a running process, from `GitHostEnvironment.gcProcess`; `0 unknown` without one) writes its own
+`<pid> <host>` and renames the lock over `gc.pid`. While another gc holds it, gc returns
+`skipped: true` with `lockHolder` and does nothing; `force` takes `gc.pid` whoever holds it. A held
+`gc.pid.lock` is never taken over (git dies on it). Native gc and ours therefore refuse each other
+with git's messages. The lock excludes gcs in other processes when the FilesApi has
+`createExclusive`, and otherwise only gcs over the same FilesApi instance. A dry run takes no lock
+and changes nothing: it does not pack refs, repack or sweep, and reports what it would prune.
 
 ### Compatibility limits
 
-- A new index is written as version 2; an existing index keeps the version it was read with.
-- `.git/config` is read and written by `GitWorkingCopyConfig` as one file: `[include]` /
-  `[includeIf]` are not followed, a malformed section header is kept but ignored where `git`
-  would reject the file, and `save()` rewrites the whole file without a `config.lock`.
+- A new index is written as `index.version` says (version 2 by default, 4 under
+  `feature.manyFiles`); an existing index keeps the version it was read with.
+- `.git/config` is read by `GitWorkingCopyConfig` with git's includes and `includeIf`
+  conditions (`gitdir:`, `onbranch:`, `hasconfig:remote.*.url:`), the system and global files
+  and `git -c`; servers of other people's repositories pass `configIncludes: "files"` (only files
+  inside the repository's own git directories) or `false`. A malformed section header is kept but
+  ignored where `git` would reject the file. `save()` rewrites the whole file without a
+  `config.lock`; `git config` edits (`ConfigCommand` in `@statewalker/vcs-commands`) go through
+  `setConfigMultivarInFile` instead, under `<file>.lock` as config.c does.
 - Ref batches and `compareAndSwap` use `.lock` files and rename, exclusive across processes when
   the FilesApi has `createExclusive`, and otherwise only among writers sharing one FilesApi.
   Every rewrite of `packed-refs` (batches, `packRefs` / `optimize` and so gc, `remove`, and the
@@ -439,7 +471,7 @@ reports what it would prune.
 | A pack with a bad header, or a delta whose base is missing | `PackError` |
 | `repack()` or `gc()` when a reachable object is missing (a broken repository) | `MissingObjectError`; nothing is deleted |
 | `objects.get()` of a packed object whose only copy is corrupt (bad zlib, a delta cycle, a missing base) | `PackError` (a `CorruptObjectError`); with `verify`, content hashing to another id raises `ObjectIdMismatchError` |
-| A broken `packed-refs` file | `Invalid packed-refs line: <line>`, `Peeled line before ref in packed-refs` |
+| A broken `packed-refs` file | `PackedRefsUnterminatedLineError` / `PackedRefsUnexpectedLineError` (git's `unterminated line in <path>: <line>` / `unexpected line in ...`), `Invalid packed-refs line: <line>`, `Peeled line before ref in packed-refs` |
 | A truncated ref file | `Invalid ref content in <name>: too short` |
 | `repack()` or `gc()` when a ref cannot be read, is empty or is not an object id | the read error, `Invalid ref <name>: empty file` or `Invalid ref content in <name>: not an object id`; nothing is deleted |
 | A symbolic ref loop | `Symbolic ref depth exceeded for <name>` |
@@ -451,7 +483,9 @@ reports what it would prune.
 - `@statewalker/vcs-core`: the store interfaces, `FilesApi`, `GitObjects`,
   `CompositeRawStorage`, packs (`openPackSet`, `listObjects`, `writePack`, `installPack`), and
   `createHistoryFromComponents` / `createGitFilesHistory`.
-- `@statewalker/vcs-utils`: zlib `deflate`/`inflate`, SHA-1.
+- `@statewalker/vcs-utils`: zlib `deflate`/`inflate`, object formats and hashing, git path
+  encoding, the shared-permission and read-only FilesApi wrappers, URL matching for config
+  conditions.
 - `@statewalker/vcs-working-tree`: the `Staging`, `Worktree`, `Checkout`, `WorkingCopy`
   interfaces and ignore-rule handling.
 

@@ -1,6 +1,6 @@
 # @statewalker/vcs-working-tree
 
-The mutable side of a Git repository: the index (staging area), working-tree status, `.gitignore` matching, the worktree file view, checkout state (HEAD, in-progress merge/rebase/cherry-pick/revert), stash, and the `WorkingCopy` interface that ties them to a history from `@statewalker/vcs-core`. It ships the interfaces plus in-memory implementations and a Git-compatible index (`.git/index`) reader/writer.
+The mutable side of a Git repository: the index (staging area), working-tree status, `.gitignore` and `.gitattributes` matching, content conversion (eol, `ident`, `working-tree-encoding`, filter drivers and git's long-running filter protocol), the worktree file view, checkout state (HEAD, in-progress merge/rebase/cherry-pick/revert), stash, sparse checkout, linked worktrees, repository events, and the `WorkingCopy` interface that ties them to a history from `@statewalker/vcs-core`. It also declares `GitHostEnvironment`, the host's side of every command: configuration files, environment variables and the callbacks a library cannot implement itself (hook runner, signer, verifier, fsmonitor, IPC ports, maintenance scheduler). It ships the interfaces plus in-memory implementations and a Git-compatible index (`.git/index`) reader/writer, split and sparse indexes and every index extension git writes included.
 
 ## Why the working tree is its own package
 
@@ -19,8 +19,8 @@ No peer dependencies. Works in browsers, Node and workers.
 | Entry point | Contents |
 |-------------|----------|
 | `@statewalker/vcs-working-tree` | Staging, status, ignore, checkout, worktree and working-copy APIs (everything except `/transformation`) |
-| `@statewalker/vcs-working-tree/staging` | Only the staging part: `Staging` interface, `GitStaging`, `createGitStaging`, `createMemoryGitStaging`, staging edits, conflict helpers, DIRC `parseIndexFile` / `encodeIndexFile` / `serializeIndexFile` / `writeIndexFile`, `IndexLockedError` / `IndexChangedError` / `breakIndexLock`, index extensions (`carryIndexExtensions`, `parseResolveUndo`) |
-| `@statewalker/vcs-working-tree/transformation` | Types only: `MergeState`, `RebaseState`, `CherryPickState`, `RevertState`, `SequencerState`, `ResolutionStore`, `ConflictInfo`, `Resolution`, ... |
+| `@statewalker/vcs-working-tree/staging` | Only the staging part: `Staging` interface, `GitStaging`, `createGitStaging`, `createMemoryGitStaging`, `IndexFile` and `IndexSettings`, staging edits, conflict helpers, DIRC `parseIndexFile` / `encodeIndexFile` / `serializeIndexFile` / `writeIndexFile`, `IndexLockedError` / `IndexChangedError` / `breakIndexLock`, index extensions (`carryIndexExtensions`, `parseResolveUndo`, cache-tree, split index `link`, sparse index `sdir`, fsmonitor `FSMN`) |
+| `@statewalker/vcs-working-tree/transformation` | Types only: `MergeState`, `RebaseState`, `CherryPickState`, `RevertState`, `SequencerState`, `ResolutionStore`, `RerereEngine`, `ConflictInfo`, `Resolution`, ... |
 
 Main exports of the root entry:
 
@@ -29,7 +29,11 @@ Main exports of the root entry:
 - **Ignore**: `createIgnoreManager(options?)`, `createIgnoreNode()`, `createIgnoreRule(pattern)`.
 - **Checkout**: `Checkout` interface, `createMemoryCheckout(options)`.
 - **Worktree**: `Worktree` interface, `createMemoryWorktree(options)`.
-- **Working copy**: `WorkingCopy` interface, `createMemoryWorkingCopy(options)`, `createMemoryStashStore()`, `RepositoryState` / `getStateCapabilities()`, checkout conflict detection (`detectCheckoutConflicts`, `createCheckoutConflictDetector`) and three-way tree helpers (`compareThreeWayTrees`, `mergeTreesThreeWay`, ...).
+- **Working copy**: `WorkingCopy` interface, `createMemoryWorkingCopy(options)`, `createMemoryStashStore()`, `RepositoryState` / `getStateCapabilities()`, checkout conflict detection (`detectCheckoutConflicts`, `createCheckoutConflictDetector`), three-way tree helpers (`compareThreeWayTrees`, `mergeTreesThreeWay`, ...) and sparse-checkout patterns.
+- **Attributes and conversion**: `AttributesResolver` and attribute rules (`.gitattributes`, `info/attributes`, `core.attributesFile`, an attribute source), `GitContentFilter` / `createGitContentFilter` / `installContentFilter` (git's convert.c: `text`/`eol`/`core.autocrlf`, `ident`, `working-tree-encoding`, `filter.<driver>.clean`/`smudge`/`process`/`required`), `FilterDriver` and `FilterDriverRegistry` (filter drivers are host callbacks).
+- **Host environment**: `GitHostEnvironment`, `HookRunner`, `Signer`, `Verifier`, `FsmonitorProvider`, `MaintenanceScheduler`, `IpcPortRequest` (types; the Node implementations are in `@statewalker/vcs-utils-node`).
+- **Events**: `RepositoryListeners` (`refs-changed`, `index-changed`, `config-changed`, `working-tree-modified`), `connectRepositoryListeners`, `observeRefWrites`.
+- **Linked worktrees**: the `LinkedWorktrees` and `WorktreeAdmin` interfaces (`git worktree`'s administrative files); the file-backed implementation is in `@statewalker/vcs-store-files`.
 
 File-backed `Worktree`, `Checkout` and `WorkingCopy` implementations (`createFileWorktree`, `GitWorkingCopy`) are in `@statewalker/vcs-store-files`.
 
@@ -124,20 +128,24 @@ Known limitation: the rename is `FilesApi.move`. In the browser (`webrun-files-b
 
 #### Index extensions
 
-`parseIndexFile(bytes)` returns the version, the entries, `extensions` (the signatures of the extensions after the entries, in file order) and `extensionData` (each signature with its payload). When `GitStaging` rewrites an index that git wrote, it keeps only the extensions it knows and drops the rest, as git does with optional extensions it does not know (`carryIndexExtensions`):
+`parseIndexFile(bytes)` returns the version, the entries, `extensions` (the signatures of the extensions after the entries, in file order) and `extensionData` (each signature with its payload). `IndexFile`, under every `GitStaging` and `FileStagingStore`, reads and writes the extensions git writes:
 
-| Extension | Kept when |
-|-----------|-----------|
-| `TREE` (cache-tree), `UNTR` (untracked cache), `FSMN` (fsmonitor) | the entries (path, stage, mode, id, intent-to-add) did not change; otherwise dropped, git rebuilds them |
-| `REUC` (resolve-undo, what `git checkout -m` restores) | always, every record; dropped only when its payload cannot be parsed |
-| `EOIE`, `IEOT` (offsets into the file) | never |
-| any other extension whose signature starts with an uppercase letter (optional, by git's rule) | never: unknown optional extensions are dropped |
+| Extension | How it is handled |
+|-----------|-------------------|
+| `TREE` (cache-tree) | kept and invalidated at each path whose entries change; a cache-tree set for the final entries (`setCacheTree`) is written with them |
+| `REUC` (resolve-undo, what `git checkout -m` restores) | kept, every record; dropped only when its payload cannot be parsed |
+| `UNTR` (untracked cache) | kept, the directory of each entry added or removed invalidated; added or removed on every write as `core.untrackedCache` says, as git applies it when it reads an index |
+| `FSMN` (fsmonitor) | held per entry exactly as marked; any entry replaced or re-statted is dirty again; dropped when `core.fsmonitor` is off |
+| `link` (split index) | read: `sharedindex.<id>` merged in, checksum checked, freshened; written as git's `write_locked_index` writes it under `core.splitIndex` (through the staging's `IndexHost`) |
+| `sdir` (sparse index) | read: each sparse directory expanded from its tree, so a staging always holds the whole index; written collapsed again under `index.sparse` with cone patterns |
+| `EOIE`, `IEOT` (offsets into the file) | never carried from a read; added afresh on every write as `index.recordEndOfIndexEntries`, `index.recordOffsetTable` and `index.threads` say |
+| any other optional extension (signature starting with an uppercase letter) | dropped, as git drops optional extensions it does not know |
 
 Resolve-undo records stay even for a path that is no longer in the index, such as a conflict resolved with `git rm`, as git keeps them. Git clears them on `read-tree`, `reset` and `commit`. Here a full `readTree` (without `keepExisting`) clears them on the next `write()`, which covers `ResetCommand`; `CommitCommand` does not rewrite the index, so the records stay until the next read-tree or reset, or until native git commits.
 
-A signature that starts with a lowercase letter marks a required extension, such as `link` (split index) or `sdir` (sparse index). The entries cannot be read correctly without it, so `read()` refuses such an index with `UnsupportedIndexExtensionError` and a later `write()` refuses too, instead of replacing it. For a split index, run `git update-index --no-split-index` first.
+Any other required extension (a signature starting with a lowercase letter that is neither `link` nor `sdir`) cannot be read correctly, so `read()` refuses such an index with `UnsupportedIndexExtensionError` and a later `write()` refuses too, instead of replacing it; so does a sparse index with no trees to expand it from. The index version is kept as read (a rewritten v2 index stays v2), and a new index gets `IndexSettings.version` (`index.version`, `$GIT_INDEX_VERSION`, 4 under `feature.manyFiles`). `index.skipHash` writes a null trailer. Ids are the repository's width: SHA-256 repositories have 32-byte entry ids and trailers (`IndexFile`'s `objectFormat`).
 
-`encodeIndexFile(entries, version, extensions)` yields the index as chunks (the header, the entries in pieces of about 64 KiB, the extensions, then the trailing SHA-1, computed as they go), so a write streams instead of building one buffer. Paths and object ids (exactly 40 lowercase hex characters, else `InvalidObjectIdError`) are validated before the first chunk, so invalid input never leaves a half-written index and never takes the lock. `serializeIndexFile` joins the same bytes, for callers that need them in memory. To write an index file directly, use `writeIndexFile`, which follows the lock protocol:
+`encodeIndexFile(entries, version, extensions)` yields the index as chunks (the header, the entries in pieces of about 64 KiB, the extensions, then the trailing SHA-1, computed as they go), so a write streams instead of building one buffer. Paths and object ids (full lowercase hex ids of the repository's width, else `InvalidObjectIdError`) are validated before the first chunk, so invalid input never leaves a half-written index and never takes the lock. `serializeIndexFile` joins the same bytes, for callers that need them in memory. To write an index file directly, use `writeIndexFile`, which follows the lock protocol:
 
 ```typescript
 import { writeIndexFile } from "@statewalker/vcs-working-tree";
@@ -213,8 +221,8 @@ index id (not the all-zero id, not an empty one), and any comparison reports the
 blob's id flagged `intentToAdd`, as git does, rather than an empty id.)
 
 Checkout writes stream each blob into `FilesApi.write`, so a write is exactly as atomic as the
-`FilesApi`: the Node and in-memory ones write to a temporary and rename, so a blob that fails part
-way leaves the old file; a `FilesApi` that writes in place can leave a cut-off file.
+`FilesApi`: the Node one writes to a temporary and renames it, so a blob that fails part way
+leaves the old file; a `FilesApi` that writes in place can leave a cut-off file.
 
 The worktrees take a `newHasher` factory instead of the old `hashFunction` option, which needed
 the whole file in one buffer. It returns an incremental `Hasher` and defaults to SHA-1:
@@ -226,9 +234,15 @@ const worktree = createMemoryWorktree({ blobs, trees, newHasher: createSha1 });
 ```
 
 Checkout writes stream the same way: `checkoutTree`, `reset --hard`, `stash apply` and the
-conflict resolution store hand the blob's content stream to `writeContent` / `FilesApi.write`. No
-content filter (`core.autocrlf`, smudge, LFS pointers) is applied on checkout, so nothing needs the
-whole blob in between.
+conflict resolution store hand the blob's content stream to `writeContent` / `FilesApi.write`.
+When a worktree has a content filter installed (`installContentFilter`, which every command of
+`@statewalker/vcs-commands` does through `GitContentFilter`), checkout and add convert as git's
+convert.c does: eol conversion (`text`, `eol`, `core.autocrlf`, `core.eol`), `ident`,
+`working-tree-encoding`, and filter drivers. A driver is a host callback (`FilterDriver`, by name
+in a `FilterDriverRegistry`) given the configured command; with no host driver for a
+`filter.<driver>.process` the filter speaks git's long-running protocol itself to a process the
+host's hook runner starts (`HookRunner.start`). `filter.<driver>.required` makes a missing or
+failing driver fatal, as in git. Delayed checkout (`can-delay`) is not implemented.
 
 ### Match `.gitignore` rules
 
@@ -277,6 +291,19 @@ Status is a three-way diff: HEAD tree vs index (`indexStatus`) and index vs work
 - The memory worktree throws `File not found: <path>` on reads of missing files.
 - `MemoryWorkingCopy.getStatus()` is a stub: it always returns `isClean: true` and no files. Use `createStatusCalculator` for real status.
 
+### Repository events
+
+```typescript
+declare const workingCopy: import("@statewalker/vcs-working-tree").WorkingCopy;
+
+const stop = workingCopy.listeners?.addRefsChangedListener((event) => {
+  console.log("refs changed", event.type);
+});
+stop?.();
+```
+
+`WorkingCopy.listeners` is JGit's listener list: `refs-changed`, `index-changed`, `config-changed` and `working-tree-modified` (with the `modified` and `deleted` paths). `connectRepositoryListeners` wires it when a `GitWorkingCopy` or `MemoryWorkingCopy` is made, through observers beside the stores' hooks: `observeRefWrites` around the ref store's write methods (nested writes told once, failed batches never), the staging's write listener (after the index file is in place), the config's change listener (after a save), and the worktree's modified listener (a batch's writes told when the outermost batch ends, before the index or refs event of the same operation, as git writes files first). `close()` on the working copy disconnects them.
+
 ### Why `/transformation` is a separate entry point
 
 Its type names (`MergeState`, `RebaseState`, `ConflictInfo`, `ConflictType`, `ResolutionStrategy`) collide with names exported from the staging and working-copy modules. The root entry does not re-export them; import them from `@statewalker/vcs-working-tree/transformation`. That entry contains types only; there is no runtime code.
@@ -284,7 +311,7 @@ Its type names (`MergeState`, `RebaseState`, `ConflictInfo`, `ConflictType`, `Re
 ### Dependencies and why
 
 - `@statewalker/vcs-core`: `History`, `Blobs`, `Trees`, `Commits`, `Refs`, `FileMode`, `FilesApi`.
-- `@statewalker/vcs-utils`: SHA-1 for the index checksum and worktree content hashes, hex helpers.
+- `@statewalker/vcs-utils`: hashing (object formats, the index checksum, worktree content hashes), git path encoding, wildmatch's bytes, POSIX regexes, the `FilesApi` type and its shared-permission helpers.
 
 ## License
 

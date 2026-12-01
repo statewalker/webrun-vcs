@@ -91,7 +91,7 @@ const resolved = await history.refs.resolve("HEAD"); // follows the target to a 
 console.log(resolved?.objectId);
 
 await history.refs.setSymbolic("HEAD", "refs/heads/feature"); // switch branch (refs only)
-await history.refs.set("HEAD", resolved.objectId);             // detach HEAD at a commit
+if (resolved?.objectId) await history.refs.set("HEAD", resolved.objectId); // detach HEAD at a commit
 await history.refs.setSymbolic("HEAD", "refs/heads/main");     // re-attach
 ```
 
@@ -119,7 +119,7 @@ The merge command's fast-forward behaviour is set with `setFastForwardMode()`:
 | ------------------------- | ---------------------------------------------------------------- |
 | `FastForwardMode.FF`      | Fast-forward when possible, merge commit otherwise (default)     |
 | `FastForwardMode.NO_FF`   | Always create a merge commit                                     |
-| `FastForwardMode.FF_ONLY` | Only fast-forward; otherwise throws `NotFastForwardError` |
+| `FastForwardMode.FF_ONLY` | Only fast-forward; otherwise throws `NotFastForwardError` (git's "fatal: Not possible to fast-forward, aborting.") |
 
 The script describes these modes but only runs the default.
 
@@ -142,7 +142,7 @@ console.log(result.status, result.newHead, result.mergeBase); // "merged", ...
 if (result.status === MergeStatus.MERGED && result.newHead) {
   const merge = await history.commits.load(result.newHead);
   console.log(merge?.parents.length); // 2
-  console.log(merge?.message);        // "Merge commit '<short id>'"
+  console.log(merge?.message);        // "Merge branch 'feature-3way'"
 }
 ```
 
@@ -171,13 +171,14 @@ await git
 | Normal merge                    | `MergeStrategy.RECURSIVE` (default)              | Three-way comparison against the merge base          |
 | Single merge base only          | `MergeStrategy.RESOLVE`                          | Like recursive, without criss-cross handling         |
 | Record the merge, keep our tree | `MergeStrategy.OURS`                             | Their changes are ignored                            |
-| Take their tree                 | `MergeStrategy.THEIRS`                           | Our changes are discarded                            |
+| Take their tree                 | `MergeStrategy.THEIRS`                           | Our changes are discarded (JGit's strategy: git has no `-s theirs`) |
+| Their tree is a subdirectory    | `MergeStrategy.SUBTREE`                          | git's `-s subtree`: their side shifted to match ours |
 | Conflicting hunks in a file     | `ContentMergeStrategy.OURS` / `THEIRS`           | Pick one side per conflict                           |
 | Additive files (changelogs)     | `ContentMergeStrategy.UNION`                     | Concatenate both sides, ours first                   |
 
 ### Step 6: a conflict leaves stages 1-3 in the index
 
-[src/steps/06-conflict-handling.ts](src/steps/06-conflict-handling.ts) changes the same lines of `app.config.ts` on both branches and merges without a content strategy:
+[src/steps/06-conflict-handling.ts](src/steps/06-conflict-handling.ts) changes `app.config.ts` on both branches (`debug` on `main`, `version` on the branch) and merges without a content strategy. The two edits are separated by an unchanged line, so the merge, like `git merge`, combines them cleanly: the run prints `Status: merged` and "No conflict occurred (changes were in different parts of file)", and the conflict branch below never runs. When both sides do change the same lines, the code takes this path:
 
 ```typescript
 const result = await git.merge().include("conflict-branch").call();
@@ -198,7 +199,7 @@ if (result.status === MergeStatus.CONFLICTING) {
 | 2     | Ours (current branch)             |
 | 3     | Theirs (branch being merged)      |
 
-The run prints `app.config.ts [BASE]`, `[OURS]` and `[THEIRS]`, each with its own blob id. To resolve, stage a single stage-0 entry for the path and commit; until then `git.commit()` throws `UnmergedPathsError` ("Cannot commit with unresolved conflicts"). The script stops at showing the stages.
+A conflicted merge lists `app.config.ts [BASE]`, `[OURS]` and `[THEIRS]`, each with its own blob id. To resolve, stage a single stage-0 entry for the path and commit; until then `git.commit()` throws `UnmergedPathsError` with git's "error: Committing is not possible because you have unmerged files." lines. The script only explains the resolution options.
 
 ### Step 7: rebase replays commits and gives them new ids
 
@@ -210,12 +211,13 @@ before:  main:    ---A---B---C            after:  main:    ---A---B---C
          feature:      D---E                      feature:              D'---E'
 ```
 
-To actually rebase the current branch onto `main`, resolve the branch name first:
+To actually rebase the current branch onto `main`:
 
 ```typescript
-const rebase = await git.rebase().setUpstreamBranch("main"); // resolves "main" to a commit id
-const result = await rebase.call();
+const result = await git.rebase().setUpstream("main").call(); // "main" is resolved when the rebase runs
 ```
+
+`setUpstream()` takes any revision and resolves it as `git rebase <upstream>` does (git's "fatal: invalid upstream '<name>'" for a name that resolves to nothing); `await setUpstreamBranch("main")` resolves it up front instead.
 
 |             | Merge                    | Rebase                          |
 | ----------- | ------------------------ | ------------------------------- |
@@ -243,17 +245,13 @@ Excerpt from a real `start` run (ids differ on every run):
 
 --- Step 4: Three-Way Merge ---
     Status: merged
-    Merge base: 0bfdff9
+    Merge base: d773018
     Parents: 2
-    Message: Merge commit '820b112'
+    Message: Merge branch 'feature-3way'
 
 --- Step 6: Conflict Handling ---
-    Status: conflicting
-    Conflicts: 1 file(s)
-      - app.config.ts
-    app.config.ts [BASE] -> 833a72f
-    app.config.ts [OURS] -> 083fdd0
-    app.config.ts [THEIRS] -> e1fbbfd
+    Status: merged
+  Note: No conflict occurred (changes were in different parts of file)
 ```
 
 ## Why it is the way it is
@@ -264,11 +262,10 @@ Excerpt from a real `start` run (ids differ on every run):
 
 ## What will surprise you
 
-- **`git.rebase().setUpstream("main")` does not resolve branch names.** `setUpstream()` takes a commit id. Given `"main"`, the rebase returns status `ok` but writes a rebased commit whose parent is the literal string `main`; walking that branch's history then hits a missing commit. Use `setUpstreamBranch("main")` (async) instead. Step 7 prints `git.rebase().setUpstream("main").call()` in its explanation; do not copy that line.
-- **Commit authors are placeholders.** No step sets an author, so commits are recorded as `Unknown <unknown@example.com>` and merge commits as `Author <author@example.com>`.
+- **Commit authors are placeholders.** No step sets an author and the in-memory working copy has no host environment, so commits fall back to `webrun-vcs <vcs@localhost>` (`DEFAULT_IDENT` in vcs-commands `git-ident.ts`).
 - **`branchList()` and `branchCreate()` return full ref names** (`refs/heads/feature`).
 - **Step 7 gets commit ids by storing the commit again.** It prints `history.commits.store(commitResult)`; the returned `commitResult.id` already holds the id.
-- **Merge errors are typed.** Merging with nothing included throws `InvalidMergeHeadsError` ("No merge head specified"); `FF_ONLY` on diverged branches throws `NotFastForwardError` ("Cannot fast-forward merge; branches have diverged"); branches without a common ancestor throw `NoMergeBaseError` ("No merge base found"). Any error ends the run with `Error:` followed by the error and exit code 1.
+- **Merge errors are typed.** Merging with nothing included throws `InvalidMergeHeadsError` ("No merge head specified"); `FF_ONLY` on diverged branches throws `NotFastForwardError` (git's `advice.diverging` hint and "fatal: Not possible to fast-forward, aborting."); branches without a common ancestor throw `NoMergeBaseError` ("fatal: refusing to merge unrelated histories"). Any error ends the run with `Error:` followed by the error and exit code 1.
 
 ## Reference
 
