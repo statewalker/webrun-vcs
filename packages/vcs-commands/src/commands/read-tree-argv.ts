@@ -60,7 +60,16 @@ export interface ReadTreeArgvDeath {
 }
 
 export type ReadTreeArgv =
-  | { options: ReadTreeArgvOptions; trees: string[]; death?: undefined }
+  | {
+      options: ReadTreeArgvOptions;
+      trees: string[];
+      /**
+       * `--help`/`--help-all` under 2.56: the usage printed on stdout and read-tree done,
+       * exit 0 (2.56's parse_options exits 0 for a help that is no error), nothing read
+       */
+      help?: boolean;
+      death?: undefined;
+    }
   | { death: ReadTreeArgvDeath };
 
 type Kind = "bool" | "countup" | "string" | "callback";
@@ -127,7 +136,8 @@ function optname(o: OptionSpec, flags: number): string {
 /**
  * Parses read-tree's argv (without `read-tree`) as git's `parse_options` does. `compatibility`
  * picks parse_long_opt's version: 2.43's matched negations by rewriting each name, 2.5x's
- * (from 2.45) strips `no-` from the argument once, which changes some ambiguities' names.
+ * (from 2.45) strips `no-` from the argument once, which changes some ambiguities' names;
+ * "2.56" also exits 0 after `--help`/`--help-all` (129 before 2.56).
  */
 export function parseReadTreeArgv(
   argv: readonly string[],
@@ -380,8 +390,11 @@ export function parseReadTreeArgv(
         trees.push(...argv.slice(i + 1));
         break;
       }
-      // parse-options' internal help: usage on stdout, exit 129
-      if (name === "help" || name === "help-all") throw new Stop(129, "");
+      // parse-options' internal help: usage on stdout, exit 129 (2.56: exit 0)
+      if (name === "help" || name === "help-all") {
+        if (compatibility === "2.56") return { options, trees, help: true };
+        throw new Stop(129, "");
+      }
       const known = compatibility === "2.43" ? parseLong243(name) : parseLong256(name);
       if (!known) throw new Stop(129, `error: unknown option \`${name}'`);
     }

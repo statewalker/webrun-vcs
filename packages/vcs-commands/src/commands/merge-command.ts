@@ -1560,6 +1560,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
     );
     if (parsed.death) return giveUp(parsed.death.stderr);
     const o = parsed.options;
+    const errors: string[] = [];
     if (o.indexOutput !== undefined || o.debugUnpack) {
       return giveUp([
         `fatal: read-tree ${o.debugUnpack ? "--debug-unpack" : "--index-output"} is not supported by webrun-vcs`,
@@ -1581,9 +1582,9 @@ export class MergeCommand extends GitCommand<MergeResult> {
     if (o.recurseSubmodules !== undefined) readTree.setRecurseSubmodules(o.recurseSubmodules);
     if (o.superPrefix) readTree.setSuperPrefix(o.superPrefix);
     for (const tree of parsed.trees) readTree.addTree(tree);
-    const errors: string[] = [];
     try {
-      errors.push(...(await readTree.call()).warnings);
+      // `--help` under 2.56: read-tree printed its usage and exits 0, having read nothing
+      if (!parsed.help) errors.push(...(await readTree.call()).warnings);
     } catch (error) {
       if (!(error instanceof GitApiError)) throw error;
       // `--quiet`: unpack-trees reports no refusal (its deaths still print)

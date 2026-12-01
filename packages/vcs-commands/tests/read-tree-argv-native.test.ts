@@ -88,12 +88,14 @@ const OPTIONS = [
   "m",
   "-v",
   "h",
+  "help",
   "help-all",
 ];
 
 let root: string;
 let tree: string;
 let modern = true;
+let latest = true;
 
 describeGit("read-tree's option parsing as native git", () => {
   beforeAll(() => {
@@ -106,6 +108,7 @@ describeGit("read-tree's option parsing as native git", () => {
     run("add", "f");
     tree = run("write-tree").trim();
     modern = gitAtLeast(run("--version"), 2, 45);
+    latest = gitAtLeast(run("--version"), 2, 56);
   });
   afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
@@ -121,8 +124,13 @@ describeGit("read-tree's option parsing as native git", () => {
         .replace(/^usage: git read-tree [\s\S]*?suppress feedback messages\n\n/m, "")
         .split("\n")
         .filter((l) => l);
+      // `--help`/`--help-all` exit 0 from 2.56 on, 129 before: "2.56" is 2.56's
+      const help = option === "help" || option === "help-all";
+      if (help && modern && !latest) return;
       const parsed = parseReadTreeArgv(argv, modern ? "2.56" : "2.43");
-      if (parsed.death) {
+      if (!parsed.death && parsed.help) {
+        expect(native.status, native.stderr).toBe(0);
+      } else if (parsed.death) {
         expect(parsed.death.exitCode, native.stderr).toBe(native.status);
         expect(parsed.death.stderr, native.stderr).toEqual(stderr);
       } else {
