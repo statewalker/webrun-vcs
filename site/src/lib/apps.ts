@@ -111,13 +111,15 @@ export const demos: App[] = [
     name: "webrtc-p2p-sync",
     path: "apps/demos/webrtc-p2p-sync",
     runtime: "browser",
-    summary: "Peer-to-peer git sync over WebRTC, peers connected by QR-code signaling.",
+    summary:
+      "Peer-to-peer git sync over WebRTC data channels; PeerJS signaling, the session id shared as text, a URL or a QR code.",
   },
   {
     name: "vcs-webrtc-sync",
     path: "apps/demos/vcs-webrtc-sync",
     runtime: "browser",
-    summary: "Repositories synchronized between browsers over WebRTC.",
+    summary:
+      "A repository in a folder (File System Access API) synced between two browser windows over WebRTC, signaling by copy-paste.",
   },
   {
     name: "livekit-p2p-sync",
@@ -144,7 +146,7 @@ export const demos: App[] = [
     path: "apps/demos/git-cli-sandbox",
     runtime: "node",
     summary:
-      "A git CLI over the porcelain API and a file-backed store, fetch/pull/push over HTTP included.",
+      "A git CLI over the porcelain API and a file-backed store, fetch/pull/push over HTTP included. Stale: not kept up to date with the current APIs.",
   },
   {
     name: "lfs-download-huggingface",

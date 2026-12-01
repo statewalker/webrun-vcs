@@ -74,7 +74,8 @@ pnpm --filter @statewalker/vcs-example-01-quick-start start`;
     <strong>history</strong> (objects and refs), a <strong>checkout</strong> (index, HEAD,
     operation state) and a <strong>worktree</strong> (the files), and drive it with the
     <code>Git</code> facade, whose commands mirror git's and JGit's. Every package is ESM with
-    type declarations and runs in browsers, Node.js and workers.
+    type declarations and runs in browsers, Node.js and workers, except
+    <code>@statewalker/vcs-utils-node</code>, the Node adapters (the disk, sockets, hooks, signing).
   </p>
 
   <h2>Install</h2>
@@ -103,7 +104,9 @@ pnpm --filter @statewalker/vcs-example-01-quick-start start`;
     <code>@statewalker/vcs-store-files</code> reads and writes git's own layout: loose objects,
     packs and their indexes, loose and packed refs, reflogs, the binary index. A repository written
     here is one <code>git log</code>, <code>git status</code> and <code>git fsck</code> accept, and
-    the reverse. In a browser, pass any other <code>FilesApi</code> (memory, OPFS); the
+    the reverse. Hooks, gpg or ssh signing and the user's global configuration come from a host
+    environment (<a href="/docs/architecture#host">architecture</a>). In a browser, pass any other
+    <code>FilesApi</code> (memory, OPFS); the
     <a href="/examples/git-directory">.git directory example</a> builds one in a tab and lets you
     download it.
   </p>
@@ -111,9 +114,11 @@ pnpm --filter @statewalker/vcs-example-01-quick-start start`;
 
   <h2>Fetch and push</h2>
   <p>
-    <code>@statewalker/vcs-transport</code> speaks git's wire protocol (v1 and v2) over smart HTTP
-    or any duplex byte stream: a <code>MessagePort</code>, a WebRTC data channel, a webrun-streams
-    channel. The <a href="/examples/fetch-push">fetch &amp; push example</a> runs both directions
+    <code>@statewalker/vcs-transport</code> speaks git's wire protocol (v0, v1 and v2) over smart
+    and dumb HTTP, git://, ssh, <code>ext::</code> or any duplex byte stream: a
+    <code>MessagePort</code>, a WebRTC data channel. The <code>Git</code> facade's
+    <code>fetch()</code>, <code>push()</code> and <code>clone()</code> use it with git's remotes and
+    refspecs; below, the transport alone. The <a href="/examples/fetch-push">fetch &amp; push example</a> runs both directions
     between two repositories in a tab.
   </p>
   <CodeBlock code={clone} lang="ts" title="fetch.ts" />
