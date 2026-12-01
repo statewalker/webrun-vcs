@@ -201,7 +201,7 @@ behaves like git in a clean, empty environment. Its main members:
 | --- | --- |
 | `readFile`, `hostFilesOf`, `realPath`, `statFile` | Reading host files outside the repository: global and system config, `core.excludesFile`, `--add-file`, key files |
 | `commandLineConfig`, `home`, `globalConfig`, `systemConfig`, variables such as `gitDir`, `workTree`, `indexFile`, `namespace`, `noLazyFetch` | git's `-c`, its configuration files and its environment variables |
-| `hookRunner` | Running hooks and the programs git starts itself: the sequence editor, credential helpers, long-running filter processes (`filter.<d>.process`), `GIT_EXTERNAL_DIFF`, the fsmonitor hook, `gpg.ssh.defaultKeyCommand` |
+| `hookRunner` | Running hooks and the programs git starts itself, such as the sequence editor, credential helpers, long-running filter processes (`filter.<d>.process`), `GIT_EXTERNAL_DIFF`, the fsmonitor hook, `gpg.ssh.defaultKeyCommand` |
 | `signer`, `verifier` | Signing commits, tags and push certificates (`gpg.format` openpgp, x509 and ssh), and checking signatures |
 | `fsmonitor`, `openIpcPort` | `core.fsmonitor`: a host callback, the configured hook program, or git's builtin daemon reached over a `MessagePort` |
 | `maintenanceScheduler` | `git maintenance start`/`stop`: handing a schedule to the operating system |
@@ -213,8 +213,10 @@ host callbacks registered on the working copy, `FilterDriver` (vcs-working-tree,
 `MergeDriver` (`installMergeDrivers`, both vcs-commands). Each receives the command git would
 have run, so a host can run it exactly as git does or substitute an in-process implementation
 (`createLfsFilterDriver` in vcs-transport-lfs is one for `filter=lfs`). Without a registered
-textconv runner no textconv applies; a configured merge driver with no host driver dies as git
-does for a driver without a command. `ext::` URLs run through the transports' `extExec`, below.
+textconv runner no textconv applies. A merge driver configured (`merge.<name>.*`) with no host
+driver dies as git does when it has no `merge.<name>.driver` (`custom merge driver <name> lacks
+command line.`), and otherwise merges as the builtin `text` driver, since nothing can run its
+command (a deliberate difference: git would run it). `ext::` URLs run through the transports' `extExec`, below.
 
 On Node, `createNodeGitHostEnvironment` (vcs-utils-node) fills the environment from the process,
 and `createNodeHookRunner`, `createNodeSigner` and `createNodeVerifier` run programs as git
