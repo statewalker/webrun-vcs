@@ -23,8 +23,10 @@ on:
       - "packages/*/package.json"
       - "packages/*/README.md"
       - "packages/*/docs/**"
-      # /docs/example-applications (site/src/lib/docs.ts).
+      # /docs/example-applications, /docs/publishing, /docs/releasing (site/src/lib/docs.ts).
       - "docs/example-applications.md"
+      - "docs/publishing.md"
+      - "docs/releasing.md"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
@@ -39,6 +41,8 @@ on:
       - "packages/*/README.md"
       - "packages/*/docs/**"
       - "docs/example-applications.md"
+      - "docs/publishing.md"
+      - "docs/releasing.md"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
