@@ -353,13 +353,14 @@ describe("receive-pack: protocol and limits", () => {
     expect(run.report[1]).toBe("ng refs/heads/j unpacker error");
   });
 
-  it("progress goes to channel 2 unless the client asked quiet; no report without report-status", async () => {
+  it("no progress on channel 2 (git's connectivity progress is delayed), quiet or not; no report without report-status", async () => {
     const { repo } = await serverRepo();
     const { client, commits } = await clientWithNewCommits(1);
     const n0 = commits[0] as string;
     const pack = await fullPackOf(client, [n0]);
     let run = await runReceivePack(repo, { commands: [`${ZERO} ${n0} refs/heads/p1`], pack });
-    expect(run.messages).toMatch(/Checking connectivity: \d+, done\./);
+    // git's receive-pack shows only delayed progress (rev-list's "Checking connectivity")
+    expect(run.messages).toBe("");
     run = await runReceivePack(repo, {
       commands: [`${ZERO} ${n0} refs/heads/p2`],
       caps: "report-status side-band-64k quiet",

@@ -721,7 +721,8 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
         // ref's verdict is read off the new history without walking again
         const conn = new PushConnectivity(repository, known, { shallow: theirs });
         await conn.analyze(tips);
-        await sendProgress(ctx, `Checking connectivity: ${conn.objects}, done.\n`);
+        // git's check_connected runs rev-list with --progress, whose "Checking connectivity"
+        // is delayed progress (start_delayed_progress): shown only after two seconds, never here
         let failed = false;
         for (const cmd of pending()) {
           const verdict = conn.verdict(cmd.newOid);
@@ -1389,7 +1390,7 @@ function hookContext(ctx: ProcessContext): ReceivePackHookContext {
       ...(rp.remoteUser !== undefined ? { remoteUser: rp.remoteUser } : {}),
       ...(rp.remoteAddr !== undefined ? { remoteAddr: rp.remoteAddr } : {}),
       ...(rp.namespaceName ? { namespace: rp.namespaceName } : {}),
-      message: (text: string) => sendMessage(ctx, text),
+      message: (text: string) => sendOutput(ctx, text),
       pushCertificate: () => receivedPushCertificate(ctx),
     };
   }
@@ -1494,6 +1495,16 @@ function enqueueBand(ctx: ProcessContext, write: () => Promise<void>): Promise<v
 
 /** Writes `text` on the progress channel (side-band only; nothing once the report is out). */
 function sendMessage(ctx: ProcessContext, text: string): Promise<void> {
+  if (!text) return Promise.resolve();
+  return sendOutput(ctx, text.endsWith("\n") ? text : `${text}\n`);
+}
+
+/**
+ * Text as it comes on channel 2 (receive-pack's `copy_to_sideband` of a hook's output): no
+ * newline added, so a hook's unfinished last line runs on into what comes next, as the
+ * client's relay shows it.
+ */
+function sendOutput(ctx: ProcessContext, text: string): Promise<void> {
   const state = getState<ServerPushState>(ctx);
   // (after the report only while the band stays open for a relayed post-receive)
   const closed = state.reportSent && !state.flushAfterPostReceive;
@@ -1501,14 +1512,8 @@ function sendMessage(ctx: ProcessContext, text: string): Promise<void> {
     return Promise.resolve();
   }
   const transport = getTransport(ctx);
-  const bytes = new TextEncoder().encode(text.endsWith("\n") ? text : `${text}\n`);
+  const bytes = new TextEncoder().encode(text);
   return enqueueBand(ctx, () => transport.writeSideband(2, bytes));
-}
-
-/** Progress text: not sent to a `quiet` client. */
-function sendProgress(ctx: ProcessContext, text: string): Promise<void> {
-  if (getState(ctx).capabilities.has("quiet")) return Promise.resolve();
-  return sendMessage(ctx, text);
 }
 
 /** git's `rp_warning`: a `warning:` line on the progress channel, quiet or not. */

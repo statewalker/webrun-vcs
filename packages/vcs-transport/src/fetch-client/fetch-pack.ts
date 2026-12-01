@@ -14,6 +14,11 @@ import {
   TransportError,
 } from "../protocol/index.js";
 import { formatOf, mismatchedAlgorithms } from "../protocol/object-format.js";
+import {
+  type SidebandPacket,
+  SidebandRelay,
+  type SidebandRelayOptions,
+} from "../protocol/sideband-relay.js";
 import type { UploadPackConnection } from "./connection.js";
 import {
   createNegotiator,
@@ -95,6 +100,14 @@ export interface FetchPackRequest {
   includeTag?: boolean;
   /** Progress messages (side-band channel 2); without it the client asks for `no-progress` */
   onProgress?: (message: string) => void;
+  /**
+   * What git writes to its stderr for the server's side-band messages (sideband.c's
+   * `demultiplex_sideband`: `remote: <line>` and its suffix), each piece as it is written:
+   * the packs' channels 2 and 3 (`recv_sideband`), and protocol v2's `sideband-all` band 2
+   */
+  onRemoteStderr?: (text: string) => void;
+  /** How {@link onRemoteStderr}'s relay masks control characters (git's version, config) */
+  sidebandRelay?: SidebandRelayOptions;
   /**
    * The local repository's object format (SHA-1 when absent): a server speaking another one
    * is refused before anything is asked (git's "mismatched algorithms" in v2, "Server does
@@ -601,7 +614,17 @@ async function fetchPackV2(
     stats.rounds++;
     const pkts = await connection.request(body);
     const onProgress = request.onProgress;
-    if (sidebandAll) pkts.demultiplex({ onProgress: onProgress && ((m) => onProgress(m.trim())) });
+    if (sidebandAll) {
+      // packet_reader_read's own scratch: a line it holds when a band-1 packet comes is lost
+      const onPacket = remoteStderrRelay(
+        request,
+        new SidebandRelay("fetch-pack", request.sidebandRelay),
+      );
+      pkts.demultiplex({
+        ...(onProgress ? { onProgress: (m: string) => onProgress(m.trim()) } : {}),
+        ...(onPacket ? { onPacket } : {}),
+      });
+    }
     let section = await pkts.readLine();
     if (section === undefined) throw new TransportError("Empty fetch response");
     if (section === "acknowledgments") {
@@ -891,6 +914,20 @@ async function allReachCommon(
 // The pack
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Feeds `relay` with side-band packets, handing what it writes to `onRemoteStderr`. */
+function remoteStderrRelay(
+  request: Pick<FetchPackRequest, "onRemoteStderr">,
+  relay: SidebandRelay,
+): ((packet: SidebandPacket) => void) | undefined {
+  const write = request.onRemoteStderr;
+  if (!write) return undefined;
+  return (packet) => {
+    relay.demultiplex(packet);
+    const text = relay.takeText();
+    if (text) write(text);
+  };
+}
+
 async function receivePack(
   pkts: PktStream,
   request: FetchPackRequest,
@@ -901,7 +938,11 @@ async function receivePack(
   const onProgress = request.onProgress;
   const counted = { bytes: 0, objects: 0 };
   const pack = countPack(
-    readSidebandPack(pkts, onProgress && ((m) => onProgress(m.trim()))),
+    readSidebandPack(
+      pkts,
+      onProgress && ((m) => onProgress(m.trim())),
+      remoteStderrRelay(request, new SidebandRelay("fetch-pack", request.sidebandRelay)),
+    ),
     counted,
   );
   let imported: PackImportResult | undefined;
