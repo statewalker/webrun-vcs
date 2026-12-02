@@ -1,5 +1,19 @@
 # @statewalker/vcs-store-kv
 
+## 0.15.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: README.md
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @statewalker/vcs-core@0.15.1
+  - @statewalker/vcs-utils@0.12.2
+  - @statewalker/vcs-working-tree@0.15.1
+
 ## 0.15.0
 
 ### Minor Changes

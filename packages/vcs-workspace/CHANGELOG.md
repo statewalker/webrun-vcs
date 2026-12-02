@@ -1,5 +1,24 @@
 # @statewalker/vcs-workspace
 
+## 0.17.0
+
+### Minor Changes
+
+- c0dfcf7: `commitFilesApi(history, commitId)` (`@statewalker/vcs-workspace/net`) reads a commit of any history, a bare clone included, as a read-only `PosixFilesApi`: listing, stats, ranged reads, symbolic links as links (`lstat`, `readlink`), git modes in `lstat().mode` (executables visible), every write method refused with `EROFS`. It refuses an id that names no commit (statewalker-root#494).
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [678e2d9]
+- Updated dependencies [703f7a0]
+- Updated dependencies [8a3ef54]
+  - @statewalker/vcs-core@0.15.1
+  - @statewalker/vcs-utils@0.12.2
+  - @statewalker/vcs-working-tree@0.15.1
+  - @statewalker/vcs-transport@0.17.0
+
 ## 0.16.0
 
 ### Minor Changes
