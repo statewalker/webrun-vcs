@@ -62,13 +62,12 @@ import {
   releaseReceivePack,
   serverPushHandlers,
   serverPushTransitions,
-  withPushCertCapability,
 } from "../../fsm/push/server-push-fsm.js";
 import { receivePackRefs, visibleRefs } from "../../protocol/hidden-refs.js";
 import {
   formatOf,
+  receivePackV0Capabilities,
   uploadPackV0Capabilities,
-  v0ObjectFormatCapabilities,
 } from "../../protocol/object-format.js";
 import { encodeFlush, encodePacketLine } from "../../protocol/pkt-line-codec.js";
 import { pushCertNonce } from "../../protocol/push-cert.js";
@@ -1187,8 +1186,6 @@ export async function handleReceivePackInfoRefs(
   // a client asking for v1 (or v2, which push lacks: v0): receive-pack's `version 1` line
   if (version1) chunks.push(encodePacketLine("version 1\n"));
 
-  // Default capabilities for receive-pack
-  // `object-format=sha256` for a SHA-256 repository (a SHA-1 one advertises as before)
   const format = formatOf(repository);
   // receive.certNonceSeed: this request's nonce (a later POST checks it statelessly)
   const certs = pushCertificatesOf(options.receivePack ?? {}).pushCertificates;
@@ -1201,10 +1198,10 @@ export async function handleReceivePackInfoRefs(
           format,
         )
       : undefined;
-  const capabilities = v0ObjectFormatCapabilities(
-    withPushCertCapability(receivePackCapabilities(options), nonce),
-    format,
-  );
+  // show_ref's line: git's order, push-cert in its place, object-format and agent always
+  const capabilities = receivePackV0Capabilities(receivePackCapabilities(options), format, {
+    ...(nonce !== undefined ? { pushCertNonce: nonce } : {}),
+  });
 
   // First ref with capabilities
   if (refs.length > 0) {

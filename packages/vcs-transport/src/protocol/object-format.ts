@@ -157,3 +157,75 @@ export function uploadPackV0Capabilities(
   );
   return list;
 }
+
+/**
+ * git's receive-pack capability order (receive-pack.c's `show_ref`): its fixed
+ * `report-status report-status-v2 delete-refs side-band-64k quiet`, then `atomic`,
+ * `ofs-delta`, `push-cert=<nonce>`, `push-options`, `session-id=<sid>`.
+ */
+const RECEIVE_PACK_V0_ORDER = [
+  "report-status",
+  "report-status-v2",
+  "delete-refs",
+  "side-band-64k",
+  "quiet",
+  "atomic",
+  "ofs-delta",
+  "push-cert",
+  "push-options",
+  "session-id",
+];
+
+/** What {@link receivePackV0Capabilities} adds to the offered capabilities. */
+export interface ReceivePackV0Extras {
+  /** `receive.certNonceSeed`'s nonce of this advertisement (`push-cert=<nonce>`) */
+  pushCertNonce?: string;
+  /** `transfer.advertiseSID`'s session id (`session-id=<sid>`) */
+  sessionId?: string;
+}
+
+/**
+ * receive-pack's v0 capabilities as git's `show_ref` writes them on the first ref line (2.43
+ * and later alike): the offered ones in git's order (`report-status report-status-v2
+ * delete-refs side-band-64k quiet atomic ofs-delta`), `push-cert=<nonce>` when a nonce is
+ * given, `push-options`, `session-id=<sid>` when given, then `object-format=<hash>` and
+ * `agent=` (always, a SHA-1 repository's too). Capabilities git does not know keep their order
+ * before `object-format=`.
+ *
+ * @example
+ * ```ts
+ * receivePackV0Capabilities(["report-status", "ofs-delta", "atomic"], SHA1);
+ * // ["report-status", "atomic", "ofs-delta", "object-format=sha1", "agent=statewalker-vcs/1.0"]
+ * ```
+ */
+export function receivePackV0Capabilities(
+  capabilities: readonly string[],
+  format: ObjectFormat,
+  extras: ReceivePackV0Extras = {},
+): string[] {
+  const name = (c: string) => c.split("=")[0] as string;
+  const rank = (c: string) => {
+    const at = RECEIVE_PACK_V0_ORDER.indexOf(name(c));
+    return at < 0 ? RECEIVE_PACK_V0_ORDER.length : at;
+  };
+  const session =
+    extras.sessionId !== undefined
+      ? `session-id=${extras.sessionId}`
+      : capabilities.find((c) => name(c) === "session-id");
+  const list = capabilities
+    .filter(
+      (c) => !["push-cert", "session-id", OBJECT_FORMAT_CAPABILITY, "agent"].includes(name(c)),
+    )
+    .concat(extras.pushCertNonce !== undefined ? [`push-cert=${extras.pushCertNonce}`] : [])
+    .concat(session !== undefined ? [session] : [])
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i)
+    .map(({ c }) => c);
+  const named = capabilities.find((c) => name(c) === OBJECT_FORMAT_CAPABILITY);
+  const agent = capabilities.find((c) => name(c) === "agent");
+  list.push(
+    named ?? `${OBJECT_FORMAT_CAPABILITY}=${format.name}`,
+    agent ?? `agent=${SERVER_AGENT}`,
+  );
+  return list;
+}
