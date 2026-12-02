@@ -1,5 +1,15 @@
 # @statewalker/vcs-transport-lfs
 
+## 0.11.2
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: README.md
+- Updated dependencies
+  - @statewalker/vcs-utils@0.12.2
+
 ## 0.11.1
 
 ### Patch Changes

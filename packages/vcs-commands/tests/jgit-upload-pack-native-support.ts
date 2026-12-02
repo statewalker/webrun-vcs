@@ -132,6 +132,8 @@ export interface Twins {
   client(name: string): NativeBuilder;
   /** The normalized answers of native git and of ours to one request. */
   exchange(repo: NativeBuilder, version: 0 | 1 | 2, lines: string[]): Promise<Answers>;
+  /** Our git:// server's URL of `repo` (for native clients). */
+  url(repo: NativeBuilder): string;
   close(): Promise<void>;
 }
 
@@ -202,6 +204,7 @@ export async function startTwins(root: string): Promise<Twins> {
       return new NativeBuilder(root, dir);
     },
     exchange,
+    url: (repo) => `git://127.0.0.1:${ours.port}/${repo.dir.slice(srv.length + 1)}`,
     close: ours.close,
   };
 }
