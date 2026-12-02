@@ -44,6 +44,7 @@ import {
 } from "./fmt-merge-msg-command.js";
 import { configBool, conflictStyleOf, mergeVerbosityOf } from "./merge-config.js";
 import { MergeDriverFailedError, ortConfigOptions } from "./merge-drivers.js";
+import { MergeIndexCommand } from "./merge-index-command.js";
 import { parseStrategyOptions, strategyOrtOptions } from "./merge-strategy-options.js";
 import {
   conflictsComment,
@@ -70,6 +71,8 @@ import {
 import { octopusMerge, threeway } from "./octopus-merge.js";
 import { ortResultEntries } from "./ort-merge.js";
 import { mergeBaseTree, mergeStoredTrees } from "./ort-recursive.js";
+import { parseReadTreeArgv } from "./read-tree-argv.js";
+import { ReadTreeCommand } from "./read-tree-command.js";
 import { reflogMessages, updateHead, updateHeadExpecting } from "./reflog-messages.js";
 import {
   applyAutostash,
@@ -92,6 +95,7 @@ import {
   worktreeModified,
 } from "./worktree-overwrite-checks.js";
 import { treePathRefusal, worktreePathRules } from "./worktree-path-rules.js";
+import { WriteTreeCommand } from "./write-tree-command.js";
 
 /** What `git merge` is asked to do. */
 export enum MergeOperation {
@@ -335,7 +339,10 @@ export class MergeCommand extends GitCommand<MergeResult> {
    * `ignore-space-change`, `ignore-all-space`, `ignore-space-at-eol`, `ignore-cr-at-eol`,
    * `renormalize`, `no-renormalize`, `no-renames`, `find-renames[=<n>]`,
    * `rename-threshold=<n>`. An unknown one fails the merge when merge-ort runs
-   * ({@link UnknownStrategyOptionError}, git's `unknown strategy option`).
+   * ({@link UnknownStrategyOptionError}, git's `unknown strategy option`). Under `-s resolve`
+   * each becomes `--<option>` of git-merge-resolve's read-tree, which parses it as its own
+   * option (`--theirs`: `error: unknown option`, the merge given up with exit 2; `--trivial`,
+   * `--dry-run`, ...: applied). The octopus and ours strategies ignore them, as git's do.
    */
   setStrategyOptions(options: readonly string[]): this {
     this.checkCallable();
@@ -1450,15 +1457,35 @@ export class MergeCommand extends GitCommand<MergeResult> {
       }
       output.push("Nope.");
     }
-    const result = await this.doOctopus(
-      headId,
-      head,
-      [{ id: srcId, name: srcName }],
-      false,
-      message,
-      state,
-      worktree,
-    );
+    // builtin/merge.c's try_merge_command hands git-merge-resolve `--<option>` for each `-X`
+    const xopts = [
+      ...(this.contentStrategy === ContentMergeStrategy.OURS
+        ? ["ours"]
+        : this.contentStrategy === ContentMergeStrategy.THEIRS
+          ? ["theirs"]
+          : []),
+      ...this.strategyOptions,
+    ];
+    const result =
+      xopts.length > 0
+        ? await this.runMergeResolve(
+            headId,
+            head,
+            { id: srcId, name: srcName },
+            message,
+            state,
+            worktree,
+            [...xopts.map((x) => `--${x}`), ...mergeBases],
+          )
+        : await this.doOctopus(
+            headId,
+            head,
+            [{ id: srcId, name: srcName }],
+            false,
+            message,
+            state,
+            worktree,
+          );
     return {
       ...result,
       output: [...output, ...(result.output ?? [])],
@@ -1466,6 +1493,141 @@ export class MergeCommand extends GitCommand<MergeResult> {
         ? { message: `${refusedTrivial}${result.message}` }
         : {}),
     };
+  }
+
+  /**
+   * git-merge-resolve run as the script runs (`git merge-resolve <bases>... -- HEAD <remote>`,
+   * the bases preceded by merge's `--<option>` of each `-X`): the index checked against HEAD,
+   * the arguments split at `--` by its `case` loop, then `read-tree -u -m --aggressive
+   * <bases> HEAD <remote>` (read-tree's own parsing: {@link parseReadTreeArgv}, so an `-X`
+   * read-tree does not know dies there with its `error:` line, one it knows is applied),
+   * `write-tree`, and when that fails `merge-index -o git-merge-one-file -a`. Exit 2 gives
+   * the merge up (restored), 1 leaves its conflicts, 0 is the index's tree merged.
+   */
+  private async runMergeResolve(
+    headId: ObjectId,
+    head: Awaited<ReturnType<typeof this.refsStore.get>>,
+    remote: { id: ObjectId; name: string },
+    message: string,
+    state: OperationState,
+    worktree: Worktree | undefined,
+    basesArgs: string[],
+  ): Promise<MergeResult> {
+    const compatibility = this.gitCompatibility();
+    const remoteIds = [remote.id];
+    const mergedCommits = [headId, remote.id];
+    const output: string[] = [];
+    const giveUp = async (lines: string[]): Promise<MergeResult> => {
+      const tree = (await this.commits.getTree(headId)) as ObjectId;
+      const restored = await this.restoreStateQuirk(state, tree, worktree);
+      return {
+        status: MergeStatus.FAILED,
+        newHead: headId,
+        mergedCommits,
+        message: [...lines, `${restored}Merge with strategy resolve failed.`].join("\n"),
+        output,
+      };
+    };
+    // Abort if index does not match HEAD
+    const headTree = await flatTree(this.trees, await this.commits.getTree(headId));
+    const staged = indexChanges((await readIndex(this.staging)).index, headTree);
+    if (staged.length > 0) {
+      output.push(
+        "Error: Your local changes to the following files would be overwritten by merge",
+        ...staged.map((p) => `    ${p}`),
+      );
+      return giveUp([]);
+    }
+    // the script's `case ",$sep_seen,$head,$arg," in` loop over its arguments
+    let bases = "";
+    let headArg = "";
+    let remotes = "";
+    let sepSeen = "";
+    for (const arg of [...basesArgs, "--", "HEAD", remote.id]) {
+      const key = `,${sepSeen},${headArg},${arg},`;
+      if (key.endsWith(",--,")) sepSeen = "yes";
+      else if (key.startsWith(",yes,,")) headArg = arg;
+      else if (sepSeen === "yes" && key.startsWith(",yes,")) remotes += `${arg} `;
+      else bases += `${arg} `;
+    }
+    // Give up if we are given two or more remotes, or if this is a baseless merge
+    if (/^.+ .+$/s.test(remotes) || bases === "") return giveUp([]);
+    // the unquoted `$bases $head $remotes`: split into words
+    const words = (text: string) => text.split(/[ \t\n]+/).filter((w) => w !== "");
+    const parsed = parseReadTreeArgv(
+      ["-u", "-m", "--aggressive", ...words(bases), ...words(headArg), ...words(remotes)],
+      compatibility,
+    );
+    if (parsed.death) return giveUp(parsed.death.stderr);
+    const o = parsed.options;
+    const errors: string[] = [];
+    if (o.indexOutput !== undefined || o.debugUnpack) {
+      return giveUp([
+        `fatal: read-tree ${o.debugUnpack ? "--debug-unpack" : "--index-output"} is not supported by webrun-vcs`,
+      ]);
+    }
+    const readTree = new ReadTreeCommand(this.workingCopy)
+      .shareHooksOf(this)
+      .setCompatibility(compatibility)
+      .setMerge(o.merge)
+      .setUpdate(o.update)
+      .setIndexOnly(o.indexOnly)
+      .setAggressive(o.aggressive)
+      .setTrivial(o.trivial)
+      .setReset(o.reset)
+      .setPrefix(o.prefix)
+      .setEmpty(o.empty)
+      .setDryRun(o.dryRun)
+      .setSkipSparseCheckout(o.skipSparseCheckout);
+    if (o.recurseSubmodules !== undefined) readTree.setRecurseSubmodules(o.recurseSubmodules);
+    if (o.superPrefix) readTree.setSuperPrefix(o.superPrefix);
+    for (const tree of parsed.trees) readTree.addTree(tree);
+    try {
+      // `--help` under 2.56: read-tree printed its usage and exits 0, having read nothing
+      if (!parsed.help) errors.push(...(await readTree.call()).warnings);
+    } catch (error) {
+      if (!(error instanceof GitApiError)) throw error;
+      // `--quiet`: unpack-trees reports no refusal (its deaths still print)
+      const quiet = o.quiet > 0 && !error.message.startsWith("fatal: ");
+      return giveUp([...errors, ...(quiet ? [] : [error.message])]);
+    }
+    output.push("Trying simple merge.");
+    const writeTree = async () => new WriteTreeCommand(this.workingCopy).call();
+    const lines = (text: string) => text.split("\n").filter((l, i, all) => l || i < all.length - 1);
+    let written = await writeTree();
+    let status: 0 | 1 = 0;
+    if (written.exitCode !== 0) {
+      output.push("Simple merge failed, trying Automatic merge.");
+      const merged = await new MergeIndexCommand(this.workingCopy)
+        .shareHooksOf(this)
+        .setCompatibility(compatibility)
+        .setArguments(["-o", "git-merge-one-file", "-a"])
+        .call();
+      output.push(...lines(merged.stdout));
+      errors.push(...lines(merged.stderr));
+      status = merged.exitCode === 0 ? 0 : 1;
+    }
+    const conflicts: string[] = [];
+    for await (const e of this.staging.entries()) {
+      if (e.stage !== 0 && conflicts[conflicts.length - 1] !== e.path) conflicts.push(e.path);
+    }
+    return this.finishStrategyMerge({
+      headId,
+      head,
+      remoteIds,
+      headSubsumed: false,
+      message,
+      state,
+      strategy: "resolve",
+      output,
+      status,
+      errors,
+      conflicts,
+      treeId: async () => {
+        if (written.exitCode !== 0) written = await writeTree();
+        return written.stdout.trim() as ObjectId;
+      },
+    });
   }
 
   /**
@@ -1563,6 +1725,44 @@ export class MergeCommand extends GitCommand<MergeResult> {
       const stop = outcome.steps.find((s) => refused.paths.some((p) => s.paths.has(p)));
       return giveUp([refused.message], stop ? output.slice(0, stop.output) : output);
     }
+    const paths = [...new Set(outcome.conflicts.map((c) => c.stagePath))].sort(compareGitPaths);
+    return this.finishStrategyMerge({
+      headId,
+      head,
+      remoteIds,
+      headSubsumed,
+      message,
+      state,
+      strategy,
+      output,
+      status: outcome.status,
+      errors: outcome.errors,
+      conflicts: paths,
+      treeId: () => storeFlatTree(this.trees, outcome.index),
+    });
+  }
+
+  /**
+   * What builtin/merge.c does once a strategy other than ort ran: its conflicts written
+   * (MERGE_* or SQUASH_MSG, exit 1), or its result squashed, stopped before the commit, or
+   * committed (`finish_automerge`).
+   */
+  private async finishStrategyMerge(p: {
+    headId: ObjectId;
+    head: Parameters<MergeCommand["updateHead"]>[0];
+    remoteIds: ObjectId[];
+    headSubsumed: boolean;
+    message: string;
+    state: OperationState;
+    strategy: string;
+    output: string[];
+    status: 0 | 1;
+    errors: string[];
+    conflicts: string[];
+    treeId: () => Promise<ObjectId>;
+  }): Promise<MergeResult> {
+    const { headId, head, remoteIds, headSubsumed, message, state, strategy, output } = p;
+    const mergedCommits = [headId, ...remoteIds];
     const writeState = async (text: string) => {
       await state.write(
         "MERGE_HEAD",
@@ -1571,8 +1771,8 @@ export class MergeCommand extends GitCommand<MergeResult> {
       await state.write("MERGE_MSG", text);
       await state.write("MERGE_MODE", this.ffMode() === FastForwardMode.NO_FF ? "no-ff" : "");
     };
-    if (outcome.status === 1) {
-      const paths = [...new Set(outcome.conflicts.map((c) => c.stagePath))].sort(compareGitPaths);
+    if (p.status === 1) {
+      const paths = p.conflicts;
       if (this.squash) {
         await state.write(
           "SQUASH_MSG",
@@ -1591,7 +1791,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
         mergedCommits,
         conflicts: paths,
         // what git-merge-one-file printed on stderr (`ERROR: content conflict in f`, ...)
-        ...(outcome.errors.length > 0 ? { message: outcome.errors.join("\n") } : {}),
+        ...(p.errors.length > 0 ? { message: p.errors.join("\n") } : {}),
         output,
       };
     }
@@ -1611,7 +1811,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
       output.push("Automatic merge went well; stopped before committing as requested");
       return { status: MergeStatus.MERGED_NOT_COMMITTED, newHead: headId, mergedCommits, output };
     }
-    const treeId = await storeFlatTree(this.trees, outcome.index);
+    const treeId = await p.treeId();
     // finish_automerge: HEAD a parent unless the heads contain it, or with --no-ff
     const keepHead = !headSubsumed || this.ffMode() === FastForwardMode.NO_FF;
     const parents = [...(keepHead ? [headId] : []), ...remoteIds];

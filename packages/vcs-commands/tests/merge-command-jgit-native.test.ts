@@ -75,6 +75,14 @@ const MERGE_LINE =
   /^(Trying |Nope\.|Wonderful\.|In-index merge|Simple merge|Auto-merging|Added |Adding |Removing |CONFLICT|Automatic merge failed|Merge made by|Error: Your local| {4}\S|Already up to date|Squash commit|Fast-forward only|Fast-forwarding to)/;
 const mergeLines = (text: string) => text.split("\n").filter((l) => MERGE_LINE.test(l));
 
+/**
+ * read-tree's usage text, which git-merge-resolve's read-tree prints after an unknown or
+ * ambiguous option (stderr, or stdout for an ambiguity): left out, as for every plumbing
+ * command (statewalker/webrun-vcs#753)
+ */
+const withoutUsage = (text: string) =>
+  text.replace(/^usage: git read-tree [\s\S]*?suppress feedback messages\n\n/m, "");
+
 type Run = (...args: string[]) => string;
 /** Builds a case's history in `dir` (native git, branch master) */
 type Build = (run: Run, write: (path: string, content: string) => void, dir: string) => void;
@@ -118,7 +126,8 @@ async function expectMerge(build: Build, ...steps: Step[]) {
       gitOk(root, dirs.native, ...command);
       gitOk(root, dirs.ours, ...command);
     }
-    const expected = git(root, dirs.native, "merge", ...step.args);
+    const run = git(root, dirs.native, "merge", ...step.args);
+    const expected = { ...run, stdout: withoutUsage(run.stdout), stderr: withoutUsage(run.stderr) };
     const command = (await openOurs(dirs.ours))
       .merge()
       .setAuthor(INTEROP_IDENT)
@@ -372,14 +381,126 @@ describeGit("JGit MergeCommandTest: git merge as native git", () => {
     });
   }
 
-  // git-merge-resolve hands `--theirs` to read-tree (usage, exit 2): statewalker/webrun-vcs#753
-  it.skip('JGit MergeCommandTest#testContentMergeXtheirs: "-s resolve -X theirs"', async () => {
+  // git-merge-resolve hands `--theirs` to read-tree (statewalker/webrun-vcs#753)
+  it('JGit MergeCommandTest#testContentMergeXtheirs: "-s resolve -X theirs"', async () => {
     const build = contentMergeBuild("4\n");
     await withIds(build, (dir) => [
       byId(dir, ["-s", "resolve", "-X", "theirs"], (m) =>
         m.setStrategy(MergeStrategy.RESOLVE).setContentMergeStrategy(ContentMergeStrategy.THEIRS),
       ),
     ]);
+  });
+
+  /**
+   * `-s resolve -X <option>`: read-tree's parse-options decides each `--<option>` (unknown,
+   * ambiguous, abbreviated, negated, with a value it takes or not) and read-tree applies the
+   * ones it knows (statewalker/webrun-vcs#753). Not `-X help` first: git runs
+   * `git merge-resolve --help`, which git.c turns into `git help merge-resolve` (a man page).
+   */
+  for (const options of [
+    ["trivial"],
+    ["empty"],
+    ["aggressive"],
+    ["ag"],
+    ["no-aggressive"],
+    ["no-trivial"],
+    ["tri"],
+    ["v"],
+    ["q", "trivial"],
+    ["n"],
+    ["r"],
+    ["s"],
+    ["no-"],
+    ["aggressive=1"],
+    ["no-prefix"],
+    ["reset"],
+    ["prefix=x/"],
+    ["dry-run"],
+    ["exclude-per-directory=.gi"],
+    ["exclude-per-directory=.gitignore"],
+    ["recurse-submodules=maybe"],
+    ["no-recurse-submodules"],
+    ["end-of-options"],
+    [""],
+    ["ours", "theirs"],
+  ]) {
+    const args = options.flatMap((x) => ["-X", x]);
+    it(`git merge -s resolve ${args.join(" ")}`, async () => {
+      await withIds(contentMergeBuild("4\n"), (dir) => [
+        byId(dir, ["-s", "resolve", ...args], (m) =>
+          m.setStrategy(MergeStrategy.RESOLVE).setStrategyOptions(options),
+        ),
+      ]);
+    });
+  }
+
+  it("git merge -s resolve -X theirs --no-commit (no trivial in-index merge first)", async () => {
+    await withIds(contentMergeBuild("4\n"), (dir) => [
+      byId(dir, ["-s", "resolve", "-X", "aggressive", "--no-commit"], (m) =>
+        m.setStrategy(MergeStrategy.RESOLVE).setStrategyOptions(["aggressive"]).setCommit(false),
+      ),
+    ]);
+  });
+
+  it("git merge -s resolve -X trivial --no-commit (read-tree --trivial --aggressive)", async () => {
+    await withIds(contentMergeBuild("4\n"), (dir) => [
+      byId(dir, ["-s", "resolve", "-X", "trivial", "--no-commit"], (m) =>
+        m.setStrategy(MergeStrategy.RESOLVE).setStrategyOptions(["trivial"]).setCommit(false),
+      ),
+    ]);
+  });
+
+  /** A history of two roots: side shares no commit with master */
+  const unrelatedBuild: Build = (run, write) => {
+    write("a", "1\na\n3\n");
+    commit(run, "initial", "a");
+    run("checkout", "-q", "--orphan", "side");
+    run("rm", "-q", "-rf", ".");
+    write("b", "b\n");
+    commit(run, "side", "b");
+    run("checkout", "-q", "master");
+  };
+
+  for (const x of [[], ["theirs"], ["aggressive"]]) {
+    const args = x.flatMap((o) => ["-X", o]);
+    it(`git merge -s resolve ${args.join(" ")} --allow-unrelated-histories (no base)`, async () => {
+      await withIds(unrelatedBuild, (dir) => [
+        byId(dir, ["-s", "resolve", ...args, "--allow-unrelated-histories"], (m) =>
+          m
+            .setStrategy(MergeStrategy.RESOLVE)
+            .setStrategyOptions(x)
+            .setAllowUnrelatedHistories(true),
+        ),
+      ]);
+    });
+  }
+
+  it("git merge -X theirs <two heads>: git-merge-octopus ignores its bases", async () => {
+    await withIds(
+      (run, write) => {
+        write("a", "a\n");
+        commit(run, "initial", "a");
+        run("checkout", "-q", "-b", "one");
+        write("b", "b\n");
+        commit(run, "one", "b");
+        run("checkout", "-q", "-b", "two", "master");
+        write("c", "c\n");
+        commit(run, "two", "c");
+        run("checkout", "-q", "master");
+        write("d", "d\n");
+        commit(run, "master", "d");
+      },
+      (dir) => {
+        const one = sideId(dir, "one");
+        const two = sideId(dir, "two");
+        return [
+          {
+            args: ["-X", "theirs", one, two],
+            configure: (m) => m.setStrategyOptions(["theirs"]).include(one).include(two),
+          },
+        ];
+      },
+    );
   });
 
   const binaryBuild: Build = (run, write) => {
