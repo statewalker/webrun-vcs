@@ -11,7 +11,7 @@
  * the display lines and the exit status.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
@@ -78,6 +78,16 @@ function setupSources(): void {
   git(srce, "commit", "-qm", "one");
   git(srce, "tag", "tt", git(srce, "rev-parse", "HEAD^{tree}").trim());
   git(srce, "tag", "et", EMPTY_TREE);
+
+  // `srcu`: as `srce` without the empty root commit, so the empty tree is never stored
+  // (upload-pack packs it from git's cached object: statewalker/webrun-vcs#719)
+  const srcu = join(root, "srcu");
+  mkdirSync(srcu);
+  git(srcu, "init", "-q", "-b", "master");
+  putFile(srcu, "f", "x\n");
+  git(srcu, "add", "f");
+  git(srcu, "commit", "-qm", "one");
+  git(srcu, "tag", "et", EMPTY_TREE);
 }
 
 /** Two empty repositories (native, ours) */
@@ -133,6 +143,20 @@ describeGit("git fetch follows tags of trees and blobs: as native git", () => {
       f.setRemote("../srce").setRefSpecs("refs/tags/tt:refs/tags/tt"),
     );
     expect(refs(notFetched[0]).includes("refs/tags/et ")).toBe(compatibility === "2.43");
+  });
+
+  // the same where the source never stored the empty tree: our in-process upload-pack (the
+  // local transport) serves 2.43's want of it from the cached object, as native's does
+  it("follows a tag of the empty tree the source does not store (#719)", async () => {
+    const srcu = join(root, "srcu");
+    const loose = join(srcu, ".git/objects", EMPTY_TREE.slice(0, 2), EMPTY_TREE.slice(2));
+    expect(existsSync(loose)).toBe(false);
+    const fetched = emptyTwins();
+    await expectFetchTwins(fetched, ["../srcu", "master:refs/heads/m"], (f) =>
+      f.setRemote("../srcu").setRefSpecs("master:refs/heads/m"),
+    );
+    expect(refs(fetched[0]).includes("refs/tags/et ")).toBe(compatibility === "2.43");
+    expect(existsSync(loose)).toBe(false);
   });
 
   // a blob:none clone has the tree, not the blob: `tt` is followed, `bb` is not and nothing is
