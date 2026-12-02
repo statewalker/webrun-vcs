@@ -56,7 +56,7 @@ import {
   formatOf,
   isNullId,
   isObjectIdOf,
-  v0ObjectFormatCapabilities,
+  receivePackV0Capabilities,
 } from "../../protocol/object-format.js";
 import { encodeFlush, encodePacketLine } from "../../protocol/pkt-line-codec.js";
 import {
@@ -167,11 +167,11 @@ export const RECEIVE_PACK_CAPABILITIES: readonly string[] = [
   "report-status",
   "report-status-v2",
   "delete-refs",
-  "ofs-delta",
   "side-band-64k",
-  "atomic",
-  "push-options",
   "quiet",
+  "atomic",
+  "ofs-delta",
+  "push-options",
 ];
 
 /**
@@ -227,19 +227,18 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
       const output = getOutput(ctx);
       try {
         const refs = await refStore.listAll();
-        // `object-format=sha256` for a SHA-256 repository (a SHA-1 one advertises as before)
         const format = formatOf(getRepository(ctx));
-        // transfer.advertiseSID: `session-id=<id>` after push-options (show_ref)
+        const nonce = advertisedPushCertNonce(ctx);
         const sessionId = getConfig(ctx).sessionId;
-        const offered = withPushCertCapability(
+        // show_ref's line: git's order, push-cert and session-id (transfer.advertiseSID) in
+        // their places, object-format and agent always
+        const capabilities = receivePackV0Capabilities(
           getConfig(ctx).serverCapabilities ?? RECEIVE_PACK_CAPABILITIES,
-          advertisedPushCertNonce(ctx),
-        );
-        const capabilities = v0ObjectFormatCapabilities(
-          sessionId !== undefined && !offered.some((c) => c.startsWith("session-id="))
-            ? [...offered, `session-id=${sessionId}`]
-            : offered,
           format,
+          {
+            ...(nonce !== undefined ? { pushCertNonce: nonce } : {}),
+            ...(sessionId !== undefined ? { sessionId } : {}),
+          },
         );
 
         let first = true;
@@ -1463,7 +1462,7 @@ function receivedPushCertificate(
 
 /**
  * The capabilities with `push-cert=<nonce>` (git's show_ref: before `push-options`), as they are
- * without a nonce.
+ * without a nonce. The advertisement itself is built by `receivePackV0Capabilities`.
  */
 export function withPushCertCapability(
   capabilities: readonly string[],
