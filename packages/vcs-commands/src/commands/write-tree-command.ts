@@ -67,6 +67,16 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
     const promisor = hasPromisorRemote(RemoteConfigStore.from(this.workingCopy));
     const lazy = promisorOf(this.workingCopy);
     const fetching = lazy?.hasPromisorRemote() ? lazy : undefined;
+    // what the fetches of this call print (`warning: lazy fetching disabled; ...` when
+    // GIT_NO_LAZY_FETCH refuses a batch without dying: fetch_objects's warning), before
+    // whatever this call prints next, as git's stderr has them; never an earlier command's
+    const warningsBefore = lazy?.warnings.length ?? 0;
+    const withWarnings = (out: PlumbingTextOutput, more: readonly string[] = []) => {
+      const warnings = lazy?.warnings.slice(warningsBefore) ?? [];
+      warnings.push(...more.filter((w) => !warnings.includes(w)));
+      if (warnings.length === 0) return out;
+      return { ...out, stderr: `${warnings.map((l) => `${l}\n`).join("")}${out.stderr}` };
+    };
     // has_object_file: an absent object is fetched from the promisor remotes first
     const has = async (id: string): Promise<boolean> => {
       if (!stored) return false;
@@ -87,11 +97,14 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
             .filter((id) => id !== nullId),
         );
       }
-      return await this.checkAndWrite(entries, cacheTree, has, objects !== undefined, promisor);
+      return withWarnings(
+        await this.checkAndWrite(entries, cacheTree, has, objects !== undefined, promisor),
+      );
     } catch (error) {
-      // promisor_remote_get_direct dies for a promisor object no remote sent
+      // promisor_remote_get_direct dies for a promisor object no remote sent; its warnings
+      // are among this call's, each printed once
       if (!(error instanceof PromisorFetchError)) throw error;
-      return dies([...error.warnings, `fatal: ${error.message}`]);
+      return withWarnings(dies([`fatal: ${error.message}`]), error.warnings);
     }
   }
 
