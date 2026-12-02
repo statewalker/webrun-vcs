@@ -112,12 +112,9 @@ describe("object-format in the advertisements", () => {
       expect(first.slice(0, 65)).toBe(`${commit} `);
       const caps = first.slice(first.indexOf("\0") + 1).split(" ");
       expect(caps).toContain("object-format=sha256");
-      // upload-pack's send_ref ends with `object-format=<hash> agent=<agent>`
-      if (service === "git-upload-pack") {
-        expect(caps.slice(-2)).toEqual(["object-format=sha256", "agent=statewalker-vcs/1.0"]);
-      } else {
-        expect(caps.at(-1)).toBe("object-format=sha256");
-      }
+      // upload-pack's send_ref and receive-pack's show_ref end with
+      // `object-format=<hash> agent=<agent>`
+      expect(caps.slice(-2)).toEqual(["object-format=sha256", "agent=statewalker-vcs/1.0"]);
     }
     expect(v0ObjectFormatCapabilities(["ofs-delta", "agent=x"], SHA256_OBJECT_FORMAT)).toEqual([
       "ofs-delta",
@@ -152,12 +149,15 @@ describe("object-format in the advertisements", () => {
     ]);
   });
 
-  it("a SHA-1 repository's v0 upload-pack advertisement names sha1, as git's send_ref (receive-pack none)", async () => {
+  it("a SHA-1 repository's v0 advertisements name sha1, as git's send_ref and show_ref", async () => {
     const { handler } = await served(SHA1_OBJECT_FORMAT, true);
     const upload = await bodyText(await handler(infoRefs("git-upload-pack")));
     expect(upload).toContain(" object-format=sha1 agent=statewalker-vcs/1.0\n");
     const receive = await bodyText(await handler(infoRefs("git-receive-pack")));
-    expect(receive).not.toContain("object-format");
+    expect(receive).toContain(
+      "\0report-status report-status-v2 delete-refs side-band-64k quiet atomic ofs-delta" +
+        " push-options object-format=sha1 agent=statewalker-vcs/1.0\n",
+    );
   });
 
   it("the client reads the server's hash from its capabilities (SHA-1 without one)", () => {

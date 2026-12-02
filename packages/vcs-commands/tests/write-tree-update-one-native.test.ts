@@ -171,4 +171,92 @@ done`,
     expect(invalidated.native.exitCode).toBe(128);
     expect(invalidated.native.stderr).toContain("for 'd/x'");
   });
+
+  // statewalker/webrun-vcs#768: fetch_objects prints its warning (once per process) and fails
+  // without dying for an object no promisor pack names, so update_one goes on and reports
+  // the entry; the warning stays first on stderr (GIT_NO_LAZY_FETCH is 2.45+)
+  it.runIf(nativeIs25x)(
+    "a refused prefetch of a non-promisor object warns before update_one's error",
+    async () => {
+      sh(
+        root,
+        `git init -q -b main src
+cd src
+mkdir d
+echo x >d/x
+git add .
+git commit -q -m one
+git config uploadpack.allowFilter true
+cd ..
+git clone -q --filter=blob:none "file://${root}/src" w
+cd w
+git update-index --add --cacheinfo 100644,${"1".repeat(40)},d/new`,
+      );
+      const { native, ours } = await twins(join(root, "w"), { GIT_NO_LAZY_FETCH: "1" });
+      expect(ours).toEqual(native);
+      expect(native.exitCode).toBe(128);
+      expect(native.stderr).toBe(
+        [
+          "warning: lazy fetching disabled; some objects may not be available",
+          `error: invalid object 100644 ${"1".repeat(40)} for 'd/new'`,
+          "fatal: git-write-tree: error building trees",
+          "",
+        ].join("\n"),
+      );
+    },
+  );
+
+  // the prefetch asks for every absent entry, those under a node update_one then reuses too
+  // (here an object no promisor pack names, below `e/`, whose tree `--missing-ok` wrote): a
+  // refused prefetch still warns, and the tree is written
+  it.runIf(nativeIs25x)(
+    "a refused prefetch of an object under a reused cache-tree node warns, the tree is written",
+    async () => {
+      sh(
+        root,
+        `git init -q -b main src
+cd src
+mkdir e
+echo y >e/y
+git add .
+git commit -q -m one
+git config uploadpack.allowFilter true
+cd ..
+git clone -q --filter=blob:none "file://${root}/src" r
+cd r
+git update-index --add --cacheinfo 100644,${"2".repeat(40)},e/z
+git write-tree --missing-ok >/dev/null
+git update-index --add --cacheinfo 100644,$(echo new | git hash-object -w --stdin),d/new`,
+      );
+      const { native, ours } = await twins(join(root, "r"), { GIT_NO_LAZY_FETCH: "1" });
+      expect(ours).toEqual(native);
+      expect(native.exitCode).toBe(0);
+      expect(native.stderr).toBe(
+        "warning: lazy fetching disabled; some objects may not be available\n",
+      );
+    },
+  );
+
+  it.runIf(nativeIs25x)("only the warnings of this call are printed", async () => {
+    sh(
+      root,
+      `git init -q -b main src
+cd src
+mkdir d
+echo x >d/x
+git add .
+git commit -q -m one
+git config uploadpack.allowFilter true
+cd ..
+git clone -q --filter=blob:none "file://${root}/src" o
+cd o
+git update-index --add --cacheinfo 100644,$(echo new | git hash-object -w --stdin),d/new`,
+    );
+    const git = await openOursGc(root, root, "o", env({ GIT_NO_LAZY_FETCH: "1" }));
+    // an earlier command's warning, left on the store's promisor
+    git.workingCopy.history.objects?.promisor?.warnings.push("warning: from before");
+    const ours = await git.writeTree().call();
+    expect(ours.exitCode).toBe(0);
+    expect(ours.stderr).toBe("");
+  });
 });
