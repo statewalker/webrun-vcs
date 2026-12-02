@@ -357,6 +357,74 @@ describeGit("legacy remotes (.git/remotes/, .git/branches/), as native git 2.x",
       readFileSync(join(root, n, ".git/config"), "latin1"),
     );
   });
+
+  /**
+   * Two twins with a remotes file `rem` (its `Pull:` line tracking `refs/remotes/rem/main`)
+   * and branches files `br` (`#main`) and `bh` (no `#`: the default-branch hint), fetched,
+   * with `refs/remotes/<name>/main` made for the branches files.
+   */
+  function setHeadTwins(): [string, string] {
+    const up = join(root, "up");
+    const [n, o] = twins(empty);
+    for (const d of [n, o]) {
+      gitFile(d, "remotes/rem", `URL: ${up}\nPull: refs/heads/main:refs/remotes/rem/main\n`);
+      gitFile(d, "branches/br", `${up}#main\n`);
+      gitFile(d, "branches/bh", `${up}\n`);
+      gitRun(root, join(root, d), ["fetch", "-q", "rem"]);
+      for (const b of ["br", "bh"])
+        git(join(root, d), "update-ref", `refs/remotes/${b}/main`, first);
+    }
+    return [n, o];
+  }
+
+  const symref = (dir: string, name: string) =>
+    gitRun(root, join(root, dir), ["symbolic-ref", "-q", name]).stdout;
+
+  it("remote set-head -a through a remotes file and a branches file (#720)", async () => {
+    const [n, o] = setHeadTwins();
+    for (const remote of ["rem", "br", "bh"]) {
+      const native = gitRun(root, join(root, n), ["remote", "set-head", remote, "-a"]);
+      expect(native.status, native.stderr).toBe(0);
+      const command = (await ours(o)).remoteSetHead().setRemoteName(remote).setAuto(true);
+      await command.call();
+      const head = `refs/remotes/${remote}/HEAD`;
+      expect(symref(o, head)).toBe(symref(n, head));
+      expect(symref(o, head)).toBe(`refs/remotes/${remote}/main\n`);
+      expect(
+        command
+          .getMessages()
+          .map((m) => `${m}\n`)
+          .join(""),
+      ).toBe(native.stdout);
+      // the deprecation warning first and once (2.5x), the hint for `bh`
+      expect(legacyLines(command.getWarnings().join("\n"))).toBe(legacyLines(native.stderr));
+      expect(command.getWarnings().join("\n")).toBe(native.stderr.replace(/\n$/, ""));
+    }
+    expect(refs(o)).toBe(refs(n));
+  });
+
+  it("remote set-head <branch> and -d read the legacy file only under 2.5x (#720)", async () => {
+    const [n, o] = setHeadTwins();
+    for (const remote of ["rem", "br", "bh"]) {
+      const head = `refs/remotes/${remote}/HEAD`;
+      const nativeSet = gitRun(root, join(root, n), ["remote", "set-head", remote, "main"]);
+      expect(nativeSet.status, nativeSet.stderr).toBe(0);
+      const set = (await ours(o)).remoteSetHead().setRemoteName(remote).setBranch("main");
+      await set.call();
+      expect(symref(o, head)).toBe(symref(n, head));
+      expect(set.getWarnings().join("\n")).toBe(nativeSet.stderr.replace(/\n$/, ""));
+      if (nativeIs25x) expect(nativeSet.stderr).toContain("nominated for removal");
+      else expect(nativeSet.stderr).toBe("");
+
+      const nativeDelete = gitRun(root, join(root, n), ["remote", "set-head", "-d", remote]);
+      expect(nativeDelete.status, nativeDelete.stderr).toBe(0);
+      const del = (await ours(o)).remoteSetHead().setRemoteName(remote).setDelete(true);
+      await del.call();
+      expect(symref(o, head)).toBe(symref(n, head));
+      expect(del.getWarnings().join("\n")).toBe(nativeDelete.stderr.replace(/\n$/, ""));
+    }
+    expect(refs(o)).toBe(refs(n));
+  });
 });
 
 const git3 = git3Binary();
@@ -407,6 +475,38 @@ describe.skipIf(!git3 || !nativeGitAvailable())("legacy remotes under git 3.0 ($
     expect(error?.exitCode).toBe(native.status);
     expect(`error: ${error?.message}\n`).toBe(native.stderr);
     expect(existsSync(join(base, "o", ".git/remotes/rem"))).toBe(true);
+  });
+
+  it("remote set-head -a reads neither file (#720)", async () => {
+    for (const name of ["n2", "o2"]) {
+      const dir = join(base, name);
+      mkdirSync(dir);
+      gitOut(base, dir, ["init", "-q", "-b", "main"]);
+      putFile(
+        join(dir, ".git"),
+        "remotes/rem",
+        "URL: ../up\nPull: refs/heads/main:refs/remotes/rem/main\n",
+      );
+      putFile(join(dir, ".git"), "branches/br", "../up#main\n");
+    }
+    const env = testEnv(base, DATES);
+    const g = await openOurs(
+      base,
+      createNodeGitHostEnvironment({ env, breakingChanges: true }),
+      undefined,
+      "o2",
+    );
+    for (const remote of ["rem", "br"]) {
+      const native = git3Run(join(base, "n2"), ["remote", "set-head", remote, "-a"]);
+      expect(native.status).not.toBe(0);
+      expect(native.stderr).not.toContain("nominated for removal");
+      const command = g.remoteSetHead().setRemoteName(remote).setAuto(true);
+      expect(await failure(() => command.call())).toBeDefined();
+      expect(command.getWarnings()).toEqual([]);
+      for (const d of ["n2", "o2"]) {
+        expect(existsSync(join(base, d, `.git/refs/remotes/${remote}/HEAD`))).toBe(false);
+      }
+    }
   });
 });
 
