@@ -43,6 +43,7 @@ import {
   listObjects,
   type PackSet,
   type WritePackOptions,
+  withCachedEmptyTree,
   writePack,
 } from "../pack/index.js";
 import type {
@@ -166,9 +167,11 @@ export class DefaultSerializationApi implements SerializationApi {
       !(options.thinPack && haveList.length > 0)
         ? await this.packs?.bitmap?.()
         : undefined;
+    // git's pack-objects reads the empty tree from its cached objects when it is not stored
+    const objects = withCachedEmptyTree(this.objects);
     // pack-objects' "Enumerating objects": no total, the objects counted as they are listed
     const enumerating = startProgress(options.progress, "Enumerating objects");
-    for await (const o of listObjects(this.objects, {
+    for await (const o of listObjects(objects, {
       ...(bitmap ? { bitmap } : {}),
       wants,
       haves: haveList,
@@ -184,7 +187,7 @@ export class DefaultSerializationApi implements SerializationApi {
       enumerating.update(listed.length);
     }
     enumerating.stop();
-    yield* writePack(this.objects, listed, {
+    yield* writePack(objects, listed, {
       ...this.writeOptions(options),
       ...(options.progress ? { progress: options.progress } : {}),
       ...(options.onEntry ? { onEntry: options.onEntry } : {}),

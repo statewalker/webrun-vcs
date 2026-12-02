@@ -1,5 +1,33 @@
 # @statewalker/vcs-commands
 
+## 0.17.0
+
+### Minor Changes
+
+- 703f7a0: Fetch and push give the server's side-band messages as git writes them to stderr (statewalker/webrun-vcs#761): `FetchResult.remoteStderr` and `PushResult.remoteStderr` (vcs-commands), `FetchClientResult.remoteStderr` and `PushClientResult.remoteStderr` (vcs-transport) carry sideband.c's `remote: <line>` text (on a thrown error, a band-3 one, `remoteStderrOf(error)` gives it), a line split across packets held until its end, control characters masked under git 2.5x's URL-matched `sideband.allowControlCharacters` and raw under 2.43. Our receive-pack now relays a hook's output as it comes (`ReceivePackHookContext.message` adds no newline, so an unfinished line runs on into the next hook's output) and no longer sends `Checking connectivity` progress, which git shows only after two seconds.
+
+### Patch Changes
+
+- 4346bfd: fast-import: a write the output or `--cat-blob-fd` stream refuses ends the run as git's SIGPIPE death (exit status 141, empty stderr, no marks exported, no ref moved), and `--export-pack-edges` naming a directory or a path under a missing directory dies as git's `could not open '<path>' for writing` (marks dumped, exit 128); without `setMarksFiles` it refuses as `--export-marks` does. `cat-blob` answers are written as three chunks, so a blob is no longer copied (`FastMarksFiles.openToAppend`, statewalker/webrun-vcs#741).
+- 678e2d9: `git fetch --dry-run` prints a tag a refspec fetched under its own name a second time, as git's `backfill_tags` finds it again when no update was queued (statewalker/webrun-vcs#724). `FetchClientResult.refoundTags` carries those tags' updates. A tag auto-followed while a refspec mapped its remote ref to another name (`refs/tags/t:refs/tags/other`) is now printed with the not-for-merge refs, in git's order.
+- 50cfd29: A push under `receive.denyCurrentBranch=updateInstead` now updates the served worktree while the served store holds a promisor fetcher that asks no `credential.helper` of the served repository's configuration, and puts the store's previous fetcher back afterwards (statewalker/webrun-vcs#725). The guard is `withServedPromisorFetcher`, shared with `receive.autogc`'s maintenance.
+- 8a3ef54: A tag backfill over a stateful protocol v0 connection (git://, ssh://, local paths, `ext::`) fetches the tags whose objects did not come with the first pack over a new connection, as git's `backfill_tags` does, instead of leaving them out (statewalker/webrun-vcs#732). New `FetchClientOptions.reconnect`, which `FetchCommand` supplies. `FetchClientResult.backfilledTags` is now in name order.
+- 039e41e: `git write-tree` in a partial clone under `GIT_NO_LAZY_FETCH` now prints the promisor's `warning: lazy fetching disabled; some objects may not be available` before its result, whether it fails on an invalid entry or writes the tree, as git 2.45+ does. Before, only a death from fetching a promisor object printed it. It prints only the warnings its own fetches collected, each once (statewalker/webrun-vcs#768).
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [678e2d9]
+- Updated dependencies [703f7a0]
+- Updated dependencies [8a3ef54]
+  - @statewalker/vcs-core@0.15.1
+  - @statewalker/vcs-store-files@0.15.1
+  - @statewalker/vcs-store-mem@0.15.1
+  - @statewalker/vcs-utils@0.12.2
+  - @statewalker/vcs-working-tree@0.15.1
+  - @statewalker/vcs-transport@0.17.0
+
 ## 0.16.0
 
 ### Minor Changes
