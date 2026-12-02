@@ -260,3 +260,40 @@ git update-index --add --cacheinfo 100644,$(echo new | git hash-object -w --stdi
     expect(ours.stderr).toBe("");
   });
 });
+
+/**
+ * An index holding a file and a directory of one name (what git 2.43's merge-one-file leaves
+ * after `-s resolve` adds `c/c/c` beside a merged `c`, statewalker/webrun-vcs#754): write-tree
+ * dies in verify_cache, one "You have both" line per pair, before update_one checks objects.
+ * The index is made by our update-index under 2.43 compatibility (2.43's has_dir_name lets the
+ * second entry in), so the twin runs whichever native git is on PATH.
+ */
+describe("write-tree refuses an index of a file and a directory of one name", () => {
+  it("verify_cache's lines, then write-tree's death", async () => {
+    sh(
+      root,
+      `git init -q -b main r
+cd r
+echo c >c
+git add c
+git commit -q -m one`,
+    );
+    const dir = join(root, "r");
+    const blob = sh(dir, "echo inner | git hash-object -w --stdin").trim();
+    const git = await openOursGc(root, root, "r", env());
+    const added = await git
+      .updateIndex()
+      .setCompatibility("2.43")
+      .setAdd()
+      .addCacheInfo(0o100644, blob, "c/c/c")
+      .call();
+    expect(added.errors).toBe("");
+    expect(sh(dir, "git ls-files -s | cut -f2")).toBe("c\nc/c/c\n");
+    const { native, ours } = await twins(dir);
+    expect(ours).toEqual(native);
+    expect(native.exitCode).toBe(128);
+    expect(native.stderr).toBe(
+      "You have both c and c/c/c\nfatal: git-write-tree: error building trees\n",
+    );
+  });
+});

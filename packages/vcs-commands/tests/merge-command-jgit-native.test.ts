@@ -771,8 +771,8 @@ describeGit("JGit MergeCommandTest: git merge as native git", () => {
     await withIds(build, (dir) => [byId(dir, resolve.args, resolve.configure)]);
   });
 
-  // git-merge-one-file's directory/file failures: statewalker/webrun-vcs#754
-  it.skip("JGit MergeCommandTest#testMergeConflictFileFolder", async () => {
+  // git-merge-one-file's directory/file failures (statewalker/webrun-vcs#754)
+  it("JGit MergeCommandTest#testMergeConflictFileFolder", async () => {
     const build: Build = (run, write) => {
       write("a", "1\na\n3\n");
       write("b", "1\nb\n3\n");
@@ -788,6 +788,38 @@ describeGit("JGit MergeCommandTest: git merge as native git", () => {
     };
     await withIds(build, (dir) => [byId(dir, resolve.args, resolve.configure)]);
   });
+
+  /**
+   * Directory/file paths under `-s resolve`: git-merge-resolve's aggressive read-tree leaves
+   * them unmerged, and git-merge-one-file adds each with `update-index --add --cacheinfo`,
+   * whose `has_dir_name` refuses or (2.43, a path after the index's last entry) lets through
+   * the clash: the index git leaves may hold a file and a directory of one name
+   * (statewalker/webrun-vcs#754)
+   */
+  const fileFolderBuild =
+    (side: Record<string, string>, main: Record<string, string>): Build =>
+    (run, write) => {
+      write("a", "1\na\n3\n");
+      write("b", "1\nb\n3\n");
+      commit(run, "initial", "a", "b");
+      run("checkout", "-q", "-b", "side");
+      for (const [path, content] of Object.entries(side)) write(path, content);
+      commit(run, "side", ...Object.keys(side));
+      run("checkout", "-q", "master");
+      for (const [path, content] of Object.entries(main)) write(path, content);
+      commit(run, "main", ...Object.keys(main));
+    };
+  for (const [label, side, main] of [
+    ["mirror", { c: "cs\n", "d/d/d": "ds\n" }, { "c/c/c": "cm\n", d: "dm\n" }],
+    ["a file on side", { c: "cs\n" }, { "c/c/c": "cm\n" }],
+    ["a file on master", { "c/c/c": "cs\n" }, { c: "cm\n" }],
+  ] as const) {
+    it(`git merge -s resolve: directory/file paths (${label})`, async () => {
+      await withIds(fileFolderBuild(side, main), (dir) => [
+        byId(dir, resolve.args, resolve.configure),
+      ]);
+    });
+  }
 
   /** checkMergeFailedResult's histories: a changed on side, then dirty on master */
   const dirtyBuild =

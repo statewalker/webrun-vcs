@@ -1466,26 +1466,16 @@ export class MergeCommand extends GitCommand<MergeResult> {
           : []),
       ...this.strategyOptions,
     ];
-    const result =
-      xopts.length > 0
-        ? await this.runMergeResolve(
-            headId,
-            head,
-            { id: srcId, name: srcName },
-            message,
-            state,
-            worktree,
-            [...xopts.map((x) => `--${x}`), ...mergeBases],
-          )
-        : await this.doOctopus(
-            headId,
-            head,
-            [{ id: srcId, name: srcName }],
-            false,
-            message,
-            state,
-            worktree,
-          );
+    const result = await this.runMergeResolve(
+      headId,
+      head,
+      { id: srcId, name: srcName },
+      message,
+      state,
+      worktree,
+      [...xopts.map((x) => `--${x}`), ...mergeBases],
+      refusedTrivial,
+    );
     return {
       ...result,
       output: [...output, ...(result.output ?? [])],
@@ -1512,6 +1502,8 @@ export class MergeCommand extends GitCommand<MergeResult> {
     state: OperationState,
     worktree: Worktree | undefined,
     basesArgs: string[],
+    /** what git printed on stderr before the strategy ran (the trivial merge's refusal) */
+    stderrBefore = "",
   ): Promise<MergeResult> {
     const compatibility = this.gitCompatibility();
     const remoteIds = [remote.id];
@@ -1625,6 +1617,16 @@ export class MergeCommand extends GitCommand<MergeResult> {
       conflicts,
       treeId: async () => {
         if (written.exitCode !== 0) written = await writeTree();
+        // the script merged, but merge's own write_tree fails on the index it left (a file
+        // and a directory of one name): verify_cache's lines, then merge dies, the index as
+        // it is and nothing of the merge's state written
+        if (written.exitCode !== 0) {
+          const verified = lines(written.stderr).filter((l) => !l.startsWith("fatal: "));
+          throw new GitApiError(
+            `${stderrBefore}${[...verified, "fatal: git write-tree failed to write a tree"].join("\n")}`,
+            { exitCode: 128 },
+          );
+        }
         return written.stdout.trim() as ObjectId;
       },
     });
