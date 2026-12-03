@@ -64,7 +64,7 @@ The `@statewalker/vcs-*` workspace packages resolve to their built `dist/`, so b
 ### Standalone server
 
 ```bash
-pnpm --filter @statewalker/vcs-demo-http-server-scratch server --port 9000 --dir /path/to/repos
+pnpm --filter @statewalker/vcs-demo-http-server-scratch run server --port 9000 --dir /path/to/repos
 ```
 
 Defaults are port 8080 and `./repos`. A directory named `*.git` is served as a bare repository; any other directory is opened with a `.git` subdirectory. Then use any Git client:
@@ -164,7 +164,6 @@ for (const u of result.updates) console.log(u.summary, u.remoteRef); // "[new br
 - **`start` deletes `repos/` first.** Step 1 removes the whole `repos/` directory under the working directory, including anything you put there for `server` mode.
 - **Run through `pnpm --filter`, the working directory is the app folder,** so `repos/` and `cloned-repo/` are created in `apps/demos/http-server-scratch/` (`repos/` is in `.gitignore`).
 - **Step 4 reports the working tree as `(clean)`, but native `git status` in the clone shows `D  README.md` and `?? README.md`.** The library check compares the files with the HEAD tree. The demo writes no index, so native git sees the file as deleted from the index and untracked on disk.
-- **`client` fails when its target directory does not exist.** It roots a Node FilesApi at `--dir` (default `./cloned-repo`), and that FilesApi creates missing directories below its root but not the root itself: `ENOENT: no such file or directory, mkdir '<dir>/.git'`, exit 1. Create the directory first (`mkdir -p ./my-clone`); with it in place the clone, the commit and the `--push` succeed.
 - **Repositories served by `server` must hold loose objects.** A repository whose objects are packed (for example after `git gc`) cannot be read by its loose-only store (`createGitFilesBackend` reads packs through `withPacks`).
 
 ## Reference
@@ -174,7 +173,7 @@ for (const u of result.updates) console.log(u.summary, u.remoteRef); // "[new br
 | Command | What it does |
 |---|---|
 | `pnpm --filter @statewalker/vcs-demo-http-server-scratch start [--port <n>]` | Full round trip (`tsx src/main.ts`) |
-| `pnpm --filter @statewalker/vcs-demo-http-server-scratch server [--port <n>] [--dir <path>]` | Standalone server until Ctrl+C |
+| `pnpm --filter @statewalker/vcs-demo-http-server-scratch run server [--port <n>] [--dir <path>]` | Standalone server until Ctrl+C |
 | `pnpm --filter @statewalker/vcs-demo-http-server-scratch client <url> [--push] [--dir <path>]` | VCS-transport client; default directory `./cloned-repo` |
 | `pnpm --filter @statewalker/vcs-demo-http-server-scratch typecheck` | `tsc --noEmit` |
 

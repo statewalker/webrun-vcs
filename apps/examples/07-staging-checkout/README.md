@@ -312,7 +312,6 @@ During a merge conflict one path can have up to three entries at different stage
 ## What will surprise you
 
 - **Some porcelain shown in the output is never executed.** `git.add()`, `git.checkout()`, `git.reset()` and `git.clean()` appear only as printed code. The executed calls are `git.commit()`, `git.status()`, `git.branchCreate()` and `git.branchList()`.
-- **The printed API text has mistakes.** Step 7 prints `setMode("soft")` (the method takes `ResetMode.SOFT`) and `setForce(true)` / `setDirectories(true)` for clean; `CleanCommand` has neither (use `setCleanDirectories()`). Step 3 prints `staging.builder()`; the method is `createBuilder()`. The snippets in this README use the real API.
 - **The builder drops everything you did not add.** In step 2 the commit `Add source files` contains `src/config.ts` and `src/version.ts` only; `README.md` was removed by the builder.
 - **Ids and dates change on every run.** Commits use the fallback identity `webrun-vcs <vcs@localhost>` (`DEFAULT_IDENT`, vcs-commands `git-ident.ts`) and the current time.
 - **A failing step exits with code 1.** `main.ts` and each standalone step print `Error:` followed by the error and call `process.exit(1)`.

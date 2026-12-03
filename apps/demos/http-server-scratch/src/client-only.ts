@@ -14,7 +14,7 @@
  * - Pushing changes back to the server
  */
 
-import { FileMode, type FilesApi, joinPath } from "@statewalker/vcs-core";
+import { dirname, FileMode, type FilesApi, joinPath } from "@statewalker/vcs-core";
 import {
   createRepositoryFacade,
   createTransportRefStore,
@@ -27,6 +27,7 @@ import {
   concatBytes,
   createAuthor,
   createFileHistory,
+  directoryExists,
   ensureDirectory,
   type FileHistory,
   getHead,
@@ -344,10 +345,28 @@ async function pushChanges(history: FileHistory, url: string): Promise<void> {
 main();
 
 /**
+ * Create `dir` and its missing parents, as `git clone` creates its destination. A FilesApi
+ * expects its root to exist, so the directories are made through a FilesApi rooted at the
+ * nearest ancestor that exists.
+ */
+async function makeDirectory(dir: string): Promise<void> {
+  let ancestor = dir;
+  while (
+    ancestor !== "/" &&
+    !(await directoryExists(createNodeFilesApi({ rootDir: ancestor }), "/"))
+  ) {
+    ancestor = dirname(ancestor) || "/";
+  }
+  if (ancestor === dir) return;
+  await createNodeFilesApi({ rootDir: ancestor }).mkdir(dir.slice(ancestor.length));
+}
+
+/**
  * Remove everything in `dir` (a FilesApi rooted at "/" rejects every path, so
  * the directory's own FilesApi removes its entries instead of its parent's).
  */
 async function emptyDirectory(dir: string): Promise<void> {
+  await makeDirectory(dir);
   const files = createNodeFilesApi({ rootDir: dir });
   const names: string[] = [];
   for await (const entry of files.list("/")) names.push(entry.name);

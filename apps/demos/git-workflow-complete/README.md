@@ -116,7 +116,6 @@ Step 07 runs `git.gc().setPackRefs(true).call()` and prints loose-object and pac
 ## What will surprise you
 
 - **`test-workflow-repo/` is a real Git repository.** `Git.init().setFilesApi(files)` writes a standard `.git` directory (objects, refs, config, index) through the FilesApi, so native git reads the result: `git -C test-workflow-repo log --oneline` shows the merge on top, and `git fsck` is clean.
-- **Step 07's closing note is stale.** After a gc that packed every object (`Loose objects: 0`, `Pack files: 1`), the script still prints "git.gc() currently focuses on packing refs. Full object packing requires native git or extended GCController." `git.gc()` is git gc: it packs refs, repacks objects, prunes and writes the commit-graph.
 - **Step 09 verifies staged blobs, not files on disk.** It compares the blobs the index names with the contents step 02 wrote, then checks out `main` again.
 - **`step:NN` scripts other than `step:01` fail on their own.** Each runs in a fresh process with empty state, so step 02 and later throw `Repository not initialized. Run step 01 first.` and the script prints `✗ Step NN failed:` and exits 1. Use `start` to run the full sequence.
 - **Each run deletes `test-workflow-repo/` first.** Step 01 removes the directory recursively before re-creating it.
