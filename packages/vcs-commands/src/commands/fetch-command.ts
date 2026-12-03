@@ -1304,6 +1304,26 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       // after the truncation above, every fetch adds its lines
       await checkout.writeFetchHead(formatFetchHead(entries, remoteUrl), { append: true });
     }
+    // do_fetch: backfill_tags' check failed (without --atomic): the first round's refs and
+    // FETCH_HEAD lines are kept, then the fetch fails past set_upstream and set_head. git
+    // 2.43 printed each ref's line as it stored it, before the check's lines; 2.5x prints
+    // them at its cleanup, after them, with a summary width of 0
+    if (result.backfillCheckLines) {
+      const { display } = await this.displayLines(remoteUrl, trackingUpdates, result, entries, {
+        verbose: this.verbose,
+        porcelain: this.porcelain,
+        compact: !this.porcelain && store.value("fetch.output") === "compact",
+      });
+      const check = [
+        ...result.backfillCheckLines,
+        `error: ${anonymizeUrl(remoteUrl)} did not send all necessary objects`,
+      ];
+      throw new FetchCheckError(
+        "refs",
+        compatibility === "2.43" ? [...display, ...check, ""] : [...check, ...display],
+        1,
+      );
+    }
     // do_fetch: after commit_fetch_head, unless an update was refused (or --atomic failed)
     if (this.setUpstream && !refused) {
       await this.setUpstreamOf(result, useConfig ? mergeRefs : [], messages);
@@ -1964,7 +1984,8 @@ export class FetchCommand extends TransportCommand<FetchResult> {
       return { display: [...lines, ...shown.map(porcelainLine)], refErrors: placed(lines.length) };
     }
     const summaryWidth =
-      refusedUpdate(result, compatibility !== "2.43") && compatibility !== "2.43"
+      (refusedUpdate(result, compatibility !== "2.43") || result.backfillCheckLines) &&
+      compatibility !== "2.43"
         ? 0
         : result.summaryWidth;
     const main = formatFetchDisplay(shown, { url, summaryWidth, refcolWidth, compact });

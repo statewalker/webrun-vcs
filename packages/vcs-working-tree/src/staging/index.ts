@@ -4,6 +4,7 @@
 export * from "./cache-tree.js";
 // Utilities
 export * from "./conflict-utils.js";
+export * from "./deferred-index-read.js";
 // fsmonitor state (FSMN extension)
 export * from "./fsmonitor.js";
 // Staging implementations
