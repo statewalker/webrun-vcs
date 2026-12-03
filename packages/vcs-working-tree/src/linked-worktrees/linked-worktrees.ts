@@ -69,6 +69,12 @@ export interface WorktreeAdmin {
    */
   readonly staging?: Staging;
   /**
+   * {@link staging}'s file as git names it in its messages (`repo_get_index_file`:
+   * `$GIT_INDEX_FILE` verbatim, else the git directory as setup spelled it plus `/index`),
+   * when the opener knows it (`openRepositoryFromEnvironment`)
+   */
+  readonly indexFileName?: string;
+  /**
    * Why `staging` could not be read when the repository was opened (an unreadable index
    * file; the staging is then empty). git reads no index for a command that does not use
    * it, so only commands reading the index refuse with it.
