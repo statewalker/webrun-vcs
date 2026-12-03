@@ -3,6 +3,7 @@
  * (a duplex), or one response per request (smart HTTP).
  */
 
+import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { ChunkQueue, PacketLineError, ServerError } from "../protocol/index.js";
 import type { SidebandPacket } from "../protocol/sideband-relay.js";
 
@@ -155,7 +156,7 @@ function dataPkt(data: Uint8Array): Pkt {
     data,
     get text() {
       if (text === undefined) {
-        text = decoder.decode(data);
+        text = decodeGitPath(data);
         if (text.endsWith("\n")) text = text.slice(0, -1);
       }
       return text;

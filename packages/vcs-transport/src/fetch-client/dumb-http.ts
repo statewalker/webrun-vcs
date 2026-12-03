@@ -16,6 +16,7 @@
 
 import { namedObjects, type PackIndex, readPackIndex } from "@statewalker/vcs-core";
 import { compressBlock, decompressBlock } from "@statewalker/vcs-utils/compression";
+import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
 import {
   type ObjectFormat,
   objectFormatByHexLength,
@@ -76,7 +77,7 @@ export function parseInfoRefs(
   body: Uint8Array,
   baseUrl: string,
 ): { refs: RemoteRef[]; objectFormat: ObjectFormat } {
-  const text = TEXT.decode(body);
+  const text = decodeGitPath(body);
   const shown = `${anonymizeUrl(baseUrl)}/`;
   const tab = text.indexOf("\t");
   const objectFormat = tab < 0 ? SHA1_OBJECT_FORMAT : objectFormatByHexLength(tab);
@@ -160,7 +161,7 @@ async function readRemoteHead(
 ): Promise<{ oid?: string; symref?: string } | undefined> {
   const got = await getBytes(remote, urlOf(remote.baseUrl, "HEAD"));
   if (!got.body) return undefined;
-  const text = TEXT.decode(got.body).replace(/\s+$/, "");
+  const text = decodeGitPath(got.body).replace(/\s+$/, "");
   if (text.length === remote.objectFormat.hexLength && /^[0-9a-fA-F]+$/.test(text)) {
     return { oid: text.toLowerCase() };
   }
