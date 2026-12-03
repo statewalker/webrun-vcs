@@ -2276,6 +2276,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const merge = await mergePickChange(
       {
         ...this.context(worktree),
+        commandRunner: this.mergeDriverCommands,
         commits: this.commits,
         flats,
         abbreviate: (id) => this.abbreviateObjectId(id),
@@ -3116,7 +3117,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const common = {
       style: conflictStyleOf(this.workingCopy),
       ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
-      ...ortConfigOptions(this.workingCopy, worktree),
+      ...ortConfigOptions(this.workingCopy, worktree, { commandRunner: this.mergeDriverCommands }),
     };
     const base = await mergeBaseTree(
       {

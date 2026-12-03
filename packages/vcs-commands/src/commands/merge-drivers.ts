@@ -1,8 +1,10 @@
 /**
  * Merge drivers (git's `merge` attribute and `merge.<driver>.*`): the builtin `text`,
- * `binary` and `union` drivers are merge-ort's own; a host registers its drivers as callbacks
- * (git runs `merge.<driver>.driver` as a shell command, which is not portable), much as it
- * registers filter drivers.
+ * `binary` and `union` drivers are merge-ort's own; a host may register its drivers as
+ * callbacks, much as it registers filter drivers. A configured `merge.<driver>.driver` with
+ * no registered driver runs as git's `ll_ext_merge` runs it, through the host's hook runner
+ * ({@link MergeDriverCommandRunner}, `merge-driver-command.ts`); without a runner the path
+ * is a conflict keeping ours, with a warning.
  *
  * @example
  * ```typescript
@@ -75,6 +77,16 @@ export interface MergeDriver {
    * (`merge.<driver>.recursive`); the configuration's value wins when it has one
    */
   recursive?: string;
+}
+
+/**
+ * Runs a configured driver's command (`merge.<name>.driver`) for a path, as git's
+ * `ll_ext_merge`: commands give one over their hook session
+ * (`mergeDriverCommandRunnerOf`). A runner that cannot run the command answers a conflict
+ * keeping ours.
+ */
+export interface MergeDriverCommandRunner {
+  run(driver: string, command: string, input: MergeDriverInput): Promise<MergeDriverResult>;
 }
 
 /** Merge drivers by name. */
@@ -202,10 +214,15 @@ export interface LowLevelMergeOptions {
   /**
    * Whether the configuration has a `merge.<name>` section (any `merge.<name>.*` key): such a
    * driver without a registered one dies when it has no `merge.<name>.driver`
-   * ({@link MergeDriverCommandMissingError}), else merges as the builtin of its name (`text`
-   * for any other name), since a host that registers no driver cannot run the command
+   * ({@link MergeDriverCommandMissingError}), else runs that command through
+   * {@link commandRunner}
    */
   configuredDriver?: (name: string) => boolean;
+  /**
+   * Runs a configured driver's command (git's `ll_ext_merge`); without one the path is a
+   * conflict keeping ours (the command cannot run), never the builtin `text` merge
+   */
+  commandRunner?: MergeDriverCommandRunner;
   /** A merge of merge bases (`virtual_ancestor`): the recursive driver, the base on binary */
   virtualAncestor?: boolean;
   /** `-X ours` / `-X theirs` / `-X union` (ignored for a merge of merge bases) */
@@ -256,7 +273,8 @@ export async function lowLevelMerge(
     const recursive = options.recursiveDriver?.(driver.name) ?? driver.custom?.recursive;
     if (recursive) driver = find(recursive);
   }
-  if (driver.configured && options.driverCommand?.(driver.name) === undefined) {
+  const configuredCommand = driver.configured ? options.driverCommand?.(driver.name) : undefined;
+  if (driver.configured && configuredCommand === undefined) {
     throw new MergeDriverCommandMissingError(driver.name);
   }
   markerSize += options.extraMarkerSize ?? 0;
@@ -268,6 +286,29 @@ export async function lowLevelMerge(
     if (favor === "theirs") return { status: "ok", content: src2 };
     return { status: "binary", content: src1 };
   };
+  if (configuredCommand !== undefined) {
+    // ll_ext_merge: the command through the host; none: it cannot run, a conflict keeping ours
+    const runner = options.commandRunner;
+    if (!runner) return { status: "conflict", content: src1 };
+    let out: MergeDriverResult;
+    try {
+      out = await runner.run(driver.name, configuredCommand, {
+        path,
+        base: orig,
+        ours: src1,
+        theirs: src2,
+        baseLabel: input.baseLabel,
+        oursLabel: input.oursLabel,
+        theirsLabel: input.theirsLabel,
+        markerSize,
+        command: configuredCommand,
+      });
+    } catch {
+      return { status: "error", content: new Uint8Array(0) };
+    }
+    if (out.error) return { status: "error", content: out.content };
+    return { status: out.conflict ? "conflict" : "ok", content: out.content };
+  }
   if (driver.custom) {
     const command = options.driverCommand?.(driver.name);
     let out: MergeDriverResult;
@@ -341,6 +382,8 @@ export function ortConfigOptions(
      * none)
      */
     indexAttributes?: boolean;
+    /** Runs configured drivers' commands (the command's hook session: `mergeDriverCommandRunnerOf`) */
+    commandRunner?: MergeDriverCommandRunner;
   } = {},
 ): Partial<OrtMergeOptions> {
   const out: Partial<OrtMergeOptions> = {};
@@ -372,6 +415,7 @@ export function ortConfigOptions(
   // read_merge_config: every `merge.<name>.<key>` makes <name> a user driver
   const configured = new Set(RemoteConfigStore.from(workingCopy).subsections("merge"));
   out.configuredDriver = (name) => configured.has(name);
+  if (overrides.commandRunner) out.commandRunner = overrides.commandRunner;
   const drivers = mergeDriversOf(workingCopy);
   if (drivers) out.drivers = drivers;
   const filter = worktree?.contentFilter as AttributeReader | undefined;
