@@ -9,6 +9,7 @@
 import { decodeGitPath, parseGitBool } from "@statewalker/vcs-utils/encoding";
 import {
   type FilesApi,
+  followFilesLinks,
   joinPath,
   normalizePath,
   type PosixFilesApi,
@@ -206,23 +207,38 @@ async function discoverFrom(options: DiscoverRepositoryOptions): Promise<Discove
   let level = 0;
   for (;;) {
     const dotGit = joinPath(dir, ".git");
-    const kind = (await files.stats(dotGit).catch(() => undefined))?.kind;
+    // read_gitfile_gently's stat(2): a link is followed (a link to a regular file is a
+    // gitfile, to a directory a candidate git directory); a dangling link is nothing, and
+    // the climb goes on; a loop (ELOOP) too before 2.54, which dies there
+    // (READ_GITFILE_ERR_STAT_FAILED; "2.56" rules)
+    const at = await followLinks(files, dotGit);
+    if (at.loop && compatibility !== "2.43") {
+      throw new GitSetupError(`fatal: error reading '${hostPathOf(files, dotGit)}'`);
+    }
     let gitDir: string | undefined;
     let gitfile: string | undefined;
-    if (kind === "file") {
-      const text = decodeGitPath(await readFile(files, dotGit));
+    // the git directory git checks the owner of: the `.git` entry itself (lstat), or the
+    // gitfile's target
+    let ownedGitDir: string | undefined;
+    if (at.kind === "file") {
+      const text = decodeGitPath(await readFile(files, at.path));
       const target = parseGitfile(text);
       if (target === undefined) {
-        throw new Error(`fatal: invalid gitfile format: ${hostPathOf(files, dotGit)}`);
+        throw new GitSetupError(`fatal: invalid gitfile format: ${hostPathOf(files, dotGit)}`);
       }
-      const resolved = gitfileTarget(files, dir, target);
+      const resolved = await gitfileTarget(files, dir, target);
       if (resolved === undefined || !(await isGitDirectory(files, resolved))) {
-        throw new Error(`fatal: not a git repository: ${target}`);
+        throw new GitSetupError(
+          gitfileNotARepository(compatibility, hostPathOf(files, dotGit), target),
+        );
       }
       gitDir = resolved;
+      ownedGitDir = resolved;
       gitfile = dotGit;
-    } else if (kind === "directory" && (await isGitDirectory(files, dotGit))) {
-      gitDir = dotGit;
+    } else if (at.kind === "directory" && (await isGitDirectory(files, at.path))) {
+      // a `.git` link to a directory: the stores work on the physical directory
+      gitDir = at.path;
+      ownedGitDir = dotGit;
     }
     if (gitDir !== undefined) {
       const warnings = check
@@ -231,7 +247,7 @@ async function discoverFrom(options: DiscoverRepositoryOptions): Promise<Discove
             ...(environment ? { environment } : {}),
             ...(gitfile !== undefined ? { gitfile } : {}),
             worktree: dir,
-            gitDir,
+            gitDir: ownedGitDir ?? gitDir,
             reportPath: hostPathOf(files, dir),
             cwd: cwdHost,
             compatibility,
@@ -380,7 +396,7 @@ export async function setupGitDirectory(
 ): Promise<GitDirectorySetup> {
   const { files, environment } = options;
   const cwd = await physicalPath(files, environment, normalizePath(options.cwd ?? "/"));
-  const paths = new SetupPaths(files, environment);
+  const paths = new SetupPaths(files, environment, options.compatibility ?? "2.56");
   const explicit = options.gitDir ?? environment?.gitDir;
   const workTreeEnv = environment?.workTree;
   let core: Omit<GitDirectorySetup, "commonDir" | "indexFile" | "objectDirectory" | "bare">;
@@ -483,8 +499,9 @@ interface WorktreeSettings {
 async function worktreeSettings(files: FilesApi, gitDir: string): Promise<WorktreeSettings> {
   const commonDir = await commonDirWithoutEnvironment(files, gitDir);
   const read = async (path: string) => {
-    if ((await files.stats(path).catch(() => undefined))?.kind !== "file") return undefined;
-    return parseConfigText(decodeGitPath(await readFile(files, path)));
+    const at = await followLinks(files, path);
+    if (at.kind !== "file") return undefined;
+    return parseConfigText(decodeGitPath(await readFile(files, at.path)));
   };
   const main = (await read(joinPath(commonDir, "config"))) ?? new Map<string, ConfigValue>();
   let hasCommon = commonDir !== gitDir;
@@ -579,11 +596,11 @@ export async function commonDirWithoutEnvironment(
   files: FilesApi,
   gitDir: string,
 ): Promise<string> {
-  const path = joinPath(gitDir, "commondir");
-  if ((await files.stats(path).catch(() => undefined))?.kind !== "file") return gitDir;
-  const value = decodeGitPath(await readFile(files, path)).replace(/[\r\n]+$/, "");
+  const at = await followLinks(files, joinPath(gitDir, "commondir"));
+  if (at.kind !== "file") return gitDir;
+  const value = decodeGitPath(await readFile(files, at.path)).replace(/[\r\n]+$/, "");
   if (value === "") return gitDir;
-  return gitfileTarget(files, gitDir, value) ?? gitDir;
+  return (await gitfileTarget(files, gitDir, value)) ?? gitDir;
 }
 
 /** Host paths of a setup: resolution against a directory, real paths, FilesApi mapping. */
@@ -591,6 +608,7 @@ class SetupPaths {
   constructor(
     readonly files: FilesApi,
     readonly environment: GitHostEnvironment | undefined,
+    readonly compatibility: RepositorySafetyCompatibility = "2.56",
   ) {}
 
   /** `value` (a host path, or relative to the FilesApi directory `dir`) as a FilesApi path */
@@ -634,7 +652,9 @@ class SetupPaths {
       const base = path.slice(path.lastIndexOf("/") + 1);
       return joinPath(await this.realPath(parent), base);
     }
-    if (!realPath) return path;
+    // no host real path (a storage that is no host directory): the FilesApi's own links
+    if (!realPath)
+      return (await followLinks(this.files, path).catch(() => undefined))?.path ?? path;
     const real = await realPath(host).catch(() => undefined);
     if (real === undefined) return path;
     try {
@@ -643,6 +663,23 @@ class SetupPaths {
       return path;
     }
   }
+}
+
+/**
+ * read_gitfile_error_die's READ_GITFILE_ERR_NOT_A_REPO for the gitfile `path` (as git names
+ * it) holding `target`: before 2.56 the target joined to the gitfile's directory, from 2.56
+ * the gitfile.
+ */
+function gitfileNotARepository(
+  compatibility: RepositorySafetyCompatibility,
+  path: string,
+  target: string,
+): string {
+  if (compatibility !== "2.43")
+    return `fatal: gitfile does not point to a valid repository: ${path}`;
+  const slash = path.lastIndexOf("/");
+  const dir = target.startsWith("/") || slash < 0 ? target : `${path.slice(0, slash + 1)}${target}`;
+  return `fatal: not a git repository: ${dir}`;
 }
 
 /** Whether FilesApi path `path` is `dir` or below it (git's `is_inside_dir`). */
@@ -671,9 +708,13 @@ async function setupExplicit(
   const { files } = paths;
   let gitDir = paths.resolve(cwd, gitDirValue);
   let gitfile: string | undefined;
+  // read_gitfile's stat(2) follows links: a link to a regular file is a gitfile, a link to a
+  // directory names that directory (the stores work on its physical path, git's messages
+  // keep $GIT_DIR's spelling)
+  const at = await followLinks(files, gitDir);
   // read_gitfile: a regular file is a gitfile (its errors fatal); anything else is not
-  if ((await files.stats(gitDir).catch(() => undefined))?.kind === "file") {
-    const text = decodeGitPath(await readFile(files, gitDir));
+  if (at.kind === "file") {
+    const text = decodeGitPath(await readFile(files, at.path));
     const shown = hostPathOf(files, gitDir);
     if (!text.startsWith("gitdir: "))
       throw new GitSetupError(`fatal: invalid gitfile format: ${shown}`);
@@ -681,9 +722,12 @@ async function setupExplicit(
     if (target === undefined || target === "")
       throw new GitSetupError(`fatal: no path in gitfile: ${shown}`);
     const dir = gitDir.slice(0, gitDir.lastIndexOf("/")) || "/";
-    const resolved = target.startsWith("/")
-      ? paths.resolve("/", target)
-      : paths.resolve(dir, target);
+    const resolved = (
+      await followLinks(
+        files,
+        target.startsWith("/") ? paths.resolve("/", target) : paths.resolve(dir, target),
+      )
+    ).path;
     if (
       !(await isGitDirectory(
         files,
@@ -694,10 +738,12 @@ async function setupExplicit(
         paths.environment?.commonDir,
       ))
     ) {
-      throw new GitSetupError(`fatal: not a git repository: ${target}`);
+      throw new GitSetupError(gitfileNotARepository(paths.compatibility, gitDirValue, target));
     }
     gitfile = gitDir;
     gitDir = await paths.realPath(resolved);
+  } else if (at.kind === "directory") {
+    gitDir = at.path;
   }
   if (
     !(await isGitDirectory(
@@ -746,11 +792,12 @@ async function setupExplicit(
     // #6, #14: relative to the git directory (chdir there, then to it)
     const value = settings.workTree;
     const from = value.startsWith("/") ? "/" : await paths.realPath(gitDir);
-    const target = paths.resolve(from, value);
-    if ((await files.stats(target).catch(() => undefined))?.kind !== "directory") {
+    // chdir(2) follows links
+    const target = await followLinks(files, paths.resolve(from, value));
+    if (target.kind !== "directory") {
       throw new GitSetupError(`fatal: cannot chdir to '${value}': No such file or directory`);
     }
-    workTree = await paths.realPath(target);
+    workTree = await paths.realPath(target.path);
   } else if (implicitWorkTree === false) {
     // #16d
     return noWorkTree();
@@ -851,15 +898,59 @@ async function ceilingLevels(
   return below - 1;
 }
 
-/** A gitfile's `gitdir:` as a path of `files`: relative to `dir`, or absolute in its root. */
-function gitfileTarget(files: FilesApi, dir: string, target: string): string | undefined {
-  if (!target.startsWith("/")) return resolveDots(`${dir}/${target}`);
-  const root = (files as { rootDirectory?: string }).rootDirectory?.replace(/\/+$/, "");
-  if (root === undefined || root === "") return resolveDots(target);
-  const normalized = resolveDots(target);
-  if (normalized === undefined) return undefined;
-  if (normalized === root) return "/";
-  return normalized.startsWith(`${root}/`) ? normalized.slice(root.length) : undefined;
+/**
+ * A gitfile's `gitdir:` (or a `commondir`) as a physical path of `files`: relative to `dir`,
+ * or absolute in its root, with the links on the way followed (the kernel's resolution of the
+ * path git builds); undefined where it lies outside the root (as given) or loops.
+ */
+async function gitfileTarget(
+  files: FilesApi,
+  dir: string,
+  target: string,
+): Promise<string | undefined> {
+  let path: string;
+  if (!target.startsWith("/")) path = `${dir}/${target}`;
+  else {
+    const root = (files as { rootDirectory?: string }).rootDirectory?.replace(/\/+$/, "");
+    const normalized = resolveDots(target);
+    if (normalized === undefined) return undefined;
+    if (root === undefined || root === "") path = normalized;
+    else if (normalized === root) path = "/";
+    else if (normalized.startsWith(`${root}/`)) path = normalized.slice(root.length);
+    else return undefined;
+  }
+  const at = await followLinks(files, path);
+  return at.loop ? undefined : at.path;
+}
+
+/** A path of `files` as `stat(2)` sees it: {@link followLinks}'s answer. */
+interface FollowedPath {
+  /** The physical path (links followed), `/`-rooted; the path as given when it loops */
+  path: string;
+  /** The kind of what it leads to; undefined for a dangling link, a loop or nothing */
+  kind?: string;
+  /** More than 40 links on the way (ELOOP) */
+  loop?: boolean;
+}
+
+/**
+ * `path` with every symbolic link on it followed (`followFilesLinks`), and the kind of what
+ * it leads to: setup's `stat(2)`, `access(2)` and `open(2)`, which the FilesApi does not do
+ * through a link itself. A FilesApi without `lstat`/`readlink` has no links: the path as it
+ * is. A link leading outside the FilesApi's root is refused (`GitSetupError`), never read as
+ * missing: the repository it names is elsewhere, out of this storage's reach.
+ */
+async function followLinks(files: FilesApi, path: string): Promise<FollowedPath> {
+  const resolved = await followFilesLinks(files, path);
+  if ("error" in resolved && resolved.error === "outside") {
+    throw new GitSetupError(
+      `fatal: '${hostPathOf(files, path)}' leads through a symbolic link outside the repository's storage`,
+    );
+  }
+  if ("error" in resolved) return { path: normalizePath(path), loop: true };
+  const physical = resolved.path;
+  const kind = (await files.stats(physical).catch(() => undefined))?.kind;
+  return { path: physical, ...(kind !== undefined ? { kind } : {}) };
 }
 
 /**
@@ -877,25 +968,26 @@ export async function isGitDirectory(
   /** `$GIT_COMMON_DIR` as set: git's `get_common_dir` takes it in place of `commondir` */
   commonDirectory?: string,
 ): Promise<boolean> {
-  const kindOf = async (path: string) => (await files.stats(path).catch(() => undefined))?.kind;
-  const head = joinPath(dir, "HEAD");
-  if ((await kindOf(head)) !== "file") return false;
+  // access(2) and open(2): links followed
+  const kindOf = async (path: string) => (await followLinks(files, path)).kind;
+  const head = await followLinks(files, joinPath(dir, "HEAD"));
+  if (head.kind !== "file") return false;
   let text: string;
   try {
-    text = decodeGitPath((await readFile(files, head)).subarray(0, 255));
+    text = decodeGitPath((await readFile(files, head.path)).subarray(0, 255));
   } catch {
     return false;
   }
   const symbolic = text.startsWith("ref:") && text.slice(4).replace(/^\s+/, "").startsWith("refs/");
   if (!symbolic && !/^([0-9a-fA-F]{64}|[0-9a-fA-F]{40})/.test(text)) return false;
   let common = dir;
-  const commondir = joinPath(dir, "commondir");
+  const commondir = await followLinks(files, joinPath(dir, "commondir"));
   if (commonDirectory !== undefined) {
     common = paths ? paths.resolve(cwd, commonDirectory) : normalizePath(commonDirectory);
-  } else if ((await kindOf(commondir)) === "file") {
-    const value = decodeGitPath(await readFile(files, commondir)).replace(/[\r\n]+$/, "");
+  } else if (commondir.kind === "file") {
+    const value = decodeGitPath(await readFile(files, commondir.path)).replace(/[\r\n]+$/, "");
     if (value === "") return false;
-    const resolved = gitfileTarget(files, dir, value);
+    const resolved = await gitfileTarget(files, dir, value);
     if (resolved === undefined) return false;
     common = resolved;
   }
