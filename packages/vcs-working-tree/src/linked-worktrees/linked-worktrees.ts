@@ -62,7 +62,9 @@ export interface WorktreeAdmin {
   > &
     Pick<Checkout, "readFetchHead" | "writeFetchHead">;
   /**
-   * A bare repository's index (`$GIT_INDEX_FILE`, else `<git dir>/index`), which git's
+   * The index of a repository without a worktree (bare, or entered where git's setup finds
+   * none: inside a non-bare `.git`, `$GIT_IMPLICIT_WORK_TREE=0`; `$GIT_INDEX_FILE`, else
+   * `<git dir>/index`), which git's
    * index-only plumbing reads and writes there (`ls-files -s`, `read-tree` without `-u`,
    * `write-tree`, `update-index --cacheinfo`, `merge-index`); every other part of a working
    * tree stays refused. Absent for a backend that cannot give one.
@@ -71,13 +73,16 @@ export interface WorktreeAdmin {
   /**
    * {@link staging}'s file as git names it in its messages (`repo_get_index_file`:
    * `$GIT_INDEX_FILE` verbatim, else the git directory as setup spelled it plus `/index`),
-   * when the opener knows it (`openRepositoryFromEnvironment`)
+   * when the opener knows it (`openRepositoryFromEnvironment`; a working copy's own index:
+   * `.git/index` at a main worktree's top, else its real path)
    */
   readonly indexFileName?: string;
   /**
    * Why `staging` could not be read when the repository was opened (an unreadable index
    * file; the staging is then empty). git reads no index for a command that does not use
-   * it, so only commands reading the index refuse with it.
+   * it, so only commands reading the index refuse with it. A working copy keeps such an error
+   * the same way (`deferIndexReadError`: its staging's reads, and its `readStaging`, refuse
+   * while the file cannot be read).
    */
   readonly stagingReadError?: unknown;
 }
@@ -275,8 +280,10 @@ export interface LinkedWorktrees {
 
   /**
    * The current worktree's repository as `git worktree` needs it ({@link WorktreeAdmin}):
-   * for a bare repository its history and configuration, without a working copy (no
-   * working tree is made up at the git directory); otherwise the current working copy.
+   * for a bare repository (or one git's setup found no worktree for) its history,
+   * configuration and index, without a working copy (no working tree is made up at the git
+   * directory); otherwise the current working copy. Neither fails on an unreadable index
+   * file: `stagingReadError` keeps it for the commands reading the index.
    */
   openAdmin(): Promise<WorktreeAdmin>;
 

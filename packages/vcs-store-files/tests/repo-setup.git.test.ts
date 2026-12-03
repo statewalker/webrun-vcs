@@ -56,6 +56,8 @@ interface Setup {
   workTree?: string;
   cwd?: string;
   prefix?: string;
+  /** The git directory as git spells it (`git_dir` of the trace; our `gitDirName`) */
+  gitDirName?: string;
   /** git's `fatal:` and `warning:` lines */
   messages: string[];
 }
@@ -90,6 +92,7 @@ function native(cwd: string, over: Record<string, string>): Setup {
     workTree: abs(lines.get("worktree")),
     cwd: at,
     ...(prefix !== undefined && prefix !== "(null)" ? { prefix } : {}),
+    gitDirName: lines.get("git_dir"),
     messages,
   };
 }
@@ -107,6 +110,7 @@ async function ours(cwd: string, over: Record<string, string>): Promise<Setup> {
       workTree: s.workTree,
       cwd: s.cwd,
       ...(s.prefix !== undefined ? { prefix: s.prefix } : {}),
+      gitDirName: s.gitDirName,
       messages: s.warnings,
     };
   } catch (error) {

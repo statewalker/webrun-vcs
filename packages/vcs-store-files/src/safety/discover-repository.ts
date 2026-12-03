@@ -304,16 +304,18 @@ export interface GitDirectorySetup {
   /** The index file: `$GIT_INDEX_FILE` (relative to {@link cwd}), else `<git dir>/index` */
   indexFile: string;
   /**
-   * The git directory as git's setup spells it for a repository without a worktree
-   * (`repo->gitdir`): `.` for a bare repository found at {@link cwd}, `.git` for a `core.bare`
-   * `.git` found there, its absolute host path once discovery climbed or a gitfile was
-   * followed, `$GIT_DIR` as given otherwise;
-   * undefined where not known (a worktree)
+   * The git directory as git's setup spells it (`repo->gitdir`), relative to {@link cwd}:
+   * without a worktree, `.` for a bare repository found at the original directory, `.git`
+   * for a `core.bare` `.git` found there, its absolute host path once discovery climbed or a
+   * gitfile was followed, `$GIT_DIR` as given otherwise; with one, `.git` for a discovered
+   * `.git`, a gitfile's real target, and for `$GIT_DIR` (or a discovered repository with
+   * `$GIT_WORK_TREE`/`core.worktree`) the value as given at the worktree's top or outside it,
+   * its real path when git moved to the top from below it
    */
   gitDirName?: string;
   /**
    * The index file as git names it in its messages (`repo_get_index_file`): `$GIT_INDEX_FILE`
-   * verbatim, else {@link gitDirName} plus `/index`; undefined where neither is known
+   * verbatim, else {@link gitDirName} plus `/index`
    */
   indexFileName?: string;
   /** The objects: `$GIT_OBJECT_DIRECTORY` (relative to {@link cwd}), else `<common dir>/objects` */
@@ -432,6 +434,9 @@ export async function setupGitDirectory(
       const rest = cwd === top ? "" : cwd.slice(top === "/" ? 1 : top.length + 1);
       core = {
         gitDir: found.gitDir,
+        // setup_discovered_git_dir: `.git` from the top (git moved there), a gitfile's real
+        // target as read_gitfile gave it
+        gitDirName: found.gitfile !== undefined ? gitDirName : ".git",
         workTree: top,
         cwd: top,
         ...(rest ? { prefix: `${rest}/` } : {}),
@@ -761,11 +766,18 @@ async function setupExplicit(
   const inside = isInside(cwd, workTree);
   // cwd inside the worktree: git moves to its top, the prefix leads back
   const finalCwd = inside ? workTree : cwd;
+  // setup_explicit_git_dir: set_git_dir(gitdirenv, 0) at the worktree's top or outside it,
+  // its real path (set_git_dir(..., 1)) once git moves to the top from below it
+  const gitDirName =
+    inside && cwd !== workTree
+      ? hostPathOf(files, await paths.realPath(gitDir))
+      : (discoveredName ?? (gitfile !== undefined ? hostPathOf(files, gitDir) : gitDirValue));
   const rest =
     !inside || cwd === workTree ? "" : cwd.slice(workTree === "/" ? 1 : workTree.length + 1);
   return {
     setup: {
       ...base,
+      gitDirName,
       workTree,
       cwd: finalCwd,
       ...(rest ? { prefix: `${rest}/` } : {}),
