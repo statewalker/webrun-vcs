@@ -1241,7 +1241,9 @@ export class AmCommand extends GitCommand<AmResult> {
         baseLabel: "constructed fake ancestor",
         style: conflictStyleOf(this.workingCopy),
         ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
-        ...ortConfigOptions(this.workingCopy, this.worktreeAccess),
+        ...ortConfigOptions(this.workingCopy, this.worktreeAccess, {
+          commandRunner: this.mergeDriverCommands,
+        }),
         directoryRenames: "false",
       },
     );
