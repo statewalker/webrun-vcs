@@ -57,6 +57,7 @@ export class RevertCommand extends GitCommand<RevertResult> {
   private operation = SequencerOperation.START;
   private committer?: PersonIdent;
   private edit?: boolean;
+  private cleanupMode?: CleanupMode;
   /** `-S[<keyid>]` / `--no-gpg-sign` (undefined: `commit.gpgSign`) */
   private sign?: boolean | string;
   private editor?: CommitEditor;
@@ -218,6 +219,18 @@ export class RevertCommand extends GitCommand<RevertResult> {
   setCommitter(committer: PersonIdent): this {
     this.checkCallable();
     this.committer = committer;
+    return this;
+  }
+
+  /**
+   * `--cleanup=<mode>`: how the commit messages are cleaned up (git's
+   * `get_cleanup_mode(cleanup_arg, 1)`, so `default` is `strip`), winning over
+   * `commit.cleanup` and saved in `sequencer/opts` for `--continue`; under `scissors` a
+   * conflict's `# Conflicts:` list goes below the cut line in MERGE_MSG.
+   */
+  setCleanupMode(mode: CleanupMode): this {
+    this.checkCallable();
+    this.cleanupMode = mode;
     return this;
   }
 
@@ -416,6 +429,9 @@ export class RevertCommand extends GitCommand<RevertResult> {
         oursLabel: this.ourCommitName,
         committer: this.committer,
         edit: this.edit,
+        ...(this.cleanupMode
+          ? { cleanup: this.cleanupMode === CleanupMode.DEFAULT ? "strip" : this.cleanupMode }
+          : {}),
         sign: this.sign,
         signoff: this.signoff,
         reference: this.reference,

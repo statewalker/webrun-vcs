@@ -66,6 +66,7 @@ import {
   cleanupWith,
   commitCleanupMode,
   commitMessageFromOption,
+  cutLine,
   preparedMessageCleanup,
 } from "./message-cleanup.js";
 import { octopusMerge, threeway } from "./octopus-merge.js";
@@ -1284,13 +1285,16 @@ export class MergeCommand extends GitCommand<MergeResult> {
           "SQUASH_MSG",
           await squashMessage(this.commits, headId, srcId, (id) => this.abbreviateObjectId(id)),
         );
-        await state.write("MERGE_MSG", conflictsComment(paths, true, this.commentString()));
+        await state.write(
+          "MERGE_MSG",
+          conflictsComment(paths, true, this.commentString(), this.scissorsCleanup()),
+        );
         output.push("Squash commit -- not updating HEAD");
       } else {
         await this.writeMergeState(
           state,
           srcId,
-          `${this.stateMessage(message)}${conflictsComment(paths, true, this.commentString())}`,
+          `${this.stateMessage(message)}${conflictsComment(paths, true, this.commentString(), this.scissorsCleanup())}`,
         );
       }
       output.push("Automatic merge failed; fix conflicts and then commit the result.");
@@ -1778,11 +1782,14 @@ export class MergeCommand extends GitCommand<MergeResult> {
           "SQUASH_MSG",
           await squashMessage(this.commits, headId, remoteIds, (id) => this.abbreviateObjectId(id)),
         );
-        await state.write("MERGE_MSG", conflictsComment(paths, true, this.commentString()));
+        await state.write(
+          "MERGE_MSG",
+          conflictsComment(paths, true, this.commentString(), this.scissorsCleanup()),
+        );
         output.push("Squash commit -- not updating HEAD");
       } else {
         await writeState(
-          `${this.stateMessage(message)}${conflictsComment(paths, true, this.commentString())}`,
+          `${this.stateMessage(message)}${conflictsComment(paths, true, this.commentString(), this.scissorsCleanup())}`,
         );
       }
       output.push("Automatic merge failed; fix conflicts and then commit the result.");
@@ -2376,23 +2383,17 @@ export class MergeCommand extends GitCommand<MergeResult> {
    * its scissors or no-scissors line), each line commented.
    */
   private editorComment(): string {
-    const comment = trailerConfigOf(this.workingCopy).commentString;
+    const comment = trailerConfigOf(this.workingCopy).commentString ?? "#";
     const commented = (text: string) =>
       text
         .split("\n")
         .slice(0, -1)
         .map((line) => (line === "" ? `${comment}\n` : `${comment} ${line}\n`))
         .join("");
-    const scissors =
-      (this.cleanupMode ?? RemoteConfigStore.from(this.workingCopy).value("commit.cleanup")) ===
-      "scissors";
+    const scissors = this.scissorsCleanup();
     let out = "";
     if (scissors) {
-      out += `${comment} ------------------------ >8 ------------------------\n`;
-      out += commented(
-        "Do not modify or remove the line above.\nEverything below it will be ignored.\n",
-      );
-      out += commented("\n");
+      out += `${cutLine(comment)}${comment}\n`;
     }
     out += commented(
       "Please enter a commit message to explain why this merge is necessary,\n" +
@@ -2404,6 +2405,18 @@ export class MergeCommand extends GitCommand<MergeResult> {
           `Lines starting with '${comment}' will be ignored, and an empty message aborts\nthe commit.\n`,
         );
     return out;
+  }
+
+  /**
+   * Whether the cleanup an editor would apply is `scissors` (git's `get_cleanup_mode(cleanup_arg,
+   * 1)`: `--cleanup=<mode>`, else `commit.cleanup`), as `suggest_conflicts` and the template
+   * ask it.
+   */
+  private scissorsCleanup(): boolean {
+    return (
+      (this.cleanupMode ?? RemoteConfigStore.from(this.workingCopy).value("commit.cleanup")) ===
+      "scissors"
+    );
   }
 
   /** git's `cleanup_message` of a merge commit's message (prepare_to_commit, no editor). */
