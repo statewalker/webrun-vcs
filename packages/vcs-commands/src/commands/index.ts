@@ -55,6 +55,7 @@ export * from "./grep/index.js";
 export * from "./history-command.js";
 export * from "./hook-command.js";
 export * from "./http-config.js";
+export * from "./hunk-dependency/index.js";
 export {
   IndexConfigError,
   IndexVersionConfigError,

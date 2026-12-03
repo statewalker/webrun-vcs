@@ -181,7 +181,8 @@ changes, as JGit's listener list does.
 `vcs-commands` is the API applications use. `Git.fromWorkingCopy(workingCopy)` returns a facade
 with one factory per git command: porcelain (`add`, `commit`, `merge`, `rebase`, `stash`,
 `switch`, `fetch`, `push`, `pull`, `clone`, ...), history tools (`history`, `replay`,
-`fast-export`/`fast-import`, `range-diff`), maintenance (`gc`, `repack`, `prune`, `maintenance`,
+`fast-export`/`fast-import`, `range-diff`, and `absorb` with its hunk dependency map, which git
+lacks), maintenance (`gc`, `repack`, `prune`, `maintenance`,
 `fsck`, `refs`), and plumbing (`cat-file`, `ls-tree`, `rev-list`, `update-index`, `merge-tree`,
 ...). Each factory returns a `GitCommand` with setters that mirror git's options and a `call()`.
 Plumbing commands that git defines by their output return git's stdout, stderr and exit status,

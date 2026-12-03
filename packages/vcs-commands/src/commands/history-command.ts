@@ -120,7 +120,7 @@ const fail = (...lines: string[]): never => {
 };
 
 /** A ref decorating a commit (log-tree.c's name decorations: local branches and HEAD). */
-interface Decoration {
+export interface HistoryDecoration {
   name: string;
   head: boolean;
 }
@@ -204,6 +204,11 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
       exitCode = error.exitCode;
     }
     return { exitCode, stdout: this.stdout, stderr: this.stderr, updates };
+  }
+
+  /** One of git's `error()` returns: the command stops with these lines (exit 255). */
+  protected refuse(...lines: string[]): never {
+    return fail(...lines);
   }
 
   /** `lookup_commit_reference_by_name`: the commit a name peels to, else undefined. */
@@ -305,7 +310,7 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
   }
 
   /** commit_tree_extended's signing and storing; undefined when signing failed. */
-  private async writeCommit(commit: Commit): Promise<ObjectId | undefined> {
+  protected async writeCommit(commit: Commit): Promise<ObjectId | undefined> {
     let signed: Commit;
     try {
       signed = await this.signedCommit(this.signRequest(), commit, []);
@@ -552,9 +557,9 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
    * load_ref_decorations: for each commit, HEAD (added last, listed first) and the local
    * branches at it in reverse name order.
    */
-  private async decorations(): Promise<Map<ObjectId, Decoration[]>> {
-    const out = new Map<ObjectId, Decoration[]>();
-    const add = (id: ObjectId, d: Decoration) => {
+  protected async decorations(): Promise<Map<ObjectId, HistoryDecoration[]>> {
+    const out = new Map<ObjectId, HistoryDecoration[]>();
+    const add = (id: ObjectId, d: HistoryDecoration) => {
       const list = out.get(id);
       if (list) list.unshift(d);
       else out.set(id, [d]);
@@ -579,7 +584,7 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
    * commit that became empty under `--empty=drop`, or undefined on a conflict or a refusal
    * (git's `error:` line in stderr).
    */
-  private async pickCommit(
+  protected async pickCommit(
     commit: Commit & { id: ObjectId },
     base: ObjectId,
     empty: HistoryEmptyAction,
@@ -591,28 +596,14 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
     if (baseTree === parentTree) return this.replay(commit, base, commit.tree);
     const pickName = await this.abbreviateObjectId(commit.id);
     const baseName = await this.abbreviateObjectId(base);
-    const trees = this.trees;
-    const blobs = this.blobs;
-    const worktree = this.worktreeOrNone();
     const ancestorLabel = parent !== undefined ? `parent of ${pickName}` : "empty tree";
-    const merge = await mergeStoredTrees(
-      { trees, blobs },
-      storedBase(parentTree, ancestorLabel, () => flatTree(trees, parentTree)),
-      baseTree,
+    const { tree: resultTree, clean } = await this.mergeTrees(
+      parentTree as ObjectId,
+      baseTree as ObjectId,
       commit.tree,
-      {
-        style: conflictStyleOf(this.workingCopy),
-        ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
-        ...ortConfigOptions(this.workingCopy, worktree),
-        oursLabel: baseName,
-        theirsLabel: pickName,
-        baseLabel: ancestorLabel,
-      },
+      { base: ancestorLabel, ours: baseName, theirs: pickName },
     );
-    // merge-ort writes its result tree (and conflicted blobs) whether clean or not
-    const target = await ortResultEntries(blobs, merge);
-    const resultTree = await storeFlatTreeOver(trees, baseTree, merge.ours, target);
-    if (!merge.clean) return undefined;
+    if (!clean) return undefined;
     if (resultTree === baseTree && commit.tree !== parentTree) {
       if (empty === "drop") return base;
       if (empty === "abort") {
@@ -621,6 +612,38 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
       }
     }
     return this.replay(commit, base, resultTree);
+  }
+
+  /**
+   * merge-ort of `theirs` onto `ours` from `base` (three trees), as a pick merges: the result
+   * tree is written (with its conflicted blobs) whether the merge is clean or not.
+   */
+  protected async mergeTrees(
+    base: ObjectId,
+    ours: ObjectId,
+    theirs: ObjectId,
+    labels: { base: string; ours: string; theirs: string },
+  ): Promise<{ tree: ObjectId; clean: boolean }> {
+    const trees = this.trees;
+    const blobs = this.blobs;
+    const merge = await mergeStoredTrees(
+      { trees, blobs },
+      storedBase(base, labels.base, () => flatTree(trees, base)),
+      ours,
+      theirs,
+      {
+        style: conflictStyleOf(this.workingCopy),
+        ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
+        ...ortConfigOptions(this.workingCopy, this.worktreeOrNone()),
+        oursLabel: labels.ours,
+        theirsLabel: labels.theirs,
+        baseLabel: labels.base,
+      },
+    );
+    // merge-ort writes its result tree (and conflicted blobs) whether clean or not
+    const target = await ortResultEntries(blobs, merge);
+    const tree = await storeFlatTreeOver(trees, ours, merge.ours, target);
+    return { tree, clean: merge.clean };
   }
 
   /**
