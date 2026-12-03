@@ -54,6 +54,7 @@ import { commitsBaseSource, MergeBaseGraph } from "./merge-bases.js";
 import { favorOf, MergeCommand } from "./merge-command.js";
 import { configBool, configValue, conflictStyleOf } from "./merge-config.js";
 import { ortConfigOptions } from "./merge-drivers.js";
+import { headTreeOf, runGitMergeResolve } from "./merge-resolve.js";
 import { quoteStrategyOptions, splitStrategyOptions } from "./merge-strategy-options.js";
 import {
   conflictsComment,
@@ -2278,6 +2279,18 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
         commits: this.commits,
         flats,
         abbreviate: (id) => this.abbreviateObjectId(id),
+        mergeResolve: async (argv) =>
+          runGitMergeResolve(
+            {
+              owner: this,
+              workingCopy: this.workingCopy,
+              staging: this.staging,
+              trees: this.trees,
+              headTree: await headTreeOf(this.refsStore, this.commits),
+              compatibility: this.compatibility ?? this.hooks.compatibility ?? "2.56",
+            },
+            argv,
+          ),
       },
       {
         action: "pick",
@@ -2298,20 +2311,53 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     );
     if ("failed" in merge) {
       output.push(...(merge.output ?? []));
+      if (!merge.strategyFailed) {
+        return {
+          kind: "reschedule",
+          result: { status: RebaseStatus.FAILED, currentCommit: item.id, message: merge.failed },
+        };
+      }
+      // the strategy gave up (git-merge-resolve's exit 2): do_pick_commit's "could not
+      // apply" with the conflict advice and rerere; 2.43 then stops as at a conflict
+      // (error_with_patch), 2.5x reschedules the pick. MERGE_MSG was written before the
+      // strategy ran.
+      await state.write(
+        "MERGE_MSG",
+        pickedMessage.endsWith("\n") ? pickedMessage : `${pickedMessage}\n`,
+      );
+      const lines = [
+        ...(merge.failed ? [merge.failed] : []),
+        `error: could not apply ${short}... ${subject}`,
+        ...this.mergeConflictAdvice(),
+        ...(await this.pickRerere(state)),
+      ];
+      if ((this.compatibility ?? this.hooks.compatibility) === "2.43") {
+        return { kind: "conflicts", conflicts: [], lines };
+      }
       return {
         kind: "reschedule",
-        result: { status: RebaseStatus.FAILED, currentCommit: item.id, message: merge.failed },
+        result: {
+          status: RebaseStatus.FAILED,
+          currentCommit: item.id,
+          message: lines.join("\n"),
+          reschedule: true,
+        },
       };
     }
     const { treeId, conflicts } = merge;
-    // only the paths HEAD and the result differ on are switched
-    const delta = merge.delta ?? (await treeDelta(this.trees, headTreeId, treeId));
-    const refused = await switchTrees(this.context(worktree), delta.from, delta.to, {
-      action: "merge",
-      operation: "rebase",
-      conflicts,
-      ...(merge.delta ? {} : { targetTree: treeId }),
-    });
+    // only the paths HEAD and the result differ on are switched; a strategy that wrote the
+    // index and worktree itself (git-merge-resolve) needs no switch
+    const delta = merge.applied
+      ? undefined
+      : (merge.delta ?? (await treeDelta(this.trees, headTreeId, treeId)));
+    const refused =
+      delta &&
+      (await switchTrees(this.context(worktree), delta.from, delta.to, {
+        action: "merge",
+        operation: "rebase",
+        conflicts,
+        ...(merge.delta ? {} : { targetTree: treeId }),
+      }));
     if (refused) {
       // nothing written: the pick is rescheduled (git keeps the author and REBASE_HEAD)
       await state.setRef("REBASE_HEAD", item.id);
@@ -2365,6 +2411,19 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
           // do_pick_commit's repo_rerere, after the advice
           ...(await this.pickRerere(state)),
         ],
+      };
+    }
+    if (merge.writeTreeErrors) {
+      // the index git-merge-resolve left has a file and a directory of one name: the
+      // commit's cache-tree update fails (verify_cache's lines) and the pick is rescheduled
+      return {
+        kind: "reschedule",
+        result: {
+          status: RebaseStatus.FAILED,
+          currentCommit: item.id,
+          message: [...merge.writeTreeErrors, "error: unable to update cache tree"].join("\n"),
+          reschedule: true,
+        },
       };
     }
     await state.write("MERGE_MSG", pickedMessage);
@@ -5233,20 +5292,22 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
   /**
    * The text after a pick's id, as git 2.5x's sequencer_make_script writes it: the commit
    * through `rebase.instructionFormat` (default `# %s`; a format that does not start with
-   * `#` gets `# ` before it), `%h` unabbreviated (its pretty context has abbrev 0), trailing
+   * `#` gets `# ` before it; 2.43: `%s`, a format taken as it is), `%h` unabbreviated (its pretty context has abbrev 0), trailing
    * blanks dropped.
    */
   private async instructionText(id: ObjectId): Promise<string> {
+    // git 2.43's sequencer_make_script writes the format as it is (default `%s`)
+    const hash = (this.compatibility ?? this.hooks.compatibility) === "2.43" ? "" : "# ";
     let format = configValue(this.workingCopy, "rebase.instructionFormat") ?? "";
-    if (format === "") format = "# %s";
-    if (!format.startsWith("#")) format = `# ${format}`;
-    if (format === "# %s") {
+    if (format === "") format = `${hash}%s`;
+    if (hash && !format.startsWith("#")) format = `# ${format}`;
+    if (format === `${hash}%s`) {
       let subject = this.subjects.get(id);
       if (subject === undefined) {
         subject = subjectOf((await this.commits.load(id))?.message ?? "");
         this.subjects.set(id, subject);
       }
-      return `# ${subject}`;
+      return `${hash}${subject}`;
     }
     const commit = await this.commits.load(id);
     if (!commit) return format;
