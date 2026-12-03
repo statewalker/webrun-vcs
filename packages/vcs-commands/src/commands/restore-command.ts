@@ -298,6 +298,7 @@ export class RestoreCommand extends GitCommand<CheckoutResult> {
             trees: this.trees,
             blobs: this.blobs,
             worktree: this.worktreeAccess,
+            commandRunner: this.mergeDriverCommands,
             abbreviate: (id: ObjectId) => this.abbreviateObjectId(id),
             resolveTree: async (rev: string) => {
               const id = await this.resolveRevision(rev === "-" ? "@{-1}" : rev);
