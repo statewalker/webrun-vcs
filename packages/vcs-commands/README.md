@@ -88,6 +88,7 @@ console.log((await git.status().call()).isClean());
 | Patches | `diff()`, `apply()`, `am()`, `formatPatch()`, `rangeDiff()`, `cherry()`, `patchId()`, `requestPull()` |
 | Bisect | `bisect()`, `bisectStart()`, `bisectState(term)`, `bisectSkip()`, `bisectNext()`, `bisectReset()`, `bisectTerms()`, `bisectLog()`, `bisectReplay()`, `bisectRun()` |
 | Stash | `stashCreate()`, `stashApply()`, `stashPop()`, `stashDrop()`, `stashList()`, `stashShow()`, `stashBranch()`, `stashStore()`, `stashExport()`, `stashImport()` |
+| Operations log | `oplogSnapshot()`, `oplogRestore()`, `oplogList()` (no git counterpart) |
 | Worktrees | `worktreeAdd()`, `worktreeList()`, `worktreePrune()`, `worktreeLock()`, `worktreeUnlock()`, `worktreeRemove()`, `worktreeMove()`, `worktreeRepair()` |
 | Submodules | `submoduleAdd()`, `submoduleUpdate()`, `submoduleStatus()`, `submoduleInit()`, `submoduleDeinit()`, `submoduleAbsorbGitDirs()`, `submoduleSync()`, `submoduleSetUrl()`, `submoduleSetBranch()`, `submoduleForeach()`, `submoduleSummary()` |
 | Inspection | `revParse()`, `revList()`, `describe()`, `nameRev()`, `grep()`, `lastModified()`, `forEachRef()`, `showRef()`, `lsTree()`, `lsFiles()`, `catFile()`, `checkIgnore()`, `checkAttr()`, `checkMailmap()`, `checkRefFormat()`, `formatRev()`, `repoInfo()`, `repoStructure()`, `verifyCommit()`, `var()`, `column()`, `stripspace()`, `urlParse()`, `interpretTrailers()` |
@@ -358,6 +359,36 @@ await git.stashPop().call(); // apply, then drop when it applied cleanly
 ```
 
 `stashPop()`, `stashShow()`, `stashBranch()` and `stashStore()` follow `git stash pop|show|branch|store` (git's stdout through `getOutput()`), and `stashExport()`/`stashImport()` write and read git 2.51's exported stash chain byte for byte. `refs/stash` lives in the common git directory, so linked worktrees share one stash, as in git.
+
+### Operations log
+
+The operations log is undo for whole operations, history rewrites above all; it has no git counterpart. A snapshot records the repository's state as an ordinary commit on `refs/oplog`; a restore brings any snapshot back.
+
+```typescript
+// before a rewrite
+const { commit } = await git.oplogSnapshot().setOperation("rebase").setArguments(["main"]).call();
+await git.rebase().setUpstream("main").call();
+
+// undo it: refs, index, worktree and any operation in progress as they were
+const { snapshot } = await git.oplogRestore().setSnapshot(commit).call();
+// the restore snapshotted the state it replaced: restoring that undoes the restore
+await git.oplogRestore().setSnapshot(snapshot).call();
+
+for (const e of await git.oplogList().call()) {
+  console.log(e.commit, new Date(e.time * 1000), e.operation, e.arguments.join(" "));
+}
+```
+
+A snapshot records every ref (or the prefixes given to `setRefs()`), HEAD and the root refs (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, `REBASE_HEAD`, `AUTO_MERGE`, ...), the index with its conflict stages and flags, the worktree as `git stash -u` stores it (`setIncludeUntracked(false)` leaves untracked files out, `setIncludeIgnored(true)` adds ignored ones) and the files of an operation in progress (`rebase-merge/`, `rebase-apply/`, `sequencer/`, `MERGE_*`, `BISECT_*`). Its tree:
+
+```text
+index/stage0/<path>   index/stage1..3/<path>   index/flags
+worktree/<path>
+refs/<i>/name   refs/<i>/target ("<id>" or "ref: <name>")   refs/<i>/tag/<k>   refs/<i>/peeled
+state/<path in git's directory>   keep/<id>
+```
+
+The first parent is the previous snapshot, the others are the commits the refs and state files name, and the message is the operation's name with `Oplog-Operation:`, `Oplog-Arguments:` (a JSON array) and kin as trailers, so native git keeps every snapshot's objects through `gc` and checks them with `fsck`. `oplogRestore()` first takes a `restore` snapshot, then moves the refs under `refs/` in one transaction (refs created since the snapshot are deleted unless `setKeepNewRefs(true)`; HEAD, symbolic refs and root refs follow on their own, and tag objects deleted since are written back), brings the worktree and the index to the snapshot (untracked files go only when the snapshot recorded them; ignored files stay) and replaces the operation's state files, so a snapshot of a stopped rebase restores the stop and native `git rebase --continue` takes it up. A branch checked out in another worktree that would move refuses the restore before anything changes (`OplogRestoreRefusedError`) unless `setForce(true)`. Reflogs are not rewound: a restore logs `oplog: restore <id>` instead.
 
 ### Tags
 
