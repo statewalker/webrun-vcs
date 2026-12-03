@@ -20,7 +20,12 @@
  * unless the call asks otherwise (`RUN_HOOKS_OPT_INIT`'s `stdout_to_stderr`).
  */
 
-import type { RefTransactionHook } from "@statewalker/vcs-core";
+import {
+  gitTransactionOrder,
+  type RefTransactionHook,
+  type RefTransactionUpdate,
+  transactionUpdateLevels,
+} from "@statewalker/vcs-core";
 import { parseGitBool } from "@statewalker/vcs-utils";
 import {
   type FilesApi,
@@ -1764,30 +1769,32 @@ export function refTransactionHookOf(
     const legacy = hooks.compatibility === "2.43";
     if (context?.only && context.only !== hooks.compatibility) return true;
     if (state === "preparing" && legacy) return true;
-    const lines: string[] = [];
-    // git 2.43's log-only updates: the symbolic ref asked for keeps its place, the ref it
-    // names and HEAD's line for a ref it names are appended, in order (split_symref_update,
-    // split_head_update)
-    const appended: string[] = [];
-    for (const u of updates) {
+    const lineOf = (u: RefTransactionUpdate, name: string) => {
       const zero = nullIdLike(u.new ?? u.old ?? undefined);
       const next = u.newTarget !== undefined ? `ref:${u.newTarget}` : (u.new ?? zero);
-      const line = (name: string) => `${u.old ?? zero} ${next} ${name}\n`;
-      if (state === "preparing" || context?.asAsked) lines.push(line(u.requested));
-      else if (legacy && u.requested !== u.name) {
-        lines.push(line(u.requested));
-        for (const n of u.through ?? []) appended.push(line(n));
-        appended.push(line(u.name));
-        if (u.viaHead) appended.push(line("HEAD"));
-      } else {
-        lines.push(line(u.name));
-        if (legacy && u.viaHead) appended.push(line("HEAD"));
-      }
+      return `${u.old ?? zero} ${next} ${name}\n`;
+    };
+    let lines: string[];
+    if (state === "preparing" || context?.asAsked) {
+      lines = updates.map((u) => lineOf(u, u.requested));
+    } else if (legacy) {
+      // git 2.43 lists its log-only updates too, as files_transaction_prepare grew the
+      // transaction: each symbolic level and HEAD's log-only update appended after the
+      // commands, one level per appended update (split_symref_update, split_head_update)
+      lines = gitTransactionOrder(
+        updates.map((u) => {
+          const levels = transactionUpdateLevels(u);
+          const headSplit = u.headSplit ?? (u.viaHead ? levels.length - 1 : undefined);
+          return { levels, ...(headSplit !== undefined ? { headSplit } : {}) };
+        }),
+      ).map((e) => lineOf(updates[e.update] as RefTransactionUpdate, e.name));
+    } else {
+      lines = updates.map((u) => lineOf(u, u.name));
     }
     const result = await hooks.run("reference-transaction", {
       ...runOptions,
       args: [state],
-      stdin: [...lines, ...appended].join(""),
+      stdin: lines.join(""),
     });
     if (!result || result.exitCode === 0 || state === "committed" || state === "aborted") {
       return true;
