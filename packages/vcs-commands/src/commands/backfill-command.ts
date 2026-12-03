@@ -324,7 +324,7 @@ export class BackfillCommand extends GitCommand<BackfillResult> {
         const promisor = promisorOf(this.workingCopy);
         if (promisor) {
           this.lazyFetches.push([peeled.id]);
-          await promisor.fetchObjects([peeled.id]);
+          await promisor.fetchObjects([peeled.id], this.promisorRun());
           peeled = await resolver.peelTags(entry.id);
         }
       }
@@ -514,7 +514,7 @@ export class BackfillCommand extends GitCommand<BackfillResult> {
       batch = [];
       if (ids.length === 0) return;
       batches.push(ids);
-      await promisor?.fetchObjects(ids);
+      await promisor?.fetchObjects(ids, this.promisorRun());
     };
 
     const addTreeEntries = async (base: string, id: ObjectId) => {

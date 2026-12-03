@@ -13,6 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createPromisorFetcher } from "../src/commands/promisor-remote.js";
 import { nativeIs25x, openOursGc } from "./gc-native-twins-support.js";
 import { nativeGitEnv } from "./native-git-http-backend.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
@@ -375,5 +376,74 @@ git update-index --add --cacheinfo 100644,${"1".repeat(40)},d/new`,
     const ours = await git.writeTree().call();
     expect(ours).toEqual(first);
     expect(ours.stderr.split(WARNING).length - 1).toBe(1);
+  });
+});
+
+/**
+ * Two write-tree runs overlapping on one `Git` are two git processes (statewalker/webrun-vcs#824):
+ * run A's refused prefetch is held pending while run B runs whole, and each warns once, as two
+ * native `git write-tree` under GIT_NO_LAZY_FETCH=1 do. GIT_NO_LAZY_FETCH is 2.45+.
+ */
+describe("overlapping runs each give the lazy-fetch warning", () => {
+  it.runIf(nativeIs25x)("two overlapping write-tree runs on one Git both warn", async () => {
+    sh(
+      root,
+      `git init -q -b main src
+cd src
+mkdir d
+echo x >d/x
+git add .
+git commit -q -m one
+git config uploadpack.allowFilter true
+cd ..
+git clone -q --filter=blob:none "file://${root}/src" o
+cd o
+git update-index --add --cacheinfo 100644,${"1".repeat(40)},d/new`,
+    );
+    const dir = join(root, "o");
+    execFileSync("cp", ["-a", dir, join(root, "o-ours")]);
+    const native = () => {
+      const r = spawnSync("git", ["write-tree"], {
+        cwd: dir,
+        env: env({ GIT_NO_LAZY_FETCH: "1" }),
+        encoding: "utf8",
+      });
+      return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr };
+    };
+    const first = native();
+    const second = native();
+    expect(first.stderr.split("\n")[0]).toBe(
+      "warning: lazy fetching disabled; some objects may not be available",
+    );
+    const git = await openOursGc(root, root, "o-ours", env({ GIT_NO_LAZY_FETCH: "1" }));
+    // the store's fetcher, its first fetch held until run B is done
+    const promisor = git.workingCopy.history.objects?.promisor;
+    const fetcher = createPromisorFetcher(git.workingCopy);
+    let open: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let calls = 0;
+    let held: () => void = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      held = resolve;
+    });
+    promisor?.setFetcher({
+      ...fetcher,
+      hasPromisorRemote: () => fetcher.hasPromisorRemote(),
+      async fetch(ids, context) {
+        if (calls++ === 0) {
+          held();
+          await gate;
+        }
+        return fetcher.fetch(ids, context);
+      },
+    });
+    const a = git.writeTree().call();
+    await waiting;
+    const b = await git.writeTree().call();
+    open();
+    expect(b).toEqual(second);
+    expect(await a).toEqual(first);
   });
 });

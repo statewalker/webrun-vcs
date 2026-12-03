@@ -6,6 +6,7 @@ import type {
   CompatObjects,
   ObjectId,
   PersonIdent,
+  PromisorRun,
   Ref,
   RefLogOptions,
   RefRemoveOptions,
@@ -392,13 +393,62 @@ export abstract class GitCommand<T> {
   }
 
   /**
-   * Each entry point is a run of the store's promisor fetcher (git's process): its
-   * once-per-process `lazy fetching disabled` warning is given again in a new outermost run,
-   * once for all the commands it runs.
+   * Each outermost entry point is a run of the store's promisor (git's process,
+   * statewalker/webrun-vcs#824): its batch fetches print to it, and its once-per-process
+   * `lazy fetching disabled` warning is its own, whatever runs overlapping it do. A command
+   * sharing another's hooks or reads ({@link shareHooksOf}, {@link shareReadsOf}) runs in that
+   * command's run, as git's child of it would share its stderr.
    */
   private startPromisorRunDuringCalls(): void {
-    this.aroundEntryPoints(() => promisorOf(this._workingCopy)?.fetcher?.startRun?.());
+    this.aroundEntryPoints(() => {
+      if (this.promisorRunDepth++ > 0) {
+        return () => {
+          this.promisorRunDepth--;
+        };
+      }
+      const inherited = this.promisorRunSource?.promisorRun();
+      const handle = inherited ? undefined : promisorOf(this._workingCopy)?.startRun?.();
+      this.activePromisorRun = inherited ?? handle?.run;
+      return () => {
+        if (--this.promisorRunDepth > 0) return;
+        // reads after the call returned (a stream consumed later) stay in its run
+        this.lastPromisorRun = this.activePromisorRun;
+        this.activePromisorRun = undefined;
+        handle?.end();
+      };
+    });
   }
+
+  private promisorRunDepth = 0;
+  private activePromisorRun?: PromisorRun;
+  private lastPromisorRun?: PromisorRun;
+  /** The command whose run this one shares ({@link shareHooksOf}, {@link shareReadsOf}) */
+  private promisorRunSource?: GitCommand<unknown>;
+
+  /**
+   * The promisor run this command's batch fetches belong to (see
+   * {@link startPromisorRunDuringCalls}): the call's, else the run of the command it shares,
+   * else its last call's; undefined before any call (the promisor's current run then).
+   */
+  protected promisorRun(): PromisorRun | undefined {
+    return this.activePromisorRun ?? this.promisorRunSource?.promisorRun() ?? this.lastPromisorRun;
+  }
+
+  /** `blobs` whose batch fetches ({@link Blobs.prefetch}) belong to this command's run. */
+  private inPromisorRun(blobs: Blobs): Blobs {
+    const run = this.promisorRun();
+    const prefetch = blobs.prefetch;
+    if (!run || !prefetch) return blobs;
+    const known = this.runBlobsViews.get(blobs);
+    if (known?.run === run) return known.view;
+    const view = Object.create(blobs) as Blobs;
+    view.prefetch = (ids, given) => prefetch.call(blobs, ids, given ?? run);
+    this.runBlobsViews.set(blobs, { run, view });
+    return view;
+  }
+
+  /** {@link inPromisorRun}'s views, kept so each store reads as one object per run */
+  private readonly runBlobsViews = new WeakMap<Blobs, { run: PromisorRun; view: Blobs }>();
 
   /**
    * Each entry point keeps the worktree's long-running filter processes
@@ -705,6 +755,7 @@ export abstract class GitCommand<T> {
    */
   shareHooksOf(source: GitCommand<unknown>, env?: Record<string, string>): this {
     this.hookSession = env ? source.hooks.withEnv(env) : source.hooks;
+    if (source !== this) this.promisorRunSource = source;
     return this;
   }
 
@@ -977,11 +1028,11 @@ export abstract class GitCommand<T> {
   protected get blobs(): Blobs {
     const blobs = this.readsReplacedObjects() ? this.views().blobs : this.storedBlobs;
     const shared = this.sharedBlobs;
-    if (!shared || !blobs.open) return blobs;
+    if (!shared || !blobs.open) return this.inPromisorRun(blobs);
     if (this.sharedBlobsView?.of !== blobs) {
       this.sharedBlobsView = { of: blobs, view: sharingBlobs(blobs, shared) };
     }
-    return this.sharedBlobsView.view;
+    return this.inPromisorRun(this.sharedBlobsView.view);
   }
 
   /** Blob contents read lately by the commands sharing reads ({@link shareReadsOf}) */
@@ -1009,7 +1060,7 @@ export abstract class GitCommand<T> {
 
   /** The blobs as stored, without replace refs. */
   protected get storedBlobs(): Blobs {
-    return this.historyOf().blobs as unknown as Blobs;
+    return this.inPromisorRun(this.historyOf().blobs as unknown as Blobs);
   }
 
   /** The trees as stored, without replace refs. */
@@ -1905,6 +1956,7 @@ export abstract class GitCommand<T> {
    * another (`git log -p` runs a diff per commit) reads them once.
    */
   shareReadsOf(source: GitCommand<unknown>): this {
+    if (source !== this) this.promisorRunSource = source;
     this.replacementsLoad = source.loadedReplacements();
     this.abbreviator = source.idAbbreviator();
     source.sharedTrees ??= new OrderedMap();

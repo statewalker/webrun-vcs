@@ -8,6 +8,7 @@
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import type { ObjectId } from "../../common/index.js";
 import type { ObjectStorage } from "../objects/index.js";
+import type { PromisorRun } from "../objects/object-promisor.js";
 
 /**
  * Blob content as a streaming type
@@ -95,9 +96,10 @@ export interface Blobs extends ObjectStorage<BlobContent> {
    * Fetches, in one batch, those of `ids` a partial clone lacks from its promisor remote
    * (git's `promisor_remote_get_direct` before a checkout writes files, a diff prints
    * patches, a merge merges contents); nothing where every blob is here. Optional: stores
-   * without promisor remotes leave it out.
+   * without promisor remotes leave it out. `run`: the command run the fetch belongs to
+   * (statewalker/webrun-vcs#824); without one, the promisor's current run.
    */
-  prefetch?(ids: Iterable<ObjectId>): Promise<void>;
+  prefetch?(ids: Iterable<ObjectId>, run?: PromisorRun): Promise<void>;
   /**
    * Whether an absent blob may still be read, fetched from a promisor remote (a partial
    * clone with promisor remotes and a fetcher): a checkout's plan then takes absent blobs,

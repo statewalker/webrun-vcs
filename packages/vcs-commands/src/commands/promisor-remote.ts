@@ -24,6 +24,7 @@ import {
   historyWithoutLazyFetch,
   type ObjectId,
   type ObjectPromisor,
+  type PromisorFetchContext,
   type PromisorFetcher,
 } from "@statewalker/vcs-core";
 import {
@@ -196,18 +197,31 @@ export function createPromisorFetcher(
     options.compatibility ?? hostEnvironmentOf(workingCopy)?.hookRunner?.compatibility ?? "2.56";
   const noLazyFetch = () =>
     compatibilityOf() !== "2.43" && hostEnvironmentOf(workingCopy)?.noLazyFetch === true;
-  // git's fetch_objects warns once per process: once per outermost command run here (runs
-  // that overlap in time on one working copy share the fetcher, so they count as one)
+  // git's fetch_objects warns once per process: once per command run (the fetch context's
+  // run, statewalker/webrun-vcs#824); a fetch with no context, once per fetcher
   let warned = false;
-  let runs = 0;
   const promisor = () => workingCopy.history.objects?.promisor;
+  /** Where a fetch's lines go: its context's run (and the store's log), else the log alone */
+  const reporterOf = (context: PromisorFetchContext | undefined) =>
+    context
+      ? (line: string) => context.report(line)
+      : (line: string) => promisor()?.warnings.push(line);
+  /** The once-per-process `lazy fetching disabled` flag of the fetch's run */
+  const firstRefusal = (context: PromisorFetchContext | undefined) => {
+    if (context) return context.run.once(LAZY_FETCH_DISABLED_WARNING);
+    if (warned) return false;
+    warned = true;
+    return true;
+  };
   /**
    * git's child `fetch` reads `credential.helper` itself: with no helper given, each lazy
    * fetch builds the one the configuration names now (asked per URL, so only for the promisor
    * remote's own origin), run through the host's hook runner (none: no helper runs); its
    * stderr joins the promisor's warnings, as the child's stderr is git's
    */
-  const configuredHelper = async (): Promise<HttpCredentialHelper | undefined> => {
+  const configuredHelper = async (
+    report: (line: string) => void,
+  ): Promise<HttpCredentialHelper | undefined> => {
     // loaded when first needed: the hook session's module imports GitCommand
     const { configuresCredentialHelper, credentialHelperOf } = await import(
       "./credential-helper.js"
@@ -217,17 +231,19 @@ export function createPromisorFetcher(
     return credentialHelperOf(workingCopy, {
       onStderr: (text) => {
         for (const line of text.split("\n")) {
-          if (line) promisor()?.warnings.push(line);
+          if (line) report(line);
         }
       },
     });
   };
-  const fetchFrom = async (remote: PromisorRemote, ids: readonly ObjectId[]) => {
+  const fetchFrom = async (
+    remote: PromisorRemote,
+    ids: readonly ObjectId[],
+    context: PromisorFetchContext | undefined,
+  ) => {
+    const report = reporterOf(context);
     if (noLazyFetch()) {
-      if (!warned) {
-        warned = true;
-        promisor()?.warnings.push(LAZY_FETCH_DISABLED_WARNING);
-      }
+      if (firstRefusal(context)) report(LAZY_FETCH_DISABLED_WARNING);
       return false;
     }
     const config = store();
@@ -268,7 +284,7 @@ export function createPromisorFetcher(
       const { HookSession } = await import("./git-hooks.js");
       const credentialHelper =
         options.credentialHelper ??
-        (options.configuredCredentialHelper === false ? undefined : await configuredHelper());
+        (options.configuredCredentialHelper === false ? undefined : await configuredHelper(report));
       const prepared = await prepareRemote(
         workingCopy,
         url,
@@ -317,11 +333,9 @@ export function createPromisorFetcher(
               filter: "blob:none",
               url: anonymizeUrl(url),
               // the child fetch's fetch-pack answers the server's promisor-remote too
-              promisorRemote: promisorRemoteReplyOf(
-                workingCopy,
-                (line) => promisor()?.warnings.push(line),
-                { remember: false },
-              ),
+              promisorRemote: promisorRemoteReplyOf(workingCopy, (line) => report(line), {
+                remember: false,
+              }),
               compatibility,
               ...(fsck ? { fsckObjects: fsck } : {}),
               // the child fetch's fetch.unpackLimit: whether fetch-pack keeps the pack itself
@@ -345,10 +359,10 @@ export function createPromisorFetcher(
       await run();
       return true;
     } catch (error) {
-      const warnings = promisor()?.warnings;
+      const warnings = { push: (...lines: string[]) => lines.forEach(report) };
       if (error instanceof FetchCheckError) {
         // git's lines as the child fetch printed them
-        warnings?.push(...error.lines);
+        warnings.push(...error.lines);
         return false;
       }
       const message = error instanceof Error ? error.message : String(error);
@@ -359,11 +373,11 @@ export function createPromisorFetcher(
       for (const line of lines) {
         if (/^(fatal|error|warning):/.test(line)) continued = true;
         else if (!continued) {
-          warnings?.push(`fatal: ${line}`);
+          warnings.push(`fatal: ${line}`);
           continued = true;
           continue;
         }
-        warnings?.push(line);
+        warnings.push(line);
       }
       return false;
     }
@@ -379,17 +393,7 @@ export function createPromisorFetcher(
       known = undefined;
     },
     fetchIfMissing: () => !noLazyFetch(),
-    startRun: () => {
-      // an outermost run is a new git process; the commands it runs share its state
-      if (runs++ === 0) warned = false;
-      let ended = false;
-      return () => {
-        if (ended) return;
-        ended = true;
-        runs--;
-      };
-    },
-    async fetch(ids) {
+    async fetch(ids, context) {
       let remaining = [...ids];
       // try_promisor_remotes: the first remote whose fetch succeeds ends it, the remotes a
       // server's promisor-remote capability made us accept first
@@ -400,7 +404,7 @@ export function createPromisorFetcher(
         ...all.filter((r) => !acceptedNames.has(r.name)),
       ];
       for (const remote of ordered) {
-        if (await fetchFrom(remote, remaining)) return [];
+        if (await fetchFrom(remote, remaining, context)) return [];
         if (remaining.length === 1) continue;
         // remove_fetched_oids: what a failed fetch brought all the same
         const objects = workingCopy.history.objects;
