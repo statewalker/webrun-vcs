@@ -1,6 +1,10 @@
 import { memKvStore } from "@statewalker/webrun-storage";
 import { describe, expect, it } from "vitest";
-import { isUpdatableRefName, planRefBatch } from "../../../src/history/refs/index.js";
+import {
+  gitTransactionOrder,
+  isUpdatableRefName,
+  planRefBatch,
+} from "../../../src/history/refs/index.js";
 import { kvStoreRefs } from "../../../src/storage/adapters/index.js";
 
 const oid = (n: number) => n.toString(16).padStart(40, "a");
@@ -55,8 +59,78 @@ describe("planRefBatch", () => {
           oldValue: oid(1),
           newValue: oid(2),
           reflogAlso: ["HEAD"],
+          chain: ["HEAD"],
         },
       ],
+    });
+  });
+
+  // statewalker/webrun-vcs#801: HEAD read one level, as files_transaction_prepare
+  describe("HEAD's log-only update (split_head_update)", () => {
+    const view = (refs: Record<string, string>) => ({
+      read: (name: string) => {
+        const value = refs[name];
+        if (value === undefined) return undefined;
+        return value.startsWith("ref: ")
+          ? { name, target: value.slice(5), storage: "loose" as never }
+          : { name, objectId: value, storage: "loose" as never, peeled: false };
+      },
+      hasChildren: () => false,
+    });
+    const symm = {
+      HEAD: "ref: refs/heads/symm",
+      "refs/heads/symm": "ref: refs/heads/master",
+      "refs/heads/master": oid(1),
+    };
+
+    it("records nothing on HEAD for an update of the ref HEAD names through another symbolic ref", async () => {
+      const plan = await planRefBatch([{ name: "refs/heads/master", new: oid(2) }], view(symm));
+      expect(plan.ok && plan.updates[0]).toMatchObject({ reflogAlso: [], chain: [] });
+      expect(plan.ok && plan.updates[0]?.headSplit).toBeUndefined();
+    });
+
+    it("splits HEAD at the symbolic ref HEAD names, before its referent", async () => {
+      const plan = await planRefBatch([{ name: "refs/heads/symm", new: oid(2) }], view(symm));
+      const u = plan.ok ? plan.updates[0] : undefined;
+      expect(u).toMatchObject({
+        name: "refs/heads/master",
+        reflogAlso: ["refs/heads/symm", "HEAD"],
+        chain: ["refs/heads/symm"],
+        headSplit: 0,
+        headLogOld: null,
+      });
+      expect(
+        gitTransactionOrder([
+          { levels: ["refs/heads/symm", "refs/heads/master"], headSplit: 0 },
+        ]).map((e) => e.name),
+      ).toEqual(["refs/heads/symm", "HEAD", "refs/heads/master"]);
+    });
+
+    it("reaches HEAD as a level of a symbolic ref naming HEAD, with no split", async () => {
+      const plan = await planRefBatch(
+        [{ name: "refs/heads/x", new: oid(2) }],
+        view({
+          HEAD: "ref: refs/heads/master",
+          "refs/heads/x": "ref: HEAD",
+          "refs/heads/master": oid(1),
+        }),
+      );
+      const u = plan.ok ? plan.updates[0] : undefined;
+      expect(u).toMatchObject({
+        reflogAlso: ["refs/heads/x", "HEAD"],
+        chain: ["refs/heads/x", "HEAD"],
+      });
+      expect(u?.headSplit).toBeUndefined();
+    });
+
+    it("splits HEAD at the ref for an update of HEAD's branch", async () => {
+      const plan = await planRefBatch(
+        [{ name: "refs/heads/master", new: oid(2) }],
+        view({ HEAD: "ref: refs/heads/master", "refs/heads/master": oid(1) }),
+      );
+      const u = plan.ok ? plan.updates[0] : undefined;
+      expect(u).toMatchObject({ reflogAlso: ["HEAD"], headSplit: 0 });
+      expect(u?.headLogOld).toBeUndefined();
     });
   });
 });
