@@ -90,7 +90,7 @@ export async function openRepositoryFromEnvironment(
     history: backend.history,
     ...(setup.workTree !== undefined
       ? { workTree: setup.workTree, currentWorkTree: setup.workTree }
-      : {}),
+      : { noWorkTree: true }),
     ...(environment ? { environment } : {}),
     ...(options.configIncludes === undefined ? {} : { includes: options.configIncludes }),
   });
