@@ -29,7 +29,8 @@
  * the recorded refs and the state files name, so `git gc` keeps them. The message is the
  * operation's name followed by the trailers `Oplog-Operation:`, `Oplog-Arguments:` (a JSON
  * array of strings), `Oplog-Refs:` (a JSON array of the ref prefixes recorded, absent: every
- * ref), `Oplog-Untracked:`, `Oplog-Worktree: none` (a repository without a worktree),
+ * ref), `Oplog-Untracked:`, `Oplog-Worktree:` (the worktree the snapshot was taken in: `main`, a
+ * linked worktree's id, or `none` for a repository without a worktree),
  * `Oplog-Previous:` and `Oplog-Version: 1`.
  *
  * Root refs (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, `REBASE_HEAD`, `AUTO_MERGE`, ...) are refs
@@ -41,6 +42,12 @@ import type { ObjectId } from "@statewalker/vcs-core";
 
 /** The ref the snapshots chain on. */
 export const OPLOG_REF = "refs/oplog";
+
+/**
+ * Refs never recorded nor moved: the log itself, and `refs/stash`, whose entries live in its
+ * reflog (deleting or rewinding the ref would lose every stash but the newest).
+ */
+export const OPLOG_UNRECORDED_REFS = [OPLOG_REF, "refs/stash"] as const;
 
 /** The layout version a snapshot's `Oplog-Version:` trailer names. */
 export const OPLOG_VERSION = 1;
@@ -90,6 +97,8 @@ export interface OplogTrailers {
   untracked: boolean;
   /** Whether the snapshot recorded an index and a worktree */
   worktree: boolean;
+  /** The worktree it was taken in: `main` or a linked worktree's id (undefined: none) */
+  worktreeId?: string;
   previous?: ObjectId;
   version: number;
 }
@@ -102,7 +111,7 @@ export function oplogMessage(trailers: OplogTrailers): string {
   ];
   if (trailers.refs) lines.push(`Oplog-Refs: ${JSON.stringify(trailers.refs)}`);
   lines.push(`Oplog-Untracked: ${trailers.untracked}`);
-  if (!trailers.worktree) lines.push("Oplog-Worktree: none");
+  lines.push(`Oplog-Worktree: ${trailers.worktree ? (trailers.worktreeId ?? "main") : "none"}`);
   if (trailers.previous) lines.push(`Oplog-Previous: ${trailers.previous}`);
   lines.push(`Oplog-Version: ${trailers.version}`);
   return `${trailers.operation}\n\n${lines.join("\n")}\n`;
@@ -137,6 +146,9 @@ export function parseOplogMessage(message: string): OplogTrailers | undefined {
     ...(refs ? { refs } : {}),
     untracked: values.get("Untracked") !== "false",
     worktree: values.get("Worktree") !== "none",
+    ...(values.get("Worktree") && values.get("Worktree") !== "none"
+      ? { worktreeId: values.get("Worktree") }
+      : {}),
     ...(previous ? { previous } : {}),
     version,
   };

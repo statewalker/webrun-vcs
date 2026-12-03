@@ -27,6 +27,7 @@ import {
   OPLOG_ROOT_REFS,
   OPLOG_STATE_DIRS,
   OPLOG_STATE_FILES,
+  OPLOG_UNRECORDED_REFS,
   OPLOG_VERSION,
   type OplogIndexFlag,
   type OplogTrailers,
@@ -88,14 +89,16 @@ export interface OplogRestoreResult {
 }
 
 /**
- * A restore refused before anything changed: a ref it would move is checked out in another
- * worktree (`setForce(true)` moves it anyway).
+ * A restore refused before anything changed: a ref it would move (or the branch the restored
+ * HEAD names) is checked out in another worktree, or the snapshot was taken in another
+ * worktree (`setForce(true)` restores anyway); or the restore would overwrite a file or
+ * directory its own snapshot cannot give back (ignored files, a nested repository, a
+ * submodule), which no option overrides.
  */
 export class OplogRestoreRefusedError extends GitApiError {
   constructor(
     message: string,
-    readonly refName: string,
-    readonly worktreePath: string,
+    readonly details: { refName?: string; worktreePath?: string; path?: string } = {},
   ) {
     super(message);
     this.name = "OplogRestoreRefusedError";
@@ -150,7 +153,8 @@ abstract class OplogCommand<T> extends GitCommand<T> {
     add("HEAD", (await this.refsStore.get("HEAD").catch(() => undefined)) as never);
     const listed: OplogRef[] = [];
     for await (const ref of this.refsStore.list("refs/")) {
-      if (ref.name === OPLOG_REF || !refRecorded(ref.name, prefixes)) continue;
+      if ((OPLOG_UNRECORDED_REFS as readonly string[]).includes(ref.name)) continue;
+      if (!refRecorded(ref.name, prefixes)) continue;
       if ("target" in ref && typeof ref.target === "string") {
         listed.push({ name: ref.name, target: ref.target });
       } else if ("objectId" in ref && ref.objectId) {
@@ -388,6 +392,7 @@ abstract class OplogCommand<T> extends GitCommand<T> {
       ...(options.refs ? { refs: options.refs } : {}),
       untracked: options.untracked,
       worktree: worktree !== undefined,
+      ...(worktree ? { worktreeId: await this.currentWorktreeId() } : {}),
       ...(previous ? { previous } : {}),
       version: OPLOG_VERSION,
     });
@@ -407,6 +412,12 @@ abstract class OplogCommand<T> extends GitCommand<T> {
       throw new GitApiError(`fatal: cannot update ref '${OPLOG_REF}': ${why}`).withExitCode(128);
     }
     return commit;
+  }
+
+  /** This working copy's worktree as a snapshot names it: `main` or a linked worktree's id. */
+  protected async currentWorktreeId(): Promise<string> {
+    const list = (await this.workingCopy.worktrees?.list().catch(() => undefined)) ?? [];
+    return list.find((wt) => wt.current)?.id ?? "main";
   }
 
   /** The commit a revision names, refused unless it is a snapshot. */
@@ -631,7 +642,17 @@ export class OplogRestoreCommand extends OplogCommand<OplogRestoreResult> {
       if (this.keepNewRefs && ref.name.startsWith("refs/")) continue;
       changed.push(ref.name);
     }
-    await this.refuseCheckedOut(changed);
+    if (!this.force && target.trailers.worktree && worktree) {
+      const here = await this.currentWorktreeId();
+      const there = target.trailers.worktreeId ?? "main";
+      if (here !== there) {
+        throw new OplogRestoreRefusedError(
+          `fatal: snapshot ${commit} was taken in worktree '${there}', not '${here}'`,
+        );
+      }
+    }
+    const head = targetByName.get("HEAD")?.target;
+    await this.refuseCheckedOut(head && !changed.includes(head) ? [...changed, head] : changed);
 
     const pre = await this.takeSnapshot({
       operation: "restore",
@@ -640,6 +661,20 @@ export class OplogRestoreCommand extends OplogCommand<OplogRestoreResult> {
       ignored: false,
     });
     const preSnapshot = await this.readSnapshot(pre);
+    if (worktree && target.trailers.worktree) {
+      const refusal = await this.overwriteRefusal(worktree, target, preSnapshot);
+      if (refusal) {
+        // nothing restored: the restore's own snapshot goes again
+        await this.refsStore.batch(
+          [{ name: OPLOG_REF, old: pre, new: preSnapshot.trailers.previous ?? null }],
+          this.reflogLine("oplog: restore refused"),
+        );
+        throw new OplogRestoreRefusedError(
+          `fatal: refusing to overwrite '${refusal}': the restore's snapshot cannot give it back (ignored, or in a nested repository)`,
+          { path: refusal },
+        );
+      }
+    }
 
     await this.restoreRefs(target, currentByName, changed, commit);
     if (worktree && target.trailers.worktree) {
@@ -660,8 +695,7 @@ export class OplogRestoreCommand extends OplogCommand<OplogRestoreResult> {
         if (wt.current || !usesBranch(wt, name)) continue;
         throw new OplogRestoreRefusedError(
           `fatal: refusing to move '${name}', checked out at '${wt.path}'`,
-          name,
-          wt.path,
+          { refName: name, worktreePath: wt.path },
         );
       }
     }
@@ -733,6 +767,62 @@ export class OplogRestoreCommand extends OplogCommand<OplogRestoreResult> {
     }
   }
 
+  /** The worktree paths a restore writes: the snapshot's files `now` lacks or holds otherwise. */
+  private writingSet(
+    want: Map<string, CheckedEntry>,
+    have: Map<string, CheckedEntry>,
+  ): Set<string> {
+    const writing = new Set<string>();
+    for (const [path, entry] of want) {
+      const before = have.get(path);
+      if (!before || before.objectId !== entry.objectId || before.mode !== entry.mode) {
+        writing.add(path);
+      }
+    }
+    return writing;
+  }
+
+  /**
+   * The first path a restore would overwrite or remove whose content `now` (the restore's own
+   * snapshot) does not hold: a file in the way that was not recorded (ignored), or anything in a
+   * directory in the way that was not (ignored files, a nested repository, a submodule).
+   */
+  private async overwriteRefusal(
+    worktree: Worktree,
+    target: OplogSnapshot,
+    now: OplogSnapshot,
+  ): Promise<string | undefined> {
+    const want = await flatTree(this.trees, target.worktree);
+    const have = await flatTree(this.trees, now.worktree);
+    const checked = new Set<string>();
+    for (const path of this.writingSet(want, have)) {
+      const parts = path.split("/");
+      for (let k = 1; k <= parts.length; k++) {
+        const at = parts.slice(0, k).join("/");
+        if (checked.has(at)) continue;
+        checked.add(at);
+        const entry = await worktree.getEntry(at);
+        if (!entry) break;
+        if (entry.mode === FileMode.GITLINK) return at;
+        if (!entry.isDirectory) {
+          if (!have.has(at)) return at;
+          break;
+        }
+        if (k < parts.length) continue;
+        // a directory where a file goes: everything in it must be recorded
+        for await (const inner of worktree.walk({
+          pathPrefix: at,
+          includeIgnored: true,
+          includeDirectories: true,
+        })) {
+          if (inner.mode === FileMode.GITLINK) return inner.path;
+          if (!inner.isDirectory && !have.has(inner.path)) return inner.path;
+        }
+      }
+    }
+    return undefined;
+  }
+
   private async restoreWorktreeAndIndex(
     worktree: Worktree,
     target: OplogSnapshot,
@@ -762,13 +852,7 @@ export class OplogRestoreCommand extends OplogCommand<OplogRestoreResult> {
           await pruneEmptyParents(worktree, path);
         }
       }
-      const writing = new Set<string>();
-      for (const [path, entry] of want) {
-        const before = have.get(path);
-        if (!before || before.objectId !== entry.objectId || before.mode !== entry.mode) {
-          writing.add(path);
-        }
-      }
+      const writing = this.writingSet(want, have);
       if (writing.size > 0 && target.worktree) {
         const trust = worktreeModeTrust(this.workingCopy, worktree);
         const plan = await planTreeRestore(this.trees, this.blobs, target.worktree, OPLOG, {

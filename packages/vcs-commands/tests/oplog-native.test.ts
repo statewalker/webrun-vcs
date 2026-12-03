@@ -21,6 +21,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { Git, OplogRestoreRefusedError } from "../src/index.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
+import { openOursFromEnvironment } from "./repo-native-support.js";
 import { testEnv } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
@@ -45,6 +46,13 @@ function git(dir: string, args: string[]): { status: number | null; out: string 
 /** Whether the native git knows a subcommand (`git <name> -h` prints its usage, exit 129). */
 function nativeHas(name: string[]): boolean {
   const r = spawnSync("git", [...name, "-h"], { env: testEnv(root) });
+  return r.status === 129 && !r.stderr.toString().includes("is not a git command");
+}
+
+/** `nativeHas` at collection time, before `root` exists. */
+function nativeHasNow(name: string[]): boolean {
+  if (!nativeGitAvailable()) return false;
+  const r = spawnSync("git", [...name, "-h"], { env: testEnv(tmpdir()) });
   return r.status === 129 && !r.stderr.toString().includes("is not a git command");
 }
 
@@ -199,25 +207,28 @@ describeGit("operations log (native git checks)", () => {
     expect(list[2]?.time).toBe(1112911993);
     expect(sh(dir, "git log -1 --format=%B refs/oplog~2")).toBe(
       'rebase\n\nOplog-Operation: rebase\nOplog-Arguments: ["main","--onto","x y"]\n' +
-        "Oplog-Untracked: true\nOplog-Version: 1\n\n",
+        "Oplog-Untracked: true\nOplog-Worktree: main\nOplog-Version: 1\n\n",
     );
   });
 
-  it("a rewrite by native replay or history reword is undone", async () => {
-    const replay = nativeHas(["replay"]);
-    const reword = nativeHas(["history", "reword"]);
-    if (!replay && !reword) return;
-    const dir = repository();
-    sh(dir, "git reset -q --hard; git clean -qfd");
-    const before = state(dir);
-    const snapshot = await (await ours(dir)).oplogSnapshot().setOperation("rewrite").call();
-    if (replay) sh(dir, "git replay --onto main main..feature | git update-ref --stdin");
-    if (reword) sh(dir, "GIT_EDITOR='sed -i 1s/.*/reworded/' git history reword feature~1");
-    expect(state(dir)).not.toEqual(before);
-    await (await ours(dir)).oplogRestore().setSnapshot(snapshot.commit).call();
-    expect(state(dir)).toEqual(before);
-    checkKept(dir);
-  });
+  // replay is git 2.44+, history 2.54+: skipped where the native git has neither
+  it.runIf(nativeHasNow(["replay"]) || nativeHasNow(["history", "reword"]))(
+    "a rewrite by native replay or history reword is undone",
+    async () => {
+      const replay = nativeHas(["replay"]);
+      const reword = nativeHas(["history", "reword"]);
+      const dir = repository();
+      sh(dir, "git reset -q --hard; git clean -qfd");
+      const before = state(dir);
+      const snapshot = await (await ours(dir)).oplogSnapshot().setOperation("rewrite").call();
+      if (replay) sh(dir, "git replay --onto main main..feature | git update-ref --stdin");
+      if (reword) sh(dir, "GIT_EDITOR='sed -i 1s/.*/reworded/' git history reword feature~1");
+      expect(state(dir)).not.toEqual(before);
+      await (await ours(dir)).oplogRestore().setSnapshot(snapshot.commit).call();
+      expect(state(dir)).toEqual(before);
+      checkKept(dir);
+    },
+  );
 
   it("a snapshot of a stopped rebase restores the stop; native rebase --continue finishes", async () => {
     const dir = join(root, `r${counter++}`);
@@ -315,5 +326,96 @@ describeGit("operations log (native git checks)", () => {
     await (await ours(dir)).oplogRestore().setSnapshot("refs/oplog").setKeepNewRefs(true).call();
     expect(state(dir).refs).toContain("refs/heads/extra ");
     expect((await (await ours(dir)).oplogList().call())[1]?.commit).toBe(snapshot.commit);
+  });
+  it("refuses to overwrite a nested repository or ignored files it cannot give back", async () => {
+    const dir = repository();
+    sh(dir, "git reset -q --hard; git clean -qfd");
+    const snapshot = await (await ours(dir)).oplogSnapshot().call();
+    // d/x.txt was a tracked file; now d/x.txt is a repository with a commit of its own
+    sh(
+      dir,
+      [
+        "git rm -q d/x.txt; git commit -qm 'drop d/x.txt'",
+        "git init -q d/x.txt; cd d/x.txt; echo inner >i; git add i; git commit -qm inner",
+      ].join("\n"),
+    );
+    const before = state(dir);
+    const log = (await (await ours(dir)).oplogList().call()).length;
+    const refusal = await (await ours(dir))
+      .oplogRestore()
+      .setSnapshot(snapshot.commit)
+      .call()
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(refusal).toBeInstanceOf(OplogRestoreRefusedError);
+    expect((refusal as OplogRestoreRefusedError).details.path).toBe("d/x.txt");
+    expect(sh(dir, "git -C d/x.txt log --format=%s")).toBe("inner\n");
+    expect(state(dir)).toEqual(before);
+    expect((await (await ours(dir)).oplogList().call()).length).toBe(log);
+
+    // an ignored file inside a directory standing where a recorded file goes
+    const dir2 = repository();
+    sh(dir2, "git reset -q --hard; git clean -qfd");
+    const snapshot2 = await (await ours(dir2)).oplogSnapshot().call();
+    sh(dir2, "git rm -q a.txt; git commit -qm 'drop a'; mkdir a.txt; echo keep >a.txt/build.log");
+    const refusal2 = await (await ours(dir2))
+      .oplogRestore()
+      .setSnapshot(snapshot2.commit)
+      .call()
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect((refusal2 as OplogRestoreRefusedError).details?.path).toBe("a.txt/build.log");
+    expect(readFileSync(join(dir2, "a.txt/build.log"), "latin1")).toBe("keep\n");
+  });
+
+  it("leaves refs/stash and its entries alone", async () => {
+    const dir = repository();
+    sh(dir, "git reset -q --hard; git clean -qfd");
+    const snapshot = await (await ours(dir)).oplogSnapshot().call();
+    sh(dir, "echo 1 >>a.txt; git stash -q; echo 2 >>a.txt; git stash -q");
+    const stashes = sh(dir, "git stash list --format=%H");
+    await (await ours(dir)).oplogRestore().setSnapshot(snapshot.commit).call();
+    expect(sh(dir, "git stash list --format=%H")).toBe(stashes);
+    expect(stashes.trim().split("\n").length).toBe(2);
+  });
+
+  it("refuses a snapshot of another worktree, and a HEAD whose branch another worktree has", async () => {
+    const dir = repository();
+    sh(dir, "git reset -q --hard; git clean -qfd");
+    const wt = join(root, `wt-other-${counter}`);
+    sh(dir, `git worktree add -q ${wt} main`);
+    const theirs = await (await openOursFromEnvironment(root, wt)).git
+      .oplogSnapshot()
+      .setOperation("in wt")
+      .call();
+    const refusal = await (await ours(dir))
+      .oplogRestore()
+      .setSnapshot(theirs.commit)
+      .call()
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect((refusal as Error).message).toMatch(
+      /^fatal: snapshot \w+ was taken in worktree '[^']+', not 'main'$/,
+    );
+
+    // the main worktree's snapshot on feature; feature then checked out in the other worktree
+    const mine = await (await ours(dir)).oplogSnapshot().call();
+    sh(dir, "git checkout -q --detach");
+    sh(wt, "git checkout -q feature");
+    const refusal2 = await (await ours(dir))
+      .oplogRestore()
+      .setSnapshot(mine.commit)
+      .call()
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect((refusal2 as OplogRestoreRefusedError).details?.refName).toBe("refs/heads/feature");
   });
 });
