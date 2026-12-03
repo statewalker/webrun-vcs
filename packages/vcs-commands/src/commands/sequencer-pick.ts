@@ -33,7 +33,8 @@ import {
 } from "./git-ident.js";
 import { UNMERGED_FILES_MESSAGE } from "./merge-command.js";
 import { conflictStyleOf } from "./merge-config.js";
-import { ortConfigOptions } from "./merge-drivers.js";
+import { mergeDriverCommandRunnerOf } from "./merge-driver-command.js";
+import { type MergeDriverCommandRunner, ortConfigOptions } from "./merge-drivers.js";
 import { type MergeResolveRun, mergeResolveTree } from "./merge-resolve.js";
 import { parseStrategyOptions, strategyOrtOptions } from "./merge-strategy-options.js";
 import {
@@ -510,7 +511,12 @@ export class PickSequencer {
   /** The merge of a pick: {@link mergePickChange} with this run's strategy and options. */
   private mergePick(p: Omit<PickMergeArgs, "strategy" | "xopts" | "oursLabel" | "favor">) {
     return mergePickChange(
-      { ...this.deps, flats: this.flats, abbreviate: (id) => this.abbreviator.abbreviate(id) },
+      {
+        ...this.deps,
+        flats: this.flats,
+        abbreviate: (id) => this.abbreviator.abbreviate(id),
+        ...(this.deps.hooks ? { commandRunner: mergeDriverCommandRunnerOf(this.deps.hooks) } : {}),
+      },
       {
         ...p,
         strategy: this.strategy,
@@ -1463,6 +1469,8 @@ function shortDate(ident: PersonIdent | undefined): string {
 /** What {@link mergePickChange} reads and writes with. */
 export interface PickMergeContext {
   workingCopy: SequencerDeps["workingCopy"];
+  /** Runs configured merge drivers' commands (git's `ll_ext_merge`) */
+  commandRunner?: MergeDriverCommandRunner;
   worktree?: Worktree;
   staging: SequencerDeps["staging"];
   blobs: SequencerDeps["blobs"];
@@ -1627,6 +1635,7 @@ export async function mergePickChange(
       favor: p.favor ?? xopts.favor,
       ignoreCase: coreBool(ctx.workingCopy, "ignorecase", false),
       ...ortConfigOptions(ctx.workingCopy, ctx.worktree, {
+        ...(ctx.commandRunner ? { commandRunner: ctx.commandRunner } : {}),
         ...(xopts.renormalize !== undefined ? { renormalize: xopts.renormalize } : {}),
       }),
       // merge-subtree runs with init_basic_merge_options (no diff.algorithm)
