@@ -37,27 +37,10 @@ import { GitCommand } from "./git-command.js";
 import { RemoteConfigStore } from "./remote-config/index.js";
 
 /**
- * Progress callback type for transport operations.
+ * The callback of the deprecated {@link TransportCommand.setProgressMonitor}, which nothing
+ * calls: progress comes from `setProgress(monitor)`.
  */
 export type ProgressCallback = (info: ProgressInfo) => void;
-
-/**
- * Options for transport operations.
- */
-export interface TransportOptions {
-  /** Authentication credentials */
-  auth?: Credentials;
-  /** Custom HTTP headers */
-  headers?: Record<string, string>;
-  /** Request timeout in milliseconds */
-  timeout?: number;
-  /** Gzip large fetch request bodies (default true, as git; see `setGzipRequests`) */
-  gzipRequests?: boolean;
-  /** Progress callback */
-  onProgress?: ProgressCallback;
-  /** Raw progress message callback */
-  onProgressMessage?: (message: string) => void;
-}
 
 /**
  * Base class for commands that require network transport.
@@ -76,8 +59,6 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
   protected headers?: Record<string, string>;
   /** Gzip large fetch request bodies (undefined: the transport's default, true) */
   protected gzipRequests?: boolean;
-  /** Progress callback */
-  protected progressCallback?: ProgressCallback;
   /** Progress message callback */
   protected progressMessageCallback?: (message: string) => void;
   /** The transports remote URLs are reached through (undefined: the defaults) */
@@ -291,13 +272,14 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
   }
 
   /**
-   * Set progress callback.
+   * Accepted and ignored: nothing reports to this callback.
    *
-   * @param callback Progress callback function
+   * @deprecated Use `setProgress(monitor)`, which reports git's own phases (`Receiving objects`,
+   * `Resolving deltas`, `Updating files`, ...) with their counts.
+   * @param _callback Never called
    */
-  setProgressMonitor(callback: ProgressCallback): this {
+  setProgressMonitor(_callback: ProgressCallback): this {
     this.checkCallable();
-    this.progressCallback = callback;
     return this;
   }
 
@@ -427,7 +409,6 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
     if (this.gzipRequests !== undefined) child.setGzipRequests(this.gzipRequests);
     if (this.credentialHelper) child.setCredentialHelper(this.credentialHelper);
     if (this.warningCallback) child.setWarningCallback(this.warningCallback);
-    if (this.progressCallback) child.setProgressMonitor(this.progressCallback);
     if (this.progressMessageCallback)
       child.setProgressMessageCallback(this.progressMessageCallback);
     if (this.bundleUriOverride !== undefined) child.setBundleUri(this.bundleUriOverride);
@@ -530,20 +511,6 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
     const fetched = await fetchBundleUri(host, uri);
     if (!fetched.ok) lines.push(`warning: failed to fetch bundles from '${uri}'`);
     return lines;
-  }
-
-  /**
-   * Get transport options for passing to transport operations.
-   */
-  protected getTransportOptions(): TransportOptions {
-    return {
-      auth: this.credentials,
-      headers: this.headers,
-      timeout: this.timeout,
-      gzipRequests: this.gzipRequests,
-      onProgress: this.progressCallback,
-      onProgressMessage: this.progressMessageCallback,
-    };
   }
 }
 
