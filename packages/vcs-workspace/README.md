@@ -183,18 +183,19 @@ read-only `FilesApi` over the commit's tree, so the same code that reads the wor
 read an older version, or the remote's `main` after a sync:
 
 ```typescript
-import { createMemoryHistoryWithOperations } from "@statewalker/vcs-core";
+import type { HistoryWithOperations } from "@statewalker/vcs-core";
 import { commitFilesApi } from "@statewalker/vcs-workspace/net";
 
-const history = createMemoryHistoryWithOperations(); // the workspace's history, after a sync
-await history.initialize();
-
-const files = await commitFilesApi(history, "refs/remotes/origin/main");
-for await (const info of files.list("/", { recursive: true })) console.log(info.path);
+// `history` is the workspace's (ws.history), after syncWorkspace fetched the remote's main.
+async function listRemoteMain(history: HistoryWithOperations): Promise<void> {
+  const files = await commitFilesApi(history, "refs/remotes/origin/main");
+  for await (const info of files.list("/", { recursive: true })) console.log(info.path);
+}
 ```
 
-It takes a commit id, an annotated tag of one, or a ref name, resolved once (the view never follows the ref later), and
-rejects with `TreeSourceError` when the name gives a tree, a blob or nothing. Symbolic links read
+It takes a commit id, an annotated tag of one, or a ref name, resolved once (the view never
+follows the ref later), and rejects with `TreeSourceError` when the name gives a tree, a blob or
+nothing. Symbolic links read
 as links (`lstat`, `readlink`), `lstat().mode` is the entry's git mode, a submodule is an empty
 directory as `git checkout` leaves it, and every write method rejects with `ReadOnlyFilesError`
 (`EROFS`). It is vcs-core's `createTreeFilesApi` limited to commits.
