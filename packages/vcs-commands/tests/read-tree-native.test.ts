@@ -657,6 +657,31 @@ describeGit("git read-tree against native git", () => {
     });
   }
 
+  // --reset reads an unmerged index as repo_read_index_unmerged does: one stage-0 entry per
+  // conflicted path, its first stage's mode and the null id
+  for (const args of [
+    ["--reset", "--debug-unpack", "c1"],
+    ["--reset", "--debug-unpack", "c1", "main", "side"],
+  ]) {
+    it(`read-tree ${args.join(" ")} over an unmerged index`, async () => {
+      const t = twins((dir) => {
+        history(dir);
+        // a conflicts (c1 -> "a main" / "a side"); the merge stops with exit 1
+        run(dir, ["merge", "-q", "side"]);
+      });
+      expect(run(t.native, ["ls-files", "-u"]).stdout).not.toBe("");
+      const before = readFileSync(join(t.ours, ".git/index"));
+      const r = run(t.native, ["read-tree", ...args]);
+      const cmd = (await openOurs(t.ours)).readTree().setReset(true).setDebugUnpack(true);
+      for (const arg of args.slice(2)) cmd.addTree(arg);
+      const result = await cmd.call();
+      expect(r.status).toBe(0);
+      expect((result.output ?? []).map((l) => `${l}\n`).join("")).toBe(r.stdout);
+      expect(Buffer.compare(readFileSync(join(t.ours, ".git/index")), before)).toBe(0);
+      expect(await state(t.ours)).toEqual(await state(t.native));
+    });
+  }
+
   it("read-tree --prefix --debug-unpack is refused (native git crashes)", async () => {
     const t = twins(history);
     const cmd = (await openOurs(t.ours)).readTree().setPrefix("x/").setDebugUnpack(true);

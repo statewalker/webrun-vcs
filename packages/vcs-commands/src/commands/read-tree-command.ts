@@ -396,9 +396,21 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
         fatal("read-tree --debug-unpack with --prefix is not supported by webrun-vcs");
       }
       // debug_merge merges nothing and read-tree writes no index after it
-      const index = [];
+      const index: { path: string; mode: number; stage: number; objectId: ObjectId }[] = [];
       if (merge && !this.indexUnreadable) {
         for await (const e of this.staging.entries()) {
+          if (e.stage !== 0 && this.reset) {
+            // repo_read_index_unmerged: an unmerged path becomes one stage-0 entry, its
+            // first stage's mode, the null id (`--reset` takes an unmerged index)
+            if (index[index.length - 1]?.path === e.path) continue;
+            index.push({
+              path: e.path,
+              mode: e.mode,
+              stage: 0,
+              objectId: this.objectFormat.nullId,
+            });
+            continue;
+          }
           index.push({ path: e.path, mode: e.mode, stage: e.stage, objectId: e.objectId });
         }
       }
