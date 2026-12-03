@@ -46,7 +46,13 @@ import type {
   WorktreePruneCheck,
   WorktreeRepairReport,
 } from "@statewalker/vcs-working-tree";
-import { readIndexFileEntries, WorktreeFormatUpgradeError } from "@statewalker/vcs-working-tree";
+import {
+  type DeferredIndexRead,
+  deferIndexReadError,
+  IndexCorruptError,
+  readIndexFileEntries,
+  WorktreeFormatUpgradeError,
+} from "@statewalker/vcs-working-tree";
 import { createGitFilesBackend } from "../../create-git-files-backend.js";
 import {
   createFileRefStore,
@@ -121,9 +127,17 @@ export interface GitLinkedWorktreesOptions
   /**
    * The current index file as git names it in its messages (`setupGitDirectory`'s
    * `indexFileName`: `$GIT_INDEX_FILE` verbatim, else the git directory as setup spelled it
-   * plus `/index`); given to a bare repository's admin as `indexFileName`
+   * plus `/index`); given to the current working copy, or to an admin without a worktree,
+   * as `indexFileName`
    */
   indexFileName?: string;
+  /**
+   * git's setup found no worktree (`setupGitDirectory`'s `workTree` undefined: a directory
+   * inside the git directory, `$GIT_IMPLICIT_WORK_TREE=0`, `core.bare`): {@link
+   * GitLinkedWorktrees.openAdmin} gives the repository without a working copy whatever
+   * `core.bare` says, as git runs there
+   */
+  noWorkTree?: boolean;
 }
 
 /**
@@ -1095,10 +1109,13 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
   }
 
   async openAdmin(): Promise<WorktreeAdmin> {
-    const current = (await this.list()).find((wt) => wt.current);
-    // the current working copy (open() gives every one its worktrees)
-    if (!current?.bare || this.options.currentWorkTree !== undefined) {
-      return (await this.openCurrent()) as WorkingCopy & WorktreeAdmin;
+    // the current working copy (open() gives every one its worktrees), unless setup found
+    // no worktree (a non-bare repository entered from inside its git directory, ...)
+    if (!this.options.noWorkTree) {
+      const current = (await this.list()).find((wt) => wt.current);
+      if (!current?.bare || this.options.currentWorkTree !== undefined) {
+        return (await this.openCurrent()) as WorkingCopy & WorktreeAdmin;
+      }
     }
     const config = await createWorkingCopyConfig(this.configFiles(), this.commonDir, undefined, {
       ...(this.options.environment ? { environment: this.options.environment } : {}),
@@ -1136,10 +1153,10 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
     const indexFile =
       this.options.indexFile !== undefined
         ? normalizePath(this.options.indexFile)
-        : `${this.commonDir}/index`;
+        : `${this.gitDir}/index`;
     const staging = new FileStagingStore(this.files, indexFile, {
       defaultTrees: this.history.trees,
-      gitDir: this.commonDir,
+      gitDir: this.gitDir,
       objectFormat: objectFormatOf(this.history.objects),
     });
     // git reads no index for a command that does not use it: an unreadable index file is
@@ -1213,14 +1230,23 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       entry.current && this.options.indexFile !== undefined
         ? normalizePath(this.options.indexFile)
         : `${gitDir}/index`;
-    const staging = new FileStagingStore(this.files, indexFile, {
+    const stored = new FileStagingStore(this.files, indexFile, {
       defaultTrees: this.history.trees,
       // shared indexes in the git directory and the repository's object format, wherever
       // $GIT_INDEX_FILE puts the index
       gitDir,
       objectFormat: objectFormatOf(this.history.objects),
     });
-    await staging.read();
+    // git reads no index for a command that does not use it: an index file it cannot read
+    // fails the commands that read it (`readStaging`, the staging's reads), not the opening
+    let deferred: DeferredIndexRead | undefined;
+    try {
+      await stored.read();
+    } catch (error) {
+      if (!(error instanceof IndexCorruptError)) throw error;
+      deferred = deferIndexReadError(stored, error);
+    }
+    const staging = deferred?.staging ?? stored;
     const checkout = new GitCheckout({
       staging,
       refs,
@@ -1273,7 +1299,7 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       rootPath: _root,
       ...setup
     } = this.options;
-    return new GitWorkingCopy({
+    const workingCopy = new GitWorkingCopy({
       history,
       checkout,
       worktree,
@@ -1284,6 +1310,22 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       gitDir,
       worktrees,
     });
+    // the index as git names it in its messages (repo->index_file): setup's name for the
+    // current worktree, else `.git/index` at a main worktree's top, the real path of a linked
+    // worktree's (read_gitfile's) or of another index file
+    const indexFileName =
+      entry.current && this.options.indexFileName !== undefined
+        ? this.options.indexFileName
+        : normalizePath(indexFile) === normalizePath(`${root}/.git/index`)
+          ? ".git/index"
+          : this.paths.hostPath(indexFile);
+    Object.defineProperty(workingCopy, "indexFileName", { value: indexFileName });
+    if (deferred) {
+      // `readStaging` (vcs-commands' `readCurrentIndex`): the deferred read, thrown as it is
+      Object.defineProperty(workingCopy, "readStaging", { value: () => deferred.readStaging() });
+      Object.defineProperty(workingCopy, "stagingReadError", { get: () => deferred.error });
+    }
+    return workingCopy;
   }
 
   private workingCopyFiles(): WorkingCopyFilesApi {
