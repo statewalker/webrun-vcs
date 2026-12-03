@@ -248,6 +248,16 @@ export interface RepositoryFacade {
   isPromisorObject?(id: string): Promise<boolean>;
 
   /**
+   * Whether a promisor pack holds `id` (git's `FOR_EACH_OBJECT_PROMISOR_ONLY` enumeration, a
+   * copy stored elsewhere too included), as receive-pack's connectivity check asks it beside
+   * {@link isPromisorObject}: false without a promisor remote. rev-list's
+   * `--exclude-promisor-objects` takes such objects as uninteresting from the start, and
+   * connected.c's `check_connected_promisor` accepts a push whose every tip is one. Never
+   * fetches. Absent: no object is held by a promisor pack.
+   */
+  isInPromisorPack?(id: string): Promise<boolean>;
+
+  /**
    * Exports objects as a pack stream.
    * Collects reachable objects and serializes to pack format.
    *

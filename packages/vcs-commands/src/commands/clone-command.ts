@@ -129,7 +129,6 @@ const CLONE_SETTINGS = [
   "gzipRequests",
   "credentialHelper",
   "warningCallback",
-  "progressCallback",
   "progressMessageCallback",
   "progress",
   "transportRegistry",

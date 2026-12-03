@@ -133,6 +133,10 @@ export function createRepositoryFacade(config: HistoryFacadeConfig): RepositoryF
       // a promisor pack git cannot read makes its rev-list die: the object is missing here
       return promisor.isPromisorObject(id).catch(() => false);
     };
+    facade.isInPromisorPack = async (id) => {
+      if (!hasPromisorRemote()) return false;
+      return (await promisor.promisorPackObjects().catch(() => new Set<string>())).has(id);
+    };
   }
   return facade;
 }
@@ -152,13 +156,14 @@ export function createRepositoryFacade(config: HistoryFacadeConfig): RepositoryF
 export function repositoryQuarantine(
   quarantine: ObjectQuarantine,
   history: Pick<History, "refs">,
-  options: Pick<RepositoryFacade, "isBare" | "isPromisorObject"> = {},
+  options: Pick<RepositoryFacade, "isBare" | "isPromisorObject" | "isInPromisorPack"> = {},
 ): RepositoryQuarantine {
   const view = createHistoryFromComponents({ objects: quarantine.objects, refs: history.refs });
   const repository = createRepositoryFacadeFromHistory(view);
   // the same repository: the same bareness, the same promisor objects
   if (options.isBare) repository.isBare = options.isBare;
   if (options.isPromisorObject) repository.isPromisorObject = options.isPromisorObject;
+  if (options.isInPromisorPack) repository.isInPromisorPack = options.isInPromisorPack;
   return {
     repository,
     ...(quarantine.path !== undefined ? { path: quarantine.path } : {}),
@@ -240,6 +245,7 @@ function createRepositoryFacadeFromHistory(
               isBare: facade.isBare,
               // the quarantine's objects are not promisor objects; the repository's are
               ...(facade.isPromisorObject ? { isPromisorObject: facade.isPromisorObject } : {}),
+              ...(facade.isInPromisorPack ? { isInPromisorPack: facade.isInPromisorPack } : {}),
             }),
           }
         : result;

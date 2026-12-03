@@ -181,15 +181,24 @@ changes, as JGit's listener list does.
 `vcs-commands` is the API applications use. `Git.fromWorkingCopy(workingCopy)` returns a facade
 with one factory per git command: porcelain (`add`, `commit`, `merge`, `rebase`, `stash`,
 `switch`, `fetch`, `push`, `pull`, `clone`, ...), history tools (`history`, `replay`,
-`fast-export`/`fast-import`, `range-diff`), maintenance (`gc`, `repack`, `prune`, `maintenance`,
+`fast-export`/`fast-import`, `range-diff`, and `absorb` with its hunk dependency map, which git
+lacks), maintenance (`gc`, `repack`, `prune`, `maintenance`,
 `fsck`, `refs`), and plumbing (`cat-file`, `ls-tree`, `rev-list`, `update-index`, `merge-tree`,
 ...). Each factory returns a `GitCommand` with setters that mirror git's options and a `call()`.
 Plumbing commands that git defines by their output return git's stdout, stderr and exit status,
 so a caller can stand in for the `git` binary.
+One mode has no git counterpart: `replay().setConflicts("keep")` writes a conflicting pick as a
+conflicted commit in GitButler's format (`conflicted-commit.ts`) and goes on, `conflictResolve()`
+resolves such a commit later without a checkout, and `push()` refuses to send one unless allowed.
 
 Commands resolve identities, configuration, revisions, pathspecs and merges as git does, and
 share engines for what git shares: one merge-ort, one diff pipeline (rename detection, word
 diff, colors, pickaxe), one revision walk, one ref filter, one trailer engine, one rerere.
+
+One feature has no git counterpart: the operations log (`oplogSnapshot`, `oplogRestore`,
+`oplogList`). A snapshot is a commit on `refs/oplog` whose tree holds the refs, the index, the
+worktree and the state of an operation in progress, so native git keeps and checks it as any
+other history; a restore brings it back after snapshotting the state it replaces.
 
 ## The host: `GitHostEnvironment`
 

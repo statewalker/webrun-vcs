@@ -51,7 +51,11 @@ import {
   SHA256_OBJECT_FORMAT,
 } from "@statewalker/vcs-utils/hash";
 import { bytesToHex } from "@statewalker/vcs-utils/hash/utils";
-import { parseResolveUndo, readIndexFileEntries } from "@statewalker/vcs-working-tree";
+import {
+  IndexCorruptError,
+  parseResolveUndo,
+  readIndexFileEntries,
+} from "@statewalker/vcs-working-tree";
 
 import { readAllRefs } from "./refs/index.js";
 
@@ -84,6 +88,27 @@ export class MissingRootError extends Error {
     this.name = "MissingRootError";
   }
 }
+/**
+ * A worktree's index that gc, repack and prune cannot read (git's `do_read_index` dies there,
+ * as every command listing the indexes does): which worktree's it is, so a command can name
+ * the file as git does (`IndexCorruptError.linesAt` of `worktree_git_path(wt, "index")`).
+ * Nothing has changed. Only the index's structure is checked, never its trailer (fsck alone
+ * verifies it).
+ */
+export class WorktreeIndexUnreadableError extends Error {
+  constructor(
+    /** The linked worktree's id (`worktrees/<id>`); undefined for the main worktree's index */
+    readonly worktree: string | undefined,
+    /** The index file within the repository's FilesApi */
+    readonly indexPath: string,
+    /** Why it cannot be read, with git's lines */
+    override readonly cause: IndexCorruptError,
+  ) {
+    super(cause.message, { cause });
+    this.name = "WorktreeIndexUnreadableError";
+  }
+}
+
 /** A gitlink (submodule commit): the object lives in another repository. */
 const GITLINK = 0o160000;
 
@@ -247,7 +272,7 @@ async function collectRoots(
     ? await storeReflogIds(refs, await reftable.reflogNames(), format)
     : await reflogIds(files, joinPath(gitDir, "logs"), format);
   for (const id of logIds) tips.add(id);
-  requireIndex(await indexIds(files, joinPath(gitDir, "index"), format));
+  requireIndex(await indexIds(files, joinPath(gitDir, "index"), format, undefined));
   if (roots.rebaseFiles) {
     for (const id of await rebaseFileIds(files, gitDir, format)) tips.add(id);
   }
@@ -295,7 +320,14 @@ async function collectRoots(
           )
         : await reflogIds(files, joinPath(wt.path, "logs"), format);
       for (const id of wtLogIds) tips.add(id);
-      requireIndex(await indexIds(files, joinPath(wt.path, "index"), format));
+      requireIndex(
+        await indexIds(
+          files,
+          joinPath(wt.path, "index"),
+          format,
+          wt.path.slice(wt.path.lastIndexOf("/") + 1),
+        ),
+      );
       if (roots.rebaseFiles) {
         for (const id of await rebaseFileIds(files, wt.path, format)) tips.add(id);
       }
@@ -508,11 +540,20 @@ async function indexIds(
   files: FilesApi,
   indexPath: string,
   format: ObjectFormat,
+  /** the linked worktree's id; undefined for the main worktree */
+  worktree: string | undefined,
 ): Promise<IndexRoots> {
   if ((await files.stats(indexPath))?.kind !== "file") return { entries: [], extra: [] };
   // a split index merged with its shared index; a sparse index's directories stay trees
   const gitDir = indexPath.slice(0, Math.max(0, indexPath.lastIndexOf("/")));
-  const read = await readIndexFileEntries(files, indexPath, { gitDir, objectFormat: format });
+  let read: Awaited<ReturnType<typeof readIndexFileEntries>>;
+  try {
+    read = await readIndexFileEntries(files, indexPath, { gitDir, objectFormat: format });
+  } catch (error) {
+    if (error instanceof IndexCorruptError)
+      throw new WorktreeIndexUnreadableError(worktree, indexPath, error);
+    throw error;
+  }
   if (!read) return { entries: [], extra: [] };
   const parsed = { entries: read.entries, extensionData: read.extensions };
   const entries = parsed.entries
