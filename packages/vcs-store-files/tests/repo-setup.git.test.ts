@@ -20,6 +20,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -498,5 +499,102 @@ describeGit("repository setup (t1510, t1501 native twins)", () => {
     // $GIT_OBJECT_DIRECTORY must exist for $GIT_DIR to be a repository
     await expectSame(sub, { GIT_DIR: "../../.git", GIT_OBJECT_DIRECTORY: "missing" });
     expect(existsSync(join(top, "missing"))).toBe(false);
+  });
+
+  /**
+   * Setup through symbolic links (statewalker/webrun-vcs#800): native git's paths with their
+   * links resolved (the stores work on the physical directories, as git's `stat(2)` and
+   * `open(2)` reach them) against ours, and the git directory as git spells it (`git_dir` of
+   * `GIT_TRACE_SETUP`) against our `gitDirName` where we know it.
+   */
+  async function expectSameThroughLinks(cwd: string, over: Record<string, string>) {
+    const theirs = clean(native(cwd, over));
+    const real = (path: string | undefined) =>
+      path === undefined ? undefined : realpathSync(path);
+    const physical = clean({
+      ...theirs,
+      gitDir: real(theirs.gitDir),
+      commonDir: real(theirs.commonDir),
+    });
+    const mine = clean(await ours(cwd, over));
+    expect({ cwd, over, ...mine }).toEqual({ cwd, over, ...physical });
+    if (theirs.status !== 0) return;
+    const files = createNodeFilesApi({ rootDir: "/" });
+    const environment = createNodeGitHostEnvironment({ env: envOf(over), effectiveUid: null });
+    const s = await setupGitDirectory({ files, cwd, environment });
+    if (s.gitDirName === undefined) return;
+    const trace = readFileSync(join(here, "trace"), "utf8");
+    const spelled = /setup: git_dir: (.*)$/m.exec(trace)?.[1];
+    expect({ cwd, over, gitDirName: s.gitDirName }).toEqual({ cwd, over, gitDirName: spelled });
+  }
+
+  it("GIT_DIR naming a symbolic link to a bare repository opens it", async () => {
+    const root = join(here, "link-bare");
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(join(root, "sub"), { recursive: true });
+    execFileSync("git", ["init", "-q", "--bare", join(root, "store", "b.git")], { env: envOf({}) });
+    symlinkSync("store/b.git", join(root, "l.git"));
+    await expectSameThroughLinks(root, { GIT_DIR: "l.git" });
+    await expectSameThroughLinks(join(root, "sub"), { GIT_DIR: "../l.git" });
+    await expectSameThroughLinks(join(root, "sub"), { GIT_DIR: join(root, "l.git") });
+    // with a worktree: $GIT_WORK_TREE, or the current directory (implicit)
+    await expectSameThroughLinks(root, { GIT_DIR: "l.git", GIT_WORK_TREE: "sub" });
+    await expectSameThroughLinks(join(root, "store"), { GIT_DIR: "b.git", GIT_WORK_TREE: ".." });
+  });
+
+  it("a worktree whose .git is a symbolic link to another worktree's .git directory", async () => {
+    const root = join(here, "link-dotgit");
+    rmSync(root, { recursive: true, force: true });
+    execFileSync("git", ["init", "-q", join(root, "wt1")], { env: envOf({}) });
+    mkdirSync(join(root, "wt2", "sub", "dir"), { recursive: true });
+    symlinkSync("../wt1/.git", join(root, "wt2", ".git"));
+    await expectSameThroughLinks(join(root, "wt2"), {});
+    await expectSameThroughLinks(join(root, "wt2", "sub", "dir"), {});
+    await expectSameThroughLinks(join(root, "wt2", "sub"), { GIT_DIR: "../.git" });
+    await expectSameThroughLinks(join(root, "wt2", "sub"), { GIT_WORK_TREE: ".." });
+    // inside the linked .git (cwd through the link is the physical .git: implicitly bare)
+    await expectSameThroughLinks(join(root, "wt2", ".git"), {});
+    // a core.bare repository reached through the link: no worktree, `.git` at the top
+    const config = join(root, "wt1", ".git", "config");
+    execFileSync("git", ["config", "--file", config, "core.bare", "true"], { env: envOf({}) });
+    await expectSameThroughLinks(join(root, "wt2"), {});
+    await expectSameThroughLinks(join(root, "wt2", "sub"), {});
+  });
+
+  it("a gitfile whose gitdir: target is a symbolic link", async () => {
+    const root = join(here, "link-gitfile");
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(join(root, "g", "sub"), { recursive: true });
+    execFileSync(
+      "git",
+      ["init", "-q", "--separate-git-dir", join(root, "real.git"), join(root, "g")],
+      {
+        env: envOf({}),
+      },
+    );
+    symlinkSync("real.git", join(root, "link.git"));
+    writeFileSync(join(root, "g", ".git"), "gitdir: ../link.git\n");
+    await expectSameThroughLinks(join(root, "g"), {});
+    await expectSameThroughLinks(join(root, "g", "sub"), {});
+    await expectSameThroughLinks(join(root, "g"), { GIT_DIR: ".git" });
+    // a gitfile named by a link ($GIT_DIR) and a .git link to a gitfile
+    symlinkSync("g/.git", join(root, "gitfile-link"));
+    await expectSameThroughLinks(root, { GIT_DIR: "gitfile-link", GIT_WORK_TREE: "g" });
+    mkdirSync(join(root, "h"));
+    symlinkSync("../g/.git", join(root, "h", ".git"));
+    await expectSameThroughLinks(join(root, "h"), {});
+  });
+
+  it("a dangling .git link, and a .git link loop, are no repository", async () => {
+    const root = join(here, "link-dangling");
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(join(root, "d", "sub"), { recursive: true });
+    mkdirSync(join(root, "loop"), { recursive: true });
+    symlinkSync("nowhere", join(root, "d", ".git"));
+    symlinkSync(".git", join(root, "loop", ".git"));
+    await expectSameThroughLinks(join(root, "d"), {});
+    await expectSameThroughLinks(join(root, "d", "sub"), {});
+    await expectSameThroughLinks(join(root, "loop"), {});
+    await expectSameThroughLinks(root, { GIT_DIR: "d/.git" });
   });
 });

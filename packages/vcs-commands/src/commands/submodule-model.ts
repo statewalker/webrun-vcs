@@ -23,7 +23,12 @@ import {
   readRepositoryFormat,
 } from "@statewalker/vcs-store-files";
 import { parseGitBool } from "@statewalker/vcs-utils";
-import type { FilesApi, PosixFilesApi } from "@statewalker/vcs-utils/files";
+import {
+  type FilesApi,
+  lstatKind,
+  type PosixFilesApi,
+  physicalFilesPath,
+} from "@statewalker/vcs-utils/files";
 import { collectChunks, type WorkingCopy } from "@statewalker/vcs-working-tree";
 
 import { GitApiError, InvalidConfigError } from "../errors/index.js";
@@ -616,71 +621,8 @@ export async function submodulePathConfigOf(workingCopy: WorkingCopy): Promise<b
   return format?.submodulePathConfig ?? false;
 }
 
-/**
- * A FilesApi path with every symbolic link on it followed, as `realpath(3)` resolves a host
- * path (the last component too, a dangling link to where it points), through the FilesApi's
- * `lstat`/`readlink`: the physical path the FilesApi can then act on, since it never acts
- * through a link itself. Undefined where a link leads beyond the FilesApi's root (`..` above
- * it, an absolute target outside its `rootDirectory`) or more than 40 links are met (ELOOP).
- * Without `lstat`/`readlink` the path is returned as it is.
- */
-export async function physicalFilesPath(
-  files: FilesApi,
-  path: string,
-): Promise<string | undefined> {
-  const resolved = await resolveFilesLinks(files, path);
-  return typeof resolved === "string" ? resolved : undefined;
-}
-
-/**
- * {@link physicalFilesPath}, telling why a path does not resolve: `"loop"` past 40 links
- * (the ELOOP `stat(2)` and `open(2)` fail with), `"outside"` where a link leads beyond the
- * FilesApi's root.
- */
-export async function resolveFilesLinks(
-  files: FilesApi,
-  path: string,
-): Promise<string | "loop" | "outside"> {
-  const posix = files as PosixFilesApi;
-  if (!posix.lstat || !posix.readlink) return joinFilesPath("", path);
-  const root = (files as { rootDirectory?: string }).rootDirectory?.replace(/\/+$/, "");
-  const done: string[] = [];
-  const pending = path.split("/");
-  let links = 0;
-  while (pending.length > 0) {
-    const part = pending.shift() as string;
-    if (part === "" || part === ".") continue;
-    if (part === "..") {
-      if (done.length === 0) return "outside";
-      done.pop();
-      continue;
-    }
-    const candidate = [...done, part].join("/");
-    const st = await posix.lstat(candidate).catch(() => undefined);
-    if (st?.kind !== "symlink") {
-      done.push(part);
-      continue;
-    }
-    if (++links > 40) return "loop";
-    const bytes = await posix.readlink(candidate).catch(() => undefined);
-    if (!bytes) return "outside";
-    const target = new TextDecoder().decode(bytes);
-    if (target.startsWith("/")) {
-      if (root === undefined) return "outside";
-      if (root !== "" && target !== root && !target.startsWith(`${root}/`)) return "outside";
-      done.length = 0;
-      pending.unshift(...target.slice(root.length).split("/"));
-    } else pending.unshift(...target.split("/"));
-  }
-  return done.join("/");
-}
-
-/** The kind of the entry itself at `path` (a link as `symlink`), where the FilesApi tells it. */
-export async function lstatKind(files: FilesApi, path: string): Promise<string | undefined> {
-  const posix = files as PosixFilesApi;
-  if (posix.lstat) return (await posix.lstat(path).catch(() => undefined))?.kind;
-  return (await files.stats(path).catch(() => undefined))?.kind;
-}
+// The link resolution moved to vcs-utils (repository setup follows links too)
+export { lstatKind, physicalFilesPath, resolveFilesLinks } from "@statewalker/vcs-utils/files";
 
 /**
  * git's `safe_create_leading_directories` for the FilesApi path `path`: each leading
