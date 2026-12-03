@@ -129,7 +129,10 @@ export interface ObjectPromisor {
    * tree's entries, a commit's tree and parents, a tag's object)
    */
   isPromisorObject(id: ObjectId): Promise<boolean>;
-  /** The ids held by promisor packs (git's `FOR_EACH_OBJECT_PROMISOR_ONLY`) */
+  /**
+   * The ids held by promisor packs (git's `FOR_EACH_OBJECT_PROMISOR_ONLY`), read from the
+   * pack indexes alone: no object is inflated
+   */
   promisorPackObjects(): Promise<ReadonlySet<ObjectId>>;
   /** Every promisor object (see {@link isPromisorObject}) */
   /**
@@ -191,12 +194,14 @@ export function createObjectPromisor(options: ObjectPromisorOptions): ObjectProm
     }
   };
 
-  const objectSets = async (skipUnreadable = false) => {
+  /** The promisor packs' ids (pack order), built for the packs listed in `key` */
+  let listed: { key: string; inPacks: Set<ObjectId>; packOf: Map<ObjectId, string> } | undefined;
+
+  const packIds = async () => {
     const packs = await options.promisorPacks();
     const key = packs.map((p) => p.packId).join(",");
-    if (built?.key === key) return built;
+    if (listed?.key === key) return listed;
     const inPacks = new Set<ObjectId>();
-    const promised = new Set<ObjectId>();
     const packOf = new Map<ObjectId, string>();
     for (const pack of packs) {
       // for_each_packed_object(FOR_EACH_OBJECT_PACK_ORDER): by offset where known
@@ -209,6 +214,14 @@ export function createObjectPromisor(options: ObjectPromisorOptions): ObjectProm
         if (!packOf.has(id)) packOf.set(id, pack.packId);
       }
     }
+    listed = { key, inPacks, packOf };
+    return listed;
+  };
+
+  const objectSets = async (skipUnreadable = false) => {
+    const { key, inPacks, packOf } = await packIds();
+    if (built?.key === key) return built;
+    const promised = new Set<ObjectId>();
     // add_promisor_object over every object of the promisor packs (pack order); an object
     // that cannot be read is an error, as git's for_each_packed_object dies on it
     for (const id of inPacks) {
@@ -278,7 +291,8 @@ export function createObjectPromisor(options: ObjectPromisorOptions): ObjectProm
     fetchObjects,
     isPromisorObject,
     async promisorPackObjects() {
-      return (await objectSets()).packs;
+      // ids only (git's enumeration reads no object), never add_promisor_object's walk
+      return (await packIds()).inPacks;
     },
     async promisedObjects(opts) {
       return (await objectSets(opts?.skipUnreadable === true)).promised;
