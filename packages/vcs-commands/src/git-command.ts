@@ -501,7 +501,10 @@ export abstract class GitCommand<T> {
         if (!result || typeof (result as Promise<unknown>).catch !== "function") return result;
         return (result as Promise<unknown>).catch((error: unknown) => {
           if (!(error instanceof IndexCorruptError)) throw error;
-          const wc = this._workingCopy as { indexFileName?: string };
+          // only the working copy's own deferred read is named after its index file: another
+          // index a command reads (a linked worktree's in gc, a temporary one) goes as it is
+          const wc = this._workingCopy as { indexFileName?: string; stagingReadError?: unknown };
+          if (error !== wc.stagingReadError) throw error;
           const location = (this._workingCopy as { staging?: Staging }).staging?.indexLocation?.();
           throw indexReadDeath(error, wc.indexFileName ?? location?.path ?? ".git/index");
         });

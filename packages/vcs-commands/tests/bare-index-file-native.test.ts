@@ -1043,4 +1043,26 @@ describeGit("a corrupt index without (or with) a worktree against native git", (
       }
     }
   });
+
+  it("another worktree's corrupt index is not named after this one's", async () => {
+    const fixtureDir = fixture();
+    const dir = `${fixtureDir}-other-index`;
+    execFileSync("cp", ["-a", fixtureDir, dir]);
+    execFileSync("git", ["-C", join(dir, "src"), "worktree", "add", "-q", "../lw"], {
+      env: nativeGitEnv(root),
+      stdio: "pipe",
+    });
+    writeFileSync(join(dir, "src/.git/worktrees/lw/index"), "garbage\n");
+    const git = await openOursAt(root, join(dir, "src"));
+    const error = await git
+      .gc()
+      .call()
+      .then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+    // native gc dies `fatal: .git/worktrees/lw/index: ...`; the intact .git/index is never blamed
+    const text = error instanceof Error ? `${error.message}\n${JSON.stringify(error)}` : "";
+    expect(text).not.toContain("fatal: .git/index:");
+  });
 });
