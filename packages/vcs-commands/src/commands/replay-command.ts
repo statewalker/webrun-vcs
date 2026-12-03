@@ -72,7 +72,7 @@ import {
 import { coreBool } from "./core-config.js";
 import { authorIdentOf, committerIdentOf } from "./git-ident.js";
 import { conflictStyleOf } from "./merge-config.js";
-import { ortConfigOptions } from "./merge-drivers.js";
+import { type MergeDriverCommandRunner, ortConfigOptions } from "./merge-drivers.js";
 import { flatTree, storeFlatTreeOver } from "./merge-support.js";
 import { type OrtConflict, ortResultEntries } from "./ort-merge.js";
 import { mergeStoredTrees, storedBase } from "./ort-recursive.js";
@@ -511,11 +511,7 @@ export class ReplayCommand extends PlumbingCommand {
     const pickName = await this.abbreviateObjectId(id);
     const baseName = await this.abbreviateObjectId(base);
     const worktree = this.worktreeOrNone();
-    const common = {
-      style: conflictStyleOf(this.workingCopy),
-      ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
-      ...ortConfigOptions(this.workingCopy, worktree, { commandRunner: this.mergeDriverCommands }),
-    };
+    const common = replayMergeOptions(this.workingCopy, worktree, this.mergeDriverCommands);
     const [ancestorTree, theirsTree, ancestorLabel, theirsLabel] = reverting
       ? [pickTree, parentTree, pickName, `parent of ${pickName}`]
       : [
@@ -777,6 +773,23 @@ export class ReplayCommand extends PlumbingCommand {
       return undefined;
     }
   }
+}
+
+/**
+ * @internal The merge-ort options of a replayed pick (the conflict style, `core.ignorecase`, the
+ * merge drivers and renames of the configuration), shared with the conflict resolve command,
+ * which makes a conflicted commit's merge again for its stages.
+ */
+export function replayMergeOptions(
+  workingCopy: Parameters<typeof ortConfigOptions>[0],
+  worktree: Parameters<typeof ortConfigOptions>[1],
+  commandRunner: MergeDriverCommandRunner,
+) {
+  return {
+    style: conflictStyleOf(workingCopy),
+    ignoreCase: coreBool(workingCopy, "ignorecase", false),
+    ...ortConfigOptions(workingCopy, worktree, { commandRunner }),
+  };
 }
 
 /**

@@ -601,43 +601,189 @@ git switch -q main
     expect(rev(join(dir, "remote.git"), "copy")).toBe(rev(dir, "topic"));
   });
 
-  it("refuses a side whose stage entry is at another path (rename) rather than dropping the file", async () => {
+  /**
+   * A native resolution of the path a pattern names (the conflict's stage path), from stage
+   * `n` (`git checkout --ours` is stage 2, `--theirs` 3, `checkout-index --stage=1` the
+   * base) with `git add`, or `git rm` when the stage is absent.
+   */
+  const stageScript = (pattern: string, stage: number) => `
+p=$(git ls-files -u | cut -f2 | grep -x '${pattern}' | head -1)
+if git ls-files -s -- "$p" | awk '{print $3}' | grep -qx ${stage}; then
+  git checkout-index -f --stage=${stage} -- "$p" && git add -- "$p"
+else
+  git rm -q --cached -- "$p" && rm -f -- "$p"
+fi`;
+
+  /** `ls-tree -r` of a tree, the label merge-ort puts after a moved path (`d~<label>`) evened out. */
+  const flatListing = (dir: string, tree: string) =>
+    git(dir, ["ls-tree", "-r", tree]).stdout.replace(/~[^\t\n]*$/gm, "~<label>");
+
+  const SIDES = [
+    ["ours", 2],
+    ["theirs", 3],
+    ["base", 1],
+  ] as const;
+
+  // statewalker/webrun-vcs#860: stages that come from other paths of the side trees
+  for (const scenario of [
+    {
+      title: "a rename with both sides changing the file",
+      setup: `
+git switch -q -c x A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0
+git switch -q -c x-topic
+git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam P && git tag P
+git switch -q x
+sed -i 's/^10$/M/' r.txt && git commit -qam O`,
+      paths: ["s.txt"],
+      pattern: "s.txt",
+    },
+    {
+      title: "a rename/delete (theirs renames, ours deletes)",
+      setup: `
+git switch -q -c x A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0
+git switch -q -c x-topic
+git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam P && git tag P
+git switch -q x
+git rm -q r.txt && git commit -qm O`,
+      paths: ["s.txt"],
+      pattern: "s.txt",
+    },
+    {
+      title: "a rename/delete (ours renames, theirs deletes)",
+      setup: `
+git switch -q -c x A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0
+git switch -q -c x-topic
+git rm -q r.txt && git commit -qm P && git tag P
+git switch -q x
+git mv r.txt s.txt && sed -i 's/^10$/M/' s.txt && git commit -qam O`,
+      paths: ["s.txt"],
+      pattern: "s.txt",
+    },
+    {
+      title: "a directory/file conflict (theirs adds a file where ours has a directory)",
+      setup: `
+git switch -q -c x A
+git commit -q --allow-empty -m R0
+git switch -q -c x-topic
+printf 'file\\n' >d && git add d && git commit -qm P && git tag P
+git switch -q x
+mkdir d && printf 'inner\\n' >d/f && git add d && git commit -qm O`,
+      paths: undefined,
+      pattern: "d~.*",
+    },
+    {
+      // ours is moved (\`d~<parent>\`); a longer core.abbrev after the replay must not lose it
+      title:
+        "a directory/file conflict (ours has the file, theirs a directory) after core.abbrev grew",
+      setup: `
+git switch -q -c x A
+git commit -q --allow-empty -m R0
+git switch -q -c x-topic
+mkdir d && printf 'inner\\n' >d/f && git add d && git commit -qm P && git tag P
+git switch -q x
+printf 'file\\n' >d && git add d && git commit -qm O`,
+      paths: undefined,
+      pattern: "d~.*",
+      afterReplay: "git config core.abbrev 12",
+    },
+    {
+      // two moved paths share the prefix \`a~\`: \`a~<label>\` and \`a~x~<label>\`
+      title: "a directory/file conflict whose moved name prefixes another's",
+      setup: `
+git switch -q -c x A
+git commit -q --allow-empty -m R0
+git switch -q -c x-topic
+printf 'a\\n' >a && printf 'ax\\n' >a~x && git add a a~x && git commit -qm P && git tag P
+git switch -q x
+mkdir a a~x && printf 'i\\n' >a/f && printf 'j\\n' >a~x/f && git add a a~x && git commit -qm O`,
+      paths: undefined,
+      count: 2,
+      pattern: "a~[^~/]*",
+      others: ["a~x~[^~/]*"],
+    },
+  ] as {
+    title: string;
+    setup: string;
+    paths: string[] | undefined;
+    pattern: string;
+    count?: number;
+    others?: string[];
+    afterReplay?: string;
+  }[]) {
+    for (const [side, stage] of SIDES) {
+      it(`resolves ${scenario.title} with ${side} as native git does`, async () => {
+        const { dir, ours } = await copy();
+        sh(dir, `${scenario.setup}\ngit switch -q main`);
+        await (await ours())
+          .replay()
+          .setConflicts("keep")
+          .setOnto("x")
+          .addRevision("x..x-topic")
+          .call();
+        if (scenario.afterReplay) sh(dir, scenario.afterReplay);
+        const tip = rev(dir, "x-topic");
+        const { paths } = await (await ours()).conflictResolve().setCommit(tip).callList();
+        if (scenario.paths) expect(paths).toEqual(scenario.paths);
+        expect(paths).toHaveLength(scenario.count ?? 1);
+        const matching = paths.filter((p) => new RegExp(`^${scenario.pattern}$`).test(p));
+        expect(matching).toHaveLength(1);
+        const path = matching[0] as string;
+        // the other conflicts (sharing the moved name's prefix) are resolved with the same side
+        const others = (scenario.others ?? []).map((pattern) => {
+          const found = paths.filter((p) => new RegExp(`^${pattern}$`).test(p));
+          expect(found).toHaveLength(1);
+          return { pattern, path: found[0] as string };
+        });
+        let command = (await ours()).conflictResolve().setCommit(tip).resolve(path, side);
+        for (const other of others) command = command.resolve(other.path, side);
+        const done = await command.call();
+        expect(done.resolved).toBe(true);
+        const script = [scenario.pattern, ...others.map((o) => o.pattern)]
+          .map((pattern) => stageScript(pattern, stage))
+          .join("\n");
+        const native = nativeResolution(dir, "x", "P", script);
+        expect(flatListing(dir, `${done.commit}^{tree}`)).toBe(flatListing(dir, native));
+        if (others.length === 0) {
+          // a stage taken keeps the recorded moved name (the listings above even labels out)
+          const nativeKeeps = path.includes("~")
+            ? /~<label>/.test(flatListing(dir, native))
+            : entryAt(dir, native, path) !== undefined;
+          expect(entryAt(dir, `${done.commit}^{tree}`, path) !== undefined).toBe(nativeKeeps);
+        }
+        fsck(dir);
+      });
+    }
+  }
+
+  it("refuses a side the merge made again no longer gives (merge.renames turned off), moving nothing", async () => {
     const { dir, ours } = await copy();
     sh(
       dir,
       `
-git switch -q -c rn A
-seq 1 20 >r.txt && git add r.txt && git commit -qm R0 && git tag R0
-git switch -q -c rn-topic
-git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam RT && git tag RT
-git switch -q rn
-sed -i 's/^10$/M/' r.txt && git commit -qam RM
-git switch -q main
-`,
+git switch -q -c x A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0
+git switch -q -c x-topic
+git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam P && git tag P
+git switch -q x
+sed -i 's/^10$/M/' r.txt && git commit -qam O
+git switch -q main`,
     );
     await (await ours())
       .replay()
       .setConflicts("keep")
-      .setOnto("rn")
-      .addRevision("rn..rn-topic")
+      .setOnto("x")
+      .addRevision("x..x-topic")
       .call();
-    const tip = rev(dir, "rn-topic");
-    const { paths } = await (await ours()).conflictResolve().setCommit(tip).callList();
-    expect(paths).toEqual(["s.txt"]);
+    // without rename detection s.txt is theirs' plain addition: no stage 2, no conflict
+    sh(dir, "git config merge.renames false");
     const before = git(dir, ["for-each-ref"]).stdout;
+    const tip = rev(dir, "x-topic");
     await expect(
       (await ours()).conflictResolve().setCommit(tip).resolve("s.txt", "ours").call(),
-    ).rejects.toThrow(/is at another path/);
+    ).rejects.toThrow(ConflictResolveError);
     expect(git(dir, ["for-each-ref"]).stdout).toBe(before);
-    // theirs is at the path itself: taken as native git takes it
-    const done = await (await ours())
-      .conflictResolve()
-      .setCommit(tip)
-      .resolve("s.txt", "theirs")
-      .call();
-    expect(rev(dir, `${done.commit}^{tree}`)).toBe(
-      nativeResolution(dir, "rn", "RT", "git checkout --theirs s.txt && git add s.txt"),
-    );
-    fsck(dir);
   });
 });
