@@ -151,14 +151,12 @@ abstract class TransportCommand<T> extends GitCommand<T> {
   protected credentials?: Credentials;
   protected headers?: Record<string, string>;
   protected timeout?: number;
-  protected progressCallback?: ProgressCallback;
   protected progressMessageCallback?: (message: string) => void;
 
   setCredentials(credentials: Credentials): this { ... }
   setCredentialsProvider(username: string, password: string): this { ... }
   setHeaders(headers: Record<string, string>): this { ... }
   setTimeout(timeout: number): this { ... }
-  setProgressMonitor(callback: ProgressCallback): this { ... }
   setProgressMessageCallback(callback: (message: string) => void): this { ... }
 }
 ```
@@ -344,26 +342,22 @@ class CommitCommand extends GitCommand<CommitResult> {
 
 ### Progress Reporting
 
-Transport commands pass their callbacks to the `@statewalker/vcs-transport` operations:
+Progress has two sources. `setProgress(monitor)`, which every `GitCommand` has, reports git's own
+phases as `--progress` prints them (`Receiving objects`, `Resolving deltas`, `Updating files`, ...)
+with their counts; fetch and clone hand the monitor to index-pack through
+`FetchClientOptions.progress`. `setProgressMessageCallback(cb)` on a transport command gets the
+server's band-2 progress lines (`remote: Counting objects ...`): fetch and clone pass it to the
+fetch client as `onProgress`, push calls it for each line.
 
 ```typescript
-class FetchCommand extends TransportCommand<FetchResult> {
-  async call(): Promise<FetchResult> {
-    // ...
-    const transportResult = await transportFetch({
-      url: remoteUrl,
-      auth: this.credentials,
-      headers: this.headers,
-      timeout: this.timeout,
-      depth: this.depth,
-      onProgressMessage: this.progressMessageCallback,
-    });
-    // ... map refs through refspecs, import the pack into history
-  }
-}
+await git
+  .fetch()
+  .setProgress(({ phase, done, total }) => console.log(phase, done, total))
+  .setProgressMessageCallback((line) => console.log(line))
+  .call();
 ```
 
-`CloneCommand` also passes `onProgress: this.progressCallback` (structured `ProgressInfo`: `stage`, `current`, `total`, `percent`). `FetchCommand` and `PushCommand` pass only the raw message callback.
+`setProgressMonitor(cb)` is deprecated: it is accepted and ignored.
 
 ### Result Objects
 

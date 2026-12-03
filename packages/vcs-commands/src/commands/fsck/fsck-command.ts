@@ -293,9 +293,10 @@ function treeLineSound(data: Uint8Array): boolean {
  * (unless `core.multiPackIndex` is false): 2.5x after the source's packs (object bit), 2.43 last
  * (exit bit 040); a midx git refuses fatally on load ends fsck with status 128.
  *
- * Not done: the ref database checks of `git refs verify` (git 2.45+),
- * reverse-index verification, the commit-graphs
- * of alternates, `fsck.skipList`, and explicit `<object>` heads. The objects of alternates
+ * Not done: the ref database checks plain `git fsck` runs first (git 2.45+'s `git refs verify`,
+ * which `RefsVerifyCommand` runs on its own), `fsck.skipList`, and explicit `<object>` heads.
+ * Pack indexes, reverse indexes (`.rev`), bitmaps, multi-pack-indexes and the commit-graphs of
+ * the repository and of each alternate are verified as git's fsck does. The objects of alternates
  * (`history.objects.alternates`) are read and checked as git's default `--full` reads them
  * (their dangling objects listed too): 2.56 source by source, 2.43 every source's loose
  * objects, then every pack.

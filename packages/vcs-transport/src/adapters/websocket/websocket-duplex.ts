@@ -48,8 +48,13 @@ import {
 } from "../../operations/index.js";
 import { TransportError } from "../../protocol/index.js";
 
-/** What a {@link WebSocketLike} hands its listeners: a message's data, a close's code and reason. */
+/**
+ * What a {@link WebSocketLike} hands its listeners: a message's data, a close's code and reason.
+ * Every event has its `type` (the browser's and the `ws` package's alike), which also lets the
+ * `ws` package's `ErrorEvent` (no `data`, `code` or `reason`) fit this type.
+ */
 export interface WebSocketLikeEvent {
+  type?: string;
   data?: unknown;
   code?: number;
   reason?: string;

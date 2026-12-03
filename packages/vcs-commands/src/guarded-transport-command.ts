@@ -168,7 +168,6 @@ export abstract class GuardedTransportCommand<T> extends TransportCommand<T> {
     if (this.gzipRequests !== undefined) child.setGzipRequests(this.gzipRequests);
     if (this.credentialHelper) child.setCredentialHelper(this.credentialHelper);
     if (this.warningCallback) child.setWarningCallback(this.warningCallback);
-    if (this.progressCallback) child.setProgressMonitor(this.progressCallback);
     if (this.progressMessageCallback)
       child.setProgressMessageCallback(this.progressMessageCallback);
     return child;

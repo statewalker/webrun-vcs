@@ -38,6 +38,13 @@ export interface SQLStorageBackendConfig extends BaseBackendConfig {
   autoMigrate?: boolean;
 }
 
+declare module "@statewalker/vcs-core" {
+  /** `createHistory("sql", { db })`, once `registerSqlHistoryFactory()` ran */
+  interface HistoryBackendConfigs {
+    sql: SQLStorageBackendConfig;
+  }
+}
+
 /** SQL backend capabilities */
 const SQL_CAPABILITIES: BackendCapabilities = {
   nativeBlobDeltas: true,

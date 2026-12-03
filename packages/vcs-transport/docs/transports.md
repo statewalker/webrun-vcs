@@ -512,14 +512,12 @@ import { WebSocketServer } from "ws";
 import {
   DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
   serveGitOverWebSocket,
-  type WebSocketLike,
 } from "@statewalker/vcs-transport";
 
 new WebSocketServer({ port: 8080, maxPayload: DEFAULT_WEBSOCKET_MAX_FRAME_SIZE }).on(
   "connection",
   (socket) =>
-    // `ws`'s typings do not name the event shape the adapter reads; the object has it
-    serveGitOverWebSocket(socket as unknown as WebSocketLike, {
+    serveGitOverWebSocket(socket, {
       resolveRepository,
       initTimeout: 10_000,
       timeout: 60_000,

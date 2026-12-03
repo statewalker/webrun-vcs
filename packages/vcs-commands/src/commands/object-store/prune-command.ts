@@ -8,6 +8,7 @@ import {
 import { RefNotFoundError } from "../../errors/index.js";
 import { hostEnvironmentOf } from "../git-ident.js";
 import { PlumbingCommand, PlumbingError } from "../plumbing-command.js";
+import { worktreeIndexDeathLines } from "../worktree-index-names.js";
 import { objectsDirectoryDisplay } from "./objects-directory.js";
 
 /**
@@ -120,6 +121,9 @@ export class PruneCommand extends PlumbingCommand {
       // missing object, under GIT_REF_PARANOIA's default)
       if (e instanceof MissingRootError && e.refName !== undefined && e.refName !== "HEAD")
         throw new PlumbingError(`fatal: unable to parse object: ${e.refName}`);
+      // mark_reachable_objects reads every worktree's index (do_read_index's death)
+      const index = await worktreeIndexDeathLines(this.hooks, this.workingCopy, e);
+      if (index) throw new PlumbingError(index.join("\n"));
       throw e;
     }
     for (const line of result.errorOutput.split("\n")) if (line) this.warn(line);
