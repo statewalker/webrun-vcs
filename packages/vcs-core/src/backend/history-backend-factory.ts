@@ -65,18 +65,6 @@ export interface MemoryBackendConfig extends BaseBackendConfig {
 }
 
 /**
- * Configuration for SQL backend
- *
- * Used with createSQLHistory() factory (in store-sql package).
- */
-export interface SQLBackendConfig extends BaseBackendConfig {
-  /** Database connection string or path */
-  connectionString: string;
-  /** Create database/tables if they don't exist */
-  create?: boolean;
-}
-
-/**
  * HistoryBackendFactory interface
  *
  * Factory pattern for creating HistoryWithOperations instances.
@@ -119,14 +107,42 @@ export interface HistoryBackendFactory<TConfig extends BaseBackendConfig = BaseB
 }
 
 /**
- * Union type for all backend configurations
+ * The config each backend type of `createHistory` takes, by type name.
+ *
+ * Backend packages add their type with module augmentation, which is how
+ * `@statewalker/vcs-store-sql` adds `"sql"`:
+ *
+ * ```typescript
+ * declare module "@statewalker/vcs-core" {
+ *   interface HistoryBackendConfigs {
+ *     sql: SQLStorageBackendConfig;
+ *   }
+ * }
+ * ```
+ *
+ * A type in this map can still be unregistered at run time:
+ * `createHistory` then throws `Unknown history backend type`.
  */
-export type BackendConfigType = GitFilesBackendConfig | MemoryBackendConfig | SQLBackendConfig;
+export interface HistoryBackendConfigs {
+  "git-files": GitFilesBackendConfig;
+  memory: MemoryBackendConfig;
+}
 
 /**
- * Backend type identifiers for the registry
+ * Union type for all backend configurations
  */
-export type HistoryBackendType = "git-files" | "memory" | "sql" | "kv";
+export type BackendConfigType = HistoryBackendConfigs[HistoryBackendType];
+
+/**
+ * Backend type identifiers for the registry: the keys of
+ * {@link HistoryBackendConfigs}
+ */
+export type HistoryBackendType = keyof HistoryBackendConfigs;
+
+/** The factory function registered for a backend type */
+export type HistoryBackendFactoryFunction<T extends HistoryBackendType = HistoryBackendType> = (
+  config: HistoryBackendConfigs[T],
+) => Promise<HistoryWithOperations>;
 
 /**
  * Registry of history backend factories
@@ -136,7 +152,7 @@ export type HistoryBackendType = "git-files" | "memory" | "sql" | "kv";
  */
 const historyBackendFactories = new Map<
   HistoryBackendType,
-  (config: BaseBackendConfig) => Promise<HistoryWithOperations>
+  (config: BackendConfigType) => Promise<HistoryWithOperations>
 >();
 
 /**
@@ -145,8 +161,8 @@ const historyBackendFactories = new Map<
  * Factory function for creating HistoryWithOperations instances.
  * The instance is NOT initialized - call initialize() before use.
  *
- * @param type Backend type: "git-files" | "memory" | "sql" | "kv"
- * @param config Backend-specific configuration
+ * @param type Backend type, a key of {@link HistoryBackendConfigs}
+ * @param config The configuration that backend type takes
  * @returns HistoryWithOperations instance (not yet initialized)
  * @throws Error if backend type is not registered
  *
@@ -160,9 +176,9 @@ const historyBackendFactories = new Map<
  * await history.close();
  * ```
  */
-export async function createHistory(
-  type: HistoryBackendType,
-  config: BaseBackendConfig,
+export async function createHistory<T extends HistoryBackendType>(
+  type: T,
+  config: HistoryBackendConfigs[T],
 ): Promise<HistoryWithOperations> {
   const factory = historyBackendFactories.get(type);
   if (!factory) {
@@ -184,16 +200,25 @@ export async function createHistory(
  *
  * @example
  * ```typescript
+ * declare module "@statewalker/vcs-core" {
+ *   interface HistoryBackendConfigs {
+ *     custom: CustomBackendConfig;
+ *   }
+ * }
+ *
  * registerHistoryBackendFactory("custom", async (config) => {
- *   return createCustomHistory(config);
+ *   return createCustomHistory(config); // config: CustomBackendConfig
  * });
  * ```
  */
-export function registerHistoryBackendFactory(
-  type: HistoryBackendType,
-  factory: (config: BaseBackendConfig) => Promise<HistoryWithOperations>,
+export function registerHistoryBackendFactory<T extends HistoryBackendType>(
+  type: T,
+  factory: HistoryBackendFactoryFunction<T>,
 ): void {
-  historyBackendFactories.set(type, factory);
+  historyBackendFactories.set(
+    type,
+    factory as (config: BackendConfigType) => Promise<HistoryWithOperations>,
+  );
 }
 
 /**
