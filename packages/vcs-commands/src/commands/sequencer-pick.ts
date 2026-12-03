@@ -34,17 +34,15 @@ import {
 import { UNMERGED_FILES_MESSAGE } from "./merge-command.js";
 import { conflictStyleOf } from "./merge-config.js";
 import { ortConfigOptions } from "./merge-drivers.js";
+import { type MergeResolveRun, mergeResolveTree } from "./merge-resolve.js";
 import { parseStrategyOptions, strategyOrtOptions } from "./merge-strategy-options.js";
 import {
   conflictsComment,
   FlatTreeCache,
-  flatTree,
-  indexChanges,
   indexChangesFromTree,
   type MergeWriteContext,
   type OperationState,
   readIndex,
-  storeFlatTree,
   storeFlatTreeOver,
   subjectOf,
   switchTrees,
@@ -52,7 +50,6 @@ import {
   writeIndexAsTree,
 } from "./merge-support.js";
 import { commentPrefixOf, stripspace } from "./message-cleanup.js";
-import { octopusMerge } from "./octopus-merge.js";
 import { type OrtConflict, ortResultEntries } from "./ort-merge.js";
 import { mergeStoredTrees, storedBase } from "./ort-recursive.js";
 import { reflogLine, reflogMessages, updateHead } from "./reflog-messages.js";
@@ -123,6 +120,8 @@ export interface SequencerDeps extends MergeWriteContext {
    * `repo_rerere`) and after a commit made in process for `--continue` (git's `git commit`)
    */
   rerereOutput?: string[];
+  /** `git merge-resolve` for `-s resolve` picks (see {@link PickMergeContext.mergeResolve}) */
+  mergeResolve?: (argv: readonly string[]) => Promise<MergeResolveRun>;
 }
 
 /** The `git commit` the sequencer runs (see {@link SequencerDeps.gitCommit}). */
@@ -611,19 +610,22 @@ export class PickSequencer {
         ...(this.compatibility === "2.43" ? [] : [`fatal: ${name} failed`]),
       ];
       await this.rerere();
-      return this.fail(lines.join("\n"), merged.output ?? []);
+      output.push(...(merged.output ?? []));
+      return this.fail(lines.join("\n"), output);
     }
     const { treeId, conflicts, clean } = merged;
-    // only the paths HEAD and the result differ on are switched
-    const delta = merged.delta ?? (await treeDelta(deps.trees, headTreeId, treeId));
-    const refused = await switchTrees(deps, delta.from, delta.to, {
-      action: "merge",
-      operation: name,
-      conflicts,
-      ...(merged.delta ? {} : { targetTree: treeId }),
-    });
-    if (refused) {
-      return this.fail(`${refused.message}\nfatal: ${name} failed`, merged.refusedOutput ?? []);
+    if (!merged.applied) {
+      // only the paths HEAD and the result differ on are switched
+      const delta = merged.delta ?? (await treeDelta(deps.trees, headTreeId, treeId));
+      const refused = await switchTrees(deps, delta.from, delta.to, {
+        action: "merge",
+        operation: name,
+        conflicts,
+        ...(merged.delta ? {} : { targetTree: treeId }),
+      });
+      if (refused) {
+        return this.fail(`${refused.message}\nfatal: ${name} failed`, merged.refusedOutput ?? []);
+      }
     }
     output.push(...merged.messages);
     // merge-ort records its result tree (git-merge-resolve does not)
@@ -632,7 +634,9 @@ export class PickSequencer {
     const message = await this.messageFor(action, item.id, commit, parentId);
 
     if (conflicts.length > 0 || !clean) {
-      const paths = [...new Set(conflicts.map((c) => c.stagePath))].sort(compareGitPaths);
+      const paths = merged.applied
+        ? merged.conflictPaths
+        : [...new Set(conflicts.map((c) => c.stagePath))].sort(compareGitPaths);
       // git records REVERT_HEAD for a revert -n too (do_pick_commit), never CHERRY_PICK_HEAD
       if (!flags.noCommit || action === "revert") {
         await deps.state.setRef(HEAD_REF[action], item.id);
@@ -664,6 +668,18 @@ export class PickSequencer {
             `hint: To abort and get back to the state before "git ${name}",`,
             `hint: run "git ${name} --abort".`,
           ];
+      // print_advice's advise_if_enabled(ADVICE_MERGE_CONFLICT): git 2.5x tells how to turn
+      // the hint off, and `advice.mergeConflict=false` drops it (2.43 always prints it)
+      if (this.compatibility !== "2.43") {
+        const adviceSetting = this.config("advice.mergeConflict");
+        if (adviceSetting === undefined) {
+          advice.push(
+            'hint: Disable this message with "git config set advice.mergeConflict false"',
+          );
+        } else if (!(parseGitBool(adviceSetting) ?? true)) {
+          advice.length = 0;
+        }
+      }
       // do_pick_commit: rerere records the conflicts or replays a recorded resolution
       await this.rerere();
       return {
@@ -687,7 +703,7 @@ export class PickSequencer {
 
     // allow_empty: a result equal to HEAD's tree is committed (1), dropped (2) or stops (0)
     let allow: 0 | 1 | 2 = 0;
-    if (treeId === headTree) {
+    if (treeId === headTree && !merged.writeTreeErrors) {
       const firstParentTree = commit.parents[0]
         ? await deps.commits.getTree(commit.parents[0])
         : format.emptyTreeId;
@@ -711,6 +727,18 @@ export class PickSequencer {
     }
     if (flags.noCommit) {
       return { status: "ok", newHead: headId, picked: [item.id], output };
+    }
+    if (merged.writeTreeErrors) {
+      // do_commit's try_to_commit cannot write the index as a tree (a file and a directory
+      // of one name): CHERRY_PICK_HEAD and MERGE_MSG stay, the sequencer dies
+      return this.fail(
+        [
+          ...merged.writeTreeErrors,
+          "error: git write-tree failed to write a tree",
+          `fatal: ${name} failed`,
+        ].join("\n"),
+        output,
+      );
     }
     if (treeId === headTree && allow === 0) {
       // nothing to commit: try_to_commit leaves it to `git commit`, which stops, the pick in
@@ -1442,6 +1470,11 @@ export interface PickMergeContext {
   commits: CommandCommits;
   flats: FlatTreeCache;
   abbreviate: (id: ObjectId) => Promise<string>;
+  /**
+   * `git merge-resolve <argv>...` run for the command picking ({@link runGitMergeResolve}
+   * with HEAD's tree for its index check); without it `-s resolve` is refused
+   */
+  mergeResolve?: (argv: readonly string[]) => Promise<MergeResolveRun>;
 }
 
 /** The pick {@link mergePickChange} merges. */
@@ -1488,6 +1521,16 @@ export type PickMergeResult =
       delta?: { from: Map<string, CheckedEntry>; to: Map<string, CheckedEntry> };
       /** What was printed before a refused switch */
       refusedOutput?: string[];
+      /**
+       * The strategy wrote the index and worktree itself (git-merge-resolve): nothing to
+       * switch, `conflictPaths` are the index's unmerged paths
+       */
+      applied?: boolean;
+      /**
+       * The index the strategy left cannot be written as a tree (verify_cache's lines: a file
+       * and a directory of one name); `treeId` is then HEAD's
+       */
+      writeTreeErrors?: string[];
     }
   | {
       failed: string;
@@ -1513,42 +1556,44 @@ export async function mergePickChange(
     strategy === "recursive" ||
     strategy === "ort" ||
     p.action === "revert";
-  if (!ort && strategy === "resolve" && p.headId) {
-    // git-merge-resolve refuses an index that differs from HEAD's commit (`git diff-index
-    // --cached HEAD`), whatever tree the sequencer merges onto (`--no-commit`: the index's)
-    const headFlat = await flatTree(ctx.trees, p.headTreeId);
-    const headCommitFlat = await flatTree(ctx.trees, await ctx.commits.getTree(p.headId));
-    const { index } = await readIndex(ctx.staging);
-    const outcome = await octopusMerge(
-      {
-        commits: ctx.commits,
-        trees: ctx.trees,
-        blobs: ctx.blobs,
-        style: conflictStyleOf(ctx.workingCopy),
-      },
-      p.headId,
-      [{ id: p.pickId, name: p.pickId }],
-      indexChanges(index, headCommitFlat),
-      { resolve: true, bases: p.parentId ? [p.parentId] : [] },
-    );
-    if (outcome.status === 2) {
-      // the strategy did not handle the merge: do_pick_commit's "could not apply" (no hints)
-      return { failed: outcome.errors.join("\n"), strategyFailed: true, output: outcome.output };
+  if (!ort && strategy === "resolve") {
+    if (!ctx.mergeResolve) {
+      return { failed: "fatal: merge strategy 'resolve' is not supported here" };
     }
-    const target = new Map(outcome.index);
-    for (const [path, entry] of outcome.worktree) target.set(path, entry);
-    const treeId = await storeFlatTree(ctx.trees, outcome.index);
+    // try_merge_command: `git merge-resolve --<xopt>... <base> -- <head> <commit>`, the base
+    // the picked commit's parent (merge_argument: the empty tree for a root), the head the
+    // commit's tree it merges onto (HEAD, the index's tree with --no-commit, the empty tree
+    // of an unborn branch: read-tree reads a commit and its tree alike)
+    const format = objectFormatOf(ctx.workingCopy.history);
+    const favor = p.favor === "ours" || p.favor === "theirs" ? [p.favor] : [];
+    const run = await ctx.mergeResolve([
+      ...[...favor, ...p.xopts].map((x) => `--${x}`),
+      p.parentId ?? format.emptyTreeId,
+      "--",
+      p.headTreeId ?? format.emptyTreeId,
+      p.pickId,
+    ]);
+    if (run.exitCode === 2) {
+      // the strategy did not handle the merge: do_pick_commit's "could not apply"
+      return {
+        failed: run.stderr.join("\n"),
+        strategyFailed: true,
+        output: run.stdout,
+      };
+    }
+    const tree = run.exitCode === 0 ? await mergeResolveTree(ctx.workingCopy, run) : undefined;
     return {
-      treeId,
-      conflicts: outcome.conflicts,
-      conflictPaths: outcome.conflicts.map((c) => c.stagePath),
-      clean: outcome.status === 0,
-      messages: outcome.output,
-      errors: outcome.errors,
+      // with conflicts the tree is not looked at (the pick stops)
+      treeId: tree && "treeId" in tree ? tree.treeId : (p.headTreeId ?? format.emptyTreeId),
+      ...(tree && "errors" in tree ? { writeTreeErrors: tree.errors } : {}),
+      conflicts: [],
+      conflictPaths: run.conflicts,
+      clean: run.exitCode === 0,
+      messages: run.stdout,
+      errors: run.stderr,
       autoMerge: false,
       external: true,
-      delta: { from: headFlat, to: target },
-      refusedOutput: outcome.output.slice(0, outcome.steps[0]?.output ?? 0),
+      applied: true,
     };
   }
   if (!ort && strategy !== "subtree") {
@@ -1599,9 +1644,11 @@ export async function mergePickChange(
     conflictPaths: [...merge.conflicts.keys()],
     clean: merge.clean,
     messages: merge.messages,
-    // merge-subtree runs as a child: git 2.5x's (merge-ort's merge_switch_to_result) records
-    // AUTO_MERGE, 2.43's (merge-recursive) never
-    autoMerge: ort || p.compatibility !== "2.43",
+    // merge-ort records AUTO_MERGE (merge_switch_to_result); git 2.43's do_recursive_merge
+    // runs merge-ort only without a strategy or for `ort` (merge-recursive, which records
+    // none, for `recursive` and a revert's other strategies) and merge-subtree as
+    // merge-recursive too
+    autoMerge: p.compatibility !== "2.43" || strategy === undefined || strategy === "ort",
     external: !ort,
   };
 }

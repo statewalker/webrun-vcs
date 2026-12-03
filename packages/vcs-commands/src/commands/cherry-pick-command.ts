@@ -9,6 +9,7 @@ import { type CherryPickResult, CherryPickStatus } from "../results/cherry-pick-
 import { type ContentMergeStrategy, MergeStrategy } from "../results/merge-result.js";
 import { CommitCommand, type CommitEditor } from "./commit-command.js";
 import { favorOf } from "./merge-command.js";
+import { headTreeOf, runGitMergeResolve } from "./merge-resolve.js";
 import { OperationState } from "./merge-support.js";
 import { CleanupMode } from "./message-cleanup.js";
 import {
@@ -473,6 +474,18 @@ export class CherryPickCommand extends GitCommand<CherryPickResult> {
         hooks: this.hooks,
         gitCommit: (mode) => this.gitCommit(mode),
         rerereOutput: this.rerereLines,
+        mergeResolve: async (argv) =>
+          runGitMergeResolve(
+            {
+              owner: this,
+              workingCopy: this.workingCopy,
+              staging: this.staging,
+              trees: this.trees,
+              headTree: await headTreeOf(this.refsStore, this.commits),
+              compatibility: this.compatibility ?? this.gitCompatibility(),
+            },
+            argv,
+          ),
       },
       {
         action: "pick",
