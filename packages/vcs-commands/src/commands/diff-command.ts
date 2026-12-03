@@ -1,4 +1,5 @@
 import {
+  BlobNotFoundError,
   type FileModeValue,
   type ObjectId,
   type TreeEntry,
@@ -1498,6 +1499,10 @@ export class DiffCommand extends GitCommand<DiffEntry[]> {
    * the diff queue, as a `DIFF_FORMAT_CALLBACK` consumer sees it): an unmerged path as a
    * file with `isUnmerged` and no counts, followed by what the diff holds for it besides.
    * No renames unless {@link setRenames} asks, no textconv.
+   *
+   * Nothing is prefetched (diffcore_std prefetches for no callback consumer): each blob is
+   * read on its own, lazily fetched one at a time in a partial clone, and one still absent
+   * then is git's death, `fatal: unable to read <id>` (a {@link GitApiError}, exit 128).
    */
   async callDiffstat(): Promise<DiffstatFile[]> {
     this.checkCallable();
@@ -1523,7 +1528,17 @@ export class DiffCommand extends GitCommand<DiffEntry[]> {
           added: 0,
           deleted: 0,
         });
-      } else files.push(...(await computeDiffstat([diffEntryToPair(entry, this.blobs)], options)));
+      } else {
+        try {
+          files.push(...(await computeDiffstat([diffEntryToPair(entry, this.blobs)], options)));
+        } catch (error) {
+          // diff_populate_filespec's die
+          if (error instanceof BlobNotFoundError) {
+            throw new GitApiError(`fatal: unable to read ${error.objectId}`);
+          }
+          throw error;
+        }
+      }
     }
     return files;
   }
