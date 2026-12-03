@@ -28,6 +28,16 @@
  * Like git without a commit-graph, step 2 trusts committer times: a pushed commit dated far in
  * the past, on top of a commit that is not a ref tip, makes it walk the history down to that
  * date.
+ *
+ * An object found absent is not always missing, as rev-list reads it:
+ *
+ * - every tree and blob the trees of the edge commits name (the existing parents of the new
+ *   commits) is taken as present, absent or not (rev-list's `mark_edges_uninteresting`: their
+ *   trees are marked uninteresting whole, an absent subtree's contents skipped). Only the exact
+ *   walk knows the edges, so step 1 hands an absent object over to it;
+ * - with {@link ConnectivityOptions.isPromisorObject} (receive-pack in a repository with a
+ *   promisor remote: `--exclude-promisor-objects`), an absent promisor object (a tip, a
+ *   parent, a tree or a blob) is not followed.
  */
 
 import type {
@@ -61,6 +71,13 @@ export interface ConnectivityOptions {
    * `--exclude-promisor-objects`, narrowed to what the filter omits)
    */
   promised?: PromisedKinds;
+  /**
+   * git's `is_promisor_object` where rev-list runs with `--exclude-promisor-objects`
+   * (receive-pack's `check_connected` in a repository with a promisor remote): an absent
+   * object it answers true for (a tip or a tag's target, a parent, a tree, a blob) is not
+   * missing, and is not followed. Asked only of absent objects; it must not fetch.
+   */
+  isPromisorObject?: (id: string) => Promise<boolean>;
 }
 
 /** The kinds of objects a partial clone filter may leave out. */
@@ -208,7 +225,16 @@ export class PushConnectivity {
     this.known = new Set(known);
     this.shallow = options.shallow ?? new Set();
     this.budget = options.firstStepBudget ?? DEFAULT_FIRST_STEP_BUDGET;
-    this.checker = new ObjectChecker(repository, options.promised);
+    this.isPromisorObject = options.isPromisorObject;
+    this.checker = new ObjectChecker(repository, options.promised, options.isPromisorObject);
+  }
+
+  private readonly isPromisorObject?: (id: string) => Promise<boolean>;
+
+  /** Whether `oid`, which did not read as a commit, is an absent promisor object. */
+  private async promisedCommit(oid: string): Promise<boolean> {
+    if (!this.isPromisorObject || (await this.repository.has(oid))) return false;
+    return this.isPromisorObject(oid).catch(() => false);
   }
 
   /** Analyzes the push of `tips` (any object ids). */
@@ -247,6 +273,15 @@ export class PushConnectivity {
     }
     if (exact) {
       this.nodes = await this.exactNewCommits(roots);
+      // what the edge commits' trees name is present (mark_edges_uninteresting): decisions
+      // step 1 took without them are taken again
+      this.checker.startExactPass(() => this.edgeObjects());
+      for (const tip of unique) {
+        if (direct.get(tip) === undefined) continue;
+        const result = await this.checker.checkObject(tip);
+        direct.set(tip, result.missing);
+        if (result.commit) this.commitOf.set(tip, result.commit);
+      }
       await this.checkTrees();
     }
     for (const tip of unique) {
@@ -368,6 +403,43 @@ export class PushConnectivity {
     return info;
   }
 
+  /** The trees and blobs the trees of the edge commits name, recursively (computed once). */
+  private edges?: Promise<Set<string>>;
+
+  /**
+   * rev-list's `mark_edges_uninteresting` (without sparse trees): the parents of the new
+   * commits that are not new are edges, and every tree and blob their trees name is marked
+   * uninteresting (an absent subtree is marked, its contents skipped; gitlinks skipped).
+   */
+  private edgeObjects(): Promise<Set<string>> {
+    this.edges ??= (async () => {
+      const out = new Set<string>();
+      const edgeCommits = new Set<string>();
+      for (const node of this.nodes.values()) {
+        for (const p of node.parents) if (!this.nodes.has(p)) edgeCommits.add(p);
+      }
+      const stack: string[] = [];
+      for (const commit of edgeCommits) {
+        const tree = (await this.info(commit))?.tree;
+        if (tree) stack.push(tree);
+      }
+      while (stack.length > 0) {
+        const tree = stack.pop() as string;
+        if (out.has(tree)) continue;
+        out.add(tree);
+        const entries = await this.repository.getTreeEntries?.(tree);
+        for (const entry of entries ?? []) {
+          const kind = entry.mode & MODE_TYPE_MASK;
+          if (kind === MODE_GITLINK) continue;
+          if (kind === MODE_TREE) stack.push(entry.id);
+          else out.add(entry.id);
+        }
+      }
+      return out;
+    })();
+    return this.edges;
+  }
+
   private parentsOf(oid: string, info: CommitGraphInfo): string[] {
     return this.shallow.has(oid) ? [] : info.parents;
   }
@@ -385,6 +457,8 @@ export class PushConnectivity {
       if (nodes.size >= this.budget) return undefined;
       const info = await this.info(oid);
       if (!info) {
+        // an absent promisor commit is not followed (--exclude-promisor-objects)
+        if (await this.promisedCommit(oid)) continue;
         nodes.set(oid, { oid, missing: true, parents: [] });
         continue;
       }
@@ -428,6 +502,8 @@ export class PushConnectivity {
       if (!info) {
         // an existing ref on a broken commit does not hold the push back
         if (uninteresting) return;
+        // nor does an absent promisor commit (--exclude-promisor-objects)
+        if (await this.promisedCommit(oid)) return;
         const c: PaintedCommit = {
           oid,
           time: 0,
@@ -521,10 +597,33 @@ class ObjectChecker {
   /** What each object found missing was expected to be */
   private readonly kinds = new Map<string, "object" | "tree" | "blob">();
 
+  /** The objects the edge commits' trees name, once the exact walk knows the edges */
+  private edgeObjects?: () => Promise<ReadonlySet<string>>;
+
   constructor(
     private readonly repository: RepositoryFacade,
     private readonly promised?: PromisedKinds,
+    private readonly isPromisorObject?: (id: string) => Promise<boolean>,
   ) {}
+
+  /**
+   * The exact walk starts: absent objects `edgeObjects` names are present from now on, and
+   * the trees found broken before are checked again.
+   */
+  startExactPass(edgeObjects: () => Promise<ReadonlySet<string>>): void {
+    this.edgeObjects = edgeObjects;
+    this.brokenTrees.clear();
+  }
+
+  /**
+   * Whether `id`, found absent, counts as present: an edge commit's tree names it, or it is a
+   * promisor object (`--exclude-promisor-objects`).
+   */
+  private async absentAccepted(id: string): Promise<boolean> {
+    if (this.edgeObjects && (await this.edgeObjects()).has(id)) return true;
+    if (!this.isPromisorObject) return false;
+    return this.isPromisorObject(id).catch(() => false);
+  }
 
   /** Records `id` as a missing tip. */
   markMissing(id: string): void {
@@ -545,6 +644,16 @@ class ObjectChecker {
     let want: GitObjectTypeName | undefined;
     for (let depth = 0; depth < 64; depth++) {
       const type = await this.repository.getObjectType?.(oid);
+      // an absent promisor object is not followed (get_reference, --exclude-promisor-objects)
+      if (
+        !type &&
+        this.isPromisorObject &&
+        !(await this.repository.has(oid)) &&
+        (await this.isPromisorObject(oid).catch(() => false))
+      ) {
+        this.checked.add(oid);
+        return {};
+      }
       if (!type || (want !== undefined && type !== want)) {
         this.kinds.set(oid, "object");
         return { missing: oid };
@@ -577,10 +686,13 @@ class ObjectChecker {
     if (known !== undefined) return known;
     const entries = await this.repository.getTreeEntries?.(tree);
     if (!entries) {
-      // a tree the filter left out (absent, not of another type): promised
-      if (this.promised?.tree && !(await this.repository.has(tree))) {
-        this.checked.add(tree);
-        return undefined;
+      // a tree the filter left out (absent, not of another type): promised; an edge's or a
+      // promisor object
+      if (!(await this.repository.has(tree))) {
+        if (this.promised?.tree || (await this.absentAccepted(tree))) {
+          this.checked.add(tree);
+          return undefined;
+        }
       }
       this.brokenTrees.set(tree, tree);
       if (!this.kinds.has(tree)) this.kinds.set(tree, "tree");
@@ -603,8 +715,8 @@ class ObjectChecker {
         missing = await this.checkTree(entry.id, baseTree);
       } else if (!this.checked.has(entry.id)) {
         if (this.missing.has(entry.id) || !(await this.repository.has(entry.id))) {
-          if (this.promised?.blob) {
-            // a blob the filter left out: promised
+          if (this.promised?.blob || (await this.absentAccepted(entry.id))) {
+            // a blob the filter left out (promised), an edge's or a promisor object
             this.checked.add(entry.id);
             continue;
           }

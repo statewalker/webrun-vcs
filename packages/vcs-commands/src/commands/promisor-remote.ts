@@ -38,7 +38,7 @@ import {
   unpackLimitOf,
 } from "@statewalker/vcs-transport";
 import { parseGitBool } from "@statewalker/vcs-utils";
-import type { WorkingCopy } from "@statewalker/vcs-working-tree";
+import type { OpenedRepositoryConfig, WorkingCopy } from "@statewalker/vcs-working-tree";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import { hostEnvironmentOf } from "./git-ident.js";
 import { httpClientSettingsOf } from "./http-config.js";
@@ -125,6 +125,30 @@ export function registerPartialClone(
 /** git's `repo_has_promisor_remote`. */
 export function hasPromisorRemote(store: RemoteConfigStore): boolean {
   return promisorRemotes(store).length > 0;
+}
+
+/**
+ * git's `repo_has_promisor_remote` for an opened repository (a served or pushed-to one), read
+ * from its configuration as promisor_remote_config reads it: a `remote.<name>.promisor` that
+ * is true (any of them), a valued `remote.<name>.partialclonefilter`, or a non-empty
+ * `extensions.partialClone`.
+ */
+export function openedHasPromisorRemote(config: OpenedRepositoryConfig | undefined): boolean {
+  for (const { key, value } of config?.list() ?? []) {
+    const lower = key.toLowerCase();
+    if (lower === "extensions.partialclone") {
+      if (value) return true;
+      continue;
+    }
+    if (!lower.startsWith("remote.")) continue;
+    const dot = lower.lastIndexOf(".");
+    if (dot <= "remote.".length) continue;
+    const subkey = lower.slice(dot + 1);
+    // a variable without `=` is true, as git_config_bool reads it
+    if (subkey === "promisor" && (value === null || parseGitBool(value) === true)) return true;
+    if (subkey === "partialclonefilter" && value !== null) return true;
+  }
+  return false;
 }
 
 /** How {@link createPromisorFetcher} reaches the promisor remotes. */
