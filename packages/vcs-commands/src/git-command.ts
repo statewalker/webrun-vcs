@@ -760,10 +760,13 @@ export abstract class GitCommand<T> {
 
   /**
    * Runs this command's batch fetches in `source`'s promisor run (statewalker/webrun-vcs#845):
-   * a command git runs in the same process (log's diff per commit, checkout's stash), so the
-   * once-per-process `lazy fetching disabled` warning is given once for both. A command git
-   * runs as a child process (`git merge` from pull, `git checkout` from bisect) keeps a run of
-   * its own, as does one over another store (a submodule's).
+   * a command git runs in the same process (log's diff per commit, status's verbose diff), so
+   * the once-per-process `lazy fetching disabled` warning is given once for both. A child git
+   * runs as a process of its own (bisect's `git checkout`, checkout's `git stash create`) is
+   * not linked and keeps a run of its own, as does one over another store (a submodule's).
+   * `shareHooksOf`, `configureChild` and `shareReadsOf` link too, whatever git does: pull's
+   * `git merge`/`git fetch` and cherry-pick's `git commit` share the parent's run, a known
+   * difference that only an output after a refused batch fetch would show.
    */
   sharePromisorRunOf(source: GitCommand<unknown>): this {
     if (source === this) return this;

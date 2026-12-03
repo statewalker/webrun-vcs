@@ -894,7 +894,6 @@ class AddInteractiveSession extends GitCommand<AddInteractiveResult> {
       // `git diff -p --cached [--unified=<n>] [--inter-hunk-context=<n>] <HEAD> -- <paths>`
       const { context, interHunkContext } = this.options;
       const diff = new DiffCommand(this.workingCopy)
-        .sharePromisorRunOf(this)
         .setCached(true)
         .setOldTree(head ?? this.objectFormat.emptyTreeId)
         .setPathspec(this.chosen());
