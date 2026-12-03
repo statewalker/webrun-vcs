@@ -190,7 +190,7 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
         // stage at the path is the side's deletion (\`git rm\`)
         const entry = stages?.get(path)?.[resolution];
         if ((entry !== undefined) !== stageListOf(c.entries, resolution).includes(path)) {
-          // the merge made again disagrees with what replay recorded (the configuration changed)
+          // the merge made again disagrees with what replay recorded (its configuration or drivers changed)
           throw new ConflictResolveError(
             `cannot take ${resolution} for '${path}': the merge no longer gives the stages ${c.id} records; resolve it with a blob`,
           );
@@ -287,9 +287,10 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
   private async stagesOf(c: ConflictedCommit): Promise<Map<string, OrtConflict>> {
     const trees = this.trees;
     // replay's labels name the paths merge-ort moves an entry to (\`<path>~<label>\`): ours is
-    // the parent's abbreviation, theirs the original pick's, which the commit does not keep
+    // the parent's abbreviation (its length may have grown since), theirs the original pick's,
+    // which the commit does not keep; both are made again as names no path holds and matched to
+    // the recorded paths after
     const parent = /^parent ([0-9a-f]+)$/m.exec(c.header)?.[1];
-    const oursLabel = parent ? await this.abbreviateObjectId(parent as ObjectId) : "ours";
     const merge = await mergeStoredTrees(
       { trees, blobs: this.blobs },
       storedBase(c.base, "base", () => flatTree(trees, c.base)),
@@ -297,24 +298,32 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
       c.theirs,
       {
         ...replayMergeOptions(this.workingCopy, this.worktreeOrNone(), this.mergeDriverCommands),
-        oursLabel,
+        oursLabel: OURS_LABEL,
         theirsLabel: THEIRS_LABEL,
         baseLabel: "base",
       },
     );
     const out = new Map<string, OrtConflict>();
-    const moved: OrtConflict[] = [];
+    const moved: { conflict: OrtConflict; path: string; ours: boolean }[] = [];
     for (const conflict of merge.conflicts.values()) {
-      if (conflict.stagePath.includes(`~${THEIRS_LABEL}`)) moved.push(conflict);
+      const at = movedAt(conflict.stagePath);
+      if (at) moved.push({ conflict, ...at });
       else out.set(conflict.stagePath, conflict);
     }
-    // a path moved under their label: the recorded \`<path>~<label>\` no other stage claims
+    // a moved path: the recorded \`<path>~<label>[_<n>]\` of that side no other stage claims (a
+    // git label holds no \`~\` or \`/\`; ours names the parent, theirs does not)
     const recorded = conflictedPaths(c.entries).filter((p) => !out.has(p));
-    for (const conflict of moved) {
-      const prefix = `${conflict.stagePath.slice(0, conflict.stagePath.indexOf(`~${THEIRS_LABEL}`))}~`;
-      const candidates = recorded.filter(
-        (p) => p.startsWith(prefix) && !p.includes("/", prefix.length),
-      );
+    for (const { conflict, path, ours } of moved) {
+      const prefix = `${path}~`;
+      const candidates = recorded.filter((p) => {
+        if (!p.startsWith(prefix)) return false;
+        const rest = p.slice(prefix.length);
+        if (rest.includes("/") || rest.includes("~")) return false;
+        const label = rest.replace(/_\d+$/, "");
+        const namesParent =
+          parent !== undefined && /^[0-9a-f]{4,}$/.test(label) && parent.startsWith(label);
+        return namesParent === ours;
+      });
       if (candidates.length === 1) out.set(candidates[0] as string, conflict);
     }
     return out;
@@ -426,8 +435,21 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
   }
 }
 
-/** Their label in a merge made again: a name no path holds, matched to the recorded one after. */
+/** The labels of a merge made again: names no path holds, matched to the recorded ones after. */
+const OURS_LABEL = "\u0001ours";
 const THEIRS_LABEL = "\u0001theirs";
+
+/** The path a stage path of a merge made again was moved from, and whether ours moved it. */
+function movedAt(stagePath: string): { path: string; ours: boolean } | undefined {
+  for (const [label, ours] of [
+    [OURS_LABEL, true],
+    [THEIRS_LABEL, false],
+  ] as const) {
+    const at = stagePath.indexOf(`~${label}`);
+    if (at >= 0) return { path: stagePath.slice(0, at), ours };
+  }
+  return undefined;
+}
 
 /** Whether a resolution takes a stage (rather than a given blob). */
 function needsStages(resolutions: Map<string, ConflictResolution>): boolean {

@@ -674,7 +674,45 @@ mkdir d && printf 'inner\\n' >d/f && git add d && git commit -qm O`,
       paths: undefined,
       pattern: "d~.*",
     },
-  ]) {
+    {
+      // ours is moved (\`d~<parent>\`); a longer core.abbrev after the replay must not lose it
+      title:
+        "a directory/file conflict (ours has the file, theirs a directory) after core.abbrev grew",
+      setup: `
+git switch -q -c x A
+git commit -q --allow-empty -m R0
+git switch -q -c x-topic
+mkdir d && printf 'inner\\n' >d/f && git add d && git commit -qm P && git tag P
+git switch -q x
+printf 'file\\n' >d && git add d && git commit -qm O`,
+      paths: undefined,
+      pattern: "d~.*",
+      afterReplay: "git config core.abbrev 12",
+    },
+    {
+      // two moved paths share the prefix \`a~\`: \`a~<label>\` and \`a~x~<label>\`
+      title: "a directory/file conflict whose moved name prefixes another's",
+      setup: `
+git switch -q -c x A
+git commit -q --allow-empty -m R0
+git switch -q -c x-topic
+printf 'a\\n' >a && printf 'ax\\n' >a~x && git add a a~x && git commit -qm P && git tag P
+git switch -q x
+mkdir a a~x && printf 'i\\n' >a/f && printf 'j\\n' >a~x/f && git add a a~x && git commit -qm O`,
+      paths: undefined,
+      count: 2,
+      pattern: "a~[^~/]*",
+      others: ["a~x~[^~/]*"],
+    },
+  ] as {
+    title: string;
+    setup: string;
+    paths: string[] | undefined;
+    pattern: string;
+    count?: number;
+    others?: string[];
+    afterReplay?: string;
+  }[]) {
     for (const [side, stage] of SIDES) {
       it(`resolves ${scenario.title} with ${side} as native git does`, async () => {
         const { dir, ours } = await copy();
@@ -685,23 +723,67 @@ mkdir d && printf 'inner\\n' >d/f && git add d && git commit -qm O`,
           .setOnto("x")
           .addRevision("x..x-topic")
           .call();
+        if (scenario.afterReplay) sh(dir, scenario.afterReplay);
         const tip = rev(dir, "x-topic");
         const { paths } = await (await ours()).conflictResolve().setCommit(tip).callList();
         if (scenario.paths) expect(paths).toEqual(scenario.paths);
-        expect(paths).toHaveLength(1);
-        const path = paths[0] as string;
-        expect(new RegExp(`^${scenario.pattern}$`).test(path)).toBe(true);
-        const done = await (await ours())
-          .conflictResolve()
-          .setCommit(tip)
-          .resolve(path, side)
-          .call();
+        expect(paths).toHaveLength(scenario.count ?? 1);
+        const matching = paths.filter((p) => new RegExp(`^${scenario.pattern}$`).test(p));
+        expect(matching).toHaveLength(1);
+        const path = matching[0] as string;
+        // the other conflicts (sharing the moved name's prefix) are resolved with the same side
+        const others = (scenario.others ?? []).map((pattern) => {
+          const found = paths.filter((p) => new RegExp(`^${pattern}$`).test(p));
+          expect(found).toHaveLength(1);
+          return { pattern, path: found[0] as string };
+        });
+        let command = (await ours()).conflictResolve().setCommit(tip).resolve(path, side);
+        for (const other of others) command = command.resolve(other.path, side);
+        const done = await command.call();
         expect(done.resolved).toBe(true);
-        expect(flatListing(dir, `${done.commit}^{tree}`)).toBe(
-          flatListing(dir, nativeResolution(dir, "x", "P", stageScript(scenario.pattern, stage))),
-        );
+        const script = [scenario.pattern, ...others.map((o) => o.pattern)]
+          .map((pattern) => stageScript(pattern, stage))
+          .join("\n");
+        const native = nativeResolution(dir, "x", "P", script);
+        expect(flatListing(dir, `${done.commit}^{tree}`)).toBe(flatListing(dir, native));
+        if (others.length === 0) {
+          // a stage taken keeps the recorded moved name (the listings above even labels out)
+          const nativeKeeps = path.includes("~")
+            ? /~<label>/.test(flatListing(dir, native))
+            : entryAt(dir, native, path) !== undefined;
+          expect(entryAt(dir, `${done.commit}^{tree}`, path) !== undefined).toBe(nativeKeeps);
+        }
         fsck(dir);
       });
     }
   }
+
+  it("refuses a side the merge made again no longer gives (merge.renames turned off), moving nothing", async () => {
+    const { dir, ours } = await copy();
+    sh(
+      dir,
+      `
+git switch -q -c x A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0
+git switch -q -c x-topic
+git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam P && git tag P
+git switch -q x
+sed -i 's/^10$/M/' r.txt && git commit -qam O
+git switch -q main`,
+    );
+    await (await ours())
+      .replay()
+      .setConflicts("keep")
+      .setOnto("x")
+      .addRevision("x..x-topic")
+      .call();
+    // without rename detection s.txt is theirs' plain addition: no stage 2, no conflict
+    sh(dir, "git config merge.renames false");
+    const before = git(dir, ["for-each-ref"]).stdout;
+    const tip = rev(dir, "x-topic");
+    await expect(
+      (await ours()).conflictResolve().setCommit(tip).resolve("s.txt", "ours").call(),
+    ).rejects.toThrow(ConflictResolveError);
+    expect(git(dir, ["for-each-ref"]).stdout).toBe(before);
+  });
 });
