@@ -137,8 +137,9 @@ export function mergeDriverCommandRunnerOf(hooks: HookSession): MergeDriverComma
           const fileName = tempName();
           const at = await hooks.fileAt(fileName);
           if (!at) return notRun(name, input);
-          await at.files.write(at.path, [content]);
+          // listed before the write, so a write failing halfway leaves no file behind
           temps.push({ name: fileName, files: at.files, path: at.path });
+          await at.files.write(at.path, [content]);
         }
         const [base, ours, theirs] = temps as [
           (typeof temps)[number],
