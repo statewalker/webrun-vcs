@@ -17,6 +17,7 @@
  * `report-status-v2`) or `fall-through` (receive-pack updates the ref itself after all).
  */
 
+import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 
 import { PktStream } from "../../fetch-client/pkt-stream.js";
@@ -123,8 +124,6 @@ export function procReceiveRefMatches(
 
 /** A push command as the proc-receive hook handles it. */
 export type ProcReceiveCommand = PushCommand;
-
-const encoder = new TextEncoder();
 
 function hasError(cmd: PushCommand): boolean {
   return cmd.result !== "NOT_ATTEMPTED";
@@ -368,7 +367,7 @@ export async function runProcReceive(
           break;
         }
         if (line === "flush") break;
-        const bytes = encoder.encode(line).length;
+        const bytes = encodeGitPath(line).length;
         if (bytes > 8 && line.startsWith("version=")) {
           version = atoi(line.slice(8));
           const nul = line.indexOf("\0");

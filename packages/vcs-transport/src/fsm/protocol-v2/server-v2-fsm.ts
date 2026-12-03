@@ -8,6 +8,7 @@
  */
 
 import { isValidRefName } from "@statewalker/vcs-core";
+import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { PktLineResult } from "../../api/transport-api.js";
 import type { ProcessContext } from "../../context/process-context.js";
 import { isRefHidden, visibleRefs } from "../../protocol/hidden-refs.js";
@@ -1138,7 +1139,7 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
         // git's packet_writer_error, then it dies: no newline, no flush; on band 3 (without
         // `ERR `) once the fetch asked for sideband-all
         if ((ctx.state as ServerV2State).fetchRequest?.sidebandAll) {
-          await ctx.transport.writeSideband(3, textEncoder.encode(errorMsg));
+          await ctx.transport.writeSideband(3, encodeGitPath(errorMsg));
         } else {
           await writeRaw(ctx, `ERR ${errorMsg}`);
         }
@@ -1197,8 +1198,6 @@ const V2_COMMANDS = new Set(["ls-refs", "fetch", "object-info", "bundle-uri"]);
 /** Object formats git knows (`object-format=` of a request). */
 const KNOWN_OBJECT_FORMATS = new Set(["sha1", "sha256"]);
 
-const textEncoder = new TextEncoder();
-
 /** The next argument line of the current command (a flush READ_COMMAND already read counts). */
 /** A pack stream that fails at once (pack-objects dying before it writes anything). */
 function failingStream(error: unknown): AsyncIterable<Uint8Array> {
@@ -1222,14 +1221,14 @@ async function readArgument(ctx: ProcessContext): Promise<PktLineResult> {
  */
 function writeFetchLine(ctx: ProcessContext, line: string): Promise<void> {
   if ((ctx.state as ServerV2State).fetchRequest?.sidebandAll) {
-    return ctx.transport.writeSideband(1, textEncoder.encode(`${line}\n`));
+    return ctx.transport.writeSideband(1, encodeGitPath(`${line}\n`));
   }
   return ctx.transport.writeLine(line);
 }
 
 /** A pkt-line written as git's `packet_writer_write` does: the text, no newline added. */
 function writeRaw(ctx: ProcessContext, text: string): Promise<void> {
-  return ctx.transport.writePktLine(textEncoder.encode(text));
+  return ctx.transport.writePktLine(encodeGitPath(text));
 }
 
 function advertisedCapabilities(ctx: ProcessContext): string[] {

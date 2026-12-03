@@ -31,6 +31,7 @@
  */
 
 import { isValidRefName, ObjectTooLargeError, type RefCommand } from "@statewalker/vcs-core";
+import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { RepositoryFacade, RepositoryQuarantine } from "../../api/repository-facade.js";
 import {
   getConfig,
@@ -316,7 +317,7 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
               return protocolError(ctx, "protocol error: got an unexpected packet");
             }
             // the lines as sent, their newlines kept (PACKET_READ_CHOMP_NEWLINE is off)
-            const text = new TextDecoder().decode(pkt.payload);
+            const text = decodeGitPath(pkt.payload);
             if (text === "push-cert-end\n") inCertificate = false;
             else certificate += text;
             if (certificate.length > certificateLimit) {
@@ -1437,7 +1438,7 @@ function receivedPushCertificate(
   state.pushCertificateInfo ??= (async () => {
     const settings = receivePackConfig(ctx).pushCertificates;
     const repository = getRepository(ctx);
-    const encoder = new TextEncoder();
+    const encoder = { encode: encodeGitPath };
     const id = await repository.writeBlob?.(encoder.encode(certificate)).catch(() => undefined);
     const end = signedTextEnd(certificate);
     const payload = certificate.slice(0, end);
