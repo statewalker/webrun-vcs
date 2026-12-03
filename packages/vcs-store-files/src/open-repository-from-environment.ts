@@ -86,6 +86,7 @@ export async function openRepositoryFromEnvironment(
     files,
     gitDir: setup.gitDir,
     indexFile: setup.indexFile,
+    ...(setup.indexFileName !== undefined ? { indexFileName: setup.indexFileName } : {}),
     history: backend.history,
     ...(setup.workTree !== undefined
       ? { workTree: setup.workTree, currentWorkTree: setup.workTree }

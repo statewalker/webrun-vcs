@@ -118,6 +118,12 @@ export interface GitLinkedWorktreesOptions
    * Only the current worktree's working copy reads it; the other worktrees keep their own.
    */
   indexFile?: string;
+  /**
+   * The current index file as git names it in its messages (`setupGitDirectory`'s
+   * `indexFileName`: `$GIT_INDEX_FILE` verbatim, else the git directory as setup spelled it
+   * plus `/index`); given to a bare repository's admin as `indexFileName`
+   */
+  indexFileName?: string;
 }
 
 /**
@@ -1151,6 +1157,9 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       worktrees: this,
       bareRepository,
       staging,
+      ...(this.options.indexFileName !== undefined
+        ? { indexFileName: this.options.indexFileName }
+        : {}),
       ...(stagingReadError !== undefined ? { stagingReadError } : {}),
     };
   }
