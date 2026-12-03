@@ -33,6 +33,7 @@ import {
   servedUseBitmaps,
   withReceiveTransactionHook,
 } from "./local-transport.js";
+import { openedHasPromisorRemote } from "./promisor-remote.js";
 import { type ServedLazyFetchOptions, uploadPackViews } from "./served-lazy-fetch.js";
 
 /** Options of {@link servedRepositoryOf}. */
@@ -163,6 +164,8 @@ export async function servedRepositoryOf(
       sparseFilterPatterns: sparseFilterMatcher,
       // core.maxTreeDepth (pack-objects' walk)
       maxTreeDepth: servedMaxTreeDepth(remote),
+      // repo_has_promisor_remote (receive-pack's --exclude-promisor-objects)
+      hasPromisorRemote: () => openedHasPromisorRemote(remote.config),
     });
   // receive-pack never fetches lazily (rev-list --exclude-promisor-objects): the history's
   // view without lazy fetch
