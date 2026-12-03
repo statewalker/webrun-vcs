@@ -29,6 +29,8 @@ export * from "./column-command.js";
 export * from "./comment-char-config.js";
 export * from "./commit-command.js";
 export * from "./config-command.js";
+export * from "./conflict-resolve-command.js";
+export * from "./conflicted-commit.js";
 export * from "./credential-helper.js";
 export * from "./daemon-access-hook.js";
 export * from "./date-format.js";

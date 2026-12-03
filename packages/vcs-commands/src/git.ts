@@ -39,6 +39,7 @@ import {
   ColumnCommand,
   CommitCommand,
   ConfigCommand,
+  ConflictResolveCommand,
   CopyBranchCommand,
   CountObjectsCommand,
   CreateBranchCommand,
@@ -508,6 +509,21 @@ export class Git implements Disposable {
   replay(): ReplayCommand {
     this.checkClosed();
     return new ReplayCommand(this._workingCopy);
+  }
+
+  /**
+   * Create a ConflictResolveCommand (no git counterpart): lists and resolves the paths of a
+   * GitButler conflicted commit (written by `replay().setConflicts("keep")`) without a
+   * checkout, then replays its descendants onto the result and moves the branches.
+   *
+   * @example
+   * ```typescript
+   * await git.conflictResolve().setCommit("topic~1").resolve("a.txt", "theirs").call();
+   * ```
+   */
+  conflictResolve(): ConflictResolveCommand {
+    this.checkClosed();
+    return new ConflictResolveCommand(this._workingCopy);
   }
 
   /**
