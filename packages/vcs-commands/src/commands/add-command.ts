@@ -565,6 +565,7 @@ export class AddCommand extends GitCommand<AddResult> {
       );
     }
     const diff = new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setRenames(false)
       .setIgnoreSubmodules("dirty")
       .setCombineMerges(false)
@@ -598,6 +599,7 @@ export class AddCommand extends GitCommand<AddResult> {
     if (edited.length === 0)
       throw new GitApiError("fatal: empty patch. aborted", { exitCode: 128 });
     const apply = await new ApplyCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .shareHooksOf(this)
       .addPatch(latin1ToBytes(edited), shown)
       .setCached(true)

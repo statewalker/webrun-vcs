@@ -100,7 +100,7 @@ export class CherryCommand extends GitCommand<CherryEntry[]> {
 
     const commits = new Map<ObjectId, Commit>();
     const walk = async (include: ObjectId, exclude: ObjectId[]): Promise<ObjectId[]> => {
-      const log = new LogCommand(this._workingCopy).setLogConfig(false);
+      const log = new LogCommand(this._workingCopy).sharePromisorRunOf(this).setLogConfig(false);
       log.setRevFilter(RevFilter.NO_MERGES);
       log.add(include);
       for (const id of exclude) log.not(id);

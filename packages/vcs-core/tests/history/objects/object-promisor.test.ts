@@ -394,3 +394,22 @@ describe("promisor runs (statewalker/webrun-vcs#824)", () => {
     expect(eb.warnings).toEqual([`fatal: no ${promised}`]);
   });
 });
+
+describe("a read whose fetch leaves the object absent (statewalker/webrun-vcs#845)", () => {
+  it("throws PromisorFetchError carrying that fetch's lines", async () => {
+    const local = createGitObjects(rawStorageStaging(new MemoryRawStorage()));
+    const promisor = createObjectPromisor({ objects: local, promisorPacks: async () => [] });
+    promisor.setFetcher({
+      hasPromisorRemote: () => true,
+      async fetch(_ids, context) {
+        // "succeeds" without bringing anything
+        context?.report("warning: the server sent nothing");
+        return [];
+      },
+    });
+    const objects = withLazyFetch(local, promisor);
+    const error = await objects.get("e".repeat(40)).catch((e) => e);
+    expect(error).toBeInstanceOf(PromisorFetchError);
+    expect(error.warnings).toEqual(["warning: the server sent nothing"]);
+  });
+});

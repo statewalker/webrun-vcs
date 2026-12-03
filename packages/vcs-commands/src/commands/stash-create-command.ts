@@ -694,7 +694,7 @@ export class StashCreateCommand extends GitCommand<ObjectId | undefined> {
       await this.removeStagedChanges(provider, stashCommit, headCommit.tree, workingTree, true);
       if (this.keepIndex) return stashCommit;
       if (items.length > 0) {
-        const reset = new ResetCommand(this.workingCopy).setQuiet(true);
+        const reset = new ResetCommand(this.workingCopy).sharePromisorRunOf(this).setQuiet(true);
         for (const p of this.pathspec) reset.addPath(p);
         await reset.call();
         return stashCommit;
@@ -931,6 +931,7 @@ export class StashCreateCommand extends GitCommand<ObjectId | undefined> {
       throw new StoreNotAvailableError("worktree", "stash --staged requires a working tree");
     }
     const patch = await new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setOldTree(headTree)
       .setNewTree(indexTree)
       .setRenames(false)
@@ -947,6 +948,7 @@ export class StashCreateCommand extends GitCommand<ObjectId | undefined> {
       .callBytes("patch");
     if (patch.length > 0) {
       const applied = await new ApplyCommand(this.workingCopy)
+        .sharePromisorRunOf(this)
         .addPatch(patch)
         .setReverse(true)
         .call();

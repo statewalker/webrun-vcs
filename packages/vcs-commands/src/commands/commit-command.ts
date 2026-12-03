@@ -1257,7 +1257,9 @@ export class CommitCommand extends GitCommand<CommitResult> {
   private async commitStatus(
     options: Parameters<StatusCommand["callText"]>[0] & object,
   ): Promise<StatusTextResult> {
-    const status = new StatusCommand(this.workingCopy).setWriteIndex(false);
+    const status = new StatusCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
+      .setWriteIndex(false);
     if (this.untrackedMode) status.setUntrackedFiles(this.untrackedMode);
     if (this.amend) {
       const headId = await this.resolveHead();

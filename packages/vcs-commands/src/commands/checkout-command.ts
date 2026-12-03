@@ -892,6 +892,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     if (await isIndexUnborn(this.staging)) return undefined;
     const message = `autostash while switching to '${label}'`;
     const stashId = await new StashCreateCommand(this._workingCopy)
+      .sharePromisorRunOf(this)
       .setRef(null)
       .setMessage(message)
       .call();
@@ -952,6 +953,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
     let conflicts: string[] = [];
     try {
       const apply = await new StashApplyCommand(this._workingCopy)
+        .sharePromisorRunOf(this)
         .setStashRef(stashId)
         .setLabels({ ours, theirs: "local", base })
         .call();

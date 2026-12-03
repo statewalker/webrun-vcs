@@ -81,6 +81,7 @@ export class StashListCommand extends GitCommand<StashEntry[]> {
     const stashRef = await this.refsStore.get(STASH_REF);
     if (!stashRef) return "";
     const log = new LogCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .shareReadsOf(this)
       .setReflogWalk(STASH_REF)
       .setFirstParent(true);

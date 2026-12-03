@@ -526,6 +526,7 @@ export class AmCommand extends GitCommand<AmResult> {
   private async writeIndexPatch(): Promise<void> {
     const head = await this.headId();
     const diff = new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setCached(true)
       .setOldTree(head ?? this.objectFormat.emptyTreeId)
       .setRenames(false)
@@ -1047,6 +1048,7 @@ export class AmCommand extends GitCommand<AmResult> {
     st.msg = pathToLatin1(commit.message);
     const parent = commit.parents[0];
     const diff = new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setOldTree(parent ?? this.objectFormat.emptyTreeId)
       .setNewTree(id)
       // write_commit_patch: repo_init_revisions without the diff UI defaults, no renames
@@ -1111,6 +1113,7 @@ export class AmCommand extends GitCommand<AmResult> {
   private async runApply(st: AmState): Promise<number> {
     const patch = (await this.read("patch")) ?? "";
     const cmd = new ApplyCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .addPatch(latin1ToBytes(patch), `.git/${DIR}/patch`)
       .setIndex(true)
       .setLegacyMessages(this.legacyMessages);
@@ -1215,6 +1218,7 @@ export class AmCommand extends GitCommand<AmResult> {
     }
     // run_apply on the fake ancestor's index
     const apply = new ApplyCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .addPatch(latin1ToBytes(patch), `.git/${DIR}/patch`)
       .setTemporaryIndex(fake)
       .setLegacyMessages(this.legacyMessages);

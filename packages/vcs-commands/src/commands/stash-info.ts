@@ -175,6 +175,7 @@ export abstract class StashInfoCommand<T> extends GitCommand<T> {
     options: { index: boolean; quiet: boolean },
   ): Promise<StashApplyResult> {
     const apply = new StashApplyCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setStashRef(info.wCommit)
       .setRestoreIndex(options.index);
     let result: StashApplyResult;
@@ -222,7 +223,7 @@ export abstract class StashInfoCommand<T> extends GitCommand<T> {
         `error: not a reflog: ${info.revision}\nerror: ${info.revision}: Could not drop stash entry`,
       ).withExitCode(this.failureExitCode);
     }
-    await new StashDropCommand(this.workingCopy).setStashRef(index).call();
+    await new StashDropCommand(this.workingCopy).sharePromisorRunOf(this).setStashRef(index).call();
     if (!quiet) this.output.push(`Dropped ${info.revision} (${info.wCommit})`);
   }
 

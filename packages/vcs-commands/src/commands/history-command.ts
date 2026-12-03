@@ -388,6 +388,7 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
   /** wt_status_print of wt_status_collect_changes_trees: the template's change list. */
   private async changesText(oldTree: ObjectId, tree: ObjectId, comment: string): Promise<string> {
     const entries = await new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setOldTree(oldTree)
       .setNewTree(tree)
       .setRenames(true)

@@ -515,9 +515,14 @@ export function withLazyFetch(objects: GitObjects, promisor: ObjectPromisor): Gi
     OID.test(id) && promisor.lazyFetchEnabled && promisor.hasPromisorRemote();
   /** Fetches `id`, then reads it again; absent after a successful fetch: git's death */
   const fetchThenRead = async (id: ObjectId, opts?: { verify?: boolean }) => {
-    const remaining = await promisor.fetchObjects([id]);
+    // the run the fetch belongs to, so the error carries what its fetch printed
+    const run = promisor.currentRun();
+    const before = run.lines.length;
+    const remaining = await promisor.fetchObjects([id], run);
     const found = await objects.get(id, opts);
-    if (found === undefined && remaining.length === 0) throw new PromisorFetchError(id);
+    if (found === undefined && remaining.length === 0) {
+      throw new PromisorFetchError(id, run.lines.slice(before));
+    }
     return found;
   };
   const get = async (id: ObjectId, opts?: { verify?: boolean }) => {

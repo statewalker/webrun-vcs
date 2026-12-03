@@ -920,7 +920,7 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
     const prepared = this.prepared;
     const commits = this.walkCommits;
     const shallow = new Set((await this.refsStore.getShallow?.().catch(() => undefined)) ?? []);
-    const comparer = new LogCommand(this._workingCopy).setLogConfig(false);
+    const comparer = new LogCommand(this._workingCopy).sharePromisorRunOf(this).setLogConfig(false);
     for (const path of prepared?.paths ?? []) comparer.addPath(path);
     const graph = new BisectGraph({
       header: async (id) => {
@@ -1006,7 +1006,7 @@ export class RevListCommand extends GitCommand<AsyncIterable<LogResult>> {
   private async prepare(defaultHead = true): Promise<LogCommand | undefined> {
     this.checkCallable();
     this.setCallable(false);
-    const log = new LogCommand(this._workingCopy);
+    const log = new LogCommand(this._workingCopy).sharePromisorRunOf(this);
     this.log = log;
     if (this.useReplaceRefsOverride !== undefined)
       log.setUseReplaceRefs(this.useReplaceRefsOverride);

@@ -509,7 +509,10 @@ class AddInteractiveSession extends GitCommand<AddInteractiveResult> {
     for (let i = 0; i < 2; i++) {
       const fromIndex = filter === "index-only" ? i === 0 : i === 1;
       const skipUnseen = filter !== "none" && i === 1;
-      const diff = new DiffCommand(this.workingCopy).setRenames(false).setCombineMerges(false);
+      const diff = new DiffCommand(this.workingCopy)
+        .sharePromisorRunOf(this)
+        .setRenames(false)
+        .setCombineMerges(false);
       if (fromIndex) {
         diff
           .setOldTree(head ?? this.objectFormat.emptyTreeId)
@@ -808,7 +811,7 @@ class AddInteractiveSession extends GitCommand<AddInteractiveResult> {
   }
 
   private async runAddUntracked(): Promise<void> {
-    const status = await this.sharing(new StatusCommand(this.workingCopy))
+    const status = await this.sharing(new StatusCommand(this.workingCopy).sharePromisorRunOf(this))
       .setUntrackedFiles("all")
       .setWriteIndex(false);
     for (const path of this.options.paths ?? []) status.addPath(path);
@@ -891,6 +894,7 @@ class AddInteractiveSession extends GitCommand<AddInteractiveResult> {
       // `git diff -p --cached [--unified=<n>] [--inter-hunk-context=<n>] <HEAD> -- <paths>`
       const { context, interHunkContext } = this.options;
       const diff = new DiffCommand(this.workingCopy)
+        .sharePromisorRunOf(this)
         .setCached(true)
         .setOldTree(head ?? this.objectFormat.emptyTreeId)
         .setPathspec(this.chosen());

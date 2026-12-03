@@ -444,6 +444,7 @@ abstract class NotesMessageCommand<T> extends NotesSubcommand<T> {
           separator();
           parts.push(
             await new LogCommand(this.workingCopy)
+              .sharePromisorRunOf(this)
               .add(current)
               .setMaxCount(1)
               .callBytes({ stat: true, notes: false, diffMerges: "dense-combined" }),

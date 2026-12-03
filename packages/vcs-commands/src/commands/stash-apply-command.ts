@@ -747,6 +747,7 @@ export class StashApplyCommand extends GitCommand<StashApplyResult> {
     index: Map<string, CheckedEntry>,
   ): Promise<{ result: Map<string, CheckedEntry>; errors: string[]; failed: string[] }> {
     const diff = await new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setOldTree(fromTree)
       .setNewTree(toTree)
       .setRenames(false)
@@ -766,6 +767,7 @@ export class StashApplyCommand extends GitCommand<StashApplyResult> {
     const temporary = new Map<string, { mode: number; objectId: string }>();
     for (const [path, e] of index) temporary.set(path, { mode: e.mode, objectId: e.objectId });
     const applied = await new ApplyCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setTemporaryIndex(temporary)
       .addPatch(diff.bytes)
       .call();

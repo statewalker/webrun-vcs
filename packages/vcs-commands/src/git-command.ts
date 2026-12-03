@@ -755,7 +755,20 @@ export abstract class GitCommand<T> {
    */
   shareHooksOf(source: GitCommand<unknown>, env?: Record<string, string>): this {
     this.hookSession = env ? source.hooks.withEnv(env) : source.hooks;
-    if (source !== this) this.promisorRunSource = source;
+    return this.sharePromisorRunOf(source);
+  }
+
+  /**
+   * Runs this command's batch fetches in `source`'s promisor run (statewalker/webrun-vcs#845):
+   * a command git runs in the same process (log's diff per commit, checkout's stash), so the
+   * once-per-process `lazy fetching disabled` warning is given once for both. A command git
+   * runs as a child process (`git merge` from pull, `git checkout` from bisect) keeps a run of
+   * its own, as does one over another store (a submodule's).
+   */
+  sharePromisorRunOf(source: GitCommand<unknown>): this {
+    if (source === this) return this;
+    const own = promisorOf(this._workingCopy);
+    if (own && own === promisorOf(source._workingCopy)) this.promisorRunSource = source;
     return this;
   }
 
@@ -1956,7 +1969,7 @@ export abstract class GitCommand<T> {
    * another (`git log -p` runs a diff per commit) reads them once.
    */
   shareReadsOf(source: GitCommand<unknown>): this {
-    if (source !== this) this.promisorRunSource = source;
+    this.sharePromisorRunOf(source);
     this.replacementsLoad = source.loadedReplacements();
     this.abbreviator = source.idAbbreviator();
     source.sharedTrees ??= new OrderedMap();
