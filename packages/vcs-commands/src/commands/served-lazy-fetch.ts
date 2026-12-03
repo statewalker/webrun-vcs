@@ -28,6 +28,7 @@ import {
   historyWithoutLazyFetch,
   historyWithPromisorFetcher,
   type ObjectId,
+  type PromisorFetchContext,
   type PromisorFetcher,
 } from "@statewalker/vcs-core";
 import type { GitTransportRegistry, HttpCredentialHelper } from "@statewalker/vcs-transport";
@@ -151,10 +152,12 @@ function refusingFetcher(warnings: () => string[] | undefined): PromisorFetcher 
     hasPromisorRemote: () => true,
     invalidate: () => {},
     fetchIfMissing: () => true,
-    async fetch(ids: readonly ObjectId[]) {
+    async fetch(ids: readonly ObjectId[], context?: PromisorFetchContext) {
+      // one upload-pack process per view: warned once per fetcher
       if (!warned) {
         warned = true;
-        warnings()?.push(LAZY_FETCH_DISABLED_WARNING);
+        if (context) context.report(LAZY_FETCH_DISABLED_WARNING);
+        else warnings()?.push(LAZY_FETCH_DISABLED_WARNING);
       }
       return ids;
     },

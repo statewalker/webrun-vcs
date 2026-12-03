@@ -41,25 +41,72 @@ export interface PromisorFetcher {
    * ids still to report when every remote failed; `[]` once one fetch succeeded, whatever
    * it brought (the read after it tells).
    */
-  fetch(ids: readonly ObjectId[]): Promise<readonly ObjectId[]>;
+  fetch(ids: readonly ObjectId[], context?: PromisorFetchContext): Promise<readonly ObjectId[]>;
   /**
    * Forgets what the fetcher read of the configuration (git's
    * `repo_promisor_remote_reinit`), after a command registered a promisor remote
    */
   invalidate?(): void;
+}
+
+/**
+ * A command run (git's process, statewalker/webrun-vcs#824): the lines its fetches printed
+ * and its once-per-process state (git's `static warning_shown` in `fetch_objects`). Runs that
+ * overlap in time on one store each keep their own.
+ *
+ * @example
+ * ```typescript
+ * const { run, end } = promisor.startRun();
+ * try {
+ *   await promisor.prefetch(ids, run);
+ * } finally {
+ *   end();
+ * }
+ * run.lines; // ["warning: lazy fetching disabled; some objects may not be available"]
+ * ```
+ */
+export interface PromisorRun {
+  /** The lines this run's fetches printed, oldest first */
+  readonly lines: string[];
+  /** True the first time `key` is asked in this run, false after (a once-per-process flag) */
+  once(key: string): boolean;
+}
+
+/** A new {@link PromisorRun}, with no lines and no flag set. */
+export function createPromisorRun(): PromisorRun {
+  const seen = new Set<string>();
+  return {
+    lines: [],
+    once(key) {
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    },
+  };
+}
+
+/** What a {@link PromisorFetcher} is told of the fetch it makes. */
+export interface PromisorFetchContext {
+  /** The run the fetch belongs to: its once-per-process state */
+  readonly run: PromisorRun;
   /**
-   * A command run starts (git's process): the fetcher's once-per-process state (the
-   * `lazy fetching disabled` warning, git's `static warning_shown`) starts afresh when no
-   * other run holds it. Returns what ends the run. Reads outside any run keep the state as it
-   * is.
+   * Prints a line of the fetch (a warning, a child fetch's message): it goes to the run, to
+   * the store's `warnings` log and to a {@link PromisorFetchError} of this fetch
    */
-  startRun?(): () => void;
+  report(line: string): void;
+}
+
+/** A run started on a promisor: {@link ObjectPromisor.startRun}. */
+export interface PromisorRunHandle {
+  readonly run: PromisorRun;
+  /** Ends the run (idempotent) */
+  end(): void;
 }
 
 /** git's `could not fetch <id> from promisor remote` (promisor_remote_get_direct dies). */
 export class PromisorFetchError extends Error {
   readonly objectId: ObjectId;
-  /** The warnings printed before it (`warning: lazy fetching disabled; ...`) */
+  /** The lines its own fetch printed before it (`warning: lazy fetching disabled; ...`) */
   readonly warnings: readonly string[];
   constructor(objectId: ObjectId, warnings: readonly string[] = []) {
     super(`could not fetch ${objectId} from promisor remote`);
@@ -117,13 +164,26 @@ export interface ObjectPromisor {
    * remotes or when none is absent. Throws {@link PromisorFetchError} for an id every remote
    * failed to send that is a promisor object. Resolves with the number of ids asked for.
    */
-  prefetch(ids: Iterable<ObjectId>): Promise<number>;
+  prefetch(ids: Iterable<ObjectId>, run?: PromisorRun): Promise<number>;
   /**
    * `promisor_remote_get_direct` of `ids` (each absent, not checked here): resolves with the
    * ids no remote sent (none once a fetch succeeded), throws {@link PromisorFetchError} for
-   * the first of them that is a promisor object
+   * the first of them that is a promisor object. `run`: the command run the fetch belongs to
+   * (see {@link startRun}); without one, {@link currentRun}.
    */
-  fetchObjects(ids: readonly ObjectId[]): Promise<readonly ObjectId[]>;
+  fetchObjects(ids: readonly ObjectId[], run?: PromisorRun): Promise<readonly ObjectId[]>;
+  /**
+   * Starts a command run (git's process): fetches passed its `run` print to it and keep its
+   * once-per-process state, whatever other runs do meanwhile. Commands start one per
+   * outermost entry point and hand it to the commands they run.
+   */
+  startRun(): PromisorRunHandle;
+  /**
+   * The run a fetch given none belongs to: the one run in progress, else (none) the last
+   * one started, so reads after a call returned (a stream consumed later) stay in its run;
+   * while several runs overlap, a run of the store's own that none of them reports.
+   */
+  currentRun(): PromisorRun;
   /**
    * git's `is_promisor_object`: held by a promisor pack, or named by an object one holds (a
    * tree's entries, a commit's tree and parents, a tag's object)
@@ -151,7 +211,10 @@ export interface ObjectPromisor {
    * skipped. Empty when no link is local.
    */
   localLinkObjects(links: Iterable<ObjectId>): Promise<ObjectId[]>;
-  /** The warnings fetches printed (`warning: lazy fetching disabled; ...`), oldest first */
+  /**
+   * Every line fetches printed (`warning: lazy fetching disabled; ...`), whatever their run,
+   * oldest first: a command prints its own run's lines ({@link PromisorRun.lines}) instead
+   */
   readonly warnings: string[];
   /** Number of fetches asked of the fetcher so far (tests count git's round trips with it) */
   readonly fetchCount: number;
@@ -173,6 +236,53 @@ export interface ObjectPromisorOptions {
 
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+/** The run tracking and fetch of a promisor, shared by its two implementations. */
+function promisorRuns(warnings: string[]) {
+  const active = new Set<PromisorRun>();
+  let last: PromisorRun = createPromisorRun();
+  // fetches given no run while several runs overlap: reported by none of them
+  let overlap: PromisorRun | undefined;
+  const startRun = (): PromisorRunHandle => {
+    const run = createPromisorRun();
+    active.add(run);
+    last = run;
+    overlap = undefined;
+    return {
+      run,
+      end: () => {
+        active.delete(run);
+      },
+    };
+  };
+  const currentRun = (): PromisorRun => {
+    if (active.size === 1) return active.values().next().value as PromisorRun;
+    if (active.size === 0) return last;
+    overlap ??= createPromisorRun();
+    return overlap;
+  };
+  /** One fetch: its lines go to `run`, the store's log and the error of this call */
+  const fetchWith = async (
+    fetcher: PromisorFetcher,
+    ids: readonly ObjectId[],
+    run: PromisorRun | undefined,
+    isPromisorObject: (id: ObjectId) => Promise<boolean>,
+  ): Promise<readonly ObjectId[]> => {
+    const own = run ?? currentRun();
+    const lines: string[] = [];
+    const report = (line: string) => {
+      lines.push(line);
+      own.lines.push(line);
+      warnings.push(line);
+    };
+    const remaining = await fetcher.fetch(ids, { run: own, report });
+    for (const id of remaining) {
+      if (await isPromisorObject(id)) throw new PromisorFetchError(id, lines);
+    }
+    return remaining;
+  };
+  return { startRun, currentRun, fetchWith };
+}
+
 /** The partial clone side of a store: see {@link ObjectPromisor}. */
 export function createObjectPromisor(options: ObjectPromisorOptions): ObjectPromisor {
   // raw id bytes of the store's trees (20, or 32 in a SHA-256 repository)
@@ -180,6 +290,7 @@ export function createObjectPromisor(options: ObjectPromisorOptions): ObjectProm
   let fetcher: PromisorFetcher | undefined;
   let fetchCount = 0;
   const warnings: string[] = [];
+  const runs = promisorRuns(warnings);
   /** The promisor objects, built for the promisor packs listed in `builtFor` */
   let built: { key: string; packs: Set<ObjectId>; promised: Set<ObjectId> } | undefined;
 
@@ -231,19 +342,15 @@ export function createObjectPromisor(options: ObjectPromisorOptions): ObjectProm
     return built;
   };
 
-  const fetchObjects = async (ids: readonly ObjectId[]): Promise<readonly ObjectId[]> => {
+  const fetchObjects = async (
+    ids: readonly ObjectId[],
+    run?: PromisorRun,
+  ): Promise<readonly ObjectId[]> => {
     if (ids.length === 0) return [];
     const current = fetcher;
     if (!current) return ids;
     fetchCount++;
-    const before = warnings.length;
-    const remaining = await current.fetch(ids);
-    for (const id of remaining) {
-      if (await isPromisorObject(id)) {
-        throw new PromisorFetchError(id, warnings.slice(before));
-      }
-    }
-    return remaining;
+    return runs.fetchWith(current, ids, run, isPromisorObject);
   };
 
   // git builds the set only with a promisor remote; the promisor packs say as much here
@@ -265,17 +372,19 @@ export function createObjectPromisor(options: ObjectPromisorOptions): ObjectProm
         return true;
       }
     },
-    async prefetch(ids) {
+    async prefetch(ids, run) {
       if (!hasPromisorRemote()) return 0;
       const missing: ObjectId[] = [];
       for (const id of ids) {
         if (!OID.test(id)) continue;
         if (!(await options.objects.has(id))) missing.push(id);
       }
-      await fetchObjects(missing);
+      await fetchObjects(missing, run);
       return missing.length;
     },
     fetchObjects,
+    startRun: runs.startRun,
+    currentRun: runs.currentRun,
     isPromisorObject,
     async promisorPackObjects() {
       return (await objectSets()).packs;
@@ -406,12 +515,9 @@ export function withLazyFetch(objects: GitObjects, promisor: ObjectPromisor): Gi
     OID.test(id) && promisor.lazyFetchEnabled && promisor.hasPromisorRemote();
   /** Fetches `id`, then reads it again; absent after a successful fetch: git's death */
   const fetchThenRead = async (id: ObjectId, opts?: { verify?: boolean }) => {
-    const before = promisor.warnings.length;
     const remaining = await promisor.fetchObjects([id]);
     const found = await objects.get(id, opts);
-    if (found === undefined && remaining.length === 0) {
-      throw new PromisorFetchError(id, promisor.warnings.slice(before));
-    }
+    if (found === undefined && remaining.length === 0) throw new PromisorFetchError(id);
     return found;
   };
   const get = async (id: ObjectId, opts?: { verify?: boolean }) => {
@@ -518,6 +624,7 @@ export function promisorWithFetcher(
   let current: PromisorFetcher | undefined = fetcher;
   let fetchCount = 0;
   const warnings: string[] = [];
+  const runs = promisorRuns(warnings);
   const hasPromisorRemote = () => {
     try {
       return current?.hasPromisorRemote() === true;
@@ -525,19 +632,15 @@ export function promisorWithFetcher(
       return false;
     }
   };
-  const fetchObjects = async (ids: readonly ObjectId[]): Promise<readonly ObjectId[]> => {
+  const fetchObjects = async (
+    ids: readonly ObjectId[],
+    run?: PromisorRun,
+  ): Promise<readonly ObjectId[]> => {
     if (ids.length === 0) return [];
     const using = current;
     if (!using) return ids;
     fetchCount++;
-    const before = warnings.length;
-    const remaining = await using.fetch(ids);
-    for (const id of remaining) {
-      if (await base.isPromisorObject(id)) {
-        throw new PromisorFetchError(id, warnings.slice(before));
-      }
-    }
-    return remaining;
+    return runs.fetchWith(using, ids, run, (id) => base.isPromisorObject(id));
   };
   return {
     get fetcher() {
@@ -555,17 +658,19 @@ export function promisorWithFetcher(
         return true;
       }
     },
-    async prefetch(ids) {
+    async prefetch(ids, run) {
       if (!hasPromisorRemote()) return 0;
       const missing: ObjectId[] = [];
       for (const id of ids) {
         if (!OID.test(id)) continue;
         if (!(await objects.has(id))) missing.push(id);
       }
-      await fetchObjects(missing);
+      await fetchObjects(missing, run);
       return missing.length;
     },
     fetchObjects,
+    startRun: runs.startRun,
+    currentRun: runs.currentRun,
     isPromisorObject: (id) => base.isPromisorObject(id),
     promisorPackObjects: () => base.promisorPackObjects(),
     promisedObjects: (options) => base.promisedObjects(options),

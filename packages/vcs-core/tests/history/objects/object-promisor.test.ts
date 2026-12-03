@@ -282,3 +282,115 @@ function fakeCompat(objects: GitObjects): NonNullable<GitObjects["compat"]> {
     withObjects: (other) => fakeCompat(other),
   };
 }
+
+/**
+ * Command runs (statewalker/webrun-vcs#824): each run is a git process of its own, so a fetch
+ * passed a run reports its lines to that run only, and the once-per-process state lives in
+ * the run, whatever other runs do meanwhile.
+ */
+describe("promisor runs (statewalker/webrun-vcs#824)", () => {
+  /** A promisor whose fetcher reports a line naming the run's tag, then waits for `gate`. */
+  async function runSetup() {
+    const local = createGitObjects(rawStorageStaging(new MemoryRawStorage()));
+    const promisor = createObjectPromisor({ objects: local, promisorPacks: async () => [] });
+    const gates: Array<() => void> = [];
+    const fetcher: PromisorFetcher = {
+      hasPromisorRemote: () => true,
+      async fetch(ids, context) {
+        if (context?.run.once("warned")) context.report("warning: once");
+        context?.report(`line ${ids[0]}`);
+        await new Promise<void>((resolve) => gates.push(resolve));
+        return ids;
+      },
+    };
+    promisor.setFetcher(fetcher);
+    const id = (c: string) => c.repeat(40);
+    /** Lets the `n` fetches waiting go on, once they all wait */
+    const release = async (n: number) => {
+      while (gates.length < n) await new Promise((r) => setTimeout(r, 1));
+      for (const open of gates.splice(0)) open();
+    };
+    return { promisor, release, id };
+  }
+
+  it("overlapping runs each warn once and keep their own lines", async () => {
+    const { promisor, release, id } = await runSetup();
+    const a = promisor.startRun();
+    const pendingA = promisor.prefetch([id("a")], a.run);
+    const b = promisor.startRun();
+    const pendingB = promisor.prefetch([id("b")], b.run);
+    await release(2);
+    await Promise.all([pendingA, pendingB]);
+    // a second fetch of run A warns no more
+    const againA = promisor.prefetch([id("c")], a.run);
+    await release(1);
+    await againA;
+    a.end();
+    b.end();
+    expect(a.run.lines).toEqual(["warning: once", `line ${id("a")}`, `line ${id("c")}`]);
+    expect(b.run.lines).toEqual(["warning: once", `line ${id("b")}`]);
+    // the store's log keeps every line, oldest first
+    expect(promisor.warnings).toEqual([
+      "warning: once",
+      `line ${id("a")}`,
+      "warning: once",
+      `line ${id("b")}`,
+      `line ${id("c")}`,
+    ]);
+  });
+
+  it("a fetch without a run joins the one run in progress", async () => {
+    const { promisor, release, id } = await runSetup();
+    const a = promisor.startRun();
+    const pending = promisor.fetchObjects([id("a")]);
+    await release(1);
+    await pending;
+    expect(a.run.lines).toEqual(["warning: once", `line ${id("a")}`]);
+    // after the run ended, reads (a stream consumed after its call) still belong to it
+    a.end();
+    const after = promisor.fetchObjects([id("b")]);
+    await release(1);
+    await after;
+    expect(a.run.lines).toEqual(["warning: once", `line ${id("a")}`, `line ${id("b")}`]);
+  });
+
+  it("a fetch without a run while two runs overlap reaches neither", async () => {
+    const { promisor, release, id } = await runSetup();
+    const a = promisor.startRun();
+    const b = promisor.startRun();
+    const pending = promisor.fetchObjects([id("x")]);
+    await release(1);
+    await pending;
+    a.end();
+    b.end();
+    expect(a.run.lines).toEqual([]);
+    expect(b.run.lines).toEqual([]);
+    expect(promisor.warnings).toEqual(["warning: once", `line ${id("x")}`]);
+  });
+
+  it("PromisorFetchError carries the lines of its own call", async () => {
+    const local = createGitObjects(rawStorageStaging(new MemoryRawStorage()));
+    const promised = "d".repeat(40);
+    const pack: PromisorPack = {
+      packId: "p",
+      ids: () => [promised],
+      has: (id) => id === promised,
+    };
+    const promisor = createObjectPromisor({ objects: local, promisorPacks: async () => [pack] });
+    promisor.setFetcher({
+      hasPromisorRemote: () => true,
+      async fetch(ids, context) {
+        context?.report(`fatal: no ${ids[0]}`);
+        return ids;
+      },
+    });
+    const a = promisor.startRun();
+    const b = promisor.startRun();
+    const first = promisor.fetchObjects([promised], a.run).catch((e) => e);
+    const second = promisor.fetchObjects([promised], b.run).catch((e) => e);
+    const [ea, eb] = await Promise.all([first, second]);
+    expect(ea).toBeInstanceOf(PromisorFetchError);
+    expect(ea.warnings).toEqual([`fatal: no ${promised}`]);
+    expect(eb.warnings).toEqual([`fatal: no ${promised}`]);
+  });
+});

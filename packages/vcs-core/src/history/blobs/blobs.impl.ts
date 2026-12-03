@@ -13,7 +13,7 @@ import {
   type GitObjects,
   InvalidObjectIdError,
 } from "../objects/git-objects.js";
-import { PromisorFetchError } from "../objects/object-promisor.js";
+import { PromisorFetchError, type PromisorRun } from "../objects/object-promisor.js";
 import {
   hasObjectOfType,
   objectHeader,
@@ -93,8 +93,8 @@ class GitBlobStore implements Blobs {
    * Fetches the blobs a partial clone lacks in one batch (git's prefetch before a checkout or
    * a diff); nothing in a complete repository.
    */
-  async prefetch(ids: Iterable<ObjectId>): Promise<void> {
-    await this.objects.promisor?.prefetch(ids);
+  async prefetch(ids: Iterable<ObjectId>, run?: PromisorRun): Promise<void> {
+    await this.objects.promisor?.prefetch(ids, run);
   }
 
   /** Whether absent blobs come from a promisor remote (see `Blobs.mayFetch`). */
