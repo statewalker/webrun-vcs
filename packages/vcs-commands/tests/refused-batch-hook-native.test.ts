@@ -409,6 +409,8 @@ const HEAD_CASES: Record<
   {
     head: string;
     x?: boolean;
+    /** ORIG_HEAD made a symbolic ref naming this: a root ref written through its chain */
+    orig?: string;
     pack?: boolean;
     lock?: string;
     step: Step;
@@ -439,6 +441,23 @@ const HEAD_CASES: Record<
     head: "refs/heads/symm",
     lock: "HEAD",
     step: { kind: "update", name: "refs/heads/symm", value: "A" },
+  },
+  "ORIG_HEAD -> symm -> master, HEAD -> symm, ORIG_HEAD updated": {
+    head: "refs/heads/symm",
+    orig: "refs/heads/symm",
+    step: { kind: "update", name: "ORIG_HEAD", value: "A" },
+    headOldFrom25: true,
+  },
+  "ORIG_HEAD -> symm -> master, HEAD -> symm, ORIG_HEAD updated with HEAD's lock held": {
+    head: "refs/heads/symm",
+    orig: "refs/heads/symm",
+    lock: "HEAD",
+    step: { kind: "update", name: "ORIG_HEAD", value: "A" },
+  },
+  "ORIG_HEAD -> HEAD -> master, ORIG_HEAD updated": {
+    head: "refs/heads/master",
+    orig: "HEAD",
+    step: { kind: "update", name: "ORIG_HEAD", value: "A" },
   },
   "x -> HEAD -> master, x updated": {
     head: "refs/heads/master",
@@ -476,6 +495,7 @@ for (const git of gits) {
         setup(twins, ids);
         twins.writeGitFile("HEAD", `ref: ${c.head}\n`);
         if (c.x) twins.writeGitFile("refs/heads/x", "ref: HEAD\n");
+        if (c.orig) twins.writeGitFile("ORIG_HEAD", `ref: ${c.orig}\n`);
         if (c.pack) twins.g(twins.base, ["pack-refs", "--all"]);
         if (c.lock) twins.writeGitFile(`${c.lock}.lock`, "");
         twins.split();

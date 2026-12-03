@@ -39,6 +39,7 @@ import {
   compareRefNames,
   deleteReflogLine,
   gitTransactionOrder,
+  headSplitLevel,
   isRefObjectId,
   isUpdatableRefName,
   isValidRefName,
@@ -1703,28 +1704,45 @@ export function createFilesRefOps(
       }
       return fail(plan.rejected);
     }
+    // HEAD read one level, for a root ref written through (`requestedAs`), whose plan
+    // names the final ref alone: split_head_update may fire at a symbolic level on the way
+    const headReferent = requestedAs !== undefined ? await symbolicTarget("HEAD") : undefined;
     const updates: Update[] = plan.updates.map((u, i) => {
       // a root ref written through (`requestedAs`): its symbolic refs come before the ref
-      // planned by its own name, HEAD split at that ref unless reached through HEAD
+      // planned by its own name, HEAD split at the first level naming HEAD's referent
+      // unless reached through HEAD
       const levels =
         requestedAs !== undefined
           ? [requestedAs, ...through, u.name]
           : [...(u.chain ?? []), u.name];
       let headSplit =
-        requestedAs !== undefined
-          ? u.headSplit !== undefined && !levels.slice(0, -1).includes("HEAD")
-            ? levels.length - 1
-            : undefined
-          : u.headSplit;
+        requestedAs !== undefined ? headSplitLevel(levels, headReferent) : u.headSplit;
+      let reflogAlso = u.reflogAlso;
+      let headLogOld = u.headLogOld;
+      if (requestedAs !== undefined) {
+        // the symbolic levels on the way log as split_symref_update's log-only updates
+        // (HEAD among them: ORIG_HEAD -> HEAD -> branch), then HEAD split at a level
+        reflogAlso = [
+          ...reflogAlso.filter((n) => n !== "HEAD" && !through.includes(n)),
+          ...through,
+        ];
+        headLogOld = undefined;
+        if (headSplit !== undefined && u.name !== "HEAD" && !reflogAlso.includes("HEAD")) {
+          reflogAlso = [...reflogAlso, "HEAD"];
+          if (headSplit < levels.length - 1) headLogOld = commands[i]?.old ?? null;
+        }
+      }
       // (a store whose HEAD logs elsewhere: a linked worktree's repository refs)
-      if (options.logHeadUpdates === false && u.name !== "HEAD") headSplit = undefined;
-      const { headSplit: _planned, ...rest } = u;
+      if (options.logHeadUpdates === false && u.name !== "HEAD") {
+        headSplit = undefined;
+        reflogAlso = reflogAlso.filter((n) => n !== "HEAD");
+      }
+      const { headSplit: _planned, headLogOld: _plannedOld, ...rest } = u;
       return {
         ...rest,
         ...(requestedAs !== undefined ? { requested: requestedAs } : {}),
-        ...(options.logHeadUpdates === false && u.name !== "HEAD"
-          ? { reflogAlso: u.reflogAlso.filter((n) => n !== "HEAD") }
-          : {}),
+        reflogAlso,
+        ...(headLogOld !== undefined ? { headLogOld } : {}),
         old: commands[i]?.old,
         noDeref: commands[i]?.noDeref === true,
         levels,
