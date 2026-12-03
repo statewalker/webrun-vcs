@@ -601,43 +601,107 @@ git switch -q main
     expect(rev(join(dir, "remote.git"), "copy")).toBe(rev(dir, "topic"));
   });
 
-  it("refuses a side whose stage entry is at another path (rename) rather than dropping the file", async () => {
-    const { dir, ours } = await copy();
-    sh(
-      dir,
-      `
-git switch -q -c rn A
-seq 1 20 >r.txt && git add r.txt && git commit -qm R0 && git tag R0
-git switch -q -c rn-topic
-git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam RT && git tag RT
-git switch -q rn
-sed -i 's/^10$/M/' r.txt && git commit -qam RM
-git switch -q main
-`,
-    );
-    await (await ours())
-      .replay()
-      .setConflicts("keep")
-      .setOnto("rn")
-      .addRevision("rn..rn-topic")
-      .call();
-    const tip = rev(dir, "rn-topic");
-    const { paths } = await (await ours()).conflictResolve().setCommit(tip).callList();
-    expect(paths).toEqual(["s.txt"]);
-    const before = git(dir, ["for-each-ref"]).stdout;
-    await expect(
-      (await ours()).conflictResolve().setCommit(tip).resolve("s.txt", "ours").call(),
-    ).rejects.toThrow(/is at another path/);
-    expect(git(dir, ["for-each-ref"]).stdout).toBe(before);
-    // theirs is at the path itself: taken as native git takes it
-    const done = await (await ours())
-      .conflictResolve()
-      .setCommit(tip)
-      .resolve("s.txt", "theirs")
-      .call();
-    expect(rev(dir, `${done.commit}^{tree}`)).toBe(
-      nativeResolution(dir, "rn", "RT", "git checkout --theirs s.txt && git add s.txt"),
-    );
-    fsck(dir);
-  });
+  /**
+   * A native resolution of the path a pattern names (the conflict's stage path), from stage
+   * `n` (`git checkout --ours` is stage 2, `--theirs` 3, `checkout-index --stage=1` the
+   * base) with `git add`, or `git rm` when the stage is absent.
+   */
+  const stageScript = (pattern: string, stage: number) => `
+p=$(git ls-files -u | cut -f2 | grep -x '${pattern}' | head -1)
+if git ls-files -s -- "$p" | awk '{print $3}' | grep -qx ${stage}; then
+  git checkout-index -f --stage=${stage} -- "$p" && git add -- "$p"
+else
+  git rm -q --cached -- "$p" && rm -f -- "$p"
+fi`;
+
+  /** `ls-tree -r` of a tree, the label merge-ort puts after a moved path (`d~<label>`) evened out. */
+  const flatListing = (dir: string, tree: string) =>
+    git(dir, ["ls-tree", "-r", tree]).stdout.replace(/~[^\t\n]*$/gm, "~<label>");
+
+  const SIDES = [
+    ["ours", 2],
+    ["theirs", 3],
+    ["base", 1],
+  ] as const;
+
+  // statewalker/webrun-vcs#860: stages that come from other paths of the side trees
+  for (const scenario of [
+    {
+      title: "a rename with both sides changing the file",
+      setup: `
+git switch -q -c x A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0
+git switch -q -c x-topic
+git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam P && git tag P
+git switch -q x
+sed -i 's/^10$/M/' r.txt && git commit -qam O`,
+      paths: ["s.txt"],
+      pattern: "s.txt",
+    },
+    {
+      title: "a rename/delete (theirs renames, ours deletes)",
+      setup: `
+git switch -q -c x A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0
+git switch -q -c x-topic
+git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam P && git tag P
+git switch -q x
+git rm -q r.txt && git commit -qm O`,
+      paths: ["s.txt"],
+      pattern: "s.txt",
+    },
+    {
+      title: "a rename/delete (ours renames, theirs deletes)",
+      setup: `
+git switch -q -c x A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0
+git switch -q -c x-topic
+git rm -q r.txt && git commit -qm P && git tag P
+git switch -q x
+git mv r.txt s.txt && sed -i 's/^10$/M/' s.txt && git commit -qam O`,
+      paths: ["s.txt"],
+      pattern: "s.txt",
+    },
+    {
+      title: "a directory/file conflict (theirs adds a file where ours has a directory)",
+      setup: `
+git switch -q -c x A
+git commit -q --allow-empty -m R0
+git switch -q -c x-topic
+printf 'file\\n' >d && git add d && git commit -qm P && git tag P
+git switch -q x
+mkdir d && printf 'inner\\n' >d/f && git add d && git commit -qm O`,
+      paths: undefined,
+      pattern: "d~.*",
+    },
+  ]) {
+    for (const [side, stage] of SIDES) {
+      it(`resolves ${scenario.title} with ${side} as native git does`, async () => {
+        const { dir, ours } = await copy();
+        sh(dir, `${scenario.setup}\ngit switch -q main`);
+        await (await ours())
+          .replay()
+          .setConflicts("keep")
+          .setOnto("x")
+          .addRevision("x..x-topic")
+          .call();
+        const tip = rev(dir, "x-topic");
+        const { paths } = await (await ours()).conflictResolve().setCommit(tip).callList();
+        if (scenario.paths) expect(paths).toEqual(scenario.paths);
+        expect(paths).toHaveLength(1);
+        const path = paths[0] as string;
+        expect(new RegExp(`^${scenario.pattern}$`).test(path)).toBe(true);
+        const done = await (await ours())
+          .conflictResolve()
+          .setCommit(tip)
+          .resolve(path, side)
+          .call();
+        expect(done.resolved).toBe(true);
+        expect(flatListing(dir, `${done.commit}^{tree}`)).toBe(
+          flatListing(dir, nativeResolution(dir, "x", "P", stageScript(scenario.pattern, stage))),
+        );
+        fsck(dir);
+      });
+    }
+  }
 });

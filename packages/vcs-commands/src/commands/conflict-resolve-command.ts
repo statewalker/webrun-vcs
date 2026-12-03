@@ -22,11 +22,15 @@
  * The new commit has the conflicted commit's parents, author, other headers and message
  * (without its `gitbutler-conflicted` header, `[conflict] ` prefix and `GitButler-Conflict`
  * trailer once every path is resolved; a signature is dropped), the current committer and
- * the auto-resolved tree with the chosen entries. A side that has no entry at the path (a
- * modify/delete conflict) resolves it by removing the path, as `git rm` does; a side whose
- * stage entry sits at another path of its tree (a rename, a directory/file conflict) is
- * refused (`ConflictResolveError`): GitButler's format keeps whole side trees, not stages,
- * so such a path is resolved with a blob. Resolving only
+ * the auto-resolved tree with the chosen entries. GitButler's format keeps whole side trees,
+ * not stages, and a stage may come from another path of its side (a rename, a rename/delete,
+ * a directory/file conflict's `<path>~<label>`), so a side is taken from the index stages of
+ * the commit's merge made again (merge-ort over its base, ours and theirs with replay's
+ * options; statewalker/webrun-vcs#860), never looked up in the side tree. A side with no stage
+ * at the path (a modify/delete or rename/delete conflict) resolves it by removing the path, as
+ * `git rm` does. When the merge made again no longer gives the stages the commit records (the
+ * configuration changed since the replay), taking a side is refused (`ConflictResolveError`)
+ * and the path is resolved with a blob. Resolving only
  * some paths writes a commit that is still conflicted: the same sides and base, the chosen
  * entries in its auto-resolution, only the remaining paths in `.conflict-files` and the
  * header's count.
@@ -58,12 +62,15 @@ import {
 } from "./conflicted-commit.js";
 import { committerIdentOf } from "./git-ident.js";
 import { flatTree, storeFlatTreeOver } from "./merge-support.js";
+import type { OrtConflict } from "./ort-merge.js";
+import { mergeStoredTrees, storedBase } from "./ort-recursive.js";
 import { PlumbingError } from "./plumbing-command.js";
 import {
   commitRefUpdates,
   type RefUpdate,
   ReplayCommand,
   type ReplayConflictedCommit,
+  replayMergeOptions,
 } from "./replay-command.js";
 
 /** How a conflicted path is resolved. */
@@ -174,19 +181,22 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
       base: await flatTree(trees, c.base),
     };
     const auto = await flatTree(trees, c.autoResolution);
+    // the stage entries, as merge-ort leaves them in the index: the merge replay made, made again
+    const stages = needsStages(this.resolutions) ? await this.stagesOf(c) : undefined;
     const target = new Map(auto);
     for (const [path, resolution] of this.resolutions) {
-      // the path itself, and what a directory/file conflict left under it
       if (typeof resolution === "string") {
-        const entry = sides[resolution].get(path);
-        if (entry) target.set(path, entry);
-        else if (stageListOf(c.entries, resolution).includes(path)) {
-          // the side's stage entry comes from another path (a rename, a directory/file
-          // conflict): the side tree has nothing here, so taking it would drop the file
+        // \`git checkout --ours|--theirs\` (or the base stage) and \`git add\`; a side with no
+        // stage at the path is the side's deletion (\`git rm\`)
+        const entry = stages?.get(path)?.[resolution];
+        if ((entry !== undefined) !== stageListOf(c.entries, resolution).includes(path)) {
+          // the merge made again disagrees with what replay recorded (the configuration changed)
           throw new ConflictResolveError(
-            `cannot take ${resolution} for '${path}': its ${resolution} entry is at another path (rename); resolve it with a blob`,
+            `cannot take ${resolution} for '${path}': the merge no longer gives the stages ${c.id} records; resolve it with a blob`,
           );
-        } else target.delete(path);
+        }
+        if (entry) target.set(path, { objectId: entry.objectId, mode: entry.mode });
+        else target.delete(path);
       } else {
         if (!(await this.blobs.has(resolution.blob))) {
           throw new ConflictResolveError(`blob ${resolution.blob} not found`);
@@ -267,6 +277,56 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
       updates,
       conflictedDescendants: replay.getConflictedCommits(),
     };
+  }
+
+  /**
+   * The index stages of the merge a conflicted commit records (merge-ort over its base, ours and
+   * theirs trees with replay's options), by path: a renamed or directory/file path's stages come
+   * from other paths of the side trees, so they are never looked up there.
+   */
+  private async stagesOf(c: ConflictedCommit): Promise<Map<string, OrtConflict>> {
+    const trees = this.trees;
+    // replay's labels name the paths merge-ort moves an entry to (\`<path>~<label>\`): ours is
+    // the parent's abbreviation, theirs the original pick's, which the commit does not keep
+    const parent = /^parent ([0-9a-f]+)$/m.exec(c.header)?.[1];
+    const oursLabel = parent ? await this.abbreviateObjectId(parent as ObjectId) : "ours";
+    const merge = await mergeStoredTrees(
+      { trees, blobs: this.blobs },
+      storedBase(c.base, "base", () => flatTree(trees, c.base)),
+      c.ours,
+      c.theirs,
+      {
+        ...replayMergeOptions(this.workingCopy, this.worktreeOrNone(), this.mergeDriverCommands),
+        oursLabel,
+        theirsLabel: THEIRS_LABEL,
+        baseLabel: "base",
+      },
+    );
+    const out = new Map<string, OrtConflict>();
+    const moved: OrtConflict[] = [];
+    for (const conflict of merge.conflicts.values()) {
+      if (conflict.stagePath.includes(`~${THEIRS_LABEL}`)) moved.push(conflict);
+      else out.set(conflict.stagePath, conflict);
+    }
+    // a path moved under their label: the recorded \`<path>~<label>\` no other stage claims
+    const recorded = conflictedPaths(c.entries).filter((p) => !out.has(p));
+    for (const conflict of moved) {
+      const prefix = `${conflict.stagePath.slice(0, conflict.stagePath.indexOf(`~${THEIRS_LABEL}`))}~`;
+      const candidates = recorded.filter(
+        (p) => p.startsWith(prefix) && !p.includes("/", prefix.length),
+      );
+      if (candidates.length === 1) out.set(candidates[0] as string, conflict);
+    }
+    return out;
+  }
+
+  /** The worktree, none in a bare repository (its attributes are read from it). */
+  private worktreeOrNone() {
+    try {
+      return this.worktreeAccess;
+    } catch {
+      return undefined;
+    }
   }
 
   /** The commit named and its conflict, or a refusal. */
@@ -364,6 +424,15 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
     for await (const c of object.content) chunks.push(c);
     return concat(chunks);
   }
+}
+
+/** Their label in a merge made again: a name no path holds, matched to the recorded one after. */
+const THEIRS_LABEL = "\u0001theirs";
+
+/** Whether a resolution takes a stage (rather than a given blob). */
+function needsStages(resolutions: Map<string, ConflictResolution>): boolean {
+  for (const r of resolutions.values()) if (typeof r === "string") return true;
+  return false;
 }
 
 /** The `.conflict-files` list of a side's stage. */
