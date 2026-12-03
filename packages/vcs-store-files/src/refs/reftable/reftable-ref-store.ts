@@ -912,6 +912,8 @@ export class ReftableRefStore implements Refs {
       ...(u.old !== undefined ? { old: u.old } : {}),
       new: u.newValue,
       ...(u.viaHead ? { viaHead: true } : {}),
+      ...((u.chain?.length ?? 0) > 1 ? { through: u.chain?.slice(1) } : {}),
+      ...(u.headSplit !== undefined ? { headSplit: u.headSplit } : {}),
     }));
   }
 
@@ -927,7 +929,8 @@ export class ReftableRefStore implements Refs {
       updates: plan.updates.map((u, i) => ({
         ...u,
         old: commands[i]?.old,
-        viaHead: u.requested !== "HEAD" && u.name !== "HEAD" && u.reflogAlso.includes("HEAD"),
+        // HEAD's log-only update at the ref itself (the update of HEAD's referent)
+        viaHead: u.headSplit !== undefined && u.headSplit === (u.chain?.length ?? 0),
       })),
     };
   }
@@ -1075,6 +1078,7 @@ export class ReftableRefStore implements Refs {
         // REF_FORCE_CREATE_REFLOG reaches the symbolic refs on the way, not HEAD-also
         const force = o.createReflog === true;
         if (!this.shouldLog(at.name, atView, force)) continue;
+        // (the reftable backend logs HEAD's split line with the value HEAD resolves to)
         tx.log(at.stack, this.logLine(at.name, tx.addition(at.stack).nextUpdateIndex, line));
       }
     }

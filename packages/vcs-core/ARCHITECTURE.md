@@ -483,7 +483,7 @@ Annotated tags can point to any object type and optionally chain (tag pointing t
 |------|---------|
 | `refs.ts` | `Refs` interface (the one ref interface) |
 | `refs.impl.ts` | `MemoryRefs`, the in-memory implementation |
-| `ref-batch.ts` | `RefCommand`, `BatchResult`, `planRefBatch` (atomic batch rules) |
+| `ref-batch.ts` | `RefCommand`, `BatchResult`, `planRefBatch` (atomic batch rules; HEAD read one level for its log-only update), `gitTransactionOrder` (git's transaction order of split symbolic and HEAD updates) |
 | `ref-name.ts` | git's ref-name rules and order |
 | `ref-types.ts` | `Ref`, `SymbolicRef`, `RefStorage` |
 | `ref-directory.ts` | Ref helpers (`peelRef`, `shortenRefName`) |
