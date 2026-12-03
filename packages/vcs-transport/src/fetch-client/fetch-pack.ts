@@ -375,22 +375,31 @@ async function fetchPackV0(
       : "";
   if (!sideband) throw new TransportError("The server does not support side-band");
 
+  // git's no_done: a stateless exchange with multi_ack_detailed, when the server takes it
+  // (the pack then follows its "ready" without a "done")
+  const noDone = stateless && multiAck === 2 && caps.has("no-done");
+
+  // find_common's capabilities, in its order
   const wanted: string[] = [];
   if (multiAck === 2) wanted.push("multi_ack_detailed");
   else if (multiAck === 1) wanted.push("multi_ack");
+  if (noDone) wanted.push("no-done");
   wanted.push(sideband);
-  for (const cap of ["thin-pack", "ofs-delta"]) if (caps.has(cap)) wanted.push(cap);
+  if (request.deepenRelative) wanted.push("deepen-relative");
+  if (caps.has("thin-pack")) wanted.push("thin-pack");
   if (!request.onProgress && caps.has("no-progress")) wanted.push("no-progress");
   if (request.includeTag && caps.has("include-tag")) wanted.push("include-tag");
-  if (shallow.length > 0 || deepen) wanted.push("shallow");
-  if (request.deepenRelative) wanted.push("deepen-relative");
-  // the filter capability asked for with the request's filter (find_common)
-  if (request.filter) wanted.push("filter");
+  if (caps.has("ofs-delta")) wanted.push("ofs-delta");
+  // deepen_since_ok / deepen_not_ok: sent whenever the server advertises them
+  if (caps.has("deepen-since")) wanted.push("deepen-since");
+  if (caps.has("deepen-not")) wanted.push("deepen-not");
   if (caps.has("agent")) wanted.push(`agent=${CLIENT_AGENT}`);
   // transfer.advertiseSID: only to a server that advertises its own (find_common)
   if (request.sessionId !== undefined && caps.has("session-id")) {
     wanted.push(`session-id=${request.sessionId}`);
   }
+  // the filter capability asked for with the request's filter
+  if (request.filter) wanted.push("filter");
 
   // the request's "state": wants (capabilities on the first), shallow and deepen lines, filter
   const state: Uint8Array[] = [];
@@ -494,9 +503,12 @@ async function fetchPackV0(
     if (gotReady) break;
   }
 
-  // done: the haves not sent yet go with it
-  pkts = await send([...pending, encodePacketLine("done")]);
-  await readShallowList(pkts);
+  // done: the haves not sent yet go with it; with no-done, a "ready" ends the exchange and
+  // the pack follows the final ACK of that answer (find_common's `!got_ready || !no_done`)
+  if (!(noDone && gotReady && plainAck && pkts)) {
+    pkts = await send([...pending, encodePacketLine("done")]);
+    await readShallowList(pkts);
+  }
   // the answers left: those of the batches not read yet and of "done", up to the final ACK
   // (multi_ack) or NAK before the pack (after a plain ACK, without multi_ack, the server
   // sends none: the pack follows "done")

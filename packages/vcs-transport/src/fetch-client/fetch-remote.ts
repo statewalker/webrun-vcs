@@ -429,6 +429,15 @@ export interface FetchClientResult {
    * second request (protocol v0 over a duplex: upload-pack ends after the pack)
    */
   tagsNotFollowed: string[];
+  /**
+   * The lines of backfill_tags' failed connectivity check (rev-list's, `fatal: bad object
+   * <id>` for a tag that moved or went between the two connections), without `--atomic`:
+   * the backfilled tags are dropped and the first round's refs are still written, as git
+   * stores them (2.43 as each is fetched, 2.5x when its transaction is committed at the
+   * cleanup); the caller then fails the fetch with them. With `--atomic` the check fails the
+   * fetch before anything is written ({@link FetchCheckError}).
+   */
+  backfillCheckLines?: string[];
   /** The shallow file before and after (equal unless the fetch changed it) */
   shallow: { before: string[]; after: string[] };
   /** What the pack imports reported (one per pack: the fetch, and a tag backfill) */
@@ -1183,6 +1192,8 @@ export async function fetchFromConnection(
 
   // tag auto-follow
   const followed: PlannedRef[] = [];
+  /** The ids of tags the backfill round sought whose objects did not come */
+  const backfillMissing: string[] = [];
   if (autoTags) {
     const mapped = new Set(planned.map((p) => p.localRef));
     const candidates: RemoteRef[] = [];
@@ -1255,21 +1266,19 @@ export async function fetchFromConnection(
         // lines of a filtered round); add_wants skips those COMPLETE here: a tag of a tree or a
         // blob already here is still wanted
         const sent = found.filter((r) => !tagsOfTips.has(r.name));
-        const asked: RemoteRef[] = [];
-        for (const ref of sent) {
-          if (backfill.includes(ref) || !(await complete.isComplete(ref.oid as string))) {
-            asked.push(ref);
-          }
-        }
-        const backfillWants = [...new Set(asked.map((r) => r.oid as string))];
-        promisorSought = sent;
-        // `want-ref <tag>` lines where the server takes them, in add_wants' order (by name)
-        const wantRefs: WantEntry[] = asked
-          .map((r) => ({ name: r.name, oid: r.oid as string }))
-          .sort((x, y) => compareRefNames(x.name, y.name));
+        // backfill_tags fetches over a new connection (a secondary transport, or the closed one
+        // reopened: fetch_refs_via_pack's handshake), whose v2 ls-refs names no prefix: every
+        // remote ref complete here is told as known common, not only those the fetch listed
+        const listed =
+          connection.version === 2
+            ? await lsRefs(connection, [], options.serverOptions, options.promisorRemote)
+            : connection !== initial
+              ? [...(connection.advertisedRefs ?? [])]
+              : undefined;
         // the backfill's fetch-pack (the same process) marks COMPLETE from the refs stored by
-        // then: git 2.43 has written each ref of the first round in its own transaction, so the
-        // remote refs they reach are told as known common; with one transaction (git 2.51+'s
+        // then (add_wants skips the tags COMPLETE by them): git 2.43 has written each ref of the
+        // first round in its own transaction, so the remote refs they reach are told as known
+        // common; with one transaction (git 2.51+'s
         // batched updates, 0e358de64a "fetch: use batched reference updates", or --atomic)
         // committed after the backfill, or a dry run, only the refs from before the fetch count
         const written =
@@ -1280,19 +1289,31 @@ export async function fetchFromConnection(
                 ...followed.filter((p) => tagsOfTips.has(p.remoteRef)),
               ].flatMap((p) => (p.localRef !== undefined ? [p.oid] : []))
             : [];
-        // backfill_tags fetches over a new connection (a secondary transport, or the closed one
-        // reopened: fetch_refs_via_pack's handshake), whose v2 ls-refs names no prefix: every
-        // remote ref complete here is told as known common, not only those the fetch listed
-        const listed =
-          connection.version === 2
-            ? await lsRefs(connection, [], options.serverOptions, options.promisorRemote)
-            : connection !== initial
-              ? [...(connection.advertisedRefs ?? [])]
-              : undefined;
+        const roundTips = new Set([...localTips, ...written]);
+        const roundComplete = new Completeness(repository, roundTips);
+        // fetch-pack's filter_refs matches each sought tag by name against the refs this round
+        // lists and wants the id listed there (a tag gone from them is not wanted); the ref
+        // map keeps the first listing's ids
+        const relisted = listed ? new Map(listed.map((r) => [r.name, r])) : undefined;
+        const asked: RemoteRef[] = [];
+        for (const ref of sent) {
+          const current = relisted ? relisted.get(ref.name) : ref;
+          if (!current?.oid) continue;
+          if (backfill.includes(ref) || !(await roundComplete.isComplete(current.oid))) {
+            asked.push(current);
+          }
+        }
+        const backfillWants = [...new Set(asked.map((r) => r.oid as string))];
+        promisorSought = sent;
+        // `want-ref <tag>` lines where the server takes them, in add_wants' order (by name)
+        const wantRefs: WantEntry[] = asked
+          .map((r) => ({ name: r.name, oid: r.oid as string }))
+          .sort((x, y) => compareRefNames(x.name, y.name));
         await runFetchPack(
           backfillWants,
-          { wantRefs },
-          new Set([...localTips, ...written]),
+          // backfill_tags sets TRANS_OPT_FOLLOWTAGS to NULL: no include-tag in this round
+          { wantRefs, includeTag: false },
+          roundTips,
           listed,
         );
         for (const ref of backfill) {
@@ -1305,13 +1326,17 @@ export async function fetchFromConnection(
               oid,
               force: false,
             });
+          } else {
+            // still in backfill_tags' ref map at the id first listed (a tag that moved, or
+            // went, between the connections): its check_connected names it
+            backfillMissing.push(oid);
           }
         }
       };
-      if (!connection.stateless && connection.version !== 2 && options.reconnect) {
-        // upload-pack ended after its pack: backfill_tags connects again (fetch_refs_via_pack
-        // closed the builtin transport; a helper's is cannot_reuse, a secondary transport),
-        // and the round reads the new advertisement
+      if (!connection.stateless && options.reconnect) {
+        // backfill_tags connects again: fetch_refs_via_pack closed the builtin transport after
+        // its fetch (v0, whose upload-pack ended after its pack, and v2 alike; a helper's is
+        // cannot_reuse, a secondary transport), and the round reads the new refs
         await options.reconnect(async (next) => {
           connection = next;
           try {
@@ -1321,6 +1346,22 @@ export async function fetchFromConnection(
           }
         });
       } else await backfillRound();
+      // backfill_tags' own check_connected over its ref map: a sought tag whose object did
+      // not come (it moved, or went, since the first listing) fails it; without --atomic the
+      // refs of the first round are kept (do_fetch goes on to its cleanup, which commits them)
+      if (backfillMissing.length > 0 && !options.atomic) {
+        const lines = await connectivityErrors(repository, backfillMissing, {
+          known: localTips,
+          shallow: new Set(shallow),
+        });
+        if (lines) {
+          result.backfillCheckLines = lines;
+          backfillMissing.length = 0;
+          for (let i = followed.length - 1; i >= 0; i--) {
+            if (!tagsOfTips.has((followed[i] as PlannedRef).remoteRef)) followed.splice(i, 1);
+          }
+        }
+      }
     }
   }
 
@@ -1421,6 +1462,7 @@ export async function fetchFromConnection(
       if (options.cloning && selfContained.some((pack) => pack.has(p.oid))) continue;
       tips.push(p.oid);
     }
+    for (const oid of backfillMissing) if (!tips.includes(oid)) tips.push(oid);
     let lines: string[] | undefined;
     // a filtered bundle's absent objects are promised only in a repository with a promisor
     // remote (check_connected's --exclude-promisor-objects); elsewhere rev-list walks them
