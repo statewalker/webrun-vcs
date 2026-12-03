@@ -728,7 +728,9 @@ export class StashApplyCommand extends GitCommand<StashApplyResult> {
       baseLabel: this.labelBase,
       style: conflictStyleOf(this.workingCopy),
       ignoreCase,
-      ...ortConfigOptions(this.workingCopy, this.worktreeAccess),
+      ...ortConfigOptions(this.workingCopy, this.worktreeAccess, {
+        commandRunner: this.mergeDriverCommands,
+      }),
     });
     return { result, conflicts, messages };
   }

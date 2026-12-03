@@ -1178,6 +1178,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
         ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
         bigFileThreshold: this.bigFileThreshold,
         ...ortConfigOptions(this.workingCopy, worktree, {
+          commandRunner: this.mergeDriverCommands,
           renormalize: xopts.renormalize ?? this.renormalize,
         }),
         ...strategyOrtOptions(this.inProcess ? undefined : this.workingCopy, xopts),

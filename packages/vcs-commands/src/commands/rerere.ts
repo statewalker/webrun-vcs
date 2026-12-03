@@ -31,7 +31,7 @@ import { worktreeModeTrust } from "./core-config.js";
 import { commonGitFileOf } from "./git-hooks.js";
 import { IndexAdder } from "./index-adder.js";
 import { configValue, conflictStyleOf } from "./merge-config.js";
-import { lowLevelMerge, ortConfigOptions } from "./merge-drivers.js";
+import { lowLevelMerge, type MergeDriverCommandRunner, ortConfigOptions } from "./merge-drivers.js";
 import type { MergeAttributes } from "./ort-merge.js";
 import { worktreePathRules } from "./worktree-path-rules.js";
 
@@ -46,6 +46,8 @@ export interface RerereHost {
   worktree: Worktree;
   blobs: Blobs;
   objectFormat: ObjectFormat;
+  /** Runs configured merge drivers' commands in replays (rerere.c's `ll_merge`) */
+  commandRunner?: MergeDriverCommandRunner;
 }
 
 /** What a rerere run printed on stderr, line by line. */
@@ -246,6 +248,7 @@ class RerereRun {
   ) {
     this.attributes = ortConfigOptions(host.workingCopy, host.worktree, {
       indexAttributes: true,
+      ...(host.commandRunner ? { commandRunner: host.commandRunner } : {}),
     });
   }
 
@@ -397,6 +400,7 @@ class RerereRun {
         ...(a.defaultDriver ? { defaultDriver: a.defaultDriver } : {}),
         ...(a.driverCommand ? { driverCommand: a.driverCommand } : {}),
         ...(a.configuredDriver ? { configuredDriver: a.configuredDriver } : {}),
+        ...(a.commandRunner ? { commandRunner: a.commandRunner } : {}),
         style: conflictStyleOf(this.host.workingCopy),
         algorithm: "myers",
       },
@@ -859,6 +863,7 @@ async function handleCache(
       ...(a.defaultDriver ? { defaultDriver: a.defaultDriver } : {}),
       ...(a.driverCommand ? { driverCommand: a.driverCommand } : {}),
       ...(a.configuredDriver ? { configuredDriver: a.configuredDriver } : {}),
+      ...(a.commandRunner ? { commandRunner: a.commandRunner } : {}),
       style: conflictStyleOf(run.host.workingCopy),
       algorithm: "myers",
     },

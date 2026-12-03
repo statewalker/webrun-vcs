@@ -79,11 +79,17 @@ export * from "./maintenance-schedule-command.js";
 export * from "./merge-base-command.js";
 export * from "./merge-command.js";
 export {
+  expandMergeDriverCommand,
+  mergeDriverCommandRunnerOf,
+  mergeDriverNotRunWarning,
+} from "./merge-driver-command.js";
+export {
   createMergeDriver,
   installMergeDrivers,
   type MergeAttributeValue,
   type MergeDriver,
   MergeDriverCommandMissingError,
+  type MergeDriverCommandRunner,
   MergeDriverFailedError,
   type MergeDriverInput,
   type MergeDriverRegistry,
