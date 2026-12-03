@@ -718,20 +718,63 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
 
         const tips = [...new Set(pending().map((c) => c.newOid))];
         if (tips.length === 0) return "CONNECTIVITY_OK";
-        // One analysis for the push: the shallow commits are grafts (git's shallow file), each
-        // ref's verdict is read off the new history without walking again
+        // One analysis for the push (git's combined check_connected): the shallow commits are
+        // grafts (git's shallow file), each ref's shallow verdict is read off the new history;
+        // only when it fails is each command walked again on its own
         // in a repository with a promisor remote, git's rev-list runs with
         // --exclude-promisor-objects: absent promisor objects are not missing, a promisor
         // pack's objects are uninteresting (and a push of tips all held there needs no walk:
         // check_connected_promisor)
         const isPromisorObject = repository.isPromisorObject?.bind(repository);
         const inPromisorPack = repository.isInPromisorPack?.bind(repository);
-        const conn = new PushConnectivity(repository, known, {
+        const options = {
           shallow: theirs,
           ...(isPromisorObject ? { isPromisorObject } : {}),
           ...(isPromisorObject && inPromisorPack ? { inPromisorPack } : {}),
-        });
-        await conn.analyze(tips);
+        };
+        // connected.c's check_connected with a promisor remote: the tips a promisor pack holds
+        // are taken one by one until the first that is not; rev-list gets that tip and the
+        // rest (the tips taken before it never reach the walk)
+        const held = new Set<string>();
+        let walked = tips;
+        if (options.inPromisorPack) {
+          const isHeld = async (tip: string) =>
+            (await options.inPromisorPack?.(tip).catch(() => false)) === true;
+          let first = 0;
+          while (first < tips.length && (await isHeld(tips[first] as string))) first++;
+          walked = tips.slice(first);
+          for (const tip of tips) if (await isHeld(tip)) held.add(tip);
+        }
+        const conn = new PushConnectivity(repository, known, options);
+        await conn.analyze(walked);
+        const combinedOk = walked.every((tip) => conn.verdict(tip).ok);
+        // a failed combined check is followed by one check per command (receive-pack's
+        // set_connectivity_errors): a tip a promisor pack holds passes alone
+        // (check_connected_promisor), any other is walked alone
+        const alone = new Map<string, boolean>();
+        // set_connectivity_errors runs a fresh CHECK_CONNECTED_INIT per command, without
+        // `exclude_hidden_refs_section`: rev-list's plain `--all`, hidden refs and HEAD included
+        let everyRef: Set<string> | undefined;
+        const allKnown = async (): Promise<Set<string>> => {
+          if (!everyRef) {
+            everyRef = new Set(known);
+            for (const [, oid] of await getRefStore(ctx).listAll()) everyRef.add(oid);
+            const head = await getRefStore(ctx).get("HEAD");
+            if (head) everyRef.add(head);
+          }
+          return everyRef;
+        };
+        const passesAlone = async (tip: string): Promise<boolean> => {
+          if (held.has(tip)) return true;
+          let ok = alone.get(tip);
+          if (ok === undefined) {
+            const single = new PushConnectivity(repository, await allKnown(), options);
+            await single.analyze([tip]);
+            ok = single.verdict(tip).ok;
+            alone.set(tip, ok);
+          }
+          return ok;
+        };
         // git's check_connected runs rev-list with --progress, whose "Checking connectivity"
         // is delayed progress (start_delayed_progress): shown only after two seconds, never here
         let failed = false;
@@ -739,18 +782,19 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
           const verdict = conn.verdict(cmd.newOid);
           if (verdict.reachesShallow && !shallowAllowed) {
             reject(cmd, "shallow update not allowed");
-          } else if (!verdict.ok) {
+          } else if (!combinedOk && !(await passesAlone(cmd.newOid))) {
             cmd.result = "REJECTED_MISSING_OBJECT";
             cmd.message = "missing necessary objects";
             failed = true;
           }
         }
         if (shallowAllowed && theirs.size > 0) state.shallowConnectivity = conn;
-        if (!failed) return "CONNECTIVITY_OK";
+        if (combinedOk && !failed) return "CONNECTIVITY_OK";
         // check_connected's rev-list dies on the progress channel (its err_fd)
-        for (const line of await connectivityFailureLines(repository, conn, tips, [...known])) {
+        for (const line of await connectivityFailureLines(repository, conn, walked, [...known])) {
           await sendMessage(ctx, line);
         }
+        if (!failed) return "CONNECTIVITY_OK";
         return "CONNECTIVITY_FAILED";
       } catch (e) {
         return internalError(ctx, e);
