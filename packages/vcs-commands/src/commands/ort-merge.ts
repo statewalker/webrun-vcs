@@ -32,6 +32,7 @@ import {
 import {
   lowLevelMerge,
   type MergeAttributeValue,
+  type MergeDriverCommandRunner,
   MergeDriverFailedError,
   type MergeDriverRegistry,
 } from "./merge-drivers.js";
@@ -118,6 +119,8 @@ export interface OrtMergeOptions {
   driverCommand?: (name: string) => string | undefined;
   /** Whether the configuration names a driver (`merge.<name>.*`; git's user drivers) */
   configuredDriver?: (name: string) => boolean;
+  /** Runs a configured driver's command (git's `ll_ext_merge`) */
+  commandRunner?: MergeDriverCommandRunner;
   /**
    * The trees given as {@link prunedFlatTrees} reads them (directories all three hold alike
    * stand as one TREE entry): per tree (base, ours, theirs), the id of each directory, so a
@@ -1329,6 +1332,7 @@ class OrtMerge {
         ...(this.options.configuredDriver
           ? { configuredDriver: this.options.configuredDriver }
           : {}),
+        ...(this.options.commandRunner ? { commandRunner: this.options.commandRunner } : {}),
         virtualAncestor: this.depth > 0,
         ...(this.options.favor ? { favor: this.options.favor } : {}),
         ...(this.options.style ? { style: this.options.style } : {}),

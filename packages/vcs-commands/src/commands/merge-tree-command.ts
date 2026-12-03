@@ -289,6 +289,7 @@ export class MergeTreeCommand extends PlumbingCommand {
       style: conflictStyleOf(this.workingCopy),
       ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
       ...ortConfigOptions(this.workingCopy, worktree, {
+        commandRunner: this.mergeDriverCommands,
         ...(xopts.renormalize !== undefined ? { renormalize: xopts.renormalize } : {}),
       }),
       ...strategyOrtOptions(undefined, xopts),
@@ -555,7 +556,9 @@ export class MergeTreeCommand extends PlumbingCommand {
     }
     const list: TrivialEntry[] = [];
     await this.trivialMergeTrees(trees as [ObjectId, ObjectId, ObjectId], "", list);
-    const config = ortConfigOptions(this.workingCopy, this.worktreeOrNone());
+    const config = ortConfigOptions(this.workingCopy, this.worktreeOrNone(), {
+      commandRunner: this.mergeDriverCommands,
+    });
     for (const entry of list) {
       let text = `${explanation(entry)}\n`;
       const desc = ["result", "base", "our", "their"];
@@ -694,6 +697,7 @@ export class MergeTreeCommand extends PlumbingCommand {
         ...(config.defaultDriver ? { defaultDriver: config.defaultDriver } : {}),
         ...(config.driverCommand ? { driverCommand: config.driverCommand } : {}),
         ...(config.configuredDriver ? { configuredDriver: config.configuredDriver } : {}),
+        ...(config.commandRunner ? { commandRunner: config.commandRunner } : {}),
       },
     );
     if (merged.status === "binary") {

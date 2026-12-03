@@ -28,7 +28,7 @@ import type { CommandTrees } from "../git-command.js";
 import { worktreeModeTrust } from "./core-config.js";
 import { addLeadingDirs, stageZeroClashes } from "./index-adder.js";
 import { conflictStyleOf } from "./merge-config.js";
-import { lowLevelMerge, ortConfigOptions } from "./merge-drivers.js";
+import { lowLevelMerge, type MergeDriverCommandRunner, ortConfigOptions } from "./merge-drivers.js";
 import { flatTree, rewriteIndex } from "./merge-support.js";
 import {
   DO_MATCH_DIRECTORY,
@@ -51,6 +51,8 @@ import {
 /** What {@link checkoutPaths} reads and writes. */
 export interface CheckoutPathsContext {
   workingCopy: WorkingCopy;
+  /** Runs configured merge drivers' commands (`checkout -m`'s `ll_merge`) */
+  commandRunner?: MergeDriverCommandRunner;
   staging: Staging;
   trees: CommandTrees;
   blobs: Blobs;
@@ -802,7 +804,10 @@ async function checkoutMerged(
   const [base, ours, theirs] = await Promise.all(ids.map(load));
   // ll_merge with the path's `merge` and `conflict-marker-size` attributes and the merge
   // drivers, as the merges read them (myers: checkout_merged's ll_merge_options)
-  const config = ortConfigOptions(ctx.workingCopy, ctx.worktree, { indexAttributes: true });
+  const config = ortConfigOptions(ctx.workingCopy, ctx.worktree, {
+    indexAttributes: true,
+    ...(ctx.commandRunner ? { commandRunner: ctx.commandRunner } : {}),
+  });
   const merged = await lowLevelMerge(
     { path, base, ours, theirs, baseLabel: "base", oursLabel: "ours", theirsLabel: "theirs" },
     {
@@ -811,6 +816,7 @@ async function checkoutMerged(
       ...(config.defaultDriver ? { defaultDriver: config.defaultDriver } : {}),
       ...(config.driverCommand ? { driverCommand: config.driverCommand } : {}),
       ...(config.configuredDriver ? { configuredDriver: config.configuredDriver } : {}),
+      ...(config.commandRunner ? { commandRunner: config.commandRunner } : {}),
       style: o.conflictStyle ?? conflictStyleOf(ctx.workingCopy),
       ...(config.bigFileThreshold !== undefined
         ? { bigFileThreshold: config.bigFileThreshold }
