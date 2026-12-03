@@ -99,9 +99,9 @@ export async function step01LogTraversal(): Promise<void> {
   console.log("\n--- Log API Summary ---");
   console.log(`
   git.log()                    - Start building log query
+    .add(commitId)             - Start the walk from a commit (default: HEAD)
     .setMaxCount(n)            - Limit results
-    .addPath(path)             - Filter by path (not yet implemented)
-    .setStartCommit(id)        - Start from specific commit
+    .addPath(path)             - Only commits that change the path
     .call()                    - Execute and return async iterable
 
   Low-level:
