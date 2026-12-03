@@ -53,10 +53,10 @@ test("--exclude and --package take several values", () => {
 });
 
 test("run --exclude tests nothing it excludes", () => {
-  // docs has no tests: with vcs-commands excluded, nothing is left to run.
+  // A benchmark app has no tests: with vcs-commands excluded, nothing is left to run.
   const run = tested(
     "run",
-    "--package=docs",
+    "--package=apps/benchmarks/delta-compression",
     `--package=${COMMANDS}`,
     `--exclude=${COMMANDS}`,
     "--all",

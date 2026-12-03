@@ -3,7 +3,6 @@ packages:
   - "apps/examples/*"
   - "apps/demos/*"
   - "apps/benchmarks/*"
-  - "docs"
   - "site"
 
 catalog:
@@ -42,7 +41,6 @@ catalog:
   "@statewalker/webrun-rpc": "^0.15.0"
   "@statewalker/webrun-msgpack": "^0.14.0"
   "@biomejs/biome": ^2.5.15
-  "@observablehq/framework": ^1.13.4
   "@statewalker/webrun-files": "^0.12.0"
   "@statewalker/webrun-files-browser": "^0.12.0"
   "@statewalker/webrun-files-mem": "^0.12.0"
@@ -75,13 +73,9 @@ catalogs:
 # Security fixes for transitive dependencies whose parents pin a vulnerable version.
 # Remove an entry once its parent ships a release with the fixed version.
 overrides:
-  # @observablehq/framework requires esbuild ^0.27.3
-  "esbuild@>=0.27.3 <0.28.1": ^0.28.1
   # @changesets/cli
   "launch-editor@<2.14.2": ^2.14.2
-  # @observablehq/framework
-  "markdown-it@>=14.1.0 <14.3.3": ^14.3.3
-  # workbox-build (@rollup/plugin-terser, ajv) and @observablehq/framework
+  # workbox-build (@rollup/plugin-terser, ajv)
   "serialize-javascript@<7.1.3": ^7.1.3
   "fast-uri@>=3.0.0 <3.1.9": ^3.1.9
   "glob@>=9.0.0 <14.0.2": ^14.0.2

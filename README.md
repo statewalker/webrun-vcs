@@ -70,7 +70,7 @@ TypeScript sources in `src/`. Other `@statewalker/*` dependencies (`webrun-files
 | [`apps/examples/`](apps/examples) | Eleven numbered Node.js tutorials, from the object model to delta strategies. | `pnpm --filter @statewalker/vcs-example-01-quick-start start` |
 | [`apps/demos/`](apps/demos) | Node.js and browser demos: HTTP server, P2P sync over WebRTC/LiveKit, offline PWA, versioned documents, LFS/xet against HuggingFace. | Node: `start`; browser: `dev` (Vite) |
 | [`apps/benchmarks/`](apps/benchmarks) | Delta compression, pack operations, realistic repository workloads. | `pnpm --filter @statewalker/vcs-benchmark-<name> start` |
-| [`docs/`](docs) | Repository guides (example applications, dependency diagram, publishing, releasing) and a one-page Observable Framework overview published to GitHub Pages. | `pnpm docs:dev` |
+| [`docs/`](docs) | Repository guides as Markdown (example applications, dependency diagram, publishing, releasing), published through the website. | `pnpm --filter @statewalker/vcs-site dev` |
 | [`site/`](site) | The project website: docs, architecture, live examples and a playground running the packages in the browser ([site/README.md](site/README.md)). | `pnpm --filter @statewalker/vcs-site dev` |
 
 See [docs/example-applications.md](docs/example-applications.md) for each app.
@@ -175,7 +175,6 @@ console.log(commit.id);
 | `pnpm typecheck` | `pnpm -r run typecheck` |
 | `pnpm lint` / `pnpm lint:check` / `pnpm lint:fix` | `biome check --write .` / `biome check .` / with `--unsafe` fixes |
 | `pnpm format` / `pnpm format:check` / `pnpm format:fix` | `biome format --write .` / `biome format .` / `biome check --write --unsafe .` |
-| `pnpm docs:dev` / `pnpm docs:build` | Preview / build the docs site |
 | `pnpm deps:check` | List outdated dependencies (`scripts/update-deps.sh --check-only`) |
 | `pnpm deps:update` (`:safe`, `:interactive`) | Update the catalog and dependencies; `:safe` also runs tests and build |
 | `pnpm changeset` | Add a changeset to choose a package's bump type or changelog text |
