@@ -209,29 +209,49 @@ describeGit("EOIE and IEOT index extensions against native git", () => {
     label = expect.getState().currentTestName ?? "";
   });
 
-  it("every combination of the three settings writes git's bytes (add, update-index)", async () => {
-    const seen = new Set<string>();
-    for (const eoie of BOOLS) {
-      for (const ieot of BOOLS) {
-        for (const threads of THREADS) {
-          const config: Record<string, string> = {};
-          if (eoie !== UNSET) config["index.recordEndOfIndexEntries"] = eoie;
-          if (ieot !== UNSET) config["index.recordOffsetTable"] = ieot;
-          if (threads !== UNSET) config["index.threads"] = threads;
-          label = JSON.stringify(config);
-          const dir = fixture(config, (d) => {
-            manyFiles(d, 11);
-            gitOk(root, d, "add", ".");
-          });
-          put(dir, "new/one.txt", "one\n");
-          put(dir, "new/two.txt", "two\n");
-          await step(dir, { kind: "add", paths: ["new/one.txt"] });
-          const after = await step(dir, { kind: "update-index", args: ["--add", "new/two.txt"] });
-          seen.add(extensionsOf(Buffer.from(after.index as string, "hex")).join(","));
-        }
+  // Every combination of the three settings, one suite each (so no single test nears the
+  // timeout on a loaded runner: statewalker/webrun-vcs#836): the fixture is built once per
+  // combination, then `add` and `update-index --add` (which runs on add's result) are one
+  // test each, both compared byte for byte with native git.
+  const seen = new Set<string>();
+  const combinations: Record<string, string>[] = [];
+  for (const eoie of BOOLS) {
+    for (const ieot of BOOLS) {
+      for (const threads of THREADS) {
+        const config: Record<string, string> = {};
+        if (eoie !== UNSET) config["index.recordEndOfIndexEntries"] = eoie;
+        if (ieot !== UNSET) config["index.recordOffsetTable"] = ieot;
+        if (threads !== UNSET) config["index.threads"] = threads;
+        combinations.push(config);
       }
     }
-    // the matrix reaches every shape: nothing, EOIE alone, IEOT alone, both
+  }
+
+  describe.each(combinations.map((config) => [JSON.stringify(config), config] as const))(
+    "every combination of the three settings writes git's bytes: %s",
+    (_name, config) => {
+      let dir: string;
+      beforeAll(() => {
+        dir = fixture(config, (d) => {
+          manyFiles(d, 11);
+          gitOk(root, d, "add", ".");
+        });
+        put(dir, "new/one.txt", "one\n");
+        put(dir, "new/two.txt", "two\n");
+      });
+
+      it("add", async () => {
+        await step(dir, { kind: "add", paths: ["new/one.txt"] });
+      });
+
+      it("update-index", async () => {
+        const after = await step(dir, { kind: "update-index", args: ["--add", "new/two.txt"] });
+        seen.add(extensionsOf(Buffer.from(after.index as string, "hex")).join(","));
+      });
+    },
+  );
+
+  it("the combinations reach every shape: nothing, EOIE alone, IEOT alone, both", () => {
     expect([...seen].sort()).toEqual(["", "EOIE", "IEOT", "IEOT,EOIE"].sort());
   });
 
