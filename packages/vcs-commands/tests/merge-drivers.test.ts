@@ -5,9 +5,11 @@
  */
 import { describe, expect, it } from "vitest";
 
+import { expandMergeDriverCommand } from "../src/commands/merge-driver-command.js";
 import {
   createMergeDriver,
   lowLevelMerge,
+  type MergeDriverCommandRunner,
   type MergeDriverInput,
 } from "../src/commands/merge-drivers.js";
 
@@ -81,5 +83,86 @@ describe("lowLevelMerge with host merge drivers", () => {
       });
       expect(merged.status).toBe("error");
     }
+  });
+});
+
+describe("lowLevelMerge with a configured driver command (ll_ext_merge, webrun-vcs#814)", () => {
+  const configured = {
+    attributes: { merge: "custom" },
+    driverCommand: (name: string) => (name === "custom" ? "cat %B >%A" : undefined),
+    configuredDriver: (name: string) => name === "custom",
+  };
+
+  it("without a runner the path is a conflict keeping ours, never a text merge", async () => {
+    const merged = await lowLevelMerge(input, configured);
+    expect(merged.status).toBe("conflict");
+    expect(text(merged.content)).toBe("ours\n");
+  });
+
+  it("hands the command and the three versions to the runner, its answer the result", async () => {
+    const seen: Array<{ driver: string; command: string; input: MergeDriverInput }> = [];
+    const runner: MergeDriverCommandRunner = {
+      async run(driver, command, i) {
+        seen.push({ driver, command, input: i });
+        return { content: i.theirs, conflict: false };
+      },
+    };
+    const merged = await lowLevelMerge(input, { ...configured, commandRunner: runner });
+    expect(merged).toEqual({ status: "ok", content: input.theirs });
+    expect(seen.map((s) => [s.driver, s.command, s.input.markerSize, s.input.path])).toEqual([
+      ["custom", "cat %B >%A", 7, "a.txt"],
+    ]);
+  });
+
+  it("a runner's conflict and error are ll_merge's", async () => {
+    for (const [answer, status] of [
+      [{ conflict: true }, "conflict"],
+      [{ conflict: true, error: true }, "error"],
+    ] as const) {
+      const runner: MergeDriverCommandRunner = {
+        run: async (_d, _c, i) => ({ content: i.ours, ...answer }),
+      };
+      const merged = await lowLevelMerge(input, { ...configured, commandRunner: runner });
+      expect(merged.status).toBe(status);
+    }
+  });
+
+  it("a registered driver wins over the configured command", async () => {
+    const runner: MergeDriverCommandRunner = {
+      run: async () => {
+        throw new Error("not run");
+      },
+    };
+    const merged = await lowLevelMerge(input, {
+      ...configured,
+      commandRunner: runner,
+      drivers: {
+        custom: createMergeDriver(async () => ({ content: bytes("host\n"), conflict: false })),
+      },
+    });
+    expect(text(merged.content)).toBe("host\n");
+  });
+});
+
+describe("expandMergeDriverCommand (ll_ext_merge's placeholders)", () => {
+  const values = {
+    base: ".merge_file_a",
+    ours: ".merge_file_b",
+    theirs: ".merge_file_c",
+    markerSize: 9,
+    path: "it's here!.txt",
+    baseLabel: "base",
+    oursLabel: "HEAD",
+    theirsLabel: "side",
+  };
+
+  it("quotes %P and the labels as sq_quote_buf, keeps unknown placeholders", () => {
+    expect(expandMergeDriverCommand("d %O %A %B %L %P %S %X %Y %Q %% %", values, true)).toBe(
+      "d .merge_file_a .merge_file_b .merge_file_c 9 'it'\\''s here'\\!'.txt' 'base' 'HEAD' 'side' %Q % %",
+    );
+  });
+
+  it("git 2.43 leaves %S, %X and %Y as written", () => {
+    expect(expandMergeDriverCommand("%S %X %Y", values, false)).toBe("%S %X %Y");
   });
 });

@@ -100,7 +100,8 @@ const remote = await git.lsRemote().setRemote("git://example.com/repo.git").call
     operating system's scheduler. Here each of them is a callback of the host, gathered in a
     <code>GitHostEnvironment</code> (<code>vcs-working-tree</code>):
     <code>hookRunner</code> (every hook, plus credential helpers, the sequence editor, external
-    diffs and other programs git starts), <code>signer</code> and <code>verifier</code>
+    diffs, configured <code>merge.&lt;driver&gt;.driver</code> commands and other programs git
+    starts), <code>signer</code> and <code>verifier</code>
     (signed commits, tags and pushes; signature checks), <code>fsmonitor</code> and
     <code>openIpcPort</code> (a <code>core.fsmonitor</code> hook or daemon),
     <code>maintenanceScheduler</code> (<code>git maintenance start</code>), plus git's environment
