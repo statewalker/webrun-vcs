@@ -5,6 +5,7 @@
  * Works with streaming data (FSM handlers) and buffered data (HTTP client).
  */
 
+import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { PktLineResult } from "../api/transport-api.js";
 
 /**
@@ -189,7 +190,7 @@ export async function parseBufferedAdvertisement(data: Uint8Array): Promise<Pars
       if (offset + length > data.length) return { type: "eof" };
 
       const payload = data.slice(offset + 4, offset + length);
-      let text = decoder.decode(payload);
+      let text = decodeGitPath(payload);
       if (text.endsWith("\n")) text = text.slice(0, -1);
       offset += length;
 

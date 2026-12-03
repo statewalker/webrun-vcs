@@ -653,5 +653,22 @@ describe("Server V2 FSM", () => {
       // as git's packet_writer_error before it dies: no newline, no flush after
       expect(transport.written).toEqual(["ERR Something went wrong"]);
     });
+
+    it("sends a ref name's own bytes on band 3 under sideband-all (statewalker/webrun-vcs#780)", async () => {
+      (context.state as { fetchRequest?: FetchV2Request }).fetchRequest = {
+        ...createEmptyFetchRequest(),
+        sidebandAll: true,
+      };
+      context.output.error = "unknown ref refs/heads/caf\udce9";
+
+      const fsm = new Fsm(serverV2Transitions, serverV2Handlers);
+      fsm.setState("SEND_ERROR");
+      await fsm.run(context);
+
+      const [packet] = transport.sidebandWritten;
+      expect(packet.channel).toBe(3);
+      const expected = [...new TextEncoder().encode("unknown ref refs/heads/caf"), 0xe9];
+      expect(Array.from(packet.data)).toEqual(expected);
+    });
   });
 });
