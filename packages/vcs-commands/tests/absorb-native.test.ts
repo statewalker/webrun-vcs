@@ -464,6 +464,52 @@ describe("absorb against native commit --fixup and rebase --autosquash", () => {
     git(t.ours, "fsck", "--strict", "--no-progress");
   });
 
+  it("keeps what is staged in an absorbed file (review of #858)", async () => {
+    const r = repository("absorb-staged");
+    const base = r.commit("base", { "f.txt": lines(...numbered(20)) });
+    const c1 = r.commit("C1", { "f.txt": lines("line 1", "c1", ...numbered(20).slice(2)) });
+    const work = lines("line 1", "C1 FIXED", ...numbered(20).slice(2), "tail");
+    writeFileSync(join(r.dir, "f.txt"), work);
+    git(r.dir, "add", "f.txt");
+    const stagedBlob = git(r.dir, "rev-parse", ":f.txt");
+    const ours = await openOurs(r.dir);
+    const result = await ours.absorb().setBase(base).call();
+    ours.close();
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.absorbed.map((a) => a.commit)).toEqual([c1]);
+    // the staged blob stays staged: only the tail is left in the cached diff
+    expect(git(r.dir, "rev-parse", ":f.txt")).toBe(stagedBlob);
+    expect(git(r.dir, "status", "--porcelain")).toBe("M  f.txt\n");
+    const cached = git(r.dir, "diff", "--cached");
+    expect(cached).toContain("+tail");
+    expect(cached).not.toContain("C1 FIXED");
+    expect(readFileSync(join(r.dir, "f.txt"), "utf8")).toBe(work);
+    git(r.dir, "fsck", "--strict", "--no-progress");
+  });
+
+  it("leaves the index of a staged rename alone (review of #858)", async () => {
+    const r = repository("absorb-rename");
+    const base = r.commit("base", { "f.txt": lines(...numbered(20)) });
+    const c1 = r.commit("C1", { "f.txt": lines("line 1", "c1", ...numbered(20).slice(2)) });
+    git(r.dir, "mv", "f.txt", "g.txt");
+    const work = lines("line 1", "C1 FIXED", ...numbered(20).slice(2));
+    writeFileSync(join(r.dir, "g.txt"), work);
+    const indexBefore = git(r.dir, "ls-files", "-s");
+    const ours = await openOurs(r.dir);
+    const result = await ours.absorb().setBase(base).call();
+    ours.close();
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.absorbed.map((a) => [a.hunk.oldPath, a.hunk.path, a.commit])).toEqual([
+      ["f.txt", "g.txt", c1],
+    ]);
+    // the index still holds the rename and nothing else; the worktree keeps its bytes
+    expect(git(r.dir, "ls-files", "-s")).toBe(indexBefore);
+    expect(git(r.dir, "status", "--porcelain")).toMatch(/^R. f\.txt -> g\.txt\n$/);
+    expect(git(r.dir, "show", "HEAD:f.txt")).toBe(work);
+    expect(readFileSync(join(r.dir, "g.txt"), "utf8")).toBe(work);
+    git(r.dir, "fsck", "--strict", "--no-progress");
+  });
+
   it("leaves hunks whose commit has a merge after it, and reports them", async () => {
     const r = repository("absorb-merge");
     const base = r.commit("base", { "f.txt": lines(...numbered(6)), "g.txt": lines("g") });

@@ -19,7 +19,8 @@
  * group whose replay conflicts is left too (`conflict`) and the rest absorbed. The worktree
  * is never written: its bytes stay as they are, and the absorbed hunks disappear from the
  * diff because the branch now holds them. With the worktree as the source, the index
- * entries of the absorbed paths are reset to the new HEAD (`git reset -- <paths>`); with the
+ * entries of the absorbed paths still at the tip's version are reset to the new HEAD
+ * (`git reset -- <paths>`; staged changes are kept); with the
  * index as the source neither changes. With {@link AbsorbCommand.setTree} a branch that is
  * not checked out can absorb a tree's changes, and nothing but refs is written.
  */
@@ -250,7 +251,7 @@ export class AbsorbCommand extends HistoryCommandBase {
       "error: failed updating the branch",
     );
     if (!this.isDryRun && this.tree === undefined && this.source === "worktree") {
-      await this.resetAbsorbedPaths();
+      await this.resetAbsorbedPaths(tip as ObjectId);
     }
     return applied;
   }
@@ -426,10 +427,22 @@ export class AbsorbCommand extends HistoryCommandBase {
     return updates;
   }
 
-  /** `git reset -q -- <paths>` of the absorbed files: their index entries follow HEAD. */
-  private async resetAbsorbedPaths(): Promise<void> {
+  /**
+   * `git reset -q -- <paths>` of the absorbed files whose index entry is still the old
+   * tip's: their entries follow HEAD. An entry with staged changes (or a path the index no
+   * longer has, the old path of a rename) is left as it is, so nothing staged is lost.
+   */
+  private async resetAbsorbedPaths(oldTip: ObjectId): Promise<void> {
+    const tipEntries = await flatTree(this.trees, await this.commits.getTree(oldTip));
+    const { index } = await readIndex(this.staging);
     const paths = new Set<string>();
-    for (const { hunk } of this.absorbed) paths.add(hunk.oldPath);
+    for (const { hunk } of this.absorbed) {
+      const atTip = tipEntries.get(hunk.oldPath);
+      const staged = index.get(hunk.oldPath);
+      if (!atTip || !staged) continue;
+      if (atTip.objectId !== staged.objectId || atTip.mode !== staged.mode) continue;
+      paths.add(hunk.oldPath);
+    }
     if (paths.size === 0) return;
     const reset = new ResetCommand(this.workingCopy).setQuiet(true);
     for (const path of paths) reset.addPath(`:(literal)${path}`);
