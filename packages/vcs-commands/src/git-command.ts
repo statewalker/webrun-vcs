@@ -46,6 +46,7 @@ import {
   clearSkipWorktreeFromPresentFiles,
   compareWithWorktree,
   IndexChangedError,
+  IndexCorruptError,
   isIndexUnborn,
   type OperationOptions,
   type SparseCheckoutPatterns,
@@ -98,6 +99,7 @@ import { type ResolveOptions, RevisionResolver } from "./commands/revision-resol
 import { type SignRequest, signCommit } from "./commands/signing.js";
 import { readSparseCheckoutPatterns } from "./commands/sparse-checkout-support.js";
 import type { CheckoutRef } from "./commands/tree-restore.js";
+import { indexReadDeath } from "./commands/worktree-support.js";
 import {
   GitApiError,
   InvalidConfigError,
@@ -381,6 +383,7 @@ export abstract class GitCommand<T> {
     if (promisor && !promisor.fetcher) promisor.setFetcher(createPromisorFetcher(workingCopy));
     this.releaseHooksAfterCalls();
     this.dieOnUnreadablePackedRefs();
+    this.dieOnUnreadableIndex();
     this.warnOfAutoCommentChar();
     this.holdFilterProcessesDuringCalls();
     this.startPromisorRunDuringCalls();
@@ -486,6 +489,34 @@ export abstract class GitCommand<T> {
             cause: error,
             exitCode: 128,
           });
+        });
+      };
+    }
+  }
+
+  /**
+   * Each entry point turns an index file the command could not read (`IndexCorruptError`:
+   * a working copy keeps a corrupt index's error for the commands reading it, as git dies in
+   * `do_read_index` only there) into git's death (`IndexUnreadableError`, exit 128), the file
+   * named as git's `repo->index_file` names it (the working copy's `indexFileName`: `.git/index`
+   * at a worktree's top, setup's spelling of `$GIT_DIR`, ...).
+   */
+  private dieOnUnreadableIndex(): void {
+    const self = this as unknown as Record<string, unknown>;
+    for (const name of entryPointNames(Object.getPrototypeOf(this))) {
+      const method = self[name];
+      if (typeof method !== "function") continue;
+      self[name] = (...args: unknown[]) => {
+        const result = (method as (...a: unknown[]) => unknown).apply(this, args);
+        if (!result || typeof (result as Promise<unknown>).catch !== "function") return result;
+        return (result as Promise<unknown>).catch((error: unknown) => {
+          if (!(error instanceof IndexCorruptError)) throw error;
+          // only the working copy's own deferred read is named after its index file: another
+          // index a command reads (a linked worktree's in gc, a temporary one) goes as it is
+          const wc = this._workingCopy as { indexFileName?: string; stagingReadError?: unknown };
+          if (error !== wc.stagingReadError) throw error;
+          const location = (this._workingCopy as { staging?: Staging }).staging?.indexLocation?.();
+          throw indexReadDeath(error, wc.indexFileName ?? location?.path ?? ".git/index");
         });
       };
     }
