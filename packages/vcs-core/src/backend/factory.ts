@@ -22,12 +22,14 @@
  */
 
 export type {
+  BackendConfigType,
   BaseBackendConfig,
   GitFilesBackendConfig,
+  HistoryBackendConfigs,
   HistoryBackendFactory,
+  HistoryBackendFactoryFunction,
   HistoryBackendType,
   MemoryBackendConfig,
-  SQLBackendConfig,
 } from "./history-backend-factory.js";
 
 export {

@@ -130,13 +130,13 @@ In the browser, pass `{ wasmUrl }` to `create`/`open` to say where `sql-wasm.was
 
 ```ts
 import { createHistory } from "@statewalker/vcs-core";
-import { registerSqlHistoryFactory, type SQLStorageBackendConfig } from "@statewalker/vcs-store-sql";
+import { registerSqlHistoryFactory } from "@statewalker/vcs-store-sql";
 import { SqlJsAdapter } from "@statewalker/vcs-store-sql/adapters/sql-js";
 
 registerSqlHistoryFactory();
-// createHistory takes vcs-core's BaseBackendConfig; the SQL config extends it with `db`
-const config: SQLStorageBackendConfig = { db: await SqlJsAdapter.create() };
-const history = await createHistory("sql", config);
+// the config is typed SQLStorageBackendConfig: this package adds "sql" to vcs-core's
+// HistoryBackendConfigs, so a missing `db` or an unknown key is a type error
+const history = await createHistory("sql", { db: await SqlJsAdapter.create() });
 await history.initialize(); // runs initializeSchema
 // history.blobs / trees / commits / tags / refs / delta / serialization
 await history.close(); // closes the database
