@@ -16,6 +16,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,7 +25,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { GitApiError, WorktreeError } from "../src/index.js";
 import { nativeGitAvailable, nativeGitEnv } from "./native-git-http-backend.js";
-import { openOursFromEnvironment } from "./repo-native-support.js";
+import { openOursAt, openOursFromEnvironment } from "./repo-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 /** Our compatibility: the native git's version (2.43, else 2.5x). */
@@ -708,6 +709,53 @@ describeGit("the corrupt bare index's path as git's setup spells it", () => {
         writeFileSync(join(dir, "w", ".git"), "gitdir: ../bare.git\n");
       },
     },
+    // statewalker/webrun-vcs#800: through symbolic links, $GIT_DIR keeps its spelling, a
+    // discovered `.git` link is `.git` at the top and the real path once discovery climbed
+    {
+      title: "GIT_DIR=l.git, a link to the bare repository",
+      cwd: ".",
+      env: () => ({ GIT_DIR: "l.git" }),
+      prepare: (dir) => symlinkSync("bare.git", join(dir, "l.git")),
+    },
+    {
+      title: "GIT_DIR=../l.git (a link) from a subdirectory",
+      cwd: "n",
+      env: () => ({ GIT_DIR: "../l.git" }),
+      prepare: (dir) => {
+        mkdirSync(join(dir, "n"));
+        symlinkSync("bare.git", join(dir, "l.git"));
+      },
+    },
+    {
+      title: "a .git link to a core.bare .git, at the top",
+      cwd: "m",
+      env: () => ({}),
+      prepare: (dir) => {
+        dotGitBare(dir);
+        mkdirSync(join(dir, "m", "sub"), { recursive: true });
+        symlinkSync("../n/.git", join(dir, "m", ".git"));
+      },
+    },
+    {
+      title: "a .git link to a core.bare .git, from sub/",
+      cwd: "m/sub",
+      env: () => ({}),
+      prepare: (dir) => {
+        dotGitBare(dir);
+        mkdirSync(join(dir, "m", "sub"), { recursive: true });
+        symlinkSync("../n/.git", join(dir, "m", ".git"));
+      },
+    },
+    {
+      title: "a gitfile naming a link to the bare repository",
+      cwd: "w",
+      env: () => ({}),
+      prepare: (dir) => {
+        mkdirSync(join(dir, "w"));
+        symlinkSync("bare.git", join(dir, "l.git"));
+        writeFileSync(join(dir, "w", ".git"), "gitdir: ../l.git\n");
+      },
+    },
   ];
 
   for (const setup of setups) {
@@ -738,6 +786,418 @@ describeGit("the corrupt bare index's path as git's setup spells it", () => {
       }
       expect(outcomes.ours).toEqual(outcomes.native);
       expect(outcomes.native?.status).toBe(128);
+    });
+  }
+
+  // statewalker/webrun-vcs#800: commands that do not read the index give native's output
+  // through the same links, the corrupt index notwithstanding
+  for (const setup of setups.filter((s) => /link/.test(s.title))) {
+    it(`rev-parse HEAD and rev-list --count HEAD: ${setup.title}`, async () => {
+      const fixtureDir = fixture();
+      const outcomes: Record<string, Outcome[]> = {};
+      for (const side of ["native", "ours"] as const) {
+        const dir = `${fixtureDir}-${side}`;
+        execFileSync("cp", ["-a", fixtureDir, dir]);
+        writeFileSync(join(dir, "bare.git", "index"), "garbage\n");
+        setup.prepare?.(dir);
+        const cwd = join(dir, setup.cwd);
+        const vars = setup.env(dir);
+        if (side === "native") {
+          outcomes[side] = [
+            run(cwd, ["rev-parse", "HEAD"], vars),
+            run(cwd, ["rev-list", "--count", "HEAD"], vars),
+          ];
+        } else {
+          const { git } = await openOursFromEnvironment(root, cwd, vars);
+          const parsed = await git.revParse().addArgument("HEAD").call();
+          let count = 0;
+          for await (const _ of await git.log().call()) count++;
+          outcomes[side] = [
+            { status: 0, stdout: parsed.lines.map((l) => `${l}\n`).join(""), stderr: "" },
+            { status: 0, stdout: `${count}\n`, stderr: "" },
+          ];
+        }
+      }
+      expect(outcomes.ours).toEqual(outcomes.native);
+      expect(outcomes.native?.[1]).toEqual({ status: 0, stdout: "2\n", stderr: "" });
+    });
+  }
+
+  // A `.git` link to a non-bare repository's `.git` (statewalker/webrun-vcs#800, #803): the
+  // working copy opens over the corrupt index, `status` dies naming `.git/index` (git moved
+  // to the top) and `log` gives native's output
+  it("a .git link to a non-bare .git with a corrupt index: status dies, log succeeds", async () => {
+    const fixtureDir = fixture();
+    const outcomes: Record<string, Outcome[]> = {};
+    for (const side of ["native", "ours"] as const) {
+      const dir = `${fixtureDir}-${side}`;
+      execFileSync("cp", ["-a", fixtureDir, dir]);
+      writeFileSync(join(dir, "src", ".git", "index"), "garbage\n");
+      mkdirSync(join(dir, "m", "sub"), { recursive: true });
+      symlinkSync("../src/.git", join(dir, "m", ".git"));
+      const results: Outcome[] = [];
+      for (const cwd of [join(dir, "m"), join(dir, "m", "sub")]) {
+        if (side === "native") {
+          results.push(run(cwd, ["status", "--porcelain"]), run(cwd, ["log", "--oneline"]));
+          continue;
+        }
+        const { git } = await openOursFromEnvironment(root, cwd, {});
+        try {
+          const text = (await git.status().callText({ format: "porcelain" })).text;
+          results.push({ status: 0, stdout: text, stderr: "" });
+        } catch (error) {
+          results.push(died(error));
+        }
+        results.push({
+          status: 0,
+          stdout: await git.log().callText({ oneline: true }),
+          stderr: "",
+        });
+      }
+      outcomes[side] = results;
+    }
+    expect(outcomes.ours).toEqual(outcomes.native);
+    expect(outcomes.native?.[0]).toEqual({
+      status: 128,
+      stdout: "",
+      stderr: "fatal: .git/index: index file smaller than expected\n",
+    });
+  });
+});
+
+// statewalker/webrun-vcs#803: a corrupt index never fails the opening of a repository, with
+// or without a worktree; only the commands reading it die, the file named as git's setup
+// names it (repo->index_file), and a repository setup leaves without a worktree (a directory
+// inside a non-bare `.git`, `GIT_IMPLICIT_WORK_TREE=0`) opens as git runs there: index-only
+// plumbing reads its index, worktree commands die `this operation must be run in a work tree`
+describeGit("a corrupt index without (or with) a worktree against native git", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "nonbare-index-native-"));
+  });
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  interface Case {
+    title: string;
+    /** where git runs, relative to the fixture's directory */
+    cwd: string;
+    /** the variables, given the side's absolute fixture directory */
+    env: (dir: string) => Record<string, string>;
+  }
+  // `src` is the non-bare repository (with a linked worktree `lw`), `bare.git` a bare one,
+  // `wt` an empty directory given as $GIT_WORK_TREE; every index file is garbage
+  const cases: Case[] = [
+    { title: "cwd nb/.git", cwd: "src/.git", env: () => ({}) },
+    { title: "cwd nb/.git/refs", cwd: "src/.git/refs", env: () => ({}) },
+    {
+      title: "GIT_DIR=.git GIT_IMPLICIT_WORK_TREE=0 from nb",
+      cwd: "src",
+      env: () => ({ GIT_DIR: ".git", GIT_IMPLICIT_WORK_TREE: "0" }),
+    },
+    {
+      title: "GIT_DIR=<bare> (relative) GIT_WORK_TREE=wt from inside nb/.git",
+      cwd: "src/.git",
+      env: () => ({ GIT_DIR: "../../bare.git", GIT_WORK_TREE: "../../wt" }),
+    },
+    {
+      title: "GIT_DIR=<bare> (absolute) GIT_WORK_TREE=wt from inside nb/.git",
+      cwd: "src/.git",
+      env: (dir) => ({ GIT_DIR: join(dir, "bare.git"), GIT_WORK_TREE: "../../wt" }),
+    },
+    {
+      title: "GIT_DIR=<bare> (relative) GIT_WORK_TREE=wt from inside .git/worktrees/<id>",
+      cwd: "src/.git/worktrees/lw",
+      env: () => ({ GIT_DIR: "../../../../bare.git", GIT_WORK_TREE: "../../../../wt" }),
+    },
+    {
+      title: "GIT_DIR=<bare> (absolute) GIT_WORK_TREE=wt from inside .git/worktrees/<id>",
+      cwd: "src/.git/worktrees/lw",
+      env: (dir) => ({ GIT_DIR: join(dir, "bare.git"), GIT_WORK_TREE: join(dir, "wt") }),
+    },
+    { title: "a plain worktree", cwd: "src", env: () => ({}) },
+    { title: "a plain worktree, from a subdirectory", cwd: "src/d", env: () => ({}) },
+    { title: "a linked worktree", cwd: "lw", env: () => ({}) },
+    {
+      title: "GIT_DIR=../.git GIT_WORK_TREE=.. from below the worktree's top",
+      cwd: "src/d",
+      env: () => ({ GIT_DIR: "../.git", GIT_WORK_TREE: ".." }),
+    },
+    {
+      title: "GIT_DIR=bare.git GIT_WORK_TREE=wt from outside the worktree",
+      cwd: ".",
+      env: () => ({ GIT_DIR: "bare.git", GIT_WORK_TREE: "wt" }),
+    },
+  ];
+
+  /**
+   * A copy of the fixture with a linked worktree (made in the copy: its admin files name the
+   * copy's paths) and every index file garbage.
+   */
+  function corrupt(fixtureDir: string, dir: string): void {
+    execFileSync("cp", ["-a", fixtureDir, dir]);
+    execFileSync("git", ["-C", join(dir, "src"), "worktree", "add", "-q", "../lw"], {
+      env: nativeGitEnv(root),
+      stdio: "pipe",
+    });
+    mkdirSync(join(dir, "wt"));
+    for (const index of ["src/.git/index", "src/.git/worktrees/lw/index", "bare.git/index"]) {
+      writeFileSync(join(dir, index), "garbage\n");
+    }
+  }
+
+  type Step = { args: string[]; ours: Ours };
+  const lsFiles: Step = { args: ["ls-files", "-s"], ours: lsFilesStage };
+  const logOneline: Step = {
+    args: ["log", "--oneline"],
+    ours: async (git) => ({
+      status: 0,
+      stdout: await git.log().callText({ oneline: true }),
+      stderr: "",
+    }),
+  };
+  const revParseHead: Step = {
+    args: ["rev-parse", "HEAD"],
+    ours: async (git) => {
+      const r = await git.revParse().addArgument("HEAD").call();
+      return { status: 0, stdout: r.lines.map((l) => `${l}\n`).join(""), stderr: "" };
+    },
+  };
+  const status: Step = {
+    args: ["status", "--porcelain"],
+    ours: async (git) => {
+      try {
+        return {
+          status: 0,
+          stdout: (await git.status().callText({ format: "porcelain" })).text,
+          stderr: "",
+        };
+      } catch (error) {
+        return died(error);
+      }
+    },
+  };
+  const caught =
+    (step: Step): Ours =>
+    async (git) => {
+      try {
+        return await step.ours(git);
+      } catch (error) {
+        return died(error);
+      }
+    };
+
+  /** Native git and ours run `steps` in copies of one corrupt fixture, outcomes compared. */
+  async function compare(c: Case, steps: Step[], open: "environment" | "discovery") {
+    const fixtureDir = fixture();
+    const sides: Record<string, Outcome[]> = {};
+    for (const side of ["native", "ours"] as const) {
+      const dir = `${fixtureDir}-${side}`;
+      corrupt(fixtureDir, dir);
+      const cwd = join(dir, c.cwd);
+      const vars = c.env(dir);
+      const outcomes: Outcome[] = [];
+      for (const step of steps) {
+        if (side === "native") outcomes.push(run(cwd, step.args, vars));
+        else {
+          const git =
+            open === "environment"
+              ? (await openOursFromEnvironment(root, cwd, vars)).git
+              : await openOursAt(root, cwd);
+          outcomes.push(await caught(step)(git));
+        }
+      }
+      const at = (text: string) =>
+        text.split(realpathSync(dir)).join("<dir>").split(dir).join("<dir>");
+      sides[side] = outcomes.map((o) => ({ ...o, stdout: at(o.stdout), stderr: at(o.stderr) }));
+    }
+    steps.forEach((step, i) => {
+      expect(sides.ours?.[i], `${c.title}: git ${step.args.join(" ")}`).toEqual(sides.native?.[i]);
+    });
+    return sides.native ?? [];
+  }
+
+  for (const c of cases) {
+    it(`ls-files dies, log and rev-parse succeed: ${c.title}`, async () => {
+      const native = await compare(c, [lsFiles, logOneline, revParseHead], "environment");
+      expect(native[0]?.status).toBe(128);
+      expect(native[0]?.stderr).toContain("index file smaller than expected");
+      expect(native[1]?.status).toBe(0);
+    });
+  }
+
+  it("a worktree command from inside nb/.git dies as git does", async () => {
+    const native = await compare(cases[0] as Case, [status], "environment");
+    expect(native[0]?.stderr).toBe("fatal: this operation must be run in a work tree\n");
+  });
+
+  it("a plain worktree: status dies with .git/index, log succeeds (environment and discovery)", async () => {
+    for (const open of ["environment", "discovery"] as const) {
+      // (openOursAt roots its FilesApi at the directory given, the worktree's top: a plain
+      // worktree's only)
+      const tops = cases.filter((x) => /^a (plain|linked) worktree/.test(x.title));
+      for (const c of open === "discovery"
+        ? tops.filter((x) => x.title === "a plain worktree")
+        : tops) {
+        const native = await compare(c, [status, logOneline], open);
+        expect(native[0]?.status).toBe(128);
+        expect(native[1]?.status).toBe(0);
+      }
+    }
+  });
+
+  it("another worktree's corrupt index is not named after this one's", async () => {
+    const fixtureDir = fixture();
+    const dir = `${fixtureDir}-other-index`;
+    execFileSync("cp", ["-a", fixtureDir, dir]);
+    execFileSync("git", ["-C", join(dir, "src"), "worktree", "add", "-q", "../lw"], {
+      env: nativeGitEnv(root),
+      stdio: "pipe",
+    });
+    writeFileSync(join(dir, "src/.git/worktrees/lw/index"), "garbage\n");
+    const git = await openOursAt(root, join(dir, "src"));
+    const error = await git
+      .gc()
+      .call()
+      .then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+    // native gc dies `fatal: .git/worktrees/lw/index: ...`; the intact .git/index is never blamed
+    const text = error instanceof Error ? `${error.message}\n${JSON.stringify(error)}` : "";
+    expect(text).not.toContain("fatal: .git/index:");
+  });
+});
+
+/**
+ * `read-tree --index-output=<file>` without a worktree (statewalker/webrun-vcs#829): read-tree
+ * without `-u` does not chdir, so `commit_lock_file_to` renames the index's lock to `<file>`
+ * relative to where git's setup stayed (the directory it started in), never relative to the
+ * index file; an absolute name is a host path. No `t/` test covers it: native git decides.
+ */
+describeGit("read-tree --index-output in a bare repository against native git", () => {
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "bare-index-output-native-"));
+  });
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  interface Scenario {
+    /** where git starts, relative to the fixture's copy */
+    cwd: string;
+    /** the `--index-output` value; `<dir>` is the copy's absolute path */
+    output: string;
+    /** where the file should appear, relative to the copy (undefined: nowhere) */
+    expected: string | undefined;
+    vars?: Record<string, string>;
+    setup?: (dir: string) => void;
+  }
+
+  const scenarios: [string, Scenario][] = [
+    [
+      "GIT_DIR=. in the git directory",
+      { cwd: "bare.git", output: "out", expected: "bare.git/out", vars: { GIT_DIR: "." } },
+    ],
+    [
+      "--git-dir from the parent",
+      { cwd: ".", output: "out", expected: "out", vars: { GIT_DIR: "bare.git" } },
+    ],
+    [
+      "discovered from a subdirectory",
+      {
+        cwd: "bare.git/sub",
+        output: "out",
+        expected: "bare.git/sub/out",
+        setup: (d) => mkdirSync(join(d, "bare.git/sub")),
+      },
+    ],
+    [
+      "an absolute name outside the repository",
+      {
+        cwd: "bare.git",
+        output: "<dir>/elsewhere/out",
+        expected: "elsewhere/out",
+        vars: { GIT_DIR: "." },
+        setup: (d) => mkdirSync(join(d, "elsewhere")),
+      },
+    ],
+    [
+      "GIT_INDEX_FILE in another directory",
+      {
+        cwd: "bare.git",
+        output: "out",
+        expected: "bare.git/out",
+        vars: { GIT_DIR: ".", GIT_INDEX_FILE: "<dir>/idx/my.index" },
+        setup: (d) => mkdirSync(join(d, "idx")),
+      },
+    ],
+    [
+      "a name through a symbolic link to a directory",
+      {
+        cwd: "bare.git",
+        output: "linkdir/out",
+        expected: "bare.git/realdir/out",
+        vars: { GIT_DIR: "." },
+        setup: (d) => {
+          mkdirSync(join(d, "bare.git/realdir"));
+          symlinkSync("realdir", join(d, "bare.git/linkdir"));
+        },
+      },
+    ],
+    [
+      "a missing directory",
+      { cwd: "bare.git", output: "no/such/out", expected: undefined, vars: { GIT_DIR: "." } },
+    ],
+  ];
+
+  for (const [title, scenario] of scenarios) {
+    it(`read-tree --index-output: ${title}`, async () => {
+      const fixtureDir = fixture();
+      const sides: Record<string, unknown> = {};
+      for (const side of ["native", "ours"] as const) {
+        const dir = realpathSync(`${fixtureDir}`).concat(`-${side}`);
+        execFileSync("cp", ["-a", fixtureDir, dir]);
+        scenario.setup?.(dir);
+        const cwd = join(dir, scenario.cwd);
+        const fill = (value: string) => value.replaceAll("<dir>", dir);
+        const vars = Object.fromEntries(
+          Object.entries(scenario.vars ?? {}).map(([k, v]) => [k, fill(v)]),
+        );
+        const output = fill(scenario.output);
+        let outcome: Outcome;
+        if (side === "native") {
+          outcome = run(cwd, ["read-tree", `--index-output=${output}`, "HEAD"], vars);
+        } else {
+          const { git } = await openOursFromEnvironment(root, cwd, vars);
+          try {
+            const r = await git.readTree().addTree("HEAD").setIndexOutput(output).call();
+            outcome = { status: 0, stdout: "", stderr: r.warnings.map((w) => `${w}\n`).join("") };
+          } catch (error) {
+            outcome = died(error);
+          }
+        }
+        const read = (path: string) =>
+          existsSync(join(dir, path)) ? readFileSync(join(dir, path)).toString("hex") : undefined;
+        sides[side] = {
+          outcome,
+          output: scenario.expected === undefined ? undefined : read(scenario.expected),
+          // nothing else written: no index, nor the file in the git directory or the index's
+          index: read("bare.git/index"),
+          indexFile: read("idx/my.index"),
+          inGitDir: scenario.expected === "bare.git/out" ? undefined : read("bare.git/out"),
+          inSub: read("bare.git/sub/out"),
+          inParent: scenario.expected === "out" ? undefined : read("out"),
+        };
+      }
+      expect(sides.ours).toEqual(sides.native);
+      const native = sides.native as { outcome: Outcome; output: string | undefined };
+      if (scenario.expected === undefined) {
+        expect(native.outcome).toEqual({
+          status: 128,
+          stdout: "",
+          stderr: "fatal: unable to write new index file\n",
+        });
+      } else {
+        expect(native.outcome.status).toBe(0);
+        expect(native.output).toBeDefined();
+      }
     });
   }
 });

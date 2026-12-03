@@ -6,7 +6,9 @@
  * perl -e 'printf "%4.4x%s\n", 4+length($ARGV[0]),$ARGV[0]'
  */
 
+import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { describe, expect, it } from "vitest";
+import { parseBufferedAdvertisement } from "../src/protocol/advertisement-parser.js";
 import { PacketLineError } from "../src/protocol/errors.js";
 import {
   dataPacket,
@@ -522,5 +524,53 @@ describe("response-end packet (0002, protocol v2)", () => {
     }
     const status = await parseReportStatus(packets());
     expect(status.refUpdates.map((u) => u.refName)).toEqual(["refs/heads/main"]);
+  });
+});
+
+describe("ref names that are not UTF-8 (statewalker/webrun-vcs#780)", () => {
+  /** Every byte from 0x80 to 0xFF, after a ref prefix: none of them alone is valid UTF-8. */
+  const highBytes = Uint8Array.from({ length: 128 }, (_, i) => 0x80 + i);
+  const name = new Uint8Array([...new TextEncoder().encode("refs/heads/x"), ...highBytes]);
+
+  it("decodes a payload of bytes 0x80..0xFF and encodes it back unchanged", () => {
+    const line = new Uint8Array([...new TextEncoder().encode("0000 "), ...name, 0x0a]);
+    const text = packetDataToStringRaw({ type: "data", data: line });
+    expect(text).not.toContain("�");
+    const again = encodePacket(text);
+    expect(Array.from(again.subarray(4))).toEqual(Array.from(line));
+    expect(Array.from(dataPacket(text).data ?? [])).toEqual(Array.from(line));
+    // the chomping reader keeps the bytes too
+    const chomped = packetDataToString({ type: "data", data: line });
+    expect(Array.from(encodePacketLine(chomped).subarray(4))).toEqual(Array.from(line));
+  });
+
+  it("keeps a latin-1 ref name through the advertisement parser", async () => {
+    const id = "1".repeat(40);
+    const pkt = encodePacket(
+      new Uint8Array([...new TextEncoder().encode(`${id} `), ...name, 0x0a]),
+    );
+    const body = new Uint8Array([
+      ...encodePacketLine("# service=git-upload-pack"),
+      ...encodeFlush(),
+      ...pkt,
+      ...encodeFlush(),
+    ]);
+    const parsed = await parseBufferedAdvertisement(body);
+    const [ref] = [...parsed.refs.keys()];
+    expect(Array.from(encodeGitPath(ref))).toEqual(Array.from(name));
+  });
+
+  it("keeps a latin-1 ref name through report-status", async () => {
+    const refName = String.fromCharCode(...new TextEncoder().encode("refs/heads/caf"), 0xdce9);
+    async function* packets(): AsyncGenerator<Packet> {
+      yield { type: "data", data: new TextEncoder().encode("unpack ok\n") };
+      yield {
+        type: "data",
+        data: new Uint8Array([...new TextEncoder().encode("ok refs/heads/caf"), 0xe9, 0x0a]),
+      };
+      yield { type: "flush" };
+    }
+    const status = await parseReportStatus(packets());
+    expect(status.refUpdates.map((u) => u.refName)).toEqual([refName]);
   });
 });

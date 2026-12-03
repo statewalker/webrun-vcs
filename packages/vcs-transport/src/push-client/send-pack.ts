@@ -4,6 +4,7 @@
  * report.
  */
 
+import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { isHexObjectId } from "@statewalker/vcs-utils/hash";
 import type { RepositoryFacade } from "../api/repository-facade.js";
 import type { RefStore } from "../context/process-context.js";
@@ -509,8 +510,9 @@ async function sendPack(
       ...(options.pushOptions?.length ? { pushOptions: options.pushOptions } : {}),
       updates: toSend,
     });
-    const signature = await signer.sign(new TextEncoder().encode(text));
-    certificate = text + new TextDecoder().decode(signature);
+    // git bytes: the certificate's command lines carry ref names that may not be UTF-8
+    const signature = await signer.sign(encodeGitPath(text));
+    certificate = text + decodeGitPath(signature);
   }
 
   const requested: string[] = [];

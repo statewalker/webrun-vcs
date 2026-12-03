@@ -634,7 +634,9 @@ export abstract class HistoryCommandBase extends GitCommand<HistoryResult> {
       {
         style: conflictStyleOf(this.workingCopy),
         ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
-        ...ortConfigOptions(this.workingCopy, this.worktreeOrNone()),
+        ...ortConfigOptions(this.workingCopy, this.worktreeOrNone(), {
+          commandRunner: this.mergeDriverCommands,
+        }),
         oursLabel: labels.ours,
         theirsLabel: labels.theirs,
         baseLabel: labels.base,
@@ -1028,7 +1030,9 @@ export class HistoryFixupCommand extends HistoryCommandBase {
       {
         style: conflictStyleOf(this.workingCopy),
         ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
-        ...ortConfigOptions(this.workingCopy, this.worktreeOrNone()),
+        ...ortConfigOptions(this.workingCopy, this.worktreeOrNone(), {
+          commandRunner: this.mergeDriverCommands,
+        }),
         oursLabel: name,
         theirsLabel: "staged",
         baseLabel: "HEAD",

@@ -9,7 +9,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeCacheTree } from "@statewalker/vcs-working-tree";
@@ -97,6 +97,9 @@ async function ours(dir: string, args: string[]) {
     else if (arg === "--aggressive") cmd.setAggressive(true);
     else if (arg === "--no-sparse-checkout") cmd.setSkipSparseCheckout(true);
     else if (arg.startsWith("--prefix=")) cmd.setPrefix(arg.slice("--prefix=".length));
+    else if (arg === "--debug-unpack") cmd.setDebugUnpack(true);
+    else if (arg.startsWith("--index-output="))
+      cmd.setIndexOutput(arg.slice("--index-output=".length));
     else cmd.addTree(arg);
   }
   try {
@@ -558,6 +561,132 @@ describeGit("git read-tree against native git", () => {
         gitOk(root, dir, "tag", "q");
       },
       ["p", "q"],
+    );
+  });
+
+  /**
+   * `--index-output=<file>` (statewalker/webrun-vcs#798): the result goes to `<file>`, the
+   * real index keeps its bytes, `-u` still updates the worktree, no lock is left behind.
+   * The output's stat data differs between the twins: compared through `ls-files -s`.
+   */
+  for (const [label, args] of [
+    ["a three-way merge", ["-m", "-u", "--index-output=out", "c1", "c2", "side"]],
+    ["a two-way switch", ["-m", "-u", "--index-output=out", "c2", "side"]],
+    ["a one-way read", ["-m", "--index-output=out", "side"]],
+    ["an empty name", ["-m", "-u", "--index-output=", "c2", "side"]],
+    ["a missing directory", ["-m", "-u", "--index-output=no/such/out", "c2", "side"]],
+  ] as const) {
+    it(`read-tree --index-output: ${label}`, async () => {
+      const t = twins(history);
+      const before = readFileSync(join(t.ours, ".git/index"));
+      const r = run(t.native, ["read-tree", ...args]);
+      const stderr = await ours(t.ours, [...args]);
+      expect(stderr).toBe(r.stderr.replace(/\n$/, ""));
+      expect(Buffer.compare(readFileSync(join(t.ours, ".git/index")), before)).toBe(0);
+      const output = (dir: string) =>
+        existsSync(join(dir, "out"))
+          ? execFileSync("git", ["ls-files", "-s"], {
+              cwd: dir,
+              env: { ...nativeGitEnv(root), GIT_INDEX_FILE: join(dir, "out") },
+              encoding: "utf8",
+            })
+          : "(none)";
+      expect(output(t.ours)).toBe(output(t.native));
+      for (const dir of [t.native, t.ours]) {
+        expect(existsSync(join(dir, ".git/index.lock"))).toBe(false);
+        rmSync(join(dir, "out"), { force: true });
+      }
+      expect(await state(t.ours)).toEqual(await state(t.native));
+    });
+  }
+
+  /**
+   * `--debug-unpack` (statewalker/webrun-vcs#815): unpack-trees' dump on stdout, byte for
+   * byte, and nothing merged (index and worktree as they were). The history adds to
+   * `history`'s: a nested directory, `t` a file on main but a directory on side (and `t-1`
+   * sorting between `t` and `t/`, which traverse_trees' look-ahead must pair), and an index
+   * entry no tree has.
+   */
+  const debugHistory = (dir: string) => {
+    history(dir);
+    gitOk(root, dir, "checkout", "-q", "side");
+    put(dir, "d/e/deep", "deep side\n");
+    put(dir, "t/x", "tx\n");
+    put(dir, "t-1", "t-1\n");
+    gitOk(root, dir, "add", ".");
+    gitOk(root, dir, "commit", "-q", "-m", "side 2");
+    gitOk(root, dir, "checkout", "-q", "main");
+    put(dir, "d/e/deep", "deep main\n");
+    put(dir, "t", "t file\n");
+    put(dir, "t-1", "t-1 main\n");
+    gitOk(root, dir, "add", ".");
+    gitOk(root, dir, "commit", "-q", "-m", "c3");
+    put(dir, "staged-only", "s\n");
+    gitOk(root, dir, "add", "staged-only");
+  };
+  for (const args of [
+    ["--debug-unpack", "c1"],
+    ["--debug-unpack", "side"],
+    ["-m", "--debug-unpack", "side"],
+    ["--reset", "--debug-unpack", "c1"],
+    ["-m", "--debug-unpack", "main", "side"],
+    ["-m", "-u", "--debug-unpack", "c1", "side"],
+    ["-m", "--debug-unpack", "c1", "main", "side"],
+    ["-m", "-u", "--aggressive", "--debug-unpack", "c1", "main", "side"],
+    ["-m", "--debug-unpack", "c1", "c2", "main", "side"],
+  ]) {
+    it(`read-tree ${args.join(" ")}`, async () => {
+      const t = twins(debugHistory);
+      const before = readFileSync(join(t.ours, ".git/index"));
+      const r = run(t.native, ["read-tree", ...args]);
+      const cmd = (await openOurs(t.ours)).readTree();
+      for (const arg of args) {
+        if (arg === "-m") cmd.setMerge(true);
+        else if (arg === "--reset") cmd.setReset(true);
+        else if (arg === "-u") cmd.setUpdate(true);
+        else if (arg === "--aggressive") cmd.setAggressive(true);
+        else if (arg === "--debug-unpack") cmd.setDebugUnpack(true);
+        else cmd.addTree(arg);
+      }
+      const result = await cmd.call();
+      expect(r.status).toBe(0);
+      expect((result.output ?? []).map((l) => `${l}\n`).join("")).toBe(r.stdout);
+      expect(result.warnings.join("\n")).toBe(r.stderr.replace(/\n$/, ""));
+      expect(Buffer.compare(readFileSync(join(t.ours, ".git/index")), before)).toBe(0);
+      expect(await state(t.ours)).toEqual(await state(t.native));
+    });
+  }
+
+  // --reset reads an unmerged index as repo_read_index_unmerged does: one stage-0 entry per
+  // conflicted path, its first stage's mode and the null id
+  for (const args of [
+    ["--reset", "--debug-unpack", "c1"],
+    ["--reset", "--debug-unpack", "c1", "main", "side"],
+  ]) {
+    it(`read-tree ${args.join(" ")} over an unmerged index`, async () => {
+      const t = twins((dir) => {
+        history(dir);
+        // a conflicts (c1 -> "a main" / "a side"); the merge stops with exit 1
+        run(dir, ["merge", "-q", "side"]);
+      });
+      expect(run(t.native, ["ls-files", "-u"]).stdout).not.toBe("");
+      const before = readFileSync(join(t.ours, ".git/index"));
+      const r = run(t.native, ["read-tree", ...args]);
+      const cmd = (await openOurs(t.ours)).readTree().setReset(true).setDebugUnpack(true);
+      for (const arg of args.slice(2)) cmd.addTree(arg);
+      const result = await cmd.call();
+      expect(r.status).toBe(0);
+      expect((result.output ?? []).map((l) => `${l}\n`).join("")).toBe(r.stdout);
+      expect(Buffer.compare(readFileSync(join(t.ours, ".git/index")), before)).toBe(0);
+      expect(await state(t.ours)).toEqual(await state(t.native));
+    });
+  }
+
+  it("read-tree --prefix --debug-unpack is refused (native git crashes)", async () => {
+    const t = twins(history);
+    const cmd = (await openOurs(t.ours)).readTree().setPrefix("x/").setDebugUnpack(true);
+    await expect(cmd.addTree("c1").call()).rejects.toThrow(
+      "fatal: read-tree --debug-unpack with --prefix is not supported by webrun-vcs",
     );
   });
 });

@@ -209,6 +209,30 @@ export interface PlannedRefUpdate {
    * refs the command went through, and HEAD when it points at `name`.
    */
   reflogAlso: string[];
+  /**
+   * The symbolic refs the update went through, in order and as read, the one asked for first
+   * (`sym -> sym2 -> ref` asked as `sym`: `["sym", "sym2"]`); empty when the ref is written by
+   * its own name (`noDeref` included). With `name` after them these are the levels git's
+   * transaction splits the update into (split_symref_update, one level per appended update).
+   */
+  chain?: string[];
+  /**
+   * The level (an index into `[...chain, name]`) at which git appends HEAD's log-only update
+   * (split_head_update, before that level is locked): the first level naming HEAD's immediate
+   * referent (HEAD read one level, `RESOLVE_REF_NO_RECURSE`) not reached through HEAD
+   * (`REF_UPDATE_VIA_HEAD`). Undefined when HEAD records nothing of the update, or records
+   * it only as a level of the chain (`x -> HEAD -> master`).
+   */
+  headSplit?: number;
+  /**
+   * The old id of HEAD's log-only line when HEAD splits at a symbolic level (`headSplit`
+   * before the ref): git 2.5x takes the value its parent's lock read (REF_LOG_VIA_SPLIT),
+   * which a symbolic level does not read, so the command's expected old value, else none
+   * (`null`, the null id). Undefined when HEAD's line takes the ref's old value. The files
+   * store follows it ({@link reflogAlsoOldId}); git 2.43 and the reftable backend log the
+   * value HEAD resolves to, as {@link planReflog} does.
+   */
+  headLogOld?: ObjectId | null;
   /** The command's own reflog lines ({@link RefCommand.reflog}), written instead of the default one. */
   reflog?: OwnReflogLine[];
   /** The command's own message ({@link RefCommand.message}), in place of the batch's. */
@@ -274,6 +298,89 @@ export function isUpdatableRefName(name: string): boolean {
   return name === "HEAD" || (name.startsWith("refs/") && isValidRefName(name));
 }
 
+/**
+ * The old id of `name`'s line among the refs recording an update (`reflogAlso`): HEAD's
+ * log-only line split at a symbolic level takes {@link PlannedRefUpdate.headLogOld}, every
+ * other line the ref's old value (`old`).
+ */
+export function reflogAlsoOldId(
+  update: Pick<PlannedRefUpdate, "headLogOld">,
+  name: string,
+  old: ObjectId | undefined,
+): ObjectId | undefined {
+  if (name !== "HEAD" || update.headLogOld === undefined) return old;
+  return update.headLogOld ?? undefined;
+}
+
+/**
+ * The level of `levels` (an update's symbolic refs, then its ref) at which git's
+ * split_head_update appends HEAD's log-only update: the first naming `headReferent` (HEAD's
+ * immediate referent) before HEAD itself was split (`REF_UPDATE_VIA_HEAD`).
+ *
+ * @example
+ * ```typescript
+ * headSplitLevel(["refs/heads/symm", "refs/heads/master"], "refs/heads/symm"); // 0
+ * headSplitLevel(["refs/heads/master"], "refs/heads/symm"); // undefined
+ * headSplitLevel(["refs/heads/x", "HEAD", "refs/heads/master"], "refs/heads/master"); // undefined
+ * ```
+ */
+export function headSplitLevel(
+  levels: readonly string[],
+  headReferent: string | undefined,
+): number | undefined {
+  if (headReferent === undefined) return undefined;
+  for (const [k, level] of levels.entries()) {
+    if (level === "HEAD") return undefined;
+    if (level === headReferent) return k;
+  }
+  return undefined;
+}
+
+/** One update of a git ref transaction, as {@link gitTransactionOrder} lists it. */
+export interface GitTransactionEntry {
+  /** The index of the update (the command) it comes from */
+  update: number;
+  /** Its level in the update's `levels`; HEAD's log-only update has its parent's level */
+  level: number;
+  /** HEAD's log-only update (split_head_update) */
+  head: boolean;
+  /** The ref it locks */
+  name: string;
+}
+
+/**
+ * git's ref transaction as files_transaction_prepare grows it: the commands in order, each
+ * update processed in turn appending HEAD's log-only update when it splits there
+ * (split_head_update, before its own lock), then the next level of a symbolic ref
+ * (split_symref_update). An entry's index is the position at which git locks it.
+ *
+ * @example
+ * ```typescript
+ * gitTransactionOrder([{ levels: ["refs/heads/symm", "refs/heads/master"], headSplit: 0 }]);
+ * // symm (0), HEAD (1), master (2)
+ * ```
+ */
+export function gitTransactionOrder(
+  updates: readonly { levels: readonly string[]; headSplit?: number }[],
+): GitTransactionEntry[] {
+  const list: GitTransactionEntry[] = updates.map((u, i) => ({
+    update: i,
+    level: 0,
+    head: false,
+    name: u.levels[0] as string,
+  }));
+  for (let p = 0; p < list.length; p++) {
+    const e = list[p] as GitTransactionEntry;
+    if (e.head) continue;
+    const u = updates[e.update] as { levels: readonly string[]; headSplit?: number };
+    if (u.headSplit === e.level) list.push({ ...e, head: true, name: "HEAD" });
+    const next = u.levels[e.level + 1];
+    if (next !== undefined)
+      list.push({ update: e.update, level: e.level + 1, head: false, name: next });
+  }
+  return list;
+}
+
 function ancestors(name: string): string[] {
   const parts = name.split("/");
   const out: string[] = [];
@@ -329,8 +436,10 @@ export async function planRefBatch(
     }
     return { name, ref, chain };
   };
+  // HEAD read one level (files_transaction_prepare's RESOLVE_REF_NO_RECURSE, the reftable
+  // backend's head referent): split_head_update compares each update's name with it
   const head = await view.read("HEAD");
-  const headTarget = head && isSymbolicRef(head) ? (await follow("HEAD"))?.name : undefined;
+  const headReferent = head && isSymbolicRef(head) ? head.target : undefined;
   const updates: PlannedRefUpdate[] = [];
   for (const c of commands) {
     const end = await follow(c.name);
@@ -347,7 +456,8 @@ export async function planRefBatch(
     if (!isUpdatableRefName(name)) return reject([{ name: c.name, reason: "invalid-name" }]);
     const oldValue = end.ref && !isSymbolicRef(end.ref) ? end.ref.objectId : undefined;
     const reflogAlso = [...via];
-    if (headTarget === name && !reflogAlso.includes("HEAD") && name !== "HEAD") {
+    const headSplit = headSplitLevel([...via, name], headReferent);
+    if (headSplit !== undefined && !reflogAlso.includes("HEAD") && name !== "HEAD") {
       reflogAlso.push("HEAD");
     }
     updates.push({
@@ -357,6 +467,9 @@ export async function planRefBatch(
       oldValue,
       newValue: c.new,
       reflogAlso,
+      chain: [...via],
+      ...(headSplit !== undefined ? { headSplit } : {}),
+      ...(headSplit !== undefined && headSplit < via.length ? { headLogOld: c.old ?? null } : {}),
       ...(c.reflog ? { reflog: c.reflog.map(sanitizeOwnLine) } : {}),
       ...(c.message !== undefined ? { message: c.message } : {}),
     });
@@ -669,6 +782,21 @@ export interface RefTransactionUpdate {
    * order: each a log-only update of its own in git 2.43 (`split_symref_update`)
    */
   through?: string[];
+  /**
+   * Where git appends HEAD's log-only update (split_head_update): an index into the update's
+   * levels, `[requested, ...through, name]` (or `[name]` for a ref asked for by its own name),
+   * as {@link PlannedRefUpdate.headSplit}. Given, it decides HEAD's place in git 2.43's lines
+   * ({@link gitTransactionOrder}) in place of `viaHead`.
+   */
+  headSplit?: number;
+}
+
+/**
+ * The levels git's transaction splits a hook's update into: the name asked for, the
+ * symbolic refs after it, the ref written (`[name]` for a ref asked for by its own name).
+ */
+export function transactionUpdateLevels(u: RefTransactionUpdate): string[] {
+  return u.requested === u.name ? [u.name] : [u.requested, ...(u.through ?? []), u.name];
 }
 
 /**

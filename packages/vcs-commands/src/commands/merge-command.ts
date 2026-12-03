@@ -44,7 +44,7 @@ import {
 } from "./fmt-merge-msg-command.js";
 import { configBool, conflictStyleOf, mergeVerbosityOf } from "./merge-config.js";
 import { MergeDriverFailedError, ortConfigOptions } from "./merge-drivers.js";
-import { MergeIndexCommand } from "./merge-index-command.js";
+import { mergeResolveTree, runGitMergeResolve } from "./merge-resolve.js";
 import { parseStrategyOptions, strategyOrtOptions } from "./merge-strategy-options.js";
 import {
   conflictsComment,
@@ -72,8 +72,6 @@ import {
 import { octopusMerge, threeway } from "./octopus-merge.js";
 import { ortResultEntries } from "./ort-merge.js";
 import { mergeBaseTree, mergeStoredTrees } from "./ort-recursive.js";
-import { parseReadTreeArgv } from "./read-tree-argv.js";
-import { ReadTreeCommand } from "./read-tree-command.js";
 import { reflogMessages, updateHead, updateHeadExpecting } from "./reflog-messages.js";
 import {
   applyAutostash,
@@ -96,7 +94,6 @@ import {
   worktreeModified,
 } from "./worktree-overwrite-checks.js";
 import { treePathRefusal, worktreePathRules } from "./worktree-path-rules.js";
-import { WriteTreeCommand } from "./write-tree-command.js";
 
 /** What `git merge` is asked to do. */
 export enum MergeOperation {
@@ -1181,6 +1178,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
         ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
         bigFileThreshold: this.bigFileThreshold,
         ...ortConfigOptions(this.workingCopy, worktree, {
+          commandRunner: this.mergeDriverCommands,
           renormalize: xopts.renormalize ?? this.renormalize,
         }),
         ...strategyOrtOptions(this.inProcess ? undefined : this.workingCopy, xopts),
@@ -1490,13 +1488,10 @@ export class MergeCommand extends GitCommand<MergeResult> {
   }
 
   /**
-   * git-merge-resolve run as the script runs (`git merge-resolve <bases>... -- HEAD <remote>`,
-   * the bases preceded by merge's `--<option>` of each `-X`): the index checked against HEAD,
-   * the arguments split at `--` by its `case` loop, then `read-tree -u -m --aggressive
-   * <bases> HEAD <remote>` (read-tree's own parsing: {@link parseReadTreeArgv}, so an `-X`
-   * read-tree does not know dies there with its `error:` line, one it knows is applied),
-   * `write-tree`, and when that fails `merge-index -o git-merge-one-file -a`. Exit 2 gives
-   * the merge up (restored), 1 leaves its conflicts, 0 is the index's tree merged.
+   * git-merge-resolve run as builtin/merge.c's try_merge_command runs it (`git merge-resolve
+   * <bases>... -- HEAD <remote>`, the bases preceded by merge's `--<option>` of each `-X`),
+   * through {@link runGitMergeResolve} (shared with the sequencer's `-s resolve` picks). Exit
+   * 2 gives the merge up (restored), 1 leaves its conflicts, 0 is the index's tree merged.
    */
   private async runMergeResolve(
     headId: ObjectId,
@@ -1509,104 +1504,40 @@ export class MergeCommand extends GitCommand<MergeResult> {
     /** what git printed on stderr before the strategy ran (the trivial merge's refusal) */
     stderrBefore = "",
   ): Promise<MergeResult> {
-    const compatibility = this.gitCompatibility();
     const remoteIds = [remote.id];
     const mergedCommits = [headId, remote.id];
-    const output: string[] = [];
-    const giveUp = async (lines: string[]): Promise<MergeResult> => {
-      const tree = (await this.commits.getTree(headId)) as ObjectId;
-      const restored = await this.restoreStateQuirk(state, tree, worktree);
+    const headTree = (await this.commits.getTree(headId)) as ObjectId;
+    // builtin/merge.c's save_state runs before the strategy: read-tree -u can write the
+    // worktree and still die (`--index-output=` it cannot write), then the reset puts back
+    // what was clean before
+    const cleanBefore = worktree
+      ? !(await this.stashProvider(worktree, headTree).hasLocalChanges())
+      : undefined;
+    const run = await runGitMergeResolve(
+      {
+        owner: this,
+        workingCopy: this.workingCopy,
+        staging: this.staging,
+        trees: this.trees,
+        headTree,
+        compatibility: this.gitCompatibility(),
+      },
+      [...basesArgs, "--", "HEAD", remote.id],
+    );
+    const output = run.stdout;
+    const errors = run.stderr;
+    if (run.exitCode === 2) {
+      const restored = await this.restoreStateQuirk(state, headTree, worktree, cleanBefore);
       return {
         status: MergeStatus.FAILED,
         newHead: headId,
         mergedCommits,
-        message: [...lines, `${restored}Merge with strategy resolve failed.`].join("\n"),
+        message: [...errors, `${restored}Merge with strategy resolve failed.`].join("\n"),
         output,
       };
-    };
-    // Abort if index does not match HEAD
-    const headTree = await flatTree(this.trees, await this.commits.getTree(headId));
-    const staged = indexChanges((await readIndex(this.staging)).index, headTree);
-    if (staged.length > 0) {
-      output.push(
-        "Error: Your local changes to the following files would be overwritten by merge",
-        ...staged.map((p) => `    ${p}`),
-      );
-      return giveUp([]);
     }
-    // the script's `case ",$sep_seen,$head,$arg," in` loop over its arguments
-    let bases = "";
-    let headArg = "";
-    let remotes = "";
-    let sepSeen = "";
-    for (const arg of [...basesArgs, "--", "HEAD", remote.id]) {
-      const key = `,${sepSeen},${headArg},${arg},`;
-      if (key.endsWith(",--,")) sepSeen = "yes";
-      else if (key.startsWith(",yes,,")) headArg = arg;
-      else if (sepSeen === "yes" && key.startsWith(",yes,")) remotes += `${arg} `;
-      else bases += `${arg} `;
-    }
-    // Give up if we are given two or more remotes, or if this is a baseless merge
-    if (/^.+ .+$/s.test(remotes) || bases === "") return giveUp([]);
-    // the unquoted `$bases $head $remotes`: split into words
-    const words = (text: string) => text.split(/[ \t\n]+/).filter((w) => w !== "");
-    const parsed = parseReadTreeArgv(
-      ["-u", "-m", "--aggressive", ...words(bases), ...words(headArg), ...words(remotes)],
-      compatibility,
-    );
-    if (parsed.death) return giveUp(parsed.death.stderr);
-    const o = parsed.options;
-    const errors: string[] = [];
-    if (o.indexOutput !== undefined || o.debugUnpack) {
-      return giveUp([
-        `fatal: read-tree ${o.debugUnpack ? "--debug-unpack" : "--index-output"} is not supported by webrun-vcs`,
-      ]);
-    }
-    const readTree = new ReadTreeCommand(this.workingCopy)
-      .shareHooksOf(this)
-      .setCompatibility(compatibility)
-      .setMerge(o.merge)
-      .setUpdate(o.update)
-      .setIndexOnly(o.indexOnly)
-      .setAggressive(o.aggressive)
-      .setTrivial(o.trivial)
-      .setReset(o.reset)
-      .setPrefix(o.prefix)
-      .setEmpty(o.empty)
-      .setDryRun(o.dryRun)
-      .setSkipSparseCheckout(o.skipSparseCheckout);
-    if (o.recurseSubmodules !== undefined) readTree.setRecurseSubmodules(o.recurseSubmodules);
-    if (o.superPrefix) readTree.setSuperPrefix(o.superPrefix);
-    for (const tree of parsed.trees) readTree.addTree(tree);
-    try {
-      // `--help` under 2.56: read-tree printed its usage and exits 0, having read nothing
-      if (!parsed.help) errors.push(...(await readTree.call()).warnings);
-    } catch (error) {
-      if (!(error instanceof GitApiError)) throw error;
-      // `--quiet`: unpack-trees reports no refusal (its deaths still print)
-      const quiet = o.quiet > 0 && !error.message.startsWith("fatal: ");
-      return giveUp([...errors, ...(quiet ? [] : [error.message])]);
-    }
-    output.push("Trying simple merge.");
-    const writeTree = async () => new WriteTreeCommand(this.workingCopy).call();
-    const lines = (text: string) => text.split("\n").filter((l, i, all) => l || i < all.length - 1);
-    let written = await writeTree();
-    let status: 0 | 1 = 0;
-    if (written.exitCode !== 0) {
-      output.push("Simple merge failed, trying Automatic merge.");
-      const merged = await new MergeIndexCommand(this.workingCopy)
-        .shareHooksOf(this)
-        .setCompatibility(compatibility)
-        .setArguments(["-o", "git-merge-one-file", "-a"])
-        .call();
-      output.push(...lines(merged.stdout));
-      errors.push(...lines(merged.stderr));
-      status = merged.exitCode === 0 ? 0 : 1;
-    }
-    const conflicts: string[] = [];
-    for await (const e of this.staging.entries()) {
-      if (e.stage !== 0 && conflicts[conflicts.length - 1] !== e.path) conflicts.push(e.path);
-    }
+    const status = run.exitCode;
+    const conflicts = run.conflicts;
     return this.finishStrategyMerge({
       headId,
       head,
@@ -1620,18 +1551,15 @@ export class MergeCommand extends GitCommand<MergeResult> {
       errors,
       conflicts,
       treeId: async () => {
-        if (written.exitCode !== 0) written = await writeTree();
+        const tree = await mergeResolveTree(this.workingCopy, run);
+        if ("treeId" in tree) return tree.treeId;
         // the script merged, but merge's own write_tree fails on the index it left (a file
         // and a directory of one name): verify_cache's lines, then merge dies, the index as
         // it is and nothing of the merge's state written
-        if (written.exitCode !== 0) {
-          const verified = lines(written.stderr).filter((l) => !l.startsWith("fatal: "));
-          throw new GitApiError(
-            `${stderrBefore}${[...verified, "fatal: git write-tree failed to write a tree"].join("\n")}`,
-            { exitCode: 128 },
-          );
-        }
-        return written.stdout.trim() as ObjectId;
+        throw new GitApiError(
+          `${stderrBefore}${[...tree.errors, "fatal: git write-tree failed to write a tree"].join("\n")}`,
+          { exitCode: 128 },
+        );
       },
     });
   }
@@ -1712,7 +1640,6 @@ export class MergeCommand extends GitCommand<MergeResult> {
         headId,
         remotes,
         staged,
-        { resolve: this.strategy === MergeStrategy.RESOLVE },
       );
     }
     const output = [...outcome.output];
@@ -1979,6 +1906,18 @@ export class MergeCommand extends GitCommand<MergeResult> {
     };
   }
 
+  /** save_state's view of the local changes against `headTree`. */
+  private stashProvider(worktree: Worktree, headTree: ObjectId): WorkingCopyStashProvider {
+    return new WorkingCopyStashProvider({
+      workingCopy: this.workingCopy,
+      trees: this.trees,
+      blobs: this.blobs,
+      staging: this.staging,
+      worktree,
+      headTree: async () => headTree,
+    });
+  }
+
   /**
    * A failed strategy leaves AUTO_MERGE as git leaves it: git's merge restores the local
    * changes it saved (`restore_state`, a stash of them applied by merge-ort), so AUTO_MERGE
@@ -1990,29 +1929,32 @@ export class MergeCommand extends GitCommand<MergeResult> {
     state: OperationState,
     headTree: ObjectId,
     worktree: Worktree | undefined,
+    /**
+     * Whether save_state found nothing to save before the strategy ran (default: looked at
+     * now, as the strategies that give up have written nothing; a strategy that wrote the
+     * worktree before it died, git-merge-resolve's `read-tree -u --index-output=`, passes it)
+     */
+    cleanBefore?: boolean,
   ): Promise<string> {
     await state.removeRef("AUTO_MERGE");
     if (!worktree) return "";
-    const provider = new WorkingCopyStashProvider({
-      workingCopy: this.workingCopy,
-      trees: this.trees,
-      blobs: this.blobs,
-      staging: this.staging,
-      worktree,
-      headTree: async () => headTree,
-    });
+    const provider = this.stashProvider(worktree, headTree);
     // save_state's `stash create`, then the reset. The stash writes the index's tree first
     // (write_index_as_tree, the index file written with its cache-tree), and fails before
     // the reset where it cannot save the worktree (an intent-to-add entry)
     let savedTree: ObjectId | undefined;
     let indexTree: ObjectId | undefined;
-    if (await provider.hasLocalChanges()) {
+    if (cleanBefore !== true && (await provider.hasLocalChanges())) {
       indexTree = await writeIndexAsTree(this.staging, this.trees, this.objectFormat);
       savedTree = await provider.getWorkingTree();
     }
     // nothing saved: the reset alone, which leaves the index exactly HEAD (read-tree's
     // prime_cache_tree: a fully valid cache-tree)
-    await this.resetAssumeUnchanged(worktree, savedTree ? undefined : headTree);
+    await this.resetAssumeUnchanged(
+      worktree,
+      savedTree ? undefined : headTree,
+      cleanBefore === true,
+    );
     if (!savedTree) return "";
     let warnings = "";
     // a sparse checkout: the reset leaves what is outside its patterns to unpack-trees, which
@@ -2133,11 +2075,21 @@ export class MergeCommand extends GitCommand<MergeResult> {
    * the index when it no longer matches (oneway_merge compares with CE_MATCH_IGNORE_VALID),
    * so the local change is lost, as in git. The entry keeps its flag and takes the new stat.
    * With `cacheTree` (the index is that tree's), the index is written with its cache-tree.
+   * `every`: each stage-0 entry is checked, not only the flagged ones (the strategy wrote the
+   * worktree after save_state found it clean).
    */
-  private async resetAssumeUnchanged(worktree: Worktree, cacheTree?: ObjectId): Promise<void> {
+  private async resetAssumeUnchanged(
+    worktree: Worktree,
+    cacheTree?: ObjectId,
+    every = false,
+  ): Promise<void> {
     const marked: IndexEntryOptions[] = [];
     for await (const entry of this.staging.entries()) {
-      if (entry.stage === 0 && entry.assumeValid && entry.mode !== FileMode.GITLINK) {
+      if (
+        entry.stage === 0 &&
+        (entry.assumeValid || (every && !entry.skipWorktree)) &&
+        entry.mode !== FileMode.GITLINK
+      ) {
         marked.push(entry);
       }
     }

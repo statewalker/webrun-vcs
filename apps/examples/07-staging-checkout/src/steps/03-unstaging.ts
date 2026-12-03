@@ -119,7 +119,7 @@ export async function step03Unstaging(): Promise<void> {
   Low-level:
     editor.remove(path)                 - Remove single entry
     staging.readTree(trees, treeId)     - Reset to tree
-    staging.builder()                   - Rebuild from scratch
+    staging.createBuilder()             - Rebuild from scratch
   `);
 
   console.log("\nStep 3 completed!");

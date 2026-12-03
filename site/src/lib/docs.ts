@@ -51,7 +51,7 @@ export const testPackagePages: RepoPage[] = [
   },
 ];
 
-/** Guides kept in docs/ (Markdown beside the Observable site; package-dependencies.md is a
+/** Guides kept as Markdown in docs/ (package-dependencies.md is a
  * Mermaid diagram, which this site does not render, so the architecture page links to it) and in
  * a package's own docs/ folder. */
 export const guidePages: RepoPage[] = [

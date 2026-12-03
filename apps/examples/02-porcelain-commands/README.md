@@ -137,9 +137,7 @@ await git.checkout().setName("main").call();
 
 ### Step 4: merge fast-forwards when it can and creates a merge commit when it must
 
-[src/steps/04-merge.ts](src/steps/04-merge.ts) builds two situations. It switches branches by pointing `HEAD` with `history.refs.setSymbolic()` and reloading the index with `staging.readTree(history.trees, commit.tree)`, then merges:
-
-> **Known issue: both merges in this step currently fail.** The hand-made branch switch reloads only the index; the files the other branch's commits wrote into the in-memory worktree stay there. Back on `main` they are untracked files, and the merge refuses as `git merge` does: status `failed`, `message` "error: The following untracked working tree files would be overwritten by merge: feature.ts ... Aborting" (`file-a.ts` for the three-way merge), `failingPaths` mapping the path to `dirty-worktree`. The snippets below show the intended calls; switching with `git.checkout()` (step 3) keeps the worktree in step and lets the merges run.
+[src/steps/04-merge.ts](src/steps/04-merge.ts) builds two situations. It switches branches with `git.checkout()` (`setCreateBranch(true)` for a new branch), so HEAD, the index and the worktree follow, then merges:
 
 ```typescript
 import { MergeStrategy } from "@statewalker/vcs-commands";
@@ -197,7 +195,7 @@ console.log(status.isClean());
 console.log(status.added.size, status.changed.size, status.removed.size, status.conflicting.size);
 ```
 
-`added`, `changed`, `removed` and `conflicting` are `Set<string>` of paths; `modified`, `missing` and `untracked` compare the in-memory worktree with the index, and `isClean()` is false while any of them is non-empty. Run alone (`step:06`), the script shows a clean repository, stages `new-file.ts` (status turns dirty, `added` contains it), commits, and is clean again. In a full `start` run the files left behind by step 4's failed merges (`feature.ts`, `file-a.ts`) are untracked, so every status in this step reports `Clean: false`.
+`added`, `changed`, `removed` and `conflicting` are `Set<string>` of paths; `modified`, `missing` and `untracked` compare the in-memory worktree with the index, and `isClean()` is false while any of them is non-empty. The script shows a clean repository, stages `new-file.ts` (status turns dirty, `added` contains it), commits, and is clean again, both alone (`step:06`) and after the earlier steps in a full `start` run.
 
 ### Step 7: tags are lightweight unless annotated
 
@@ -246,18 +244,25 @@ Abbreviated from a real `start` run (ids differ on each run):
 
 --- Step 4: Merge ---
 Merging 'merge-demo' into 'main' (fast-forward)...
-  Merge status: failed
+  Merge status: fast-forward
+  New HEAD: a8c345d
 Merging 'branch-a' into 'main' (three-way)...
-  Merge status: failed
+  Merge status: merged
+  New HEAD: 34745d8
 
 --- Step 5: Log and Diff ---
+  - Merge branch 'branch-a'
+    Author: webrun-vcs <vcs@localhost>
   - Add file-main on main
     Author: webrun-vcs <vcs@localhost>
-  - Add utility functions
+  - Add file-a on branch-a
     Author: webrun-vcs <vcs@localhost>
   ...
-  Comparing 7abc77a -> f8d39a8:
-    ADD: file-main.ts
+  Comparing 9eb0dfa -> 34745d8:
+    ADD: file-a.ts
+
+--- Step 6: Status ---
+  Clean: true
 
 --- Step 8: Stash ---
   Stash created: 9a0e1c6

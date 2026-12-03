@@ -7,6 +7,7 @@
  * Based on JGit's ReceiveCommand.java and BaseReceivePack.java
  */
 
+import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { ServerError, TransportError } from "./errors.js";
 import type { Packet } from "./types.js";
 
@@ -65,7 +66,7 @@ export async function parseReportStatus(packets: AsyncIterable<Packet>): Promise
       continue;
     }
 
-    const line = new TextDecoder().decode(packet.data).trim();
+    const line = decodeGitPath(packet.data).trim();
 
     if (!line) {
       continue;

@@ -175,7 +175,7 @@ export class RemergeTreeCommand extends GitCommand<RemergeResult> {
     // init_ui_merge_options: merge.* and diff.renames as configured, git_xmerge_config's style
     const common = {
       style: conflictStyleOf(this.workingCopy),
-      ...ortConfigOptions(this.workingCopy, undefined),
+      ...ortConfigOptions(this.workingCopy, undefined, { commandRunner: this.mergeDriverCommands }),
     };
     const parentless = this.parentless;
     const commits =

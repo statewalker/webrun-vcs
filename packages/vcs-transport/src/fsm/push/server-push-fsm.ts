@@ -31,6 +31,7 @@
  */
 
 import { isValidRefName, ObjectTooLargeError, type RefCommand } from "@statewalker/vcs-core";
+import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { RepositoryFacade, RepositoryQuarantine } from "../../api/repository-facade.js";
 import {
   getConfig,
@@ -316,7 +317,7 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
               return protocolError(ctx, "protocol error: got an unexpected packet");
             }
             // the lines as sent, their newlines kept (PACKET_READ_CHOMP_NEWLINE is off)
-            const text = new TextDecoder().decode(pkt.payload);
+            const text = decodeGitPath(pkt.payload);
             if (text === "push-cert-end\n") inCertificate = false;
             else certificate += text;
             if (certificate.length > certificateLimit) {
@@ -719,7 +720,13 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
         if (tips.length === 0) return "CONNECTIVITY_OK";
         // One analysis for the push: the shallow commits are grafts (git's shallow file), each
         // ref's verdict is read off the new history without walking again
-        const conn = new PushConnectivity(repository, known, { shallow: theirs });
+        // in a repository with a promisor remote, git's rev-list runs with
+        // --exclude-promisor-objects: absent promisor objects are not missing
+        const isPromisorObject = repository.isPromisorObject?.bind(repository);
+        const conn = new PushConnectivity(repository, known, {
+          shallow: theirs,
+          ...(isPromisorObject ? { isPromisorObject } : {}),
+        });
         await conn.analyze(tips);
         // git's check_connected runs rev-list with --progress, whose "Checking connectivity"
         // is delayed progress (start_delayed_progress): shown only after two seconds, never here
@@ -1431,7 +1438,7 @@ function receivedPushCertificate(
   state.pushCertificateInfo ??= (async () => {
     const settings = receivePackConfig(ctx).pushCertificates;
     const repository = getRepository(ctx);
-    const encoder = new TextEncoder();
+    const encoder = { encode: encodeGitPath };
     const id = await repository.writeBlob?.(encoder.encode(certificate)).catch(() => undefined);
     const end = signedTextEnd(certificate);
     const payload = certificate.slice(0, end);

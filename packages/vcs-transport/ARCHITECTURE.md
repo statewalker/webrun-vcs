@@ -246,6 +246,8 @@ Special packets:
   0002  response-end End of response (v2)
 ```
 
+Payloads are git bytes, not UTF-8 text: a ref name such as `refs/heads/caf\xe9` (latin-1) is advertised, listed, wanted (`want-ref`) and pushed under its own bytes. Every payload read as text goes through `pktText` (`decodeGitPath`: valid UTF-8 decodes as usual, any other byte becomes U+DC80..U+DCFF) and every string written goes through `pktBytes` (`encodeGitPath`), never `TextDecoder`/`TextEncoder`, whose U+FFFD names another ref. This covers the codec (`encodePacket`, `packetDataToString`, `dataPacket`), the advertisement parsers, the fetch client's `PktStream`, the `TransportApi` reader, the push state machine's push certificate, report-status, send-pack's certificate and the dumb protocol's `info/refs` and `HEAD`. Only the 4-byte length headers and side-band messages decode as plain text.
+
 ## Sideband Multiplexing
 
 Pack data and progress messages share a single connection via sideband channels:
