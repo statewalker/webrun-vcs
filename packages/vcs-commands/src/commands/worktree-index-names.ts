@@ -1,3 +1,4 @@
+import { WorktreeIndexUnreadableError } from "@statewalker/vcs-store-files";
 import type { FilesApi } from "@statewalker/vcs-utils/files";
 import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import type { HookSession } from "./git-hooks.js";
@@ -64,4 +65,20 @@ export async function worktreeIndexFiles(
       return hooks.gitPath(nameOf(id));
     },
   };
+}
+
+/**
+ * git's lines for a worktree's index gc, repack or prune could not read (the store's
+ * `WorktreeIndexUnreadableError`): `IndexCorruptError.linesAt` of git's name for that index
+ * (see {@link WorktreeIndexFiles.name}); undefined for any other error.
+ */
+export async function worktreeIndexDeathLines(
+  hooks: HookSession,
+  workingCopy: WorkingCopy,
+  error: unknown,
+): Promise<readonly string[] | undefined> {
+  if (!(error instanceof WorktreeIndexUnreadableError)) return undefined;
+  const found = await worktreeIndexFiles(hooks, workingCopy);
+  const name = found ? await found.name(error.worktree) : await hooks.hookPathOf(error.indexPath);
+  return error.cause.linesAt(name);
 }

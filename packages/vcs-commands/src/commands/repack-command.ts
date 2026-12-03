@@ -15,6 +15,7 @@ import { RemoteConfigStore } from "../remote-config/index.js";
 import { bareAttributesResolver } from "./attributes-source.js";
 import { hostEnvironmentOf } from "./git-ident.js";
 import { configValue } from "./merge-config.js";
+import { worktreeIndexDeathLines } from "./worktree-index-names.js";
 
 /** What `git repack` did. */
 export interface RepackCommandResult {
@@ -537,6 +538,10 @@ export class RepackCommand extends GitCommand<RepackCommandResult> {
         throw new GitApiError(e.lines.join("\n"), {
           exitCode: e.lines[0]?.startsWith("fatal:") ? 128 : 255,
         });
+      // pack-objects' `--indexed-objects` reads every worktree's index (do_read_index's death;
+      // repack's own `failed to run` is not printed after a child's death)
+      const index = await worktreeIndexDeathLines(this.hooks, this.workingCopy, e);
+      if (index) throw new GitApiError(index.join("\n"), { exitCode: 128 });
       throw e;
     }
     const output: string[] = [];
