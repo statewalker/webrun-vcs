@@ -27,7 +27,7 @@ for (const parent of workspaceDirs) {
     if (entry.isDirectory()) addPackage(join(abs, entry.name));
   }
 }
-addPackage(join(root, "docs"));
+addPackage(join(root, "site"));
 
 const changesetDir = join(root, ".changeset");
 const problems = [];

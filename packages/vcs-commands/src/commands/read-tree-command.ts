@@ -5,7 +5,7 @@
 
 import { FileMode, type ObjectId } from "@statewalker/vcs-core";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
-import { readFile } from "@statewalker/vcs-utils/files";
+import { type FilesApi, readFile } from "@statewalker/vcs-utils/files";
 import {
   attributesIndexOf,
   cacheTreeOfTree,
@@ -21,6 +21,8 @@ import { InvalidPathError } from "../errors/checkout-errors.js";
 import { IndexUnreadableError, ReadTreeFailedError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
+import { hookHostOf } from "./git-hooks.js";
+import { hostEnvironmentOf } from "./git-ident.js";
 import {
   firstPlainError,
   flatTree,
@@ -30,6 +32,7 @@ import {
   rewriteIndex,
   switchTrees,
 } from "./merge-support.js";
+import { debugUnpack } from "./read-tree-debug-unpack.js";
 import { resetMerge } from "./sequencer-support.js";
 import { pushSparseWarnings, SparseUnpack, withReentering } from "./sparse-checkout-support.js";
 import { recursesIntoSubmodules, SubmoduleUnpack } from "./submodule-unpack.js";
@@ -56,6 +59,8 @@ export interface ReadTreeResult {
   warnings: string[];
   /** The paths left unmerged (three-way merge stages 1-3) */
   unmerged: string[];
+  /** What git prints on stdout: `--debug-unpack`'s dump (see {@link ReadTreeCommand.setDebugUnpack}) */
+  output?: string[];
 }
 
 const same = (a: CheckedEntry | undefined, b: CheckedEntry | undefined) =>
@@ -207,10 +212,28 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
 
   /** `--no-sparse-checkout`: the sparse-checkout patterns are not applied. */
   /**
-   * `--index-output=<file>`: the resulting index is written to `<file>` (relative to the
-   * worktree top) instead of the index, which stays as it was; `-u` still updates the
-   * worktree. As git's `commit_lock_file_to`: the index's lock is written, then moved to
-   * `<file>`, so an empty name dies `fatal: unable to write new index file` after the merge.
+   * `--debug-unpack`: unpack-trees' traversal dump on stdout ({@link ReadTreeResult.output},
+   * `* unpack mask ...` for each name, `* <n>-way merge` with the stages when merging), with
+   * read-tree's `debug_merge` as the merge: nothing is merged, the index and worktree stay
+   * as they are. With `--prefix` git crashes (a NULL name in `debug_path`): refused here.
+   */
+  setDebugUnpack(debugUnpack: boolean): this {
+    this.checkCallable();
+    this.debugUnpack = debugUnpack;
+    return this;
+  }
+  private debugUnpack = false;
+
+  /**
+   * `--index-output=<file>`: the resulting index is written to `<file>` instead of the index,
+   * which stays as it was; `-u` still updates the worktree. As git's `commit_lock_file_to`:
+   * the index's lock is written, then renamed to `<file>`, so an empty name, a missing
+   * directory or a directory at the name die `fatal: unable to write new index file` after the
+   * merge. A relative name resolves from the directory git's setup went to: the worktree top,
+   * else (a bare repository, `$GIT_DIR` without a worktree) the directory git started in,
+   * `GitHostEnvironment.currentDirectory` (the git directory when the host gives none), never
+   * the index file's directory; an absolute name is a host path (`hostFilesOf`, or the
+   * repository's FilesApi when it lies below its root).
    */
   setIndexOutput(path: string): this {
     this.checkCallable();
@@ -266,23 +289,68 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
     try {
       await lock.write();
       const bytes = await readFile(location.files, `${location.path}.lock`);
-      const files = this.optionalWorktree?.getFiles?.();
-      const slash = path.lastIndexOf("/");
-      const parent = slash > 0 ? path.slice(0, slash) : "";
+      const target =
+        path === "" || path.endsWith("/") ? undefined : await this.indexOutputTarget(path);
+      const files = target?.files;
+      const name = target?.path ?? "";
+      const slash = name.lastIndexOf("/");
+      const parent = slash > 0 ? name.slice(0, slash) : "";
       // rename(2) needs the target's directory and refuses onto a directory
+      const kind = async (at: string) =>
+        files ? (await files.stats(at).catch(() => undefined))?.kind : undefined;
       if (
         !files ||
-        path === "" ||
-        path.endsWith("/") ||
-        (parent && (await files.stats(parent))?.kind !== "directory") ||
-        (await files.stats(path))?.kind === "directory"
+        name === "" ||
+        (parent && (await kind(parent)) !== "directory") ||
+        (await kind(name)) === "directory"
       ) {
         throw fail();
       }
-      await files.write(path, [bytes]);
+      await files.write(name, [bytes]);
     } finally {
       await lock.rollback();
     }
+  }
+
+  /**
+   * The storage and path `--index-output`'s name lands at (see {@link setIndexOutput});
+   * undefined when nothing can reach it (no host access to an outside path).
+   */
+  private async indexOutputTarget(
+    path: string,
+  ): Promise<{ files: FilesApi; path: string } | undefined> {
+    const worktreeFiles = this.optionalWorktree?.getFiles?.();
+    if (!path.startsWith("/") && worktreeFiles) return { files: worktreeFiles, path };
+    const environment = hostEnvironmentOf(this.workingCopy);
+    const layout = await hookHostOf(this.workingCopy).layout();
+    const rootOf = (files: FilesApi) =>
+      (files as { rootDirectory?: string }).rootDirectory?.replace(/\/+$/, "");
+    let hostPath = path;
+    if (!path.startsWith("/")) {
+      const gitDirRoot = layout ? rootOf(layout.files) : undefined;
+      const base =
+        environment?.currentDirectory ??
+        (layout && gitDirRoot !== undefined
+          ? `${gitDirRoot}/${layout.gitDir.replace(/^\/+|\/+$/g, "")}`
+          : undefined);
+      if (base === undefined) {
+        // no host paths: the git directory inside the repository's own FilesApi
+        if (!layout) return undefined;
+        const dir = layout.gitDir.replace(/^\/+|\/+$/g, "");
+        return { files: layout.files, path: dir ? `${dir}/${path}` : path };
+      }
+      hostPath = `${base.replace(/\/+$/, "")}/${path}`;
+    }
+    // the host's storage resolves the directories' links and `..` as the kernel's lookup
+    // does; without host access, a path below the repository's root goes through its FilesApi
+    const host = await environment?.hostFilesOf?.(hostPath).catch(() => undefined);
+    if (host) return host;
+    const normalized = normalizeHostPath(hostPath);
+    const root = layout ? rootOf(layout.files) : undefined;
+    if (layout && root !== undefined && (root === "" || normalized.startsWith(`${root}/`))) {
+      return { files: layout.files, path: normalized.slice(root.length + 1) };
+    }
+    return undefined;
   }
 
   /**
@@ -375,6 +443,44 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       fatal(`${this.update ? "-u" : "-i"} is meaningless without -m, --reset, or --prefix`);
     }
     if (merge && treeIds.length === 0) fatal("you must specify at least one tree to merge");
+    if (this.debugUnpack) {
+      if (prefixSet) {
+        fatal("read-tree --debug-unpack with --prefix is not supported by webrun-vcs");
+      }
+      // debug_merge merges nothing and read-tree writes no index after it
+      const index: { path: string; mode: number; stage: number; objectId: ObjectId }[] = [];
+      if (merge && !this.indexUnreadable) {
+        for await (const e of this.staging.entries()) {
+          if (e.stage !== 0 && this.reset) {
+            // repo_read_index_unmerged: an unmerged path becomes one stage-0 entry, its
+            // first stage's mode, the null id (`--reset` takes an unmerged index)
+            if (index[index.length - 1]?.path === e.path) continue;
+            index.push({
+              path: e.path,
+              mode: e.mode,
+              stage: 0,
+              objectId: this.objectFormat.nullId,
+            });
+            continue;
+          }
+          index.push({ path: e.path, mode: e.mode, stage: e.stage, objectId: e.objectId });
+        }
+      }
+      const trees = this.trees;
+      result.output = await debugUnpack({
+        trees: treeIds,
+        merge,
+        index,
+        loadTree: async (id) => {
+          const entries = [];
+          for await (const e of trees.loadTree(id)) {
+            entries.push({ name: e.name, mode: e.mode, id: e.id });
+          }
+          return entries;
+        },
+      });
+      return result;
+    }
     // every argument checked: the unreadable file is replaced (refused again if the run
     // dies or is a dry run: `call`)
     if (this.indexUnreadable) await this.staging.clear();
@@ -1072,4 +1178,15 @@ async function verifyAbsent(
   if (await worktree.isIgnored(path)) return undefined;
   if (await options.folding?.exists(worktree, path, entry)) return undefined;
   return firstPlainError({ [kind]: [path] });
+}
+
+/** `.` and `..` components of an absolute host path resolved (as the kernel's lookup would). */
+function normalizeHostPath(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") parts.pop();
+    else parts.push(part);
+  }
+  return `/${parts.join("/")}`;
 }
