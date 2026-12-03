@@ -567,8 +567,11 @@ describeGit("ref names that are not UTF-8, over the wire", () => {
   }
 
   (reftableGit ? describe : describe.skip)("reftable ref storage keeps the names", () => {
+    // the repositories here are bare: a git 3.0 build defaults to `safe.bareRepository=explicit`,
+    // so native git is given the repository through GIT_DIR
     const rgit = (cwd: string, ...args: string[]) => {
-      const r = spawnSync(reftableGit ?? "git", args, { cwd, env: testEnv(root) });
+      const env = testEnv(root, cwd === root ? {} : { GIT_DIR: cwd });
+      const r = spawnSync(reftableGit ?? "git", args, { cwd, env });
       expect(r.status, r.stderr?.toString()).toBe(0);
       return r.stdout.toString("latin1");
     };
@@ -593,7 +596,7 @@ describeGit("ref names that are not UTF-8, over the wire", () => {
             daemonUrl("src.git"),
             "+refs/*:refs/*",
           ],
-          { cwd: theirs, env: testEnv(root, proxy()) },
+          { cwd: theirs, env: testEnv(root, { ...proxy(), GIT_DIR: theirs }) },
         );
         expect(r.status, r.stderr.toString()).toBe(0);
         const g = await openLinked(mine);
