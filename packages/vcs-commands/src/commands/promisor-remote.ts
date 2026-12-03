@@ -172,7 +172,9 @@ export function createPromisorFetcher(
     options.compatibility ?? hostEnvironmentOf(workingCopy)?.hookRunner?.compatibility ?? "2.56";
   const noLazyFetch = () =>
     compatibilityOf() !== "2.43" && hostEnvironmentOf(workingCopy)?.noLazyFetch === true;
+  // git's fetch_objects warns once per process: once per outermost command run here
   let warned = false;
+  let runs = 0;
   const promisor = () => workingCopy.history.objects?.promisor;
   /**
    * git's child `fetch` reads `credential.helper` itself: with no helper given, each lazy
@@ -352,6 +354,16 @@ export function createPromisorFetcher(
       known = undefined;
     },
     fetchIfMissing: () => !noLazyFetch(),
+    startRun: () => {
+      // an outermost run is a new git process; the commands it runs share its state
+      if (runs++ === 0) warned = false;
+      let ended = false;
+      return () => {
+        if (ended) return;
+        ended = true;
+        runs--;
+      };
+    },
     async fetch(ids) {
       let remaining = [...ids];
       // try_promisor_remotes: the first remote whose fetch succeeds ends it, the remotes a
