@@ -84,7 +84,7 @@ console.log((await git.status().call()).isClean());
 | Commits | `commit()`, `log()`, `show()`, `reflog()`, `blame()`, `shortlog()`, `notes(ref?)` |
 | Branches | `branchCreate()`, `branchDelete()`, `branchList()`, `branchRename()`, `branchCopy()`, `branchSetUpstream()`, `branchUnsetUpstream()`, `branchShowCurrent()`, `branchEditDescription()`, `checkout()`, `switch()`, `showBranch()` |
 | Tags | `tag()`, `tagDelete()`, `tagList()`, `verifyTag()`, `mktag()` |
-| Merging and rewriting | `reset()`, `merge()`, `mergeBase()`, `mergeTree()`, `rebase()`, `cherryPick()`, `revert()`, `replay()`, `rerere()`, `fmtMergeMsg()`, `replace()`, `historyReword()`, `historySplit()`, `historyDrop()`, `historyFixup()`, `historySquash()` |
+| Merging and rewriting | `reset()`, `merge()`, `mergeBase()`, `mergeTree()`, `rebase()`, `cherryPick()`, `revert()`, `replay()`, `conflictResolve()`, `rerere()`, `fmtMergeMsg()`, `replace()`, `historyReword()`, `historySplit()`, `historyDrop()`, `historyFixup()`, `historySquash()` |
 | Patches | `diff()`, `apply()`, `am()`, `formatPatch()`, `rangeDiff()`, `cherry()`, `patchId()`, `requestPull()` |
 | Bisect | `bisect()`, `bisectStart()`, `bisectState(term)`, `bisectSkip()`, `bisectNext()`, `bisectReset()`, `bisectTerms()`, `bisectLog()`, `bisectReplay()`, `bisectRun()` |
 | Stash | `stashCreate()`, `stashApply()`, `stashPop()`, `stashDrop()`, `stashList()`, `stashShow()`, `stashBranch()`, `stashStore()`, `stashExport()`, `stashImport()` |
@@ -240,6 +240,52 @@ await git.rebase().setOperation(RebaseOperation.ABORT).call();
 await git.cherryPick().include(commitId).call();
 await git.revert().include(commitId).setNoCommit(true).call();
 ```
+
+### Replays that keep conflicts (GitButler's format)
+
+```typescript
+// a conflicting pick no longer stops the replay: it is written as a conflicted commit
+const replay = git.replay().setConflicts("keep").setOnto("main").addRevision("main..topic");
+await replay.call(); // exitCode 0; topic moved in one ref transaction
+replay.getConflictedCommits(); // [{ original, replayed, entries }]
+
+// later, without a checkout: list the paths, pick a side (or a blob) per path
+const { paths } = await git.conflictResolve().setCommit("topic~1").callList();
+const result = await git
+  .conflictResolve()
+  .setCommit("topic~1")
+  .resolve("a.txt", "theirs") // "ours" | "theirs" | "base" | { blob, mode? }
+  .call();
+// result.resolved: true once no path is left; the descendants are replayed onto
+// result.commit and the branches move in one transaction
+
+await git.push().setRefSpecs("topic").call(); // refused: ConflictedCommitPushError
+await git.push().setRefSpecs("topic").setAllowConflicted(true).call(); // explicit
+```
+
+git has no such mode: `git replay` exits 1 on a conflict and moves no ref, which stays the
+default (`setConflicts("stop")`). With `setConflicts("keep")` a conflicting commit is written in
+[GitButler's conflicted-commit format](https://github.com/gitbutlerapp/gitbutler/blob/989c470dbb96756c7cf392d296b4eeae49614c89/crates/but-core/src/commit/conflict.rs)
+(`crates/but-core/src/commit/conflict.rs` and `mod.rs` at commit 989c470), so GitButler and
+this library read each other's commits:
+
+- a `gitbutler-conflicted <n>` commit header (`n` conflicted paths), `[conflict] ` before the
+  subject and a multi-line `GitButler-Conflict:` trailer after the other trailers; the author,
+  the rest of the message and other headers are the original's;
+- a tree holding the auto-resolved files at the top level (merge-ort's result with conflicting
+  hunks taken from our side, `-X ours`), plus `.conflict-side-0` (our tree: the new base),
+  `.conflict-side-1` (their tree: the commit replayed), `.conflict-base-0` (the base: its
+  parent's tree), `.auto-resolution` (the auto-resolved tree) and `.conflict-files` (TOML:
+  `ancestorEntries`, `ourEntries`, `theirEntries`, the paths of index stages 1, 2 and 3).
+
+The three trees hold what `git merge-tree --write-tree` stages for the same merge, and native
+git reads every object (`git fsck --strict`). Descendants are replayed onto the auto-resolution
+(and may be conflicted in turn); a conflicted commit replayed again merges its own sides, and
+loses its marks when that merge is clean. `conflictResolve()` takes each path from a side,
+the base or a blob, as `git checkout --ours|--theirs`, `git show :1:<path>` or an edited file
+and `git add` would in a checkout (a side without the path removes it, as `git rm`); resolving
+only some paths writes a commit still conflicted on the rest. Neither touches the index or the
+worktree. `push()` refuses to send a conflicted commit unless `setAllowConflicted(true)`.
 
 ### Bisect
 
