@@ -176,6 +176,30 @@ const call = servePeerConnection(handler, { remotePeer }); // the peer connectio
 const overMesh = httpRemote({ url: "http://hub.mesh/notes.git", fetchImpl: meshRemoteFetch({ call, token }) });
 ```
 
+### Read a commit as files
+
+Any commit of the history can be read as a folder without checking it out. `commitFilesApi` gives a
+read-only `FilesApi` over the commit's tree, so the same code that reads the workspace folder can
+read an older version, or the remote's `main` after a sync:
+
+```typescript
+import type { HistoryWithOperations } from "@statewalker/vcs-core";
+import { commitFilesApi } from "@statewalker/vcs-workspace/net";
+
+// `history` is the workspace's (ws.history), after syncWorkspace fetched the remote's main.
+async function listRemoteMain(history: HistoryWithOperations): Promise<void> {
+  const files = await commitFilesApi(history, "refs/remotes/origin/main");
+  for await (const info of files.list("/", { recursive: true })) console.log(info.path);
+}
+```
+
+It takes a commit id, an annotated tag of one, or a ref name, resolved once (the view never
+follows the ref later), and rejects with `TreeSourceError` when the name gives a tree, a blob or
+nothing. Symbolic links read
+as links (`lstat`, `readlink`), `lstat().mode` is the entry's git mode, a submodule is an empty
+directory as `git checkout` leaves it, and every write method rejects with `ReadOnlyFilesError`
+(`EROFS`). It is vcs-core's `createTreeFilesApi` limited to commits.
+
 ### How remote changes come in
 
 - **Fast-forward** when the local branch is behind: the folder is brought to the remote commit, writing only the files that differ.
