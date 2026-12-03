@@ -244,7 +244,6 @@ The walk goes newest to oldest, so this loop records the newest commit of each r
 
 - **Commit ids and dates change on every run.** Commits have no author set and the in-memory working copy has no host environment, so `CommitCommand` falls back to `webrun-vcs <vcs@localhost>` (`DEFAULT_IDENT`, vcs-commands `git-ident.ts`) and the current time. Ids in your output will not match the ones shown here.
 - **Step 5 lists the wrong commits for `src/main.ts`.** Because of the newest-to-oldest walk described in Step 5, the run prints `Add config import to main.ts`, `Add README` and `Add utils.ts`. The commits that changed the file are `Create main.ts`, `Update main.ts with import` and `Add config import to main.ts`. The blob contents it prints as earliest and latest are correct.
-- **The app's printed API summaries are partly stale.** Step 1 prints `.addPath(path) - Filter by path (not yet implemented)` and `.setStartCommit(id)`. `addPath()` is implemented, and `LogCommand` has no `setStartCommit()`; use `add(commitId)`.
 - **Blame entries are not one per commit.** Expect more entries than commits whenever a commit's lines are not contiguous.
 - **A failing step exits with code 1.** `main.ts` and each standalone step print `Error:` followed by the error and call `process.exit(1)`.
 
