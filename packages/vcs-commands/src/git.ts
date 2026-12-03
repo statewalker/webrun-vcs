@@ -4,6 +4,7 @@ import type { GitTransportRegistry } from "@statewalker/vcs-transport";
 import type { Checkout, WorkingCopy, Worktree, WorktreeAdmin } from "@statewalker/vcs-working-tree";
 
 import {
+  AbsorbCommand,
   AddCommand,
   AmCommand,
   ApplyCommand,
@@ -68,6 +69,7 @@ import {
   HistorySquashCommand,
   HookListCommand,
   HookRunCommand,
+  HunkDependencyCommand,
   InitCommand,
   InterpretTrailersCommand,
   LastModifiedCommand,
@@ -548,6 +550,35 @@ export class Git implements Disposable {
   historyDrop(): HistoryDropCommand {
     this.checkClosed();
     return new HistoryDropCommand(this._workingCopy);
+  }
+
+  /**
+   * The hunk dependency map (no git counterpart): for each uncommitted hunk, the commits of
+   * `base..tip` whose changed lines it overlaps (GitButler's `but-hunk-dependency`).
+   *
+   * @example
+   * ```typescript
+   * const map = await git.hunkDependencies().setBase("main").call();
+   * ```
+   */
+  hunkDependencies(): HunkDependencyCommand {
+    this.checkClosed();
+    return new HunkDependencyCommand(this._workingCopy);
+  }
+
+  /**
+   * `absorb` (no git counterpart): each uncommitted hunk that depends on exactly one commit
+   * of `base..tip` folded into it (as `commit --fixup` plus `rebase -i --autosquash`, in
+   * memory), the branches on the range moved in one transaction.
+   *
+   * @example
+   * ```typescript
+   * const result = await git.absorb().setBase("main").call();
+   * ```
+   */
+  absorb(): AbsorbCommand {
+    this.checkClosed();
+    return new AbsorbCommand(this._workingCopy);
   }
 
   /**
