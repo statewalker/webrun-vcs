@@ -35,9 +35,24 @@
  *   commits) is taken as present, absent or not (rev-list's `mark_edges_uninteresting`: their
  *   trees are marked uninteresting whole, an absent subtree's contents skipped). Only the exact
  *   walk knows the edges, so step 1 hands an absent object over to it;
+ * - so is every tree and blob the trees of the late-uninteresting commits name: commits
+ *   `limit_list` collected as new and then found reachable from the refs (a commit dated
+ *   after the ref tip that reaches it through an older one);
  * - with {@link ConnectivityOptions.isPromisorObject} (receive-pack in a repository with a
  *   promisor remote: `--exclude-promisor-objects`), an absent promisor object (a tip, a
  *   parent, a tree or a blob) is not followed.
+ *
+ * With {@link ConnectivityOptions.inPromisorPack} as well, every object a promisor pack holds
+ * is uninteresting up front (`prepare_revision_walk`'s `for_each_packed_object(...,
+ * FOR_EACH_OBJECT_PROMISOR_ONLY)`): a commit, tree or blob there is never walked or checked,
+ * so a tip a promisor pack holds needs nothing (and a push whose every tip is one needs no
+ * walk: connected.c's `check_connected_promisor` shortcut), and a commit tip held there makes
+ * its parents uninteresting, as a `--not` ref does.
+ *
+ * Commits are painted as git's revision walk paints them: before `limit_list`, the parsed
+ * parents of the refs (and of what they reach through parsed commits: the refs and the tips)
+ * are uninteresting already (`handle_commit`'s `mark_parents_uninteresting`), and
+ * `limit_list` goes on past the last interesting commit by its `still_interesting` slop.
  */
 
 import type {
@@ -78,6 +93,12 @@ export interface ConnectivityOptions {
    * missing, and is not followed. Asked only of absent objects; it must not fetch.
    */
   isPromisorObject?: (id: string) => Promise<boolean>;
+  /**
+   * Whether a promisor pack holds `id` (git's `FOR_EACH_OBJECT_PROMISOR_ONLY` enumeration; a
+   * copy stored elsewhere too still counts), given only with {@link isPromisorObject}: such an
+   * object, present or not, is uninteresting from the start. It must not fetch.
+   */
+  inPromisorPack?: (id: string) => Promise<boolean>;
 }
 
 /** The kinds of objects a partial clone filter may leave out. */
@@ -113,6 +134,8 @@ const MODE_TREE = 0o040000;
 const MODE_GITLINK = 0o160000;
 const MODE_TYPE_MASK = 0o170000;
 const DEFAULT_FIRST_STEP_BUDGET = 10000;
+/** revision.c's `SLOP`: uninteresting commits limit_list pops before it may stop */
+const SLOP = 5;
 
 /** Whether `repository` implements what the full object walk needs. */
 export function canWalkObjects(repository: RepositoryFacade): boolean {
@@ -142,6 +165,10 @@ class CommitHeap<T extends { time: number; seq: number }> {
 
   get size(): number {
     return this.items.length;
+  }
+
+  peek(): T | undefined {
+    return this.items[0];
   }
 
   push(item: T): void {
@@ -216,6 +243,10 @@ export class PushConnectivity {
   private readonly checker: ObjectChecker;
   /** The tips given to {@link analyze}, and what each one's own check found missing */
   private direct = new Map<string, string | undefined>();
+  /** Commit tips (tags peeled) a promisor pack holds: uninteresting, as `--not` refs */
+  private readonly promisorTips = new Set<string>();
+  /** Commits the exact walk collected as new and then painted uninteresting */
+  private lateUninteresting: string[] = [];
 
   constructor(
     private readonly repository: RepositoryFacade,
@@ -226,10 +257,23 @@ export class PushConnectivity {
     this.shallow = options.shallow ?? new Set();
     this.budget = options.firstStepBudget ?? DEFAULT_FIRST_STEP_BUDGET;
     this.isPromisorObject = options.isPromisorObject;
-    this.checker = new ObjectChecker(repository, options.promised, options.isPromisorObject);
+    this.inPromisorPack = options.isPromisorObject ? options.inPromisorPack : undefined;
+    this.checker = new ObjectChecker(
+      repository,
+      options.promised,
+      options.isPromisorObject,
+      this.inPromisorPack,
+    );
   }
 
   private readonly isPromisorObject?: (id: string) => Promise<boolean>;
+  private readonly inPromisorPack?: (id: string) => Promise<boolean>;
+
+  /** Whether a promisor pack holds `oid` (uninteresting from the start). */
+  private async heldByPromisorPack(oid: string): Promise<boolean> {
+    if (!this.inPromisorPack) return false;
+    return this.inPromisorPack(oid).catch(() => false);
+  }
 
   /** Whether `oid`, which did not read as a commit, is an absent promisor object. */
   private async promisedCommit(oid: string): Promise<boolean> {
@@ -257,6 +301,7 @@ export class PushConnectivity {
       const result = await this.checker.checkObject(tip);
       direct.set(tip, result.missing);
       if (result.commit) this.commitOf.set(tip, result.commit);
+      if (result.promisorCommit) this.promisorTips.add(result.promisorCommit);
     }
     this.direct = direct;
     const roots = [...new Set(this.commitOf.values())];
@@ -408,13 +453,15 @@ export class PushConnectivity {
 
   /**
    * rev-list's `mark_edges_uninteresting` (without sparse trees): the parents of the new
-   * commits that are not new are edges, and every tree and blob their trees name is marked
-   * uninteresting (an absent subtree is marked, its contents skipped; gitlinks skipped).
+   * commits that are not new are edges, and so are the commits limit_list collected and later
+   * painted uninteresting; every tree and blob their trees name is marked uninteresting (an
+   * absent subtree is marked, its contents skipped; gitlinks skipped).
    */
   private edgeObjects(): Promise<Set<string>> {
     this.edges ??= (async () => {
       const out = new Set<string>();
-      const edgeCommits = new Set<string>();
+      // the late-uninteresting commits' trees are marked first, as their list order has them
+      const edgeCommits = new Set<string>(this.lateUninteresting);
       for (const node of this.nodes.values()) {
         for (const p of node.parents) if (!this.nodes.has(p)) edgeCommits.add(p);
       }
@@ -427,6 +474,9 @@ export class PushConnectivity {
         const tree = stack.pop() as string;
         if (out.has(tree)) continue;
         out.add(tree);
+        // a promisor pack's tree is uninteresting already: mark_tree_uninteresting stops
+        // there, its contents are not marked
+        if (await this.heldByPromisorPack(tree)) continue;
         const entries = await this.repository.getTreeEntries?.(tree);
         for (const entry of entries ?? []) {
           const kind = entry.mode & MODE_TYPE_MASK;
@@ -455,6 +505,8 @@ export class PushConnectivity {
       const oid = stack.pop() as string;
       if (nodes.has(oid) || this.known.has(oid)) continue;
       if (nodes.size >= this.budget) return undefined;
+      // a promisor pack's commit is uninteresting (--exclude-promisor-objects)
+      if (await this.heldByPromisorPack(oid)) continue;
       const info = await this.info(oid);
       if (!info) {
         // an absent promisor commit is not followed (--exclude-promisor-objects)
@@ -469,6 +521,33 @@ export class PushConnectivity {
       for (const p of parents) stack.push(p);
     }
     return nodes;
+  }
+
+  /**
+   * prepare_revision_walk's `handle_commit` of each uninteresting commit (the refs, and the
+   * tips a promisor pack holds): `mark_parents_uninteresting` marks its parents, and goes on
+   * through those already parsed (the refs and the tips, which setup_revisions parsed as it
+   * read them). What it reaches is uninteresting before limit_list starts.
+   */
+  private async uninterestingUpFront(
+    known: readonly string[],
+    roots: readonly string[],
+  ): Promise<Set<string>> {
+    const parsed = new Set<string>([...known, ...roots, ...this.promisorTips]);
+    const marked = new Set<string>();
+    const stack: string[] = [];
+    const pushParents = async (oid: string) => {
+      const info = await this.info(oid);
+      if (info) stack.push(...this.parentsOf(oid, info));
+    };
+    for (const oid of [...known, ...this.promisorTips]) await pushParents(oid);
+    while (stack.length > 0) {
+      const oid = stack.pop() as string;
+      if (marked.has(oid)) continue;
+      marked.add(oid);
+      if (parsed.has(oid)) await pushParents(oid);
+    }
+    return marked;
   }
 
   /** Step 2: git's limit_list, the exact commits reachable from `roots` and not the refs. */
@@ -492,12 +571,18 @@ export class PushConnectivity {
         }
       }
     };
-    const add = async (oid: string, uninteresting: boolean) => {
+    const knownCommits = await this.knownCommits();
+    const upFront = await this.uninterestingUpFront(knownCommits, roots);
+    const add = async (oid: string, asked: boolean) => {
+      const uninteresting = asked || upFront.has(oid);
       const seen = painted.get(oid);
       if (seen) {
         if (uninteresting && !seen.uninteresting) markUninteresting(seen);
         return;
       }
+      // a promisor pack's commit is UNINTERESTING | SEEN from the start: never queued by an
+      // interesting child (process_parents skips what is SEEN)
+      if (!uninteresting && (await this.heldByPromisorPack(oid))) return;
       const info = await this.info(oid);
       if (!info) {
         // an existing ref on a broken commit does not hold the push back
@@ -531,27 +616,54 @@ export class PushConnectivity {
       if (!uninteresting) interestingQueued++;
     };
 
-    for (const oid of await this.knownCommits()) await add(oid, true);
+    for (const oid of knownCommits) await add(oid, true);
+    for (const oid of this.promisorTips) await add(oid, true);
     for (const oid of roots) await add(oid, false);
-    while (interestingQueued > 0 && heap.size > 0) {
+    // limit_list: pop newest first until an uninteresting pop finds nothing still interesting
+    let date = Number.POSITIVE_INFINITY;
+    let slop = SLOP;
+    while (heap.size > 0) {
       const c = heap.pop() as PaintedCommit;
       c.queued = false;
       if (c.uninteresting) {
         for (const p of c.parents) await add(p, true);
+        slop = this.stillInteresting(heap, date, slop, interestingQueued);
+        if (slop === 0) break;
       } else {
         interestingQueued--;
         order.push(c);
+        date = c.time;
         for (const p of c.parents) await add(p, false);
       }
     }
 
     const nodes = new Map<string, NewCommit>();
+    const late: string[] = [];
     for (const c of order) {
-      if (c.uninteresting) continue; // painted later (clock skew): reachable from a ref
+      if (c.uninteresting) {
+        // painted later (clock skew): reachable from a ref, its tree an edge
+        late.push(c.oid);
+        continue;
+      }
       const info = c.missing ? null : await this.info(c.oid);
       nodes.set(c.oid, { oid: c.oid, missing: c.missing, parents: c.parents, tree: info?.tree });
     }
+    this.lateUninteresting = late;
     return nodes;
+  }
+
+  /** revision.c's `still_interesting`: the slop left (0: limit_list is done). */
+  private stillInteresting(
+    heap: CommitHeap<PaintedCommit>,
+    date: number,
+    slop: number,
+    interestingQueued: number,
+  ): number {
+    const next = heap.peek();
+    if (!next) return 0;
+    if (date <= next.time) return SLOP;
+    if (interestingQueued > 0) return SLOP;
+    return slop - 1;
   }
 
   /** The ref values that are commits, tags peeled; trees and blobs are skipped. */
@@ -604,7 +716,14 @@ class ObjectChecker {
     private readonly repository: RepositoryFacade,
     private readonly promised?: PromisedKinds,
     private readonly isPromisorObject?: (id: string) => Promise<boolean>,
+    private readonly inPromisorPack?: (id: string) => Promise<boolean>,
   ) {}
+
+  /** Whether a promisor pack holds `id`: uninteresting from the start, never checked. */
+  private async heldByPromisorPack(id: string): Promise<boolean> {
+    if (!this.inPromisorPack) return false;
+    return this.inPromisorPack(id).catch(() => false);
+  }
 
   /**
    * The exact walk starts: absent objects `edgeObjects` names are present from now on, and
@@ -637,12 +756,20 @@ class ObjectChecker {
 
   /**
    * A tip: tags are followed (their target types checked), trees and blobs checked, a commit
-   * returned. `missing`: the first object found absent (or of the wrong type).
+   * returned. `missing`: the first object found absent (or of the wrong type). An object a
+   * promisor pack holds ends it with nothing to check (`promisorCommit` when a commit).
    */
-  async checkObject(start: string): Promise<{ commit?: string; missing?: string }> {
+  async checkObject(
+    start: string,
+  ): Promise<{ commit?: string; missing?: string; promisorCommit?: string }> {
     let oid = start;
     let want: GitObjectTypeName | undefined;
     for (let depth = 0; depth < 64; depth++) {
+      if (await this.heldByPromisorPack(oid)) {
+        this.checked.add(oid);
+        const type = await this.repository.getObjectType?.(oid);
+        return type === "commit" ? { promisorCommit: oid } : {};
+      }
       const type = await this.repository.getObjectType?.(oid);
       // an absent promisor object is not followed (get_reference, --exclude-promisor-objects)
       if (
@@ -684,6 +811,11 @@ class ObjectChecker {
     if (tree === base || this.checked.has(tree)) return undefined;
     const known = this.brokenTrees.get(tree);
     if (known !== undefined) return known;
+    // a promisor pack's tree is uninteresting: its entries are not read
+    if (await this.heldByPromisorPack(tree)) {
+      this.checked.add(tree);
+      return undefined;
+    }
     const entries = await this.repository.getTreeEntries?.(tree);
     if (!entries) {
       // a tree the filter left out (absent, not of another type): promised; an edge's or a

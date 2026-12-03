@@ -282,3 +282,29 @@ function fakeCompat(objects: GitObjects): NonNullable<GitObjects["compat"]> {
     withObjects: (other) => fakeCompat(other),
   };
 }
+
+describe("promisorPackObjects (statewalker/webrun-vcs#819)", () => {
+  it("lists the promisor packs' ids without reading any object", async () => {
+    const local = createGitObjects(rawStorageStaging(new MemoryRawStorage()));
+    const bytes = enc.encode("x\n");
+    const blob = await local.put("blob", bytes.length, [bytes]);
+    const pack: PromisorPack = { packId: "p", ids: () => [blob], has: (x) => x === blob };
+    let reads = 0;
+    const counting = new Proxy(local, {
+      get(target, prop, receiver) {
+        if (prop === "get") {
+          return (id: string) => {
+            reads++;
+            return target.get(id);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const promisor = createObjectPromisor({ objects: counting, promisorPacks: async () => [pack] });
+    expect([...(await promisor.promisorPackObjects())]).toEqual([blob]);
+    expect(reads).toBe(0);
+    expect(await promisor.isPromisorObject(blob)).toBe(true);
+    expect(reads).toBe(1);
+  });
+});
