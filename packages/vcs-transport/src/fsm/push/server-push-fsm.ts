@@ -719,7 +719,13 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
         if (tips.length === 0) return "CONNECTIVITY_OK";
         // One analysis for the push: the shallow commits are grafts (git's shallow file), each
         // ref's verdict is read off the new history without walking again
-        const conn = new PushConnectivity(repository, known, { shallow: theirs });
+        // in a repository with a promisor remote, git's rev-list runs with
+        // --exclude-promisor-objects: absent promisor objects are not missing
+        const isPromisorObject = repository.isPromisorObject?.bind(repository);
+        const conn = new PushConnectivity(repository, known, {
+          shallow: theirs,
+          ...(isPromisorObject ? { isPromisorObject } : {}),
+        });
         await conn.analyze(tips);
         // git's check_connected runs rev-list with --progress, whose "Checking connectivity"
         // is delayed progress (start_delayed_progress): shown only after two seconds, never here
