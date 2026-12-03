@@ -15,7 +15,6 @@
  * `credential.helper` writing a marker file.
  */
 
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,11 +30,7 @@ import {
 } from "@statewalker/vcs-utils-node/files";
 import type { OpenedRepository } from "@statewalker/vcs-working-tree";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  openLocalRemote,
-  pushToDeploy,
-  remoteHookSession,
-} from "../src/commands/local-transport.js";
+import { openLocalRemote, remoteHookSession } from "../src/commands/local-transport.js";
 import { servedRepositoryOf } from "../src/index.js";
 import { type LoopbackServer, serveOnLoopback } from "./http-loopback-support.js";
 import { openOurs } from "./merge-native-helpers.js";
@@ -224,43 +219,29 @@ describeGit("a served updateInstead push and the served store's promisor fetcher
       expect(existsSync(t.marker)).toBe(false);
     }, 60_000);
 
-    // ours refuses that push before the worktree update (statewalker/webrun-vcs#783: its
-    // connectivity check does not take promised objects as git's `--exclude-promisor-objects`
-    // does), so the worktree update is run here directly, its objects written into the clone
-    // as receive-pack would have
-    it(`the worktree update itself (${compatibility}): its lazy fetch asks no helper`, async () => {
+    // the push of the tree naming the blob the clone lacks gets past receive-pack's
+    // connectivity check (the blob is in the edge commit's tree, statewalker/webrun-vcs#783),
+    // so the worktree update runs, and its lazy fetch is refused without asking any helper
+    it(`a push whose worktree update needs a lazy fetch (${compatibility}): no helper asked`, async () => {
       const t = setup(true);
-      const tree = git(t.src, "rev-parse", "HEAD^{tree}");
-      for (const id of [git(t.src, "rev-parse", "HEAD"), tree]) {
-        const type = git(t.src, "cat-file", "-t", id);
-        const body = gitOut(root, t.src, ["cat-file", type, id]);
-        const written = execFileSync(
-          "git",
-          ["hash-object", "-w", "-t", type, "--stdin", "--literally"],
-          {
-            cwd: t.dst,
-            env: testEnv(root, { GIT_NO_LAZY_FETCH: "1" }),
-            input: Buffer.from(body, "latin1"),
-          },
-        )
-          .toString()
-          .trim();
-        expect(written).toBe(id);
-      }
+      const mine = await openOurs(
+        root,
+        hostEnvironment(compatibility),
+        undefined,
+        t.src.slice(root.length + 1),
+      );
+      const result = await mine
+        .push()
+        .setRemote("../dst")
+        .setRefSpecs("HEAD:refs/heads/main")
+        .call();
+      // the blob's fetch is refused (401, no credentials asked), so the update fails as git's
+      expect(result.remoteUpdates.map((u) => u.message)).toEqual([
+        "Could not update working tree to new HEAD",
+      ]);
+      expect(existsSync(t.marker)).toBe(false);
       const host = await openOurs(root, hostEnvironment(compatibility), undefined, "host");
       const opened = await openLocalRemote(host.workingCopy, `..${t.dst.slice(root.length)}`);
-      const worktrees = opened.worktrees;
-      if (!worktrees) throw new Error("no worktrees");
-      const before = opened.history.objects?.promisor?.fetcher;
-      const verdict = await pushToDeploy(
-        worktrees,
-        "refs/heads/main",
-        git(t.src, "rev-parse", "HEAD"),
-      );
-      // the blob's fetch is refused (401, no credentials asked), so the update fails as git's
-      expect(verdict).toBe("Could not update working tree to new HEAD");
-      expect(existsSync(t.marker)).toBe(false);
-      expect(opened.history.objects?.promisor?.fetcher).toBe(before);
       await lazyRead(opened, t.oldBlob);
       expect(existsSync(t.marker)).toBe(false);
     }, 60_000);

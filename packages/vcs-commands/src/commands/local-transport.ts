@@ -52,7 +52,7 @@ import {
   LOCAL_REPO_ENV,
   refTransactionHookOf,
 } from "./git-hooks.js";
-import { withServedPromisorFetcher } from "./promisor-remote.js";
+import { openedHasPromisorRemote, withServedPromisorFetcher } from "./promisor-remote.js";
 import { ReadTreeCommand } from "./read-tree-command.js";
 import { type ServedLazyFetchOptions, uploadPackHistory } from "./served-lazy-fetch.js";
 import { checkSignatureWith } from "./signature-check.js";
@@ -943,6 +943,8 @@ async function receiveOver<T>(
       useBitmaps: servedUseBitmaps(remote),
       sparseFilterPatterns: sparseFilterMatcher,
       maxTreeDepth: servedMaxTreeDepth(remote),
+      // repo_has_promisor_remote (check_connected's --exclude-promisor-objects)
+      hasPromisorRemote: () => openedHasPromisorRemote(remote.config),
     }),
     refStore: createTransportRefStore(remote.history.refs),
     service: "git-receive-pack",
