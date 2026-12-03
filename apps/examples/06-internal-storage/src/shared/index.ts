@@ -196,8 +196,15 @@ export async function storeBlob(history: History, content: string): Promise<Obje
 // Filesystem utilities
 // ============================================================================
 
+/**
+ * Start from an empty example repository directory. The repository's FilesApi is rooted there
+ * and expects its root to exist (as `git init` creates its destination), so the directory is
+ * made again through a FilesApi rooted at its parent.
+ */
 export async function cleanupRepo(): Promise<void> {
-  await createWorkspaceFilesApi().remove(REPO_NAME);
+  const workspace = createWorkspaceFilesApi();
+  await workspace.remove(REPO_NAME);
+  await workspace.mkdir(REPO_NAME);
 }
 
 export async function countLooseObjects(): Promise<{ count: number; objects: string[] }> {

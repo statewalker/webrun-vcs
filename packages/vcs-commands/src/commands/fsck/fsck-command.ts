@@ -49,6 +49,7 @@ import { RemoteConfigStore } from "../../remote-config/index.js";
 import { hostEnvironmentOf } from "../git-ident.js";
 import { configBool, configValue } from "../merge-config.js";
 import { hasPromisorRemote } from "../promisor-remote.js";
+import { worktreeIndexFiles } from "../worktree-index-names.js";
 import { DEFAULT_BIG_FILE_THRESHOLD, readLooseObject } from "./fsck-loose.js";
 import { FSCK_MSG_IDS, FsckMessageTypes, type FsckMsgId } from "./fsck-msg-ids.js";
 import {
@@ -264,8 +265,14 @@ function treeLineSound(data: Uint8Array): boolean {
  * (zlib streams, headers and hashes checked as git checks them) and packs are verified as
  * git's `verify_pack` does (idx and pack checksums, each entry's CRC-32 and hash); reflogs,
  * index files and linked worktrees are read from `.git`. Over any other store the objects of
- * `history.objects` are read and checked, the reflogs come from `refs.getReflog` and the index
- * from the staging area.
+ * `history.objects` are read and checked and the reflogs come from `refs.getReflog`.
+ *
+ * Every worktree's index is read from its file whenever the repository has files, given or
+ * not (fsck.c's loop over `get_worktrees`, `verify_index_checksum` on): its entries,
+ * cache-tree and resolve-undo are roots and checks, and an index that cannot be read ends fsck
+ * with git's lines (exit 128) before the connectivity walk, the file named as git's
+ * `worktree_git_path` names it (`.git/worktrees/<id>/index` from the main worktree, absolute
+ * paths from a linked one). A repository without files gives the staging area as its index.
  *
  * Memory holds per object only its type, a few flags and a commit's tree and parents (as git
  * does), and for a tree checked in full the object numbers of its entries (so the connectivity
@@ -439,6 +446,24 @@ export class FsckCommand extends GitCommand<FsckResult> {
     return this;
   }
 
+  /**
+   * The worktrees' index files (fsck.c's `get_worktrees` loop, read whether or not the
+   * repository's files were given) and git's name for each (`worktree_git_path(wt,
+   * "index")`): from the main worktree the git directory as git spells it (`.git/index`,
+   * `.git/worktrees/<id>/index`; `worktrees/<id>/index` in a bare repository found in the
+   * current directory), from a linked worktree absolute paths (the common directory is read
+   * through `commondir`). Undefined for a repository without files (its staging is read).
+   */
+  private async indexFiles(): Promise<IndexFiles | undefined> {
+    const found = await worktreeIndexFiles(this.hooks, this.workingCopy);
+    if (!found) return undefined;
+    return {
+      repository: { files: found.files, gitDir: found.commonDir },
+      name: found.name,
+      ...(found.current !== undefined ? { current: found.current } : {}),
+    };
+  }
+
   async call(): Promise<FsckResult> {
     this.checkCallable();
     this.setCallable(false);
@@ -482,6 +507,7 @@ export class FsckCommand extends GitCommand<FsckResult> {
       lostFound: this._lostFound,
       compatibility: this._compatibility,
       repository: this._repository,
+      indexFiles: await this.indexFiles(),
       // git's fsck reads every source (`--full`, the default): the alternates' objects too
       alternateDirs: this._repository
         ? ((await objects.alternates?.list()) ?? []).map((a) => a.objectsDir)
@@ -581,6 +607,23 @@ interface RunOptions {
   multiPackIndex?: boolean;
   /** The alternates' objects directories in `repository.files`, in git's order */
   alternateDirs?: readonly string[];
+  /** Where the worktrees' indexes are read from and how git names them ({@link IndexFiles}) */
+  indexFiles?: IndexFiles;
+}
+
+/**
+ * The worktrees' index files as fsck reads them (fsck.c's loop over `get_worktrees`):
+ * the repository whose `worktrees/<id>` directories are listed, git's name for each index
+ * (`worktree_git_path(wt, "index")`, in its death and `--name-objects`) and the worktree fsck
+ * runs in (whose entries are named without the index's path).
+ */
+interface IndexFiles {
+  /** The files and the common git directory; the run's `repository` when absent */
+  repository?: FsckRepositoryFiles;
+  /** git's name for a worktree's index (`id` undefined: the main worktree's) */
+  name: (id: string | undefined) => Promise<string>;
+  /** The id of the linked worktree fsck runs in; undefined: the main worktree */
+  current?: string;
 }
 
 /** A git integer setting (decimal), undefined when unset or not a number. */
@@ -620,7 +663,10 @@ interface WorktreeState {
   headName: string;
   /** Where the worktree's files are (the `.git` dir or `.git/worktrees/<id>`) */
   dir?: string;
+  /** The main worktree (whose HEAD and reflogs are the repository's own) */
   current: boolean;
+  /** A linked worktree's id (`.git/worktrees/<id>`) */
+  id?: string;
 }
 
 /** One `git fsck` run (builtin/fsck.c's globals). */
@@ -2624,11 +2670,10 @@ class FsckRun {
   }
 
   /** The main worktree, then the linked ones (`.git/worktrees/<id>`). */
-  private async worktrees(): Promise<WorktreeState[]> {
-    const list: WorktreeState[] = [{ headName: "HEAD", dir: this.gitDir, current: true }];
-    const files = this.files;
+  private async worktrees(files = this.files, gitDir = this.gitDir): Promise<WorktreeState[]> {
+    const list: WorktreeState[] = [{ headName: "HEAD", dir: gitDir, current: true }];
     if (!files) return list;
-    const dir = pathOf(this.gitDir, "worktrees");
+    const dir = pathOf(gitDir, "worktrees");
     if ((await files.stats(dir))?.kind !== "directory") return list;
     const names: string[] = [];
     for await (const e of files.list(dir)) {
@@ -2638,7 +2683,12 @@ class FsckRun {
     }
     names.sort();
     for (const name of names) {
-      list.push({ headName: `worktrees/${name}/HEAD`, dir: pathOf(dir, name), current: false });
+      list.push({
+        headName: `worktrees/${name}/HEAD`,
+        dir: pathOf(dir, name),
+        current: false,
+        id: name,
+      });
     }
     return list;
   }
@@ -2811,7 +2861,9 @@ class FsckRun {
    * corrupt`, exit 128).
    */
   private async processIndexes(): Promise<readonly string[] | undefined> {
-    const files = this.files;
+    const indexFiles = this.o.indexFiles;
+    const repository = this.o.repository ?? indexFiles?.repository;
+    const files = repository?.files;
     if (!files) {
       try {
         await this.storeIndex();
@@ -2825,9 +2877,12 @@ class FsckRun {
       }
       return undefined;
     }
-    for (const wt of await this.worktrees()) {
+    const gitDir = (repository?.gitDir ?? ".git").replace(/\/+$/, "");
+    for (const wt of await this.worktrees(files, gitDir)) {
       const indexPath = pathOf(wt.dir as string, "index");
       if ((await files.stats(indexPath))?.kind !== "file") continue;
+      // git's name for it (worktree_git_path), in its death and in object names
+      const indexName = indexFiles ? await indexFiles.name(wt.id) : indexPath;
       // a split index merged with its shared index, a sparse index expanded (repo_read_index)
       let read: Awaited<ReturnType<typeof readIndexFileEntries>>;
       try {
@@ -2839,7 +2894,7 @@ class FsckRun {
           objectFormat: this.format,
         });
       } catch (error) {
-        if (error instanceof IndexCorruptError) return error.lines;
+        if (error instanceof IndexCorruptError) return error.linesAt(indexName);
         // a sparse directory whose tree is missing: its own entry stands for it (the index
         // and its shared index were hashed before the expansion failed)
         try {
@@ -2848,13 +2903,15 @@ class FsckRun {
             objectFormat: this.format,
           });
         } catch (again) {
-          if (again instanceof IndexCorruptError) return again.lines;
+          if (again instanceof IndexCorruptError) return again.linesAt(indexName);
           throw again;
         }
       }
       if (!read) continue;
       const parsed = { entries: read.entries, extensionData: read.extensions };
-      const prefix = wt.current ? "" : indexPath;
+      // the worktree fsck runs in names its entries without the index (fsck_index's is_current)
+      const current = indexFiles ? wt.id === indexFiles.current : wt.current;
+      const prefix = current ? "" : indexName;
       const entries = parsed.entries.map((e) => ({
         path: e.path,
         mode: e.mode,
@@ -2867,7 +2924,7 @@ class FsckRun {
         if (ext.signature === "TREE") cacheTree = parseCacheTree(ext.data, raw);
         else if (ext.signature === "REUC") resolveUndo = parseResolveUndo(ext.data, raw);
       }
-      await this.fsckIndex(entries, cacheTree, resolveUndo, indexPath, prefix);
+      await this.fsckIndex(entries, cacheTree, resolveUndo, indexName, prefix);
     }
     return undefined;
   }
