@@ -664,8 +664,10 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
           exitCode: 128,
         });
       }
+      // pull_into_void's checkout_fast_forward: in pull's own process
       const mergeResult = await new MergeCommand(this._workingCopy)
         .shareHooksOf(this)
+        .sharePromisorRunOf(this)
         .setCompatibility(this.compatibility ?? this.hooks.compatibility)
         .setVerifySignatures(this.verifySignatures)
         .callIntoVoid(mergeIds[0] as ObjectId);
@@ -996,8 +998,10 @@ export class PullCommand extends GuardedTransportCommand<PullResult> {
       "warning: fetch updated the current branch head.\n" +
       "fast-forwarding your working tree from\n" +
       `commit ${origHead}.`;
+    // checkout_fast_forward in pull's own process
     const refused = await new MergeCommand(this._workingCopy)
       .shareHooksOf(this)
+      .sharePromisorRunOf(this)
       .setCompatibility(this.compatibility ?? this.hooks.compatibility)
       .callCheckoutFastForward(origHead, currHead);
     if (refused) {

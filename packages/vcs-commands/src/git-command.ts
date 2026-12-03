@@ -396,8 +396,8 @@ export abstract class GitCommand<T> {
    * Each outermost entry point is a run of the store's promisor (git's process,
    * statewalker/webrun-vcs#824): its batch fetches print to it, and its once-per-process
    * `lazy fetching disabled` warning is its own, whatever runs overlapping it do. A command
-   * sharing another's hooks or reads ({@link shareHooksOf}, {@link shareReadsOf}) runs in that
-   * command's run, as git's child of it would share its stderr.
+   * git runs in the same process, linked with {@link sharePromisorRunOf} or
+   * {@link shareReadsOf}, runs in that command's run.
    */
   private startPromisorRunDuringCalls(): void {
     this.aroundEntryPoints(() => {
@@ -422,7 +422,7 @@ export abstract class GitCommand<T> {
   private promisorRunDepth = 0;
   private activePromisorRun?: PromisorRun;
   private lastPromisorRun?: PromisorRun;
-  /** The command whose run this one shares ({@link shareHooksOf}, {@link shareReadsOf}) */
+  /** The command whose run this one shares ({@link sharePromisorRunOf}, {@link shareReadsOf}) */
   private promisorRunSource?: GitCommand<unknown>;
 
   /**
