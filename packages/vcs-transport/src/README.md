@@ -388,7 +388,7 @@ transports.register(createWebSocketConnector({ connectTimeout: 10_000 })); // ws
 await git.clone().setURI("wss://git.example.com/repo.git").setTransports(transports).call();
 
 new WebSocketServer({ port: 8080, maxPayload: DEFAULT_WEBSOCKET_MAX_FRAME_SIZE })
-  .on("connection", (socket) => serveGitOverWebSocket(socket as unknown as WebSocketLike, serve));
+  .on("connection", (socket) => serveGitOverWebSocket(socket, serve));
 ```
 
 One session per socket, binary frames. A WebSocket has no half-close, so **an empty binary
@@ -447,8 +447,6 @@ packages/vcs-transport/tests/unit/
 ├── protocol-v2-fsm.test.ts      # protocol v2 machine
 └── error-recovery-fsm.test.ts   # error recovery tables
 ```
-
-`src/tests/unit/` still holds older copies of three of them (`fsm`, `push-fsm`, `error-recovery-fsm`), which no test run includes.
 
 ## Module Structure
 

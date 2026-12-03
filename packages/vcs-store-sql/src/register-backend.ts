@@ -25,7 +25,7 @@
  */
 
 import { registerHistoryBackendFactory } from "@statewalker/vcs-core";
-import { SQLHistoryFactory, type SQLStorageBackendConfig } from "./sql-storage-backend.js";
+import { SQLHistoryFactory } from "./sql-storage-backend.js";
 
 /**
  * Register the SQL backend with the HistoryBackendFactory pattern
@@ -56,10 +56,8 @@ import { SQLHistoryFactory, type SQLStorageBackendConfig } from "./sql-storage-b
 export function registerSqlHistoryFactory(): void {
   const factory = new SQLHistoryFactory();
 
-  registerHistoryBackendFactory("sql", async (config) => {
-    const sqlConfig = config as SQLStorageBackendConfig;
-
-    if (!sqlConfig.db) {
+  registerHistoryBackendFactory("sql", async (sqlConfig) => {
+    if (!sqlConfig?.db) {
       throw new Error(
         "SQL backend requires a database client. " +
           "Provide 'db' in config, e.g., { db: await SqlJsAdapter.create() }",

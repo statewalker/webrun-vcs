@@ -29,6 +29,7 @@ describe("registerSqlHistoryFactory", () => {
 
   it("throws without db client", async () => {
     registerSqlHistoryFactory();
+    // @ts-expect-error: the config lacks `db`, which the run-time check refuses too
     await expect(createHistory("sql", {})).rejects.toThrow("requires a database client");
   });
 });
