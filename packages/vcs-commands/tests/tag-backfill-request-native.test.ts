@@ -421,8 +421,64 @@ describeGit("the tag backfill round's request, as native git (statewalker/webrun
       expect(nativeBackfill.join("\n")).not.toContain("include-tag");
       expect(ourRequests.at(-1)).toEqual(nativeBackfill);
       expect(connections(t.logs.o)).toBe(connections(t.logs.n));
+      // as many requests and `done` lines (a stateless no-done exchange ends at `ready`)
+      expect(ourRequests.length).toBe(nativeRequests.length);
+      const dones = (log: string) => logLines(log).filter((l) => l === "> done").length;
+      expect(dones(t.logs.o)).toBe(dones(t.logs.n));
     });
   }
+
+  // find_common's no_done: a stateless exchange whose answer says `ready` takes the pack
+  // that follows it, without a request ending in `done`
+  it("fetch over http:// (protocol v0) on top of a common commit: no-done ends at ready", async () => {
+    const { dir, ups } = fixture(`f${counter++}`, 0);
+    const logs = { n: join(dir, "native.log"), o: join(dir, "ours.log") };
+    const http = { n: await startHttpServer(dir, logs.n), o: await startHttpServer(dir, logs.o) };
+    try {
+      // a history long enough for more than one batch of haves (find_common flushes at 16)
+      const work = join(dir, "work");
+      for (let i = 0; i < 40; i++) ticked(work, "commit", "-q", "--allow-empty", "-m", `h${i}`);
+      for (const up of Object.values(ups)) git(up, "fetch", "-q", work, "main:main");
+      for (const side of ["n", "o"] as const) {
+        git(join(dir, side), "remote", "add", "origin", http[side].url(side));
+      }
+      const ours = await openOurs(
+        root,
+        createNodeGitHostEnvironment({
+          env: { ...process.env, ...env() } as Record<string, string>,
+        }),
+        undefined,
+        `${dir.slice(root.length + 1)}/o`,
+      );
+      const fetchOurs = () =>
+        ours
+          .fetch()
+          .setCompatibility(compatibility)
+          .setRemote("origin")
+          .setTransports(createDefaultTransports({ extExec, openSocket: openTcpSocket }))
+          .call();
+      expect((await gitAsync(root, join(dir, "n"), ["fetch", "origin"], env())).status).toBe(0);
+      await fetchOurs();
+      // a new commit on main upstream (the same in both), then a second fetch
+      ticked(work, "commit", "-q", "--allow-empty", "-m", "c3");
+      for (const up of Object.values(ups)) git(up, "fetch", "-q", work, "main:main");
+      for (const log of Object.values(logs)) writeFileSync(log, "");
+      const native = await gitAsync(root, join(dir, "n"), ["fetch", "origin"], env());
+      expect(native.status, native.stderr).toBe(0);
+      await fetchOurs();
+      expect(refsOf(join(dir, "o"))).toBe(refsOf(join(dir, "n")));
+      const requests = (log: string) => logLines(log).filter((l) => l === "request").length;
+      const dones = (log: string) => logLines(log).filter((l) => l === "> done").length;
+      expect(fetchRequests(logs.n)[0]?.[0]).toContain(" no-done");
+      expect(dones(logs.n)).toBe(0);
+      expect(dones(logs.o)).toBe(dones(logs.n));
+      expect(requests(logs.o)).toBe(requests(logs.n));
+      expect(fetchRequests(logs.o)).toEqual(fetchRequests(logs.n));
+    } finally {
+      await http.n.close();
+      await http.o.close();
+    }
+  });
 
   for (const transport of ["ext", "git"] as const) {
     it(`fetch over ${transport}:// (protocol v0): a tag moved between the connections is wanted at its new id`, async () => {

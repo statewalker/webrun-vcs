@@ -504,8 +504,9 @@ async function fetchPackV0(
   }
 
   // done: the haves not sent yet go with it; with no-done, a "ready" ends the exchange and
-  // the pack follows the final ACK of that answer (find_common's `!got_ready || !no_done`)
-  if (!(noDone && gotReady && plainAck && pkts)) {
+  // the pack follows the final ACK of that answer, read below (find_common's
+  // `!got_ready || !no_done`)
+  if (!(noDone && gotReady && pkts)) {
     pkts = await send([...pending, encodePacketLine("done")]);
     await readShallowList(pkts);
   }
