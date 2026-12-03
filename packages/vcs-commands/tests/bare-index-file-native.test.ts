@@ -1129,6 +1129,19 @@ describeGit("read-tree --index-output in a bare repository against native git", 
       },
     ],
     [
+      "a name through a symbolic link to a directory",
+      {
+        cwd: "bare.git",
+        output: "linkdir/out",
+        expected: "bare.git/realdir/out",
+        vars: { GIT_DIR: "." },
+        setup: (d) => {
+          mkdirSync(join(d, "bare.git/realdir"));
+          symlinkSync("realdir", join(d, "bare.git/linkdir"));
+        },
+      },
+    ],
+    [
       "a missing directory",
       { cwd: "bare.git", output: "no/such/out", expected: undefined, vars: { GIT_DIR: "." } },
     ],

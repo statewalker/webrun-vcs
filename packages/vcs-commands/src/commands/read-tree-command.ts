@@ -280,11 +280,13 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       const slash = name.lastIndexOf("/");
       const parent = slash > 0 ? name.slice(0, slash) : "";
       // rename(2) needs the target's directory and refuses onto a directory
+      const kind = async (at: string) =>
+        files ? (await files.stats(at).catch(() => undefined))?.kind : undefined;
       if (
         !files ||
         name === "" ||
-        (parent && (await files.stats(parent))?.kind !== "directory") ||
-        (await files.stats(name))?.kind === "directory"
+        (parent && (await kind(parent)) !== "directory") ||
+        (await kind(name)) === "directory"
       ) {
         throw fail();
       }
@@ -323,13 +325,16 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       }
       hostPath = `${base.replace(/\/+$/, "")}/${path}`;
     }
-    hostPath = normalizeHostPath(hostPath);
-    const root = layout ? rootOf(layout.files) : undefined;
-    if (layout && root !== undefined && (root === "" || hostPath.startsWith(`${root}/`))) {
-      return { files: layout.files, path: hostPath.slice(root.length + 1) };
-    }
+    // the host's storage resolves the directories' links and `..` as the kernel's lookup
+    // does; without host access, a path below the repository's root goes through its FilesApi
     const host = await environment?.hostFilesOf?.(hostPath).catch(() => undefined);
-    return host ?? undefined;
+    if (host) return host;
+    const normalized = normalizeHostPath(hostPath);
+    const root = layout ? rootOf(layout.files) : undefined;
+    if (layout && root !== undefined && (root === "" || normalized.startsWith(`${root}/`))) {
+      return { files: layout.files, path: normalized.slice(root.length + 1) };
+    }
+    return undefined;
   }
 
   /**
