@@ -25,7 +25,7 @@ import {
   isValidWorktreePath,
   type ObjectId,
 } from "@statewalker/vcs-core";
-import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { compareGitPaths, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import {
   basicStatMatches,
   compareWithWorktree,
@@ -145,6 +145,23 @@ export class UpdateIndexCommand extends GitCommand<UpdateIndexResult> {
   private showIndexVersion = false;
   private forceWrite = false;
   private fsmonitor?: boolean;
+  private compatibility?: "2.43" | "2.56";
+
+  /**
+   * The git version whose `add_index_entry` this follows (default: the hook runner's): 2.43's
+   * `has_dir_name` skips the leading directories of a path sorting after the index's last
+   * entry past their common prefix, so `--add` of `c/c/c` beside a last entry `c` is no
+   * conflict there; 2.50 and later find it.
+   */
+  setCompatibility(compatibility: "2.43" | "2.56"): this {
+    this.checkCallable();
+    this.compatibility = compatibility;
+    return this;
+  }
+
+  protected override gitCompatibility(): "2.43" | "2.56" {
+    return this.compatibility ?? super.gitCompatibility();
+  }
 
   private set(apply: (state: State) => void): this {
     this.checkCallable();
@@ -493,11 +510,13 @@ export class UpdateIndexCommand extends GitCommand<UpdateIndexResult> {
       ignoreStat: configBool(this.workingCopy, "core.ignoreStat", false),
       hexLength: this.objectFormat.hexLength,
       bare: !("worktree" in this.workingCopy),
+      compatibility: this.gitCompatibility(),
     };
   }
 }
 
 interface RunContext {
+  compatibility: "2.43" | "2.56";
   /** The index's fsmonitor state, the monitor asked (undefined while it is off) */
   fsmonitor: FsmonitorState | undefined;
   staging: UpdateIndexCommand["staging"];
@@ -679,8 +698,25 @@ class UpdateIndexRun {
       if (!okToReplace) return true;
       this.removeAt(--pos);
     }
-    // has_dir_name: a file where one of its leading directories goes
+    // has_dir_name: a file where one of its leading directories goes. Its shortcut compares
+    // the path with the index's last entry (strcmp_offset): a path sorting after it needs no
+    // look-up when nothing but a leading directory could collide (2.50+), or, in 2.43, from
+    // the first directory longer than their common prefix on (which misses `c/c/c` after `c`)
+    const last = this.entries[this.entries.length - 1];
+    if (!last) return conflict;
+    let common = 0;
+    while (
+      common < name.length &&
+      common < last.path.length &&
+      name[common] === last.path[common]
+    ) {
+      common++;
+    }
+    const cmpLast = compareGitPaths(name, last.path);
+    const v243 = this.ctx.compatibility === "2.43";
+    if (cmpLast > 0 && (v243 ? common === 0 : name[common] !== "/")) return conflict;
     for (let slash = name.lastIndexOf("/"); slash > 0; slash = name.lastIndexOf("/", slash - 1)) {
+      if (v243 && cmpLast > 0 && (slash + 1 <= common || slash > common)) return conflict;
       const dir = name.slice(0, slash);
       const found = this.pos(dir, ce.stage);
       if (found >= 0) {

@@ -47,7 +47,11 @@ class Stop extends Error {}
  */
 export class MergeIndexCommand extends GitCommand<PlumbingTextOutput> {
   private args: string[] = [];
-  private compatibility: "2.43" | "2.56" = "2.56";
+  private compatibility?: "2.43" | "2.56";
+
+  protected override gitCompatibility(): "2.43" | "2.56" {
+    return this.compatibility ?? super.gitCompatibility();
+  }
 
   /** git's arguments after `merge-index`. */
   setArguments(args: readonly string[]): this {
@@ -71,7 +75,7 @@ export class MergeIndexCommand extends GitCommand<PlumbingTextOutput> {
     let stderr = "";
     const done = (exitCode: number): PlumbingTextOutput => ({ exitCode, stdout, stderr });
     if (
-      this.compatibility !== "2.43" &&
+      this.gitCompatibility() !== "2.43" &&
       argv.length === 2 &&
       (argv[1] === "-h" || argv[1] === "--help-all")
     ) {
@@ -118,6 +122,7 @@ export class MergeIndexCommand extends GitCommand<PlumbingTextOutput> {
       if (pgm === "git-merge-one-file") {
         const r = await new MergeOneFileCommand(this.workingCopy)
           .shareHooksOf(this)
+          .setCompatibility(this.gitCompatibility())
           .setArguments(args)
           .call();
         stdout += r.stdout;

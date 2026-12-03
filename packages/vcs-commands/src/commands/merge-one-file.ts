@@ -252,6 +252,19 @@ export class MergeOneFileCommand extends GitCommand<PlumbingTextOutput> {
     return runMergeOneFile(this, this.args);
   }
 
+  private compatibility?: "2.43" | "2.56";
+
+  /** The git version followed by the script's `git update-index` (default: the hook runner's). */
+  setCompatibility(compatibility: "2.43" | "2.56"): this {
+    this.checkCallable();
+    this.compatibility = compatibility;
+    return this;
+  }
+
+  protected override gitCompatibility(): "2.43" | "2.56" {
+    return this.compatibility ?? super.gitCompatibility();
+  }
+
   /** @internal What the shared runner needs of this command. */
   get oneFileHost(): OneFileHost {
     return {
@@ -259,7 +272,10 @@ export class MergeOneFileCommand extends GitCommand<PlumbingTextOutput> {
       worktree: this.optionalWorktree,
       blobs: this.blobs,
       style: () => conflictStyleOf(this.workingCopy),
-      updateIndex: () => new UpdateIndexCommand(this.workingCopy).shareHooksOf(this),
+      updateIndex: () =>
+        new UpdateIndexCommand(this.workingCopy)
+          .shareHooksOf(this)
+          .setCompatibility(this.gitCompatibility()),
       checkoutIndex: () => new CheckoutIndexCommand(this.workingCopy).shareHooksOf(this),
     };
   }
