@@ -219,7 +219,9 @@ class AddInteractiveSession extends GitCommand<AddInteractiveResult> {
     private readonly options: AddInteractiveOptions,
   ) {
     super(workingCopy);
-    if (options.hookSource) this.shareHooksOf(options.hookSource);
+    // run_add_i runs in add's process
+    if (options.hookSource)
+      this.shareHooksOf(options.hookSource).sharePromisorRunOf(options.hookSource);
   }
 
   private get modern(): boolean {

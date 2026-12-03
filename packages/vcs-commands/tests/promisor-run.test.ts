@@ -112,11 +112,15 @@ describe("promisor runs of commands (statewalker/webrun-vcs#824)", () => {
     expect(await a).toEqual([WARNING, "marked a", "marked c"]);
   });
 
-  it("a command sharing another's hooks runs in its run", async () => {
+  it("a command sharing another's hooks keeps a run of its own (statewalker/webrun-vcs#847)", async () => {
+    // git runs such children (pull's merge, cherry-pick's commit) as processes of their own
     const { git } = await setup();
+    const promisor = git.workingCopy.history.objects?.promisor;
+    const before = promisor?.warnings.length ?? 0;
     const parent = new PrefetchCommand(git.workingCopy, [[id("a")]]);
     const lines = await parent.callChild([[id("b")]]);
-    expect(lines).toEqual([WARNING, "marked b"]);
+    expect(lines).toEqual([]);
+    expect(promisor?.warnings.slice(before)).toEqual([WARNING, "marked b"]);
   });
 
   it("a stream consumed after its call returned stays in its call's run", async () => {
@@ -192,5 +196,42 @@ describe("in-process child commands share the parent's run (statewalker/webrun-v
     const lines = await parent.callLinkedChild([[id("b")]]);
     // the parent's run saw only its own fetch; the child warned in its store's own run
     expect(lines).toEqual([WARNING, "marked a", "--child--", WARNING, "marked b"]);
+  });
+});
+
+/**
+ * Only in-process children share the parent's run (statewalker/webrun-vcs#847): a child git
+ * runs as a process of its own (pull's `git merge`, `fetch --multiple`'s `git fetch`) warns
+ * `lazy fetching disabled` once more, as that process does; one git runs in its own process
+ * (linked with `sharePromisorRunOf`) shares the parent's warning.
+ */
+describe("children git runs as processes keep runs of their own (statewalker/webrun-vcs#847)", () => {
+  class Parent extends PrefetchCommand {
+    async callBoth(kind: "process" | "in-process"): Promise<string[]> {
+      await this.blobs.prefetch?.([id("a")]);
+      const child = new PrefetchCommand(this.workingCopy, [[id("b")]]);
+      if (kind === "process") child.shareHooksOf(this);
+      else child.shareHooksOf(this).sharePromisorRunOf(this);
+      await child.call();
+      return [...(this.runOf()?.lines ?? [])];
+    }
+  }
+
+  it("a child process warns once more, a git child process's own warning", async () => {
+    const { git } = await setup();
+    const promisor = git.workingCopy.history.objects?.promisor;
+    const before = promisor?.warnings.length ?? 0;
+    const lines = await new Parent(git.workingCopy, []).callBoth("process");
+    expect(lines).toEqual([WARNING, "marked a"]);
+    expect(promisor?.warnings.slice(before)).toEqual([WARNING, "marked a", WARNING, "marked b"]);
+  });
+
+  it("an in-process child warns once for both", async () => {
+    const { git } = await setup();
+    const promisor = git.workingCopy.history.objects?.promisor;
+    const before = promisor?.warnings.length ?? 0;
+    const lines = await new Parent(git.workingCopy, []).callBoth("in-process");
+    expect(lines).toEqual([WARNING, "marked a", "marked b"]);
+    expect(promisor?.warnings.slice(before)).toEqual([WARNING, "marked a", "marked b"]);
   });
 });
