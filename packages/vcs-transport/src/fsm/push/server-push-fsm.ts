@@ -752,11 +752,23 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
         // set_connectivity_errors): a tip a promisor pack holds passes alone
         // (check_connected_promisor), any other is walked alone
         const alone = new Map<string, boolean>();
+        // set_connectivity_errors runs a fresh CHECK_CONNECTED_INIT per command, without
+        // `exclude_hidden_refs_section`: rev-list's plain `--all`, hidden refs and HEAD included
+        let everyRef: Set<string> | undefined;
+        const allKnown = async (): Promise<Set<string>> => {
+          if (!everyRef) {
+            everyRef = new Set(known);
+            for (const [, oid] of await getRefStore(ctx).listAll()) everyRef.add(oid);
+            const head = await getRefStore(ctx).get("HEAD");
+            if (head) everyRef.add(head);
+          }
+          return everyRef;
+        };
         const passesAlone = async (tip: string): Promise<boolean> => {
           if (held.has(tip)) return true;
           let ok = alone.get(tip);
           if (ok === undefined) {
-            const single = new PushConnectivity(repository, known, options);
+            const single = new PushConnectivity(repository, await allKnown(), options);
             await single.analyze([tip]);
             ok = single.verdict(tip).ok;
             alone.set(tip, ok);

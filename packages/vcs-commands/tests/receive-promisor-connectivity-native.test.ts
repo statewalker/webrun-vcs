@@ -536,6 +536,38 @@ describeGit("receive-pack connectivity skips what git does not walk (#819)", () 
   }
 
   /**
+   * statewalker/webrun-vcs#844: a hidden ref (`receive.hideRefs`) at H, whose blob is absent.
+   * The combined check walks `--exclude-hidden=receive --all` and fails (F lacks its blob);
+   * set_connectivity_errors' single checks walk plain `--all`, so N1 on H passes alone.
+   */
+  it("a single check after a failed combined one counts hidden refs (set_connectivity_errors)", async () => {
+    const p = start();
+    const h = commitIn(p.w, { "h.txt": "h content\n" }, [], 1_700_000_100);
+    const n1 = commitIn(p.w, { "n1.txt": "n1\n" }, [h.commit], 1_700_000_200);
+    const f = commitIn(p.w, { "f.txt": "f content\n" }, [], 1_700_000_300);
+    copyLoose(p.w, p.nativeDst, [h.commit, h.tree]);
+    git(p.nativeDst, "update-ref", "refs/hidden/x", h.commit);
+    git(p.nativeDst, "config", "receive.hideRefs", "refs/hidden");
+    cpSync(p.nativeDst, p.oursDst, { recursive: true });
+    const pack = packOf(p.w, [n1.commit, n1.tree, ...n1.blobs, f.commit, f.tree]);
+    const report = await twin(
+      p,
+      request(
+        [
+          ["refs/heads/n1", n1.commit],
+          ["refs/heads/f", f.commit],
+        ],
+        pack,
+        p.w,
+      ),
+    );
+    expect(report).toEqual([
+      ...ACCEPTED("refs/heads/n1"),
+      "ng refs/heads/f missing necessary objects",
+    ]);
+  }, 60_000);
+
+  /**
    * `main` at M; T, dated after M, holds subtree `s` (S), absent and not in M's tree. N
    * (parent M) names S too. No promisor remote: mark_edges_uninteresting alone decides.
    *
