@@ -1,5 +1,19 @@
 # @statewalker/vcs-transport
 
+## 0.18.0
+
+### Minor Changes
+
+- 40821f6: upload-pack's progress text follows git's (statewalker/webrun-vcs#774). Side band 2 carries pack-objects' phases as progress.c writes them, in protocol v0 and v2 alike: `Enumerating objects: N, done.`, `Counting objects`/`Compressing objects` per percent change, then `Total N (delta D), reused R (delta RD), pack-reused 0 (from 0)` (no ` (from 0)` under 2.43 compatibility). This replaces the v0 `Sending objects: <bytes>` lines, and v2 used to send no progress. Nothing is sent under `no-progress`. New: vcs-utils `progressText` (a `ProgressMonitor` writing progress.c's text), vcs-core `ExportOptions.progress`/`onEntry`, vcs-transport `ExportPackOptions.onProgressText`/`progressBefore244` and `SendPackStreamOptions.progressText`.
+
+### Patch Changes
+
+- 28ee742: receive-pack's v0 capability line matches git's `show_ref` byte for byte (statewalker/webrun-vcs#764): `report-status report-status-v2 delete-refs side-band-64k quiet atomic ofs-delta`, then `push-cert=<nonce>`, `push-options`, `session-id=<sid>`, and `object-format=<hash> agent=<agent>` always, for SHA-1 repositories too, over git://, smart HTTP and the local transport. `receivePackV0Capabilities` builds the line. `withPushCertCapability` stays exported but no server path uses it.
+- Updated dependencies [b3b9899]
+- Updated dependencies [40821f6]
+  - @statewalker/vcs-core@0.16.0
+  - @statewalker/vcs-utils@0.13.0
+
 ## 0.17.0
 
 ### Minor Changes

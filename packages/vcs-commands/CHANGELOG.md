@@ -1,5 +1,38 @@
 # @statewalker/vcs-commands
 
+## 0.18.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-transport crosses a breaking line
+  - @statewalker/vcs-utils crosses a breaking line
+
+### Patch Changes
+
+- 172cbe0: A corrupt index in a bare repository is named in the fatal line as git's setup spells it (`repo_get_index_file`): `$GIT_INDEX_FILE` verbatim, else the git directory as set up plus `/index` (`./index` at the bare directory, the absolute path when discovery climbed from a subdirectory or for an absolute `$GIT_DIR`, `$GIT_DIR` as given otherwise; statewalker/webrun-vcs#756). `setupGitDirectory` gives `gitDirName` and `indexFileName`, `openGitLinkedWorktrees` takes `indexFileName`, and a bare `WorktreeAdmin` carries it.
+- f413c8d: A conflict stopped under the `scissors` cleanup (`commit.cleanup=scissors`, or `--cleanup=scissors`) writes the cut line before the `# Conflicts:` list in MERGE_MSG (and 2.5x's `rebase-merge/message`), as git's `append_conflicts_hint` does, for merge, cherry-pick, revert and rebase picks (statewalker/webrun-vcs#760). `CherryPickCommand.setCleanupMode` and `RevertCommand.setCleanupMode` are git's `--cleanup=<mode>`, and cherry-pick's and revert's conflict lists follow `core.commentChar`.
+- c7e1112: merge: `-s resolve` always runs git-merge-resolve's steps (aggressive read-tree, write-tree, `merge-index -o git-merge-one-file -a`), so directory/file paths fail in git-merge-one-file as native git's do (`appears as both a file and as a directory`, exit 1, the index git leaves) instead of refusing as untracked files. `update-index` follows 2.43's `has_dir_name` under 2.43 compatibility (`UpdateIndexCommand.setCompatibility`, also on `MergeOneFileCommand`), and `write-tree` refuses an index holding a file and a directory of one name with git's `You have both` lines; merge then dies `git write-tree failed to write a tree` (statewalker/webrun-vcs#754).
+- de6ff32: merge: `-s resolve -X <option>` runs git-merge-resolve as git does, its `-X` handed to read-tree as `--<option>`: an option read-tree does not know gives the merge up with read-tree's `error: unknown option` (or ambiguity, or value) line and `Merge with strategy resolve failed.` (exit 2, the state restored), one it knows is applied (`--trivial`, `--dry-run`, `--no-aggressive`, `--quiet`, ...). New `parseReadTreeArgv` ports parse-options over read-tree's option table, in 2.43's and 2.45+'s variants (statewalker/webrun-vcs#753).
+- 4cb71ec: `git remote set-head` reads a remote defined only by `.git/remotes/<name>` or `.git/branches/<name>`, as git's `remote_get`: `-a` asks that remote, and git 2.5x's deprecation warning (every mode; 2.43 none) comes first in `getWarnings()`.
+- 847b66d: Files coming back into a sparse checkout are written in index order with the unpack's other files, as git's `check_updates` writes every `CE_UPDATE` entry (statewalker/webrun-vcs#745): `SparseUnpack.reentering` decides them (`verify_absent_sparse`, orphaned files kept and reported) before any write, and `switchTrees` (merge, checkout_fast_forward, two-tree read-tree), checkout, read-tree's other unpacks, `reset --merge`/`--keep` and stash apply merge them into their own write plan (`withReentering`), so a long-running filter sees the smudges in native git's order. `read-tree` and merge-resolve's read-tree print the sparse warnings as unpack-trees' plain `error: Path '<p>' already present; will not overwrite with sparse update.` lines, as git does without porcelain messages.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [172cbe0]
+- Updated dependencies [28ee742]
+- Updated dependencies [b3b9899]
+- Updated dependencies [3323573]
+- Updated dependencies [40821f6]
+  - @statewalker/vcs-store-files@0.16.0
+  - @statewalker/vcs-store-mem@0.16.0
+  - @statewalker/vcs-working-tree@0.16.0
+  - @statewalker/vcs-transport@0.18.0
+  - @statewalker/vcs-core@0.16.0
+  - @statewalker/vcs-utils@0.13.0
+
 ## 0.17.0
 
 ### Minor Changes

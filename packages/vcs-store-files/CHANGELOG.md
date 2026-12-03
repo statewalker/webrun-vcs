@@ -1,5 +1,26 @@
 # @statewalker/vcs-store-files
 
+## 0.16.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-utils crosses a breaking line
+
+### Patch Changes
+
+- 172cbe0: A corrupt index in a bare repository is named in the fatal line as git's setup spells it (`repo_get_index_file`): `$GIT_INDEX_FILE` verbatim, else the git directory as set up plus `/index` (`./index` at the bare directory, the absolute path when discovery climbed from a subdirectory or for an absolute `$GIT_DIR`, `$GIT_DIR` as given otherwise; statewalker/webrun-vcs#756). `setupGitDirectory` gives `gitDirName` and `indexFileName`, `openGitLinkedWorktrees` takes `indexFileName`, and a bare `WorktreeAdmin` carries it.
+- 3323573: A files-store batch refused on a held lock tells the reference-transaction hook the deletions git queued before that lock, as git's `files_transaction_prepare` takes them: a symbolic ref's own lock at its update's index, a referent's at its appended slot after every command. The refusal names the update as asked.
+- Updated dependencies
+- Updated dependencies [172cbe0]
+- Updated dependencies [b3b9899]
+- Updated dependencies [40821f6]
+  - @statewalker/vcs-working-tree@0.16.0
+  - @statewalker/vcs-core@0.16.0
+  - @statewalker/vcs-utils@0.13.0
+
 ## 0.15.1
 
 ### Patch Changes
