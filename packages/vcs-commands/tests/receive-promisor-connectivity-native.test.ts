@@ -503,6 +503,39 @@ describeGit("receive-pack connectivity skips what git does not walk (#819)", () 
   }, 60_000);
 
   /**
+   * statewalker/webrun-vcs#844: B (a promisor pack holds it), N2 (on A, whose blob X is
+   * absent) and F (its blob left out of the pack), in command order. connected.c's
+   * check_connected takes the tips a promisor pack holds one by one and hands rev-list only
+   * the first other tip and those after it, so B paints A uninteresting only when it comes
+   * after N2. When that combined check fails, receive-pack's set_connectivity_errors checks
+   * each command alone: B passes (check_connected_promisor), N2 alone walks A and fails.
+   */
+  for (const [withF, bFirst, n2Accepted] of [
+    [true, true, false],
+    [false, true, false],
+    [false, false, true],
+    [true, false, false],
+  ] as const) {
+    it(`a promisor-pack tip pushed ${bFirst ? "before" : "after"} a tip on its parent${withF ? " and a failing one" : ""}`, async () => {
+      const p = promisorFixture(true);
+      const { n2 } = p;
+      const f = commitIn(p.w, { "f.txt": "f content\n" }, [], 1_700_000_450);
+      const ids = [n2.commit, n2.tree, ...n2.blobs];
+      if (withF) ids.push(f.commit, f.tree);
+      const b: [string, string] = ["refs/heads/b", p.b];
+      const n: [string, string] = ["refs/heads/n2", n2.commit];
+      const updates = bFirst ? [b, n] : [n, b];
+      if (withF) updates.push(["refs/heads/f", f.commit]);
+      const report = await twin(p, request(updates, packOf(p.w, ids), p.w));
+      const line = ([ref]: [string, string]) =>
+        ref === "refs/heads/b" || (ref === "refs/heads/n2" && n2Accepted)
+          ? `ok ${ref}`
+          : `ng ${ref} missing necessary objects`;
+      expect(report).toEqual(["unpack ok", ...updates.map(line)]);
+    }, 60_000);
+  }
+
+  /**
    * `main` at M; T, dated after M, holds subtree `s` (S), absent and not in M's tree. N
    * (parent M) names S too. No promisor remote: mark_edges_uninteresting alone decides.
    *
