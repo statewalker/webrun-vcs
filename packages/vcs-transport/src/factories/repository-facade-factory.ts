@@ -76,6 +76,13 @@ export interface HistoryFacadeConfig {
    * the pack as pack-objects dies (`fatal: exceeded maximum allowed tree depth`)
    */
   maxTreeDepth?: number;
+  /**
+   * git's `repo_has_promisor_remote` for the repository (its configuration names a promisor
+   * remote), which decides whether receive-pack's connectivity check takes absent promisor
+   * objects as present ({@link RepositoryFacade.isPromisorObject}). Unset: the store's
+   * promisor says (a fetcher installed that reports promisor remotes).
+   */
+  hasPromisorRemote?: () => boolean;
 }
 
 /**
@@ -118,6 +125,15 @@ export function createRepositoryFacade(config: HistoryFacadeConfig): RepositoryF
   );
   const bare = config.bare ?? true;
   facade.isBare = () => bare;
+  const promisor = config.history.objects?.promisor;
+  if (promisor) {
+    const hasPromisorRemote = config.hasPromisorRemote ?? (() => promisor.hasPromisorRemote());
+    facade.isPromisorObject = async (id) => {
+      if (!hasPromisorRemote()) return false;
+      // a promisor pack git cannot read makes its rev-list die: the object is missing here
+      return promisor.isPromisorObject(id).catch(() => false);
+    };
+  }
   return facade;
 }
 
@@ -136,12 +152,13 @@ export function createRepositoryFacade(config: HistoryFacadeConfig): RepositoryF
 export function repositoryQuarantine(
   quarantine: ObjectQuarantine,
   history: Pick<History, "refs">,
-  options: Pick<RepositoryFacade, "isBare"> = {},
+  options: Pick<RepositoryFacade, "isBare" | "isPromisorObject"> = {},
 ): RepositoryQuarantine {
   const view = createHistoryFromComponents({ objects: quarantine.objects, refs: history.refs });
   const repository = createRepositoryFacadeFromHistory(view);
-  // the same repository: the same bareness
+  // the same repository: the same bareness, the same promisor objects
   if (options.isBare) repository.isBare = options.isBare;
+  if (options.isPromisorObject) repository.isPromisorObject = options.isPromisorObject;
   return {
     repository,
     ...(quarantine.path !== undefined ? { path: quarantine.path } : {}),
@@ -219,7 +236,11 @@ function createRepositoryFacadeFromHistory(
       return quarantine
         ? {
             ...result,
-            quarantine: repositoryQuarantine(quarantine, history, { isBare: facade.isBare }),
+            quarantine: repositoryQuarantine(quarantine, history, {
+              isBare: facade.isBare,
+              // the quarantine's objects are not promisor objects; the repository's are
+              ...(facade.isPromisorObject ? { isPromisorObject: facade.isPromisorObject } : {}),
+            }),
           }
         : result;
     },
