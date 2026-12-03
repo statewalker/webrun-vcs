@@ -28,6 +28,7 @@
  * ```
  */
 
+import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { namespacedRefStore } from "../../context/namespaced-ref-store.js";
 import type { UploadPackRequestPolicy } from "../../context/process-config.js";
 import { defaultUploadPackCapabilities } from "../../fsm/fetch/server-fetch-fsm.js";
@@ -467,13 +468,13 @@ async function textRefs(
     const peeled = await peelFully(served.repository, oid);
     if (peeled) text += `${peeled}\t${name}^{}\n`;
   }
-  return textEncoder.encode(text);
+  return encodeGitPath(text);
 }
 
 /** The dumb protocol's `HEAD` (http-backend's `get_head`): `ref: <target>` or its id. */
 async function textHead(served: ServedRepository): Promise<Uint8Array> {
   const target = await served.refStore.getSymrefTarget?.("HEAD");
-  if (target) return textEncoder.encode(`ref: ${target}\n`);
+  if (target) return encodeGitPath(`ref: ${target}\n`);
   const oid = await served.refStore.get("HEAD");
   return textEncoder.encode(oid ? `${oid}\n` : "");
 }

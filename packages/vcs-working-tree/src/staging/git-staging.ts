@@ -432,14 +432,14 @@ export class GitStaging implements Staging {
   /** Writes held back by `holdWrites`: one write once they are let go. */
   private held: { pending: boolean } | undefined;
 
-  holdWrites(): () => Promise<void> {
+  holdWrites(): (options?: { write?: boolean }) => Promise<void> {
     if (this.held) return async () => {};
     const held = { pending: false };
     this.held = held;
-    return async () => {
+    return async (options = {}) => {
       if (this.held !== held) return;
       this.held = undefined;
-      if (held.pending) await this.write();
+      if (held.pending && options.write !== false) await this.write();
     };
   }
 

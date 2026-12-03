@@ -25,7 +25,7 @@
  *   only on a case-insensitive filesystem; the sandbox's and CI's are case-sensitive.
  */
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -431,6 +431,68 @@ describeGit("JGit MergeCommandTest: git merge as native git", () => {
           m.setStrategy(MergeStrategy.RESOLVE).setStrategyOptions(options),
         ),
       ]);
+    });
+  }
+
+  /**
+   * `-X index-output[=<file>]`: git-merge-resolve's read-tree writes the merged index to the
+   * file and leaves the real one alone, so write-tree succeeds on it and the merge commits
+   * HEAD's tree (statewalker/webrun-vcs#798). The file's stat data differs between the twins:
+   * it is compared through `ls-files -s`, then removed before the snapshots are compared.
+   */
+  for (const [label, xopt, file] of [
+    ["index-output=alt", "index-output=alt", () => "alt"],
+    // without `=` the first base is the file's name, and read-tree merges HEAD and the remote
+    [
+      "index-output (the base as the file)",
+      "index-output",
+      (dir: string) => gitOk(root, dir, "merge-base", "HEAD", "side").trim(),
+    ],
+    ["index-output= (empty)", "index-output=", () => ""],
+  ] as const) {
+    it(`git merge -s resolve -X ${label}`, async () => {
+      const build = contentMergeBuild("4\n");
+      const probe = twins(build).native;
+      const name = file(probe);
+      const altIndex = (dir: string) =>
+        name && existsSync(join(dir, name))
+          ? execFileSync("git", ["ls-files", "-s"], {
+              cwd: dir,
+              env: { ...nativeGitEnv(root), GIT_INDEX_FILE: join(dir, name) },
+              encoding: "utf8",
+            })
+          : "(none)";
+      const dirs = twins(build);
+      const step = byId(probe, ["-s", "resolve", "-X", xopt], (m) =>
+        m.setStrategy(MergeStrategy.RESOLVE).setStrategyOptions([xopt]),
+      );
+      const native = git(root, dirs.native, "merge", ...step.args);
+      const command = (await openOurs(dirs.ours))
+        .merge()
+        .setAuthor(INTEROP_IDENT)
+        .setCommitter(INTEROP_IDENT)
+        .setCompatibility(modern ? "2.56" : "2.43");
+      step.configure(command);
+      const result = await command.call();
+      const what = `git merge ${step.args.join(" ")}: ${native.stderr}${native.stdout}`;
+      if (result.status === MergeStatus.FAILED) {
+        expect(native.status, what).not.toBe(0);
+        expect(result.message, what).toBe(native.stderr.trim());
+      } else {
+        expect(native.status, what).toBe(0);
+        expect(mergeLines((result.output ?? []).join("\n")), what).toEqual(
+          mergeLines(native.stdout),
+        );
+      }
+      expect(altIndex(dirs.ours), what).toBe(altIndex(dirs.native));
+      for (const dir of [dirs.native, dirs.ours]) {
+        expect(existsSync(join(dir, ".git/index.lock")), what).toBe(false);
+        if (name) rmSync(join(dir, name), { force: true });
+      }
+      expect(evenOut(snapshot(root, dirs.ours, normalizeState)), what).toEqual(
+        evenOut(snapshot(root, dirs.native, normalizeState)),
+      );
+      expect(history(dirs.ours), what).toEqual(history(dirs.native));
     });
   }
 

@@ -420,10 +420,11 @@ export interface Staging {
    * Holds back `write()` until the returned function is called, which then writes once if
    * any write was asked meanwhile: a command that writes the index several times where git
    * writes it once (a reset writes the entries, then their new stat data) leaves the index
-   * file, and a split index's shared index, as git's one write does. Absent: a staging with
-   * no index file.
+   * file, and a split index's shared index, as git's one write does. Called with `{ write:
+   * false }` it lets the held writes go unwritten (the result went elsewhere: read-tree's
+   * `--index-output`). Absent: a staging with no index file.
    */
-  holdWrites?(): () => Promise<void>;
+  holdWrites?(): (options?: { write?: boolean }) => Promise<void>;
 
   /**
    * Clear all entries
