@@ -47,6 +47,13 @@ export interface PromisorFetcher {
    * `repo_promisor_remote_reinit`), after a command registered a promisor remote
    */
   invalidate?(): void;
+  /**
+   * A command run starts (git's process): the fetcher's once-per-process state (the
+   * `lazy fetching disabled` warning, git's `static warning_shown`) starts afresh when no
+   * other run holds it. Returns what ends the run. Reads outside any run keep the state as it
+   * is.
+   */
+  startRun?(): () => void;
 }
 
 /** git's `could not fetch <id> from promisor remote` (promisor_remote_get_direct dies). */

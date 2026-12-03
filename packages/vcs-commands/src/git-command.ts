@@ -383,6 +383,16 @@ export abstract class GitCommand<T> {
     this.dieOnUnreadablePackedRefs();
     this.warnOfAutoCommentChar();
     this.holdFilterProcessesDuringCalls();
+    this.startPromisorRunDuringCalls();
+  }
+
+  /**
+   * Each entry point is a run of the store's promisor fetcher (git's process): its
+   * once-per-process `lazy fetching disabled` warning is given again in a new outermost run,
+   * once for all the commands it runs.
+   */
+  private startPromisorRunDuringCalls(): void {
+    this.aroundEntryPoints(() => promisorOf(this._workingCopy)?.fetcher?.startRun?.());
   }
 
   /**
