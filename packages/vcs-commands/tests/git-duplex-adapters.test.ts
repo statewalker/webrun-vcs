@@ -32,7 +32,6 @@ import {
   serveGitOverPort,
   serveGitOverPortMux,
   serveGitOverWebSocket,
-  type WebSocketLike,
   webrunServerDuplex,
   webSocketDuplex,
 } from "@statewalker/vcs-transport";
@@ -201,7 +200,7 @@ const ADAPTERS: Adapter[] = [
         maxPayload: DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
       });
       server.on("connection", (socket) => {
-        void serveGitOverWebSocket(socket as unknown as WebSocketLike, serveOptions());
+        void serveGitOverWebSocket(socket, serveOptions());
       });
       await new Promise<void>((resolve) => server.once("listening", () => resolve()));
       const address = server.address();
@@ -487,7 +486,7 @@ describeGit("git's native protocol over the duplex adapters", () => {
         maxPayload: DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
       });
       server.on("connection", (socket) => {
-        void serveGitOverWebSocket(socket as unknown as WebSocketLike, serveOptions());
+        void serveGitOverWebSocket(socket, serveOptions());
       });
       await new Promise<void>((resolve) => server.once("listening", () => resolve()));
       const address = server.address();
@@ -617,7 +616,7 @@ describeGit("git's native protocol over the duplex adapters", () => {
           server.on("connection", (socket) => {
             void serveGitConnection({
               ...serveOptions(),
-              duplex: meter.server(webSocketDuplex(socket as unknown as WebSocketLike)),
+              duplex: meter.server(webSocketDuplex(socket)),
             });
           });
           await new Promise<void>((resolve) => server.once("listening", () => resolve()));
@@ -625,7 +624,7 @@ describeGit("git's native protocol over the duplex adapters", () => {
           const port = typeof address === "object" && address ? address.port : 0;
           const inner = createWebSocketConnector({
             // the ws package's client pauses its socket when its reader lags
-            createWebSocket: (url) => new WsWebSocket(url) as unknown as WebSocketLike,
+            createWebSocket: (url) => new WsWebSocket(url),
           });
           return {
             connector: {
