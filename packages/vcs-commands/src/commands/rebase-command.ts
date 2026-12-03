@@ -1658,7 +1658,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
       for (const id of ids) {
         const empty = await this.originallyEmpty(id);
         if (empty && !this.keepEmpty) continue;
-        script += `pick ${id} ${await this.instructionText(id)}${empty ? ` ${comment} empty` : ""}\n`;
+        script += `pick ${id} ${await this.pickText(id)}${empty ? ` ${comment} empty` : ""}\n`;
       }
     }
     let items = parseTodo(script, comment).items;
@@ -2039,7 +2039,7 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     const finalFixup = isFinalFixup(todo);
     const outcome = await this.pick(state, worktree, item, output, finalFixup);
     if (outcome.kind === "reschedule") return outcome.result;
-    const rest = item.rest ?? (await this.instructionText(item.id));
+    const rest = item.rest ?? (await this.pickText(item.id));
     if (item.action === RebaseAction.EDIT) {
       const conflicts = outcome.kind === "conflicts";
       const lines: string[] = conflicts ? [...outcome.lines] : [];
@@ -5292,22 +5292,31 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
   /**
    * The text after a pick's id, as git 2.5x's sequencer_make_script writes it: the commit
    * through `rebase.instructionFormat` (default `# %s`; a format that does not start with
-   * `#` gets `# ` before it; 2.43: `%s`, a format taken as it is), `%h` unabbreviated (its pretty context has abbrev 0), trailing
+   * `#` gets `# ` before it), `%h` unabbreviated (its pretty context has abbrev 0), trailing
    * blanks dropped.
    */
+  /**
+   * The text after a plain pick's id: {@link instructionText}, without the `# ` git 2.43's
+   * sequencer_make_script never put before a pick's subject (its merges' lines have it).
+   */
+  private async pickText(id: ObjectId): Promise<string> {
+    const text = await this.instructionText(id);
+    return (this.compatibility ?? this.hooks.compatibility) === "2.43" && text.startsWith("# ")
+      ? text.slice(2)
+      : text;
+  }
+
   private async instructionText(id: ObjectId): Promise<string> {
-    // git 2.43's sequencer_make_script writes the format as it is (default `%s`)
-    const hash = (this.compatibility ?? this.hooks.compatibility) === "2.43" ? "" : "# ";
     let format = configValue(this.workingCopy, "rebase.instructionFormat") ?? "";
-    if (format === "") format = `${hash}%s`;
-    if (hash && !format.startsWith("#")) format = `# ${format}`;
-    if (format === `${hash}%s`) {
+    if (format === "") format = "# %s";
+    if (!format.startsWith("#")) format = `# ${format}`;
+    if (format === "# %s") {
       let subject = this.subjects.get(id);
       if (subject === undefined) {
         subject = subjectOf((await this.commits.load(id))?.message ?? "");
         this.subjects.set(id, subject);
       }
-      return `${hash}${subject}`;
+      return `# ${subject}`;
     }
     const commit = await this.commits.load(id);
     if (!commit) return format;
