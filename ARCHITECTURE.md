@@ -207,16 +207,19 @@ behaves like git in a clean, empty environment. Its main members:
 | `maintenanceScheduler` | `git maintenance start`/`stop`: handing a schedule to the operating system |
 | `effectiveUid`, `gcProcess`, `systemName` | Ownership checks, the gc lock, platform defaults such as `core.protectHFS` |
 
-Clean/smudge filters, textconv and merge drivers are not run through the hook runner: they are
-host callbacks registered on the working copy, `FilterDriver` (vcs-working-tree, through
-`filterDrivers`/`installContentFilter`), `TextconvRunner` (`installTextconvRunner`) and
-`MergeDriver` (`installMergeDrivers`, both vcs-commands). Each receives the command git would
-have run, so a host can run it exactly as git does or substitute an in-process implementation
-(`createLfsFilterDriver` in vcs-transport-lfs is one for `filter=lfs`). Without a registered
-textconv runner no textconv applies. A merge driver configured (`merge.<name>.*`) with no host
-driver dies as git does when it has no `merge.<name>.driver` (`custom merge driver <name> lacks
-command line.`), and otherwise merges as the builtin `text` driver, since nothing can run its
-command (where git would run it). `ext::` URLs run through the transports' `extExec`, below.
+Clean/smudge filters, textconv and merge drivers are host callbacks registered on the working
+copy, `FilterDriver` (vcs-working-tree, through `filterDrivers`/`installContentFilter`),
+`TextconvRunner` (`installTextconvRunner`) and `MergeDriver` (`installMergeDrivers`, both
+vcs-commands). Each receives the command git would have run, so a host can run it exactly as git
+does or substitute an in-process implementation (`createLfsFilterDriver` in vcs-transport-lfs is
+one for `filter=lfs`). Without a registered textconv runner no textconv applies. A merge driver
+configured (`merge.<name>.*`) with no host driver dies as git does when it has no
+`merge.<name>.driver` (`custom merge driver <name> lacks command line.`); with one, its command
+runs through the hook runner as git's `ll_ext_merge` runs it (`merge-driver-command.ts`: the
+three versions in `.merge_file_XXXXXX` files of the worktree top, `%O %A %B %L %P` and, from git
+2.44, `%S %X %Y` expanded, `sh -c`, `%A` read back; exit 0 clean, 1 to 128 a conflict, a signal a
+driver error). Without a hook runner the command cannot run: the path is a conflict keeping ours,
+with a warning, never a `text` merge. `ext::` URLs run through the transports' `extExec`, below.
 
 On Node, `createNodeGitHostEnvironment` (vcs-utils-node) fills the environment from the process,
 and `createNodeHookRunner`, `createNodeSigner` and `createNodeVerifier` run programs as git

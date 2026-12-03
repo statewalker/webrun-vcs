@@ -14,7 +14,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
+import {
+  createNodeGitHostEnvironment,
+  createNodeHookRunner,
+} from "@statewalker/vcs-utils-node/files";
 import { type FilterDriverRegistry, installContentFilter } from "@statewalker/vcs-working-tree";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -867,4 +870,157 @@ describeGit("merge.<driver> sections without a command against native git (webru
       expect(snapshot(root, tw.ours)).toEqual(snapshot(root, tw.native));
     });
   }
+});
+
+/**
+ * A configured `merge.<driver>.driver` with no host driver registered runs through the host's
+ * hook runner, as git's `ll_ext_merge` (statewalker/webrun-vcs#814): the temporary files in
+ * the worktree top, `%O %A %B %L %P` (and `%S %X %Y` from 2.44) expanded, `sh -c`, `%A` read
+ * back; without a runner the path is a conflict keeping ours, with a warning.
+ */
+describeGit("merge.<driver>.driver run through the hook runner against native git (t6406)", () => {
+  const runnerCompatibility = atLeast(2, 44) ? "2.56" : "2.43";
+
+  /** Our Git over `dir` with a hook runner and no merge driver registered. */
+  async function openWithRunner(dir: string, runner = true): Promise<Git> {
+    const env = envOf();
+    const environment = createNodeGitHostEnvironment({
+      env,
+      ...(runner
+        ? { hookRunner: createNodeHookRunner({ env, compatibility: runnerCompatibility }) }
+        : {}),
+    });
+    return openOurs(dir, environment);
+  }
+
+  /** The temporary files' names are mkstemp's, random in both */
+  const tempNames = (text: string) => text.replace(/\.merge_file_\w{6}/g, ".merge_file_XXXXXX");
+
+  const mergeLines = (text: string) =>
+    text.split("\n").filter((l) => /^(Auto-merging|CONFLICT|error: )/.test(l));
+
+  /** `git merge <branch>` in both twins: status, merge-ort's lines, stderr, the state after. */
+  async function compareMerge(tw: { native: string; ours: string }, branch: string) {
+    const native = git(tw.native, ["merge", branch]);
+    const repo = await openWithRunner(tw.ours);
+    const command = repo.merge().include(branch);
+    const result = await command.call();
+    const failed = String(result.status) === "FAILED" || String(result.status) === "failed";
+    const status = failed ? 2 : result.conflicts?.length || result.status === "conflicting" ? 1 : 0;
+    expect({
+      status,
+      lines: mergeLines(
+        [...(result.output ?? []), ...(result.message ?? "").split("\n")].join("\n"),
+      ),
+      stderr: tempNames(command.getHookOutput()),
+    }).toEqual({
+      status: native.status,
+      lines: mergeLines(native.stdout + native.stderr),
+      stderr: tempNames(native.stderr)
+        .split("\n")
+        .filter((l) => !/^(error|hint): /.test(l))
+        .join("\n"),
+    });
+    expect(snapshot(root, tw.ours)).toEqual(snapshot(root, tw.native));
+  }
+
+  it('t6406-merge-attr.sh: "custom merge backend"', async () => {
+    const tw = twins(
+      [
+        T6406_SETUP,
+        "echo '* merge=union' >.gitattributes",
+        "echo 'text merge=custom' >>.gitattributes",
+        "git config merge.custom.driver './custom-merge %O %A %B 0 %P %S %X %Y'",
+        "git config merge.custom.name 'custom merge driver for testing'",
+      ].join("\n"),
+    );
+    // exit 0: a clean merge, %A's contents (the path and the labels) the result
+    await compareMerge(tw, "main");
+    // the second "custom merge backend": the driver exits 1 (a conflict)
+    for (const dir of [tw.native, tw.ours]) {
+      sh(
+        dir,
+        "git reset -q --hard anchor && git config --replace-all merge.custom.driver './custom-merge %O %A %B 1 %P %S %X %Y'",
+      );
+    }
+    await compareMerge(tw, "main");
+  });
+
+  it("%L is the conflict-marker-size, %P the path quoted for the shell, %% a percent sign", async () => {
+    const tw = twins(
+      [
+        T6406_SETUP,
+        "echo 'text merge=custom conflict-marker-size=11' >.gitattributes",
+        "git config merge.custom.driver 'echo %L %P %S %X %Y %Q %% >%A'",
+      ].join("\n"),
+    );
+    await compareMerge(tw, "main");
+  });
+
+  it("a driver whose command does not exist is a conflict (sh's 127), as git", async () => {
+    const tw = twins(
+      [
+        T6406_SETUP,
+        "echo 'text merge=custom' >.gitattributes",
+        "git config merge.custom.driver 'no-such-merge-driver %O %A %B'",
+      ].join("\n"),
+    );
+    await compareMerge(tw, "main");
+  });
+
+  it("cherry-pick runs the driver too", async () => {
+    const tw = twins(
+      [
+        T6406_SETUP,
+        "echo 'text merge=custom' >.gitattributes",
+        "git config merge.custom.driver './custom-merge %O %A %B 1 %P %S %X %Y'",
+      ].join("\n"),
+    );
+    const native = git(tw.native, ["cherry-pick", "main"]);
+    const repo = await openWithRunner(tw.ours);
+    const result = await repo.cherryPick().include("main").call();
+    expect(String(result.status) === "OK" ? 0 : 1).toBe(native.status);
+    expect(snapshot(root, tw.ours)).toEqual(snapshot(root, tw.native));
+  });
+
+  it("a registered host driver still wins over the configured command", async () => {
+    const tw = twins(
+      [
+        T6406_SETUP,
+        "echo 'text merge=custom' >.gitattributes",
+        "git config merge.custom.driver 'false'",
+      ].join("\n"),
+    );
+    const repo = await openWithRunner(tw.ours);
+    installMergeDrivers(repo.workingCopy, {
+      custom: {
+        merge: async () => ({ content: new TextEncoder().encode("host\n"), conflict: false }),
+      },
+    });
+    const result = await repo.merge().include("main").call();
+    expect(result.conflicts ?? []).not.toContain("text");
+    expect(readFileSync(join(tw.ours, "text"), "utf8")).toBe("host\n");
+  });
+
+  it("without a hook runner the path is a conflict keeping ours, with a warning", async () => {
+    const tw = twins(
+      [
+        T6406_SETUP,
+        "echo 'text merge=custom' >.gitattributes",
+        "git config merge.custom.driver 'cat %B >%A'",
+      ].join("\n"),
+    );
+    const repo = await openWithRunner(tw.ours, false);
+    const command = repo.merge().include("main");
+    const result = await command.call();
+    expect(result.conflicts ?? []).toContain("text");
+    // %A unchanged: our side, never a text merge's markers
+    expect(readFileSync(join(tw.ours, "text"), "utf8")).toBe("Initial\nSide\n");
+    expect(
+      git(tw.ours, ["ls-files", "-u", "text"]).stdout.split("\n").filter(Boolean),
+    ).toHaveLength(3);
+    expect(command.getHookOutput()).toBe(
+      "warning: cannot run custom merge driver custom: no hook runner\n",
+    );
+  });
 });
