@@ -600,4 +600,44 @@ git switch -q main
     await (await ours()).push().setRemote("remote.git").setRefSpecs("topic:copy").call();
     expect(rev(join(dir, "remote.git"), "copy")).toBe(rev(dir, "topic"));
   });
+
+  it("refuses a side whose stage entry is at another path (rename) rather than dropping the file", async () => {
+    const { dir, ours } = await copy();
+    sh(
+      dir,
+      `
+git switch -q -c rn A
+seq 1 20 >r.txt && git add r.txt && git commit -qm R0 && git tag R0
+git switch -q -c rn-topic
+git mv r.txt s.txt && sed -i 's/^10$/T/' s.txt && git commit -qam RT && git tag RT
+git switch -q rn
+sed -i 's/^10$/M/' r.txt && git commit -qam RM
+git switch -q main
+`,
+    );
+    await (await ours())
+      .replay()
+      .setConflicts("keep")
+      .setOnto("rn")
+      .addRevision("rn..rn-topic")
+      .call();
+    const tip = rev(dir, "rn-topic");
+    const { paths } = await (await ours()).conflictResolve().setCommit(tip).callList();
+    expect(paths).toEqual(["s.txt"]);
+    const before = git(dir, ["for-each-ref"]).stdout;
+    await expect(
+      (await ours()).conflictResolve().setCommit(tip).resolve("s.txt", "ours").call(),
+    ).rejects.toThrow(/is at another path/);
+    expect(git(dir, ["for-each-ref"]).stdout).toBe(before);
+    // theirs is at the path itself: taken as native git takes it
+    const done = await (await ours())
+      .conflictResolve()
+      .setCommit(tip)
+      .resolve("s.txt", "theirs")
+      .call();
+    expect(rev(dir, `${done.commit}^{tree}`)).toBe(
+      nativeResolution(dir, "rn", "RT", "git checkout --theirs s.txt && git add s.txt"),
+    );
+    fsck(dir);
+  });
 });

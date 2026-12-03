@@ -283,7 +283,8 @@ git reads every object (`git fsck --strict`). Descendants are replayed onto the 
 (and may be conflicted in turn); a conflicted commit replayed again merges its own sides, and
 loses its marks when that merge is clean. `conflictResolve()` takes each path from a side,
 the base or a blob, as `git checkout --ours|--theirs`, `git show :1:<path>` or an edited file
-and `git add` would in a checkout (a side without the path removes it, as `git rm`); resolving
+and `git add` would in a checkout (a side without the path removes it, as `git rm`; a side whose
+stage entry is at another path, a rename, is refused: resolve it with a blob); resolving
 only some paths writes a commit still conflicted on the rest. Neither touches the index or the
 worktree. `push()` refuses to send a conflicted commit unless `setAllowConflicted(true)`.
 

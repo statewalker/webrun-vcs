@@ -23,7 +23,10 @@
  * (without its `gitbutler-conflicted` header, `[conflict] ` prefix and `GitButler-Conflict`
  * trailer once every path is resolved; a signature is dropped), the current committer and
  * the auto-resolved tree with the chosen entries. A side that has no entry at the path (a
- * modify/delete conflict) resolves it by removing the path, as `git rm` does. Resolving only
+ * modify/delete conflict) resolves it by removing the path, as `git rm` does; a side whose
+ * stage entry sits at another path of its tree (a rename, a directory/file conflict) is
+ * refused (`ConflictResolveError`): GitButler's format keeps whole side trees, not stages,
+ * so such a path is resolved with a blob. Resolving only
  * some paths writes a commit that is still conflicted: the same sides and base, the chosen
  * entries in its auto-resolution, only the remaining paths in `.conflict-files` and the
  * header's count.
@@ -177,7 +180,13 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
       if (typeof resolution === "string") {
         const entry = sides[resolution].get(path);
         if (entry) target.set(path, entry);
-        else target.delete(path);
+        else if (stageListOf(c.entries, resolution).includes(path)) {
+          // the side's stage entry comes from another path (a rename, a directory/file
+          // conflict): the side tree has nothing here, so taking it would drop the file
+          throw new ConflictResolveError(
+            `cannot take ${resolution} for '${path}': its ${resolution} entry is at another path (rename); resolve it with a blob`,
+          );
+        } else target.delete(path);
       } else {
         if (!(await this.blobs.has(resolution.blob))) {
           throw new ConflictResolveError(`blob ${resolution.blob} not found`);
@@ -355,6 +364,13 @@ export class ConflictResolveCommand extends GitCommand<ConflictResolveResult> {
     for await (const c of object.content) chunks.push(c);
     return concat(chunks);
   }
+}
+
+/** The `.conflict-files` list of a side's stage. */
+function stageListOf(entries: ConflictEntries, side: "ours" | "theirs" | "base"): string[] {
+  if (side === "ours") return entries.ourEntries;
+  if (side === "theirs") return entries.theirEntries;
+  return entries.ancestorEntries;
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array {
