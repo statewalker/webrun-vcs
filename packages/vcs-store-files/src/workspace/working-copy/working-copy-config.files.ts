@@ -373,14 +373,15 @@ type ConfigLine =
  * files (`$XDG_CONFIG_HOME/git/config`, then `~/.gitconfig`) when the host passes an
  * {@link GitConfigOptions.environment}, this file, then `config.worktree` when
  * `extensions.worktreeConfig` is set. `include.path` and `includeIf.<condition>.path`
- * (`gitdir:`, `gitdir/i:`, `onbranch:`) are followed in every file, their values read where
- * the directive stands, as git does. Writes go to this file only; included files are never
+ * (`gitdir:`, `gitdir/i:`, `onbranch:`, `hasconfig:remote.*.url:`) are followed in every file, their values read where
+ * the directive stands, as git does. `includeIf.hasconfig:remote.*.url:` is evaluated as git's
+ * `include_condition_is_true`: against the `remote.<name>.url` values of the whole sequence
+ * (`populate_remote_urls`, every include followed, `hasconfig` ones taken as true and
+ * forbidden to set remote URLs). Writes go to this file only; included files are never
  * written, and a directive round-trips as just another line.
  *
  * ## Known limitations
  *
- * - `includeIf.hasconfig:remote.*.url:` is not evaluated (never true), except in a read
- *   {@link GitConfigOptions.withoutGitDir} (git's protected configuration).
  * - A malformed section header (e.g. an unterminated quote) is kept verbatim
  *   but ignored, so the following variables are attributed to the previous
  *   section. `git` rejects the whole file instead. Reading such a file is

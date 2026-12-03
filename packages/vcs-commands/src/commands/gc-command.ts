@@ -8,6 +8,7 @@ import { GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import { hostEnvironmentOf } from "./git-ident.js";
 import { repackMidxSettingsDeath } from "./repack-command.js";
+import { worktreeIndexDeathLines } from "./worktree-index-names.js";
 import { WorktreePruneCommand } from "./worktree-prune-command.js";
 
 /**
@@ -377,7 +378,7 @@ export class GarbageCollectCommand extends GitCommand<GCCommandResult> {
 
     const environment = hostEnvironmentOf(this.workingCopy);
     const pruneExpireMs = this.pruneExpireMs();
-    const details = await storeGc({
+    const details = await this.storeGcDying({
       history: repository.history,
       files: repository.files,
       gitDir: repository.gitDir,
@@ -434,6 +435,27 @@ export class GarbageCollectCommand extends GitCommand<GCCommandResult> {
       ...(details.warnings ? { warnings: details.warnings } : {}),
       details,
     };
+  }
+
+  /**
+   * The store's gc, a worktree's index it cannot read turned into git's death: the repack
+   * child's `do_read_index` line (`fatal: <index>: index file smaller than expected`), then
+   * gc's own (2.43's `fatal: failed to run repack`; 2.5x's `odb_optimize` error with no
+   * command name, `error: failed to run (null)`), exit 128. What gc did before its repack
+   * stays done (refs packed, reflogs expired; 2.5x: worktrees pruned, rerere gc).
+   */
+  private async storeGcDying(options: Parameters<typeof storeGc>[0]) {
+    try {
+      return await storeGc(options);
+    } catch (e) {
+      const index = await worktreeIndexDeathLines(this.hooks, this.workingCopy, e);
+      if (!index) throw e;
+      const gcLine =
+        this.hooks.compatibility === "2.43"
+          ? "fatal: failed to run repack"
+          : "error: failed to run (null)";
+      throw new GitApiError([...index, gcLine].join("\n"), { exitCode: 128 });
+    }
   }
 
   /** git's `unable_to_lock_die` for `gc.pid.lock` (2.43's longer advice under its compatibility). */

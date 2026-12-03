@@ -2,7 +2,7 @@
 import CodeBlock from "@/components/code-block.astro";
 import Docs from "@/layouts/docs.astro";
 import { docHref } from "@/lib/docs";
-import { OBSERVABLE_DOCS, repoTree } from "@/lib/site";
+import { repoTree } from "@/lib/site";
 
 const install = `pnpm add @statewalker/vcs-commands @statewalker/vcs-core @statewalker/vcs-working-tree`;
 
@@ -94,7 +94,7 @@ pnpm --filter @statewalker/vcs-example-01-quick-start start`;
     Commands are objects: configure them with chainable setters, then <code>call()</code> once.
     <code>git.add()</code>, <code>commit()</code>, <code>status()</code>, <code>log()</code>,
     <code>branchCreate()</code>, <code>checkout()</code>, <code>merge()</code>,
-    <code>rebase()</code>, <code>stash*()</code>, <code>fetch()</code>, <code>push()</code>,
+    <code>rebase()</code>, <code>stash*()</code>, <code>oplog*()</code> (undo for whole operations), <code>fetch()</code>, <code>push()</code>,
     <code>clone()</code> and more are listed in the
     <a href={docHref("packages/vcs-commands/README.md")}>vcs-commands reference</a>.
   </p>
@@ -133,9 +133,8 @@ pnpm --filter @statewalker/vcs-example-01-quick-start start`;
   <CodeBlock code={fromSources} lang="sh" title="terminal" />
   <p>
     The package references on this site are the packages' own <code>README.md</code> files, rendered
-    as they are in the repository. The <a href={OBSERVABLE_DOCS}>Observable page</a> on GitHub Pages,
-    built from <code>docs/</code> with Observable Framework, is a one-page summary of the same
-    project: its features and the quick start above.
+    as they are in the repository, and the guides on this site are the Markdown files in
+    <a href={repoTree("docs")}><code>docs/</code></a>.
   </p>
 
   <h2>Next</h2>

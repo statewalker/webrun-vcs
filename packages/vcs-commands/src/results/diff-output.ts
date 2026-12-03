@@ -21,7 +21,7 @@
  * @module
  */
 
-import { type Blobs, probeBlob } from "@statewalker/vcs-core";
+import { BlobNotFoundError, type Blobs, probeBlob } from "@statewalker/vcs-core";
 import {
   BUILTIN_FUNCNAME_PATTERNS,
   BUILTIN_FUNCNAME_PATTERNS_2_43,
@@ -1361,7 +1361,10 @@ export function blobSide(blobs: Blobs, path: string, mode: number, id: string): 
       if (loaded) return loaded;
       const chunks: Uint8Array[] = [];
       let size = 0;
-      for await (const chunk of (await blobs.load(id)) ?? []) {
+      // a blob no read can bring is git's diff_populate_filespec death, never empty content
+      const content = await blobs.load(id);
+      if (!content) throw new BlobNotFoundError(id);
+      for await (const chunk of content) {
         chunks.push(chunk);
         size += chunk.length;
       }
