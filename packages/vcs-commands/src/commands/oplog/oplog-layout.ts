@@ -30,7 +30,8 @@
  * operation's name followed by the trailers `Oplog-Operation:`, `Oplog-Arguments:` (a JSON
  * array of strings), `Oplog-Refs:` (a JSON array of the ref prefixes recorded, absent: every
  * ref), `Oplog-Untracked:`, `Oplog-Worktree:` (the worktree the snapshot was taken in: `main`, a
- * linked worktree's id, or `none` for a repository without a worktree),
+ * linked worktree's id, also for a bare repository's own admin), `Oplog-Files: none` (no index
+ * and worktree were recorded: a bare repository),
  * `Oplog-Previous:` and `Oplog-Version: 1`.
  *
  * Root refs (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, `REBASE_HEAD`, `AUTO_MERGE`, ...) are refs
@@ -97,7 +98,7 @@ export interface OplogTrailers {
   untracked: boolean;
   /** Whether the snapshot recorded an index and a worktree */
   worktree: boolean;
-  /** The worktree it was taken in: `main` or a linked worktree's id (undefined: none) */
+  /** The worktree it was taken in: `main` or a linked worktree's id */
   worktreeId?: string;
   previous?: ObjectId;
   version: number;
@@ -111,7 +112,8 @@ export function oplogMessage(trailers: OplogTrailers): string {
   ];
   if (trailers.refs) lines.push(`Oplog-Refs: ${JSON.stringify(trailers.refs)}`);
   lines.push(`Oplog-Untracked: ${trailers.untracked}`);
-  lines.push(`Oplog-Worktree: ${trailers.worktree ? (trailers.worktreeId ?? "main") : "none"}`);
+  lines.push(`Oplog-Worktree: ${trailers.worktreeId ?? "main"}`);
+  if (!trailers.worktree) lines.push("Oplog-Files: none");
   if (trailers.previous) lines.push(`Oplog-Previous: ${trailers.previous}`);
   lines.push(`Oplog-Version: ${trailers.version}`);
   return `${trailers.operation}\n\n${lines.join("\n")}\n`;
@@ -145,10 +147,8 @@ export function parseOplogMessage(message: string): OplogTrailers | undefined {
     arguments: list(values.get("Arguments")) ?? [],
     ...(refs ? { refs } : {}),
     untracked: values.get("Untracked") !== "false",
-    worktree: values.get("Worktree") !== "none",
-    ...(values.get("Worktree") && values.get("Worktree") !== "none"
-      ? { worktreeId: values.get("Worktree") }
-      : {}),
+    worktree: values.get("Files") !== "none",
+    worktreeId: values.get("Worktree") ?? "main",
     ...(previous ? { previous } : {}),
     version,
   };

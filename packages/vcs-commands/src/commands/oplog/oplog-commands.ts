@@ -392,7 +392,7 @@ abstract class OplogCommand<T> extends GitCommand<T> {
       ...(options.refs ? { refs: options.refs } : {}),
       untracked: options.untracked,
       worktree: worktree !== undefined,
-      ...(worktree ? { worktreeId: await this.currentWorktreeId() } : {}),
+      worktreeId: await this.currentWorktreeId(),
       ...(previous ? { previous } : {}),
       version: OPLOG_VERSION,
     });
@@ -642,7 +642,7 @@ export class OplogRestoreCommand extends OplogCommand<OplogRestoreResult> {
       if (this.keepNewRefs && ref.name.startsWith("refs/")) continue;
       changed.push(ref.name);
     }
-    if (!this.force && target.trailers.worktree && worktree) {
+    if (!this.force) {
       const here = await this.currentWorktreeId();
       const there = target.trailers.worktreeId ?? "main";
       if (here !== there) {
@@ -665,6 +665,7 @@ export class OplogRestoreCommand extends OplogCommand<OplogRestoreResult> {
       const refusal = await this.overwriteRefusal(worktree, target, preSnapshot);
       if (refusal) {
         // nothing restored: the restore's own snapshot goes again
+        // (a log another writer moved meanwhile keeps it: nothing is lost)
         await this.refsStore.batch(
           [{ name: OPLOG_REF, old: pre, new: preSnapshot.trailers.previous ?? null }],
           this.reflogLine("oplog: restore refused"),
