@@ -58,7 +58,7 @@ pnpm --filter @statewalker/vcs-example-01-quick-start start
 
 **Location:** [apps/examples/02-porcelain-commands](../apps/examples/02-porcelain-commands)
 
-The complete Git workflow through the porcelain `Git` facade (`@statewalker/vcs-commands`) over an in-memory working copy: init and commit, branching, checkout, merge, log/diff, status, tag, and stash — one `step:NN` per topic. Known issue: step 4's merges currently fail (its hand-made branch switch leaves the other branch's files in the worktree, and the merge refuses them as untracked, as `git merge` would); see the app's README.
+The complete Git workflow through the porcelain `Git` facade (`@statewalker/vcs-commands`) over an in-memory working copy: init and commit, branching, checkout, merge, log/diff, status, tag, and stash — one `step:NN` per topic.
 
 ```bash
 pnpm --filter @statewalker/vcs-example-02-porcelain-commands start
@@ -99,7 +99,7 @@ pnpm --filter @statewalker/vcs-example-05-history-operations start
 
 **Location:** [apps/examples/06-internal-storage](../apps/examples/06-internal-storage)
 
-Low-level object and pack operations on a real `.git` directory: loose objects, pack files, garbage collection, direct content-addressable storage, and delta internals. Known issue: the run currently fails in step 01 (its Node FilesApi is rooted at a `test-repo/` directory it has just deleted); see the app's README.
+Low-level object and pack operations on a real `.git` directory: loose objects, pack files, garbage collection, direct content-addressable storage, and delta internals.
 
 ```bash
 pnpm --filter @statewalker/vcs-example-06-internal-storage start

@@ -56,9 +56,8 @@ export async function run(): Promise<void> {
     }
   }
 
-  // Note about full GC
-  log("\nNote: git.gc() currently focuses on packing refs.");
-  log("Full object packing requires native git or extended GCController.");
+  // What git.gc() did
+  log("\nNote: git.gc() packs loose objects and refs, as git gc does.");
 
   logSuccess("GC operations complete!");
 }
