@@ -9,7 +9,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeCacheTree } from "@statewalker/vcs-working-tree";
@@ -97,6 +97,8 @@ async function ours(dir: string, args: string[]) {
     else if (arg === "--aggressive") cmd.setAggressive(true);
     else if (arg === "--no-sparse-checkout") cmd.setSkipSparseCheckout(true);
     else if (arg.startsWith("--prefix=")) cmd.setPrefix(arg.slice("--prefix=".length));
+    else if (arg.startsWith("--index-output="))
+      cmd.setIndexOutput(arg.slice("--index-output=".length));
     else cmd.addTree(arg);
   }
   try {
@@ -560,4 +562,40 @@ describeGit("git read-tree against native git", () => {
       ["p", "q"],
     );
   });
+
+  /**
+   * `--index-output=<file>` (statewalker/webrun-vcs#798): the result goes to `<file>`, the
+   * real index keeps its bytes, `-u` still updates the worktree, no lock is left behind.
+   * The output's stat data differs between the twins: compared through `ls-files -s`.
+   */
+  for (const [label, args] of [
+    ["a three-way merge", ["-m", "-u", "--index-output=out", "c1", "c2", "side"]],
+    ["a two-way switch", ["-m", "-u", "--index-output=out", "c2", "side"]],
+    ["a one-way read", ["-m", "--index-output=out", "side"]],
+    ["an empty name", ["-m", "-u", "--index-output=", "c2", "side"]],
+    ["a missing directory", ["-m", "-u", "--index-output=no/such/out", "c2", "side"]],
+  ] as const) {
+    it(`read-tree --index-output: ${label}`, async () => {
+      const t = twins(history);
+      const before = readFileSync(join(t.ours, ".git/index"));
+      const r = run(t.native, ["read-tree", ...args]);
+      const stderr = await ours(t.ours, [...args]);
+      expect(stderr).toBe(r.stderr.replace(/\n$/, ""));
+      expect(Buffer.compare(readFileSync(join(t.ours, ".git/index")), before)).toBe(0);
+      const output = (dir: string) =>
+        existsSync(join(dir, "out"))
+          ? execFileSync("git", ["ls-files", "-s"], {
+              cwd: dir,
+              env: { ...nativeGitEnv(root), GIT_INDEX_FILE: join(dir, "out") },
+              encoding: "utf8",
+            })
+          : "(none)";
+      expect(output(t.ours)).toBe(output(t.native));
+      for (const dir of [t.native, t.ours]) {
+        expect(existsSync(join(dir, ".git/index.lock"))).toBe(false);
+        rmSync(join(dir, "out"), { force: true });
+      }
+      expect(await state(t.ours)).toEqual(await state(t.native));
+    });
+  }
 });

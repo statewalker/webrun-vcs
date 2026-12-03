@@ -5,6 +5,7 @@
 
 import { FileMode, type ObjectId } from "@statewalker/vcs-core";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
+import { readFile } from "@statewalker/vcs-utils/files";
 import {
   attributesIndexOf,
   cacheTreeOfTree,
@@ -205,6 +206,19 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
   }
 
   /** `--no-sparse-checkout`: the sparse-checkout patterns are not applied. */
+  /**
+   * `--index-output=<file>`: the resulting index is written to `<file>` (relative to the
+   * worktree top) instead of the index, which stays as it was; `-u` still updates the
+   * worktree. As git's `commit_lock_file_to`: the index's lock is written, then moved to
+   * `<file>`, so an empty name dies `fatal: unable to write new index file` after the merge.
+   */
+  setIndexOutput(path: string): this {
+    this.checkCallable();
+    this.indexOutput = path;
+    return this;
+  }
+  private indexOutput: string | undefined;
+
   setSkipSparseCheckout(skip: boolean): this {
     this.checkCallable();
     this.skipSparseCheckout = skip;
@@ -217,16 +231,57 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
   async call(): Promise<ReadTreeResult> {
     // a tree entry the decoder refuses (`..`, `/` in a name, an empty name): git's message
     const trees: ObjectId[] = [];
+    // --index-output: every write of the index is held back, the result goes to the file
+    const diverted = this.indexOutput !== undefined && !this.dryRun;
+    const release = diverted ? this.staging.holdWrites?.() : undefined;
+    if (diverted && !release) {
+      throw new ReadTreeFailedError("fatal: unable to write new index file");
+    }
     try {
-      return await this.callChecked(trees);
+      const result = await this.callChecked(trees);
+      if (diverted) await this.writeIndexOutput(this.indexOutput as string);
+      return result;
     } catch (error) {
       // a plain read that dies after dropping an unreadable index (a tree that cannot be
       // read, an invalid path) leaves the file as it was, so its refusal comes back
       if (this.indexUnreadable && !this.dryRun) await this.readIndexAgain();
       throw error;
     } finally {
-      // -n: nothing the run changed in memory outlives it
-      if (this.dryRun) await this.readIndexAgain();
+      // -n: nothing the run changed in memory outlives it; --index-output: the index stays
+      if (release) await release({ write: false });
+      if (this.dryRun || release) await this.readIndexAgain();
+    }
+  }
+
+  /**
+   * write_locked_index with an alternate output: the staging's entries written into the
+   * index's lock (post-index-change runs there), then moved to `path` (commit_lock_file_to;
+   * a failure dies `unable to write new index file`, the lock removed).
+   */
+  private async writeIndexOutput(path: string): Promise<void> {
+    const fail = () => new ReadTreeFailedError("fatal: unable to write new index file");
+    const location = this.staging.indexLocation?.();
+    const lock = await this.staging.lockIndex?.();
+    if (!lock || !location) throw fail();
+    try {
+      await lock.write();
+      const bytes = await readFile(location.files, `${location.path}.lock`);
+      const files = this.optionalWorktree?.getFiles?.();
+      const slash = path.lastIndexOf("/");
+      const parent = slash > 0 ? path.slice(0, slash) : "";
+      // rename(2) needs the target's directory and refuses onto a directory
+      if (
+        !files ||
+        path === "" ||
+        path.endsWith("/") ||
+        (parent && (await files.stats(parent))?.kind !== "directory") ||
+        (await files.stats(path))?.kind === "directory"
+      ) {
+        throw fail();
+      }
+      await files.write(path, [bytes]);
+    } finally {
+      await lock.rollback();
     }
   }
 
