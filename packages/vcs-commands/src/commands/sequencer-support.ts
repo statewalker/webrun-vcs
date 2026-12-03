@@ -36,7 +36,7 @@ import {
 import { stripspace } from "./message-cleanup.js";
 import { markIndexUpdate } from "./post-index-change.js";
 import { updateHead } from "./reflog-messages.js";
-import { pushSparseWarnings, SparseUnpack } from "./sparse-checkout-support.js";
+import { pushSparseWarnings, SparseUnpack, withReentering } from "./sparse-checkout-support.js";
 import { StashApplyCommand } from "./stash-apply-command.js";
 import { StashCreateCommand } from "./stash-create-command.js";
 import { STASH_REF } from "./stash-list-command.js";
@@ -324,16 +324,24 @@ async function resetMergeWith(
 
   // the files written: in a sparse checkout, those of the paths in its patterns only
   const writing = new Set(changes.filter((p) => target.has(p) && (!sparse || sparse.writes(p))));
+  let planTarget = target;
   if (worktree) {
     if (sparse) {
       // apply_sparse_checkout before check_updates: the files leaving the checkout
       const changed = new Set(changes);
-      const unlink = await sparse.leaving(
-        worktree,
-        (p) => (changed.has(p) ? target.get(p) : (index.get(p) ?? target.get(p))),
-        { reset: options.hard === true, trust },
-      );
+      const resultOf = (p: string) =>
+        changed.has(p) ? target.get(p) : (index.get(p) ?? target.get(p));
+      const unlink = await sparse.leaving(worktree, resultOf, {
+        reset: options.hard === true,
+        trust,
+      });
       await sparse.unlink(worktree, unlink);
+      // ...and the entries coming back, written in index order with the others
+      planTarget = withReentering(
+        target,
+        writing,
+        await sparse.reentering(worktree, resultOf, { overwrite: options.hard === true }),
+      );
     }
     for (const path of changes) {
       if (target.has(path) || quiet(path)) continue;
@@ -361,7 +369,13 @@ async function resetMergeWith(
       }
     }
     if (writing.size > 0) {
-      const plan = await planPathsRestore(ctx, target, targetTree, writing, "reset");
+      const plan = await planPathsRestore(
+        ctx,
+        planTarget,
+        planTarget === target ? targetTree : undefined,
+        writing,
+        "reset",
+      );
       await writeTreeRestorePlan(worktree, ctx.blobs, plan, "reset", {
         symlinks: trust?.symlinks ?? true,
         gitlinks: true,
@@ -629,12 +643,16 @@ async function resetKeepWith(
     if (sparse) {
       // apply_sparse_checkout before check_updates: the files leaving the checkout
       const changed = new Set(changes);
-      const unlink = await sparse.leaving(
-        worktree,
-        (p) => (changed.has(p) || !index.has(p) ? target.get(p) : index.get(p)),
-        { trust },
-      );
+      const resultOf = (p: string) =>
+        changed.has(p) || !index.has(p) ? target.get(p) : index.get(p);
+      const unlink = await sparse.leaving(worktree, resultOf, { trust });
       await sparse.unlink(worktree, unlink);
+      // ...and the entries coming back, written in index order with the others (only those
+      // the target holds as they are: the index written is the target's)
+      const back = await sparse.reentering(worktree, resultOf);
+      for (const [path, entry] of back) {
+        if (sameEntry(target.get(path), entry)) writing.add(path);
+      }
     }
     for (const path of removing) {
       if (quiet(path)) continue;

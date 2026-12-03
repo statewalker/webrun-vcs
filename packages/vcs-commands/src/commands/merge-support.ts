@@ -45,7 +45,7 @@ import { cutLine } from "./message-cleanup.js";
 import type { OrtConflict } from "./ort-merge.js";
 import { markIndexUpdate } from "./post-index-change.js";
 import type { RevisionResolver } from "./revision-resolver.js";
-import { pushSparseWarnings, SparseUnpack } from "./sparse-checkout-support.js";
+import { pushSparseWarnings, SparseUnpack, withReentering } from "./sparse-checkout-support.js";
 import type { SubmoduleUnpack } from "./submodule-unpack.js";
 import {
   type CheckoutRef,
@@ -930,7 +930,9 @@ export async function switchTrees(
       written: switched.written,
       ...(options.metadata ? { metadata: options.metadata } : {}),
     });
-    pushSparseWarnings(ctx.sparseWarnings, sparse, outcome, true);
+    // without porcelain messages (read-tree, merge-resolve's read-tree) the sparse
+    // warnings are unpack-trees' default per-path `error:` lines too
+    pushSparseWarnings(ctx.sparseWarnings, sparse, outcome, !options.plainErrors);
   }
   return undefined;
 }
@@ -1282,6 +1284,16 @@ async function switchTreesWith(
       planTarget.set(path, i);
       writing.add(path);
     }
+  }
+  if (worktree && sparse) {
+    // apply_sparse_checkout: the entries coming back into the checkout get CE_UPDATE, so
+    // check_updates writes them with the switch's own files, in index order
+    const removing = new Set(removes);
+    const updating = new Set(updates);
+    const back = await sparse.reentering(worktree, (p) =>
+      removing.has(p) ? undefined : updating.has(p) ? target.get(p) : index.get(p),
+    );
+    planTarget = withReentering(planTarget, writing, back);
   }
 
   // the worktree: deletions first (a deleted file `d` makes way for `d/x`), then the files

@@ -575,8 +575,9 @@ describeGit("filter.<driver>.process against native git (t0021)", () => {
     /**
      * `out/a.r` outside the patterns (skip-worktree, no file), then the patterns widened
      * without a reapply: the next unpack writes it through the filter. `side` diverges from
-     * main (`aside.r`, before `out/` in the index: ours writes the files coming back after
-     * the unpack's own), `ff` follows it (`f.r`), and a stash changes `in.r`.
+     * main (`s.r`), `ff` follows it (`t.r`), and a stash changes `m.r`: each sorts after
+     * `out/`, so the log shows check_updates writing every entry in index order, the
+     * re-entering `out/a.r` first (statewalker/webrun-vcs#745).
      */
     const fixture = [
       "mkdir out",
@@ -584,9 +585,9 @@ describeGit("filter.<driver>.process against native git (t0021)", () => {
       "git add .",
       "git commit -q -m one",
       "git checkout -q -b side",
-      "printf 's\\n' >aside.r",
-      "touch -d '2 minutes ago' aside.r",
-      "git add aside.r",
+      "printf 's\\n' >s.r",
+      "touch -d '2 minutes ago' s.r",
+      "git add s.r",
       "git commit -q -m side",
       "git checkout -q main",
       "printf 'm\\n' >m.r",
@@ -594,24 +595,27 @@ describeGit("filter.<driver>.process against native git (t0021)", () => {
       "git add m.r",
       "git commit -q -m main",
       "git checkout -q -b ff",
-      "printf 'f\\n' >f.r",
-      "touch -d '2 minutes ago' f.r",
-      "git add f.r",
+      "printf 'f\\n' >t.r",
+      "touch -d '2 minutes ago' t.r",
+      "git add t.r",
       "git commit -q -m ff",
       "git checkout -q main",
       "git sparse-checkout set --no-cone /.gitattributes /in.r /m.r 2>/dev/null",
-      "printf 'zz\\n' >in.r",
+      "printf 'zz\\n' >m.r",
       "git stash -q",
       "rm -f debug.log",
     ].join("\n");
     /**
      * The patterns widened: to everything, or (`reset --hard`, which rewrites every file it
-     * keeps where git leaves clean ones alone) to `out/` alone, so only `out/a.r` is written.
+     * keeps where git leaves clean ones alone) to `out/` alone, so only `out/a.r` is written
+     * (and `t.r`, which `reset --hard ff` adds).
      */
-    const widen = (all: boolean) =>
-      all
+    const widen = (name: string) =>
+      !name.startsWith("reset")
         ? "echo '/*' >.git/info/sparse-checkout"
-        : "printf '/.gitattributes\\n/out/\\n' >.git/info/sparse-checkout";
+        : name.endsWith(" ff")
+          ? "printf '/.gitattributes\\n/out/\\n/t.r\\n' >.git/info/sparse-checkout"
+          : "printf '/.gitattributes\\n/out/\\n' >.git/info/sparse-checkout";
 
     const cases: Array<[string, string[], (repo: Git, main: string) => Promise<unknown>]> = [
       [
@@ -639,19 +643,33 @@ describeGit("filter.<driver>.process against native git (t0021)", () => {
         ["read-tree", "-mu", "HEAD"],
         (repo) => repo.readTree().setMerge(true).setUpdate(true).addTree("HEAD").call(),
       ],
+      [
+        "reset --hard ff",
+        ["reset", "-q", "--hard", "ff"],
+        (repo) => repo.reset().setMode(ResetMode.HARD).setRef("ff").call(),
+      ],
+      [
+        "read-tree -mu HEAD ff",
+        ["read-tree", "-mu", "HEAD", "ff"],
+        (repo) =>
+          repo.readTree().setMerge(true).setUpdate(true).addTree("HEAD").addTree("ff").call(),
+      ],
+      ["checkout", ["checkout", "-q", "ff"], (repo) => repo.checkout().setName("ff").call()],
       ["stash apply", ["stash", "apply", "-q"], (repo) => repo.stashApply().call()],
     ];
     for (const [name, args, ours] of cases) {
       it(name, async () => {
         const config = PROTOCOL();
-        const tw = twins(`${fixture}\n${widen(!name.startsWith("reset"))}`, config);
+        const tw = twins(`${fixture}\n${widen(name)}`, config);
         const main = git(tw.native, ["rev-parse", "main"]).stdout.trim();
         const argv = args.map((a) => (a === "<main>" ? main : a));
         const r = await both(tw, config, argv, (repo) => ours(repo, main));
         expect(r.nativeLog).toContain("IN: smudge out/a.r ");
         if (name.startsWith("merge (")) {
           // native git's merge also starts one filter session with no request before it
-          // writes (a separate follow-up): the smudges compared
+          // writes (its child `git stash create` refreshing the index): a deliberate
+          // divergence (statewalker/webrun-vcs#745, decided 2026-12-01), so only the
+          // smudges are compared, in order
           const smudges = (log: string) =>
             log.split("\n").filter((l) => l.startsWith("IN: smudge"));
           expect(smudges(r.oursLog)).toEqual(smudges(r.nativeLog));

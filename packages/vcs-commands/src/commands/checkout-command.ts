@@ -1620,19 +1620,30 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
           })
         : undefined;
       let unlink: readonly string[] = [];
+      /** The entries coming back into the sparse checkout written with the switch's files */
+      const back = new Set<string>();
       if (sparse && !keepAll) {
+        const resultOf = (p: string) =>
+          this.force || switching.has(p) ? target.get(p) : index.get(p);
         // apply_sparse_checkout before check_updates: the files leaving the checkout
-        unlink = await sparse.leaving(
-          worktree,
-          (p) => (this.force || switching.has(p) ? target.get(p) : index.get(p)),
-          { reset: this.force, trust },
-        );
+        unlink = await sparse.leaving(worktree, resultOf, { reset: this.force, trust });
+        // ...and those coming back (CE_UPDATE), written in index order with the others;
+        // one the target's plan does not hold as it is (a staged change kept) is written
+        // by finish
+        const coming = await sparse.reentering(worktree, resultOf, {
+          overwrite: this.force && !this.protectUntracked,
+        });
+        for (const [path, entry] of coming) {
+          const t = target.get(path);
+          if (t && t.objectId === entry.objectId && t.mode === entry.mode) back.add(path);
+        }
       }
       // in a sparse checkout, only the paths in its patterns are written
+      const planned = (path: string) => (switching.has(path) && writes(path)) || back.has(path);
       const only = plan && {
         ...plan,
-        entries: plan.entries.filter((e) => switching.has(e.path) && writes(e.path)),
-        gitlinks: plan.gitlinks.filter((e) => switching.has(e.path) && writes(e.path)),
+        entries: plan.entries.filter((e) => planned(e.path)),
+        gitlinks: plan.gitlinks.filter((e) => planned(e.path)),
       };
       const removing = switched.filter((path) => !target.has(path) && !quiet(path));
       // a forced checkout also drops tracked files no tree holds any more
@@ -1708,7 +1719,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
           // merge_working_tree's init_checkout_metadata: the name given and its commit
           ...(metadata ? { metadata } : {}),
         });
-        updated.push(...only.entries.map((e) => e.path));
+        updated.push(...only.entries.filter((e) => !back.has(e.path)).map((e) => e.path));
         for (const e of [...only.entries, ...only.gitlinks]) written.add(e.path);
         if (subs) {
           // check_updates: `.gitmodules` read again, then the submodules checked out

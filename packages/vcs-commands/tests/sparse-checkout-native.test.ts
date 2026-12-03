@@ -760,10 +760,13 @@ describeGit("sparse checkout and ignore rules, against native git", () => {
     });
   }
 
-  for (const op of ["checkout", "merge"] as const) {
+  for (const op of ["checkout", "merge", "read-tree"] as const) {
     for (const [name, path] of [
       ["an ignored file", "s/c"],
       ["a directory holding an untracked file", "s/c/mine"],
+      // verify_absent_sparse: kept and reported (orphaned), decided before the writes that
+      // now carry the entries coming back in index order (statewalker/webrun-vcs#745)
+      ["an untracked file", "s/t/d"],
     ] as const) {
       it(`${op} with ${name} where an entry returns into the patterns`, async () => {
         const { native, ours } = twins((dir) => {
@@ -784,12 +787,25 @@ describeGit("sparse checkout and ignore rules, against native git", () => {
         if (op === "checkout") {
           r = run(native, ["checkout", "-q", "other"]);
           warnings = (await repo.checkout().setName("other").call()).warnings;
-        } else {
+        } else if (op === "merge") {
           r = run(native, ["merge", "-q", "other"]);
           warnings = (await repo.merge().include("other").call()).warnings;
+        } else {
+          r = run(native, ["read-tree", "-mu", "HEAD", "other"]);
+          warnings = (
+            await repo
+              .readTree()
+              .setMerge(true)
+              .setUpdate(true)
+              .addTree("HEAD")
+              .addTree("other")
+              .call()
+          ).warnings;
         }
-        // an ignored file is overwritten; a directory is ERROR_NOT_UPTODATE_DIR, never printed
-        expect(r.stderr).toBe("");
+        // an ignored file is overwritten; a directory is ERROR_NOT_UPTODATE_DIR, never printed;
+        // an untracked file is kept with git's warning
+        if (path !== "s/t/d") expect(r.stderr).toBe("");
+        else expect(r.stderr).toContain("s/t/d");
         expect(warningText(warnings)).toBe(r.stderr);
         expect(rawState(ours)).toEqual(rawState(native));
       });

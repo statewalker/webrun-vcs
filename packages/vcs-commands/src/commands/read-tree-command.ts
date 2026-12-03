@@ -30,7 +30,7 @@ import {
   switchTrees,
 } from "./merge-support.js";
 import { resetMerge } from "./sequencer-support.js";
-import { pushSparseWarnings, SparseUnpack } from "./sparse-checkout-support.js";
+import { pushSparseWarnings, SparseUnpack, withReentering } from "./sparse-checkout-support.js";
 import { recursesIntoSubmodules, SubmoduleUnpack } from "./submodule-unpack.js";
 import { restoreCaseOptions, writeTreeRestorePlan } from "./tree-restore.js";
 import {
@@ -582,17 +582,17 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
     if (this.dryRun) return;
 
     const writing = new Set(paths.filter((p) => !sparse || sparse.writes(p)));
+    let planTarget = target;
     if (worktree) {
       if (sparse) {
+        const resultOf = (p: string) =>
+          (beneath.has(p) ? undefined : target.get(p)) ??
+          (dropped.has(p) ? undefined : index.get(p));
         // apply_sparse_checkout's unlinks before the files are written (check_updates)
-        const unlink = await sparse.leaving(
-          worktree,
-          (p) =>
-            (beneath.has(p) ? undefined : target.get(p)) ??
-            (dropped.has(p) ? undefined : index.get(p)),
-          { trust },
-        );
+        const unlink = await sparse.leaving(worktree, resultOf, { trust });
         await sparse.unlink(worktree, unlink);
+        // ...and the entries coming back, written in index order with the others
+        planTarget = withReentering(target, writing, await sparse.reentering(worktree, resultOf));
       }
       for (const old of removing) {
         const entry = await worktree.getEntry(old).catch(() => undefined);
@@ -603,7 +603,7 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       }
       // what verify_clean_subdirectory took as tracked goes with the directory
       await removeCaseVariants(worktree, caseVariants);
-      if (writing.size > 0) await this.writeFiles(ctx, worktree, target, writing, index);
+      if (writing.size > 0) await this.writeFiles(ctx, worktree, planTarget, writing, index);
     }
     const changes = new Map<string, IndexEntryOptions[]>();
     for (const p of dropped) changes.set(p, []);
@@ -873,14 +873,15 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       if (e) target.set(path, e);
     }
     const writing = new Set([...writes].filter((p) => !sparse || sparse.writes(p)));
+    let planTarget = target;
     if (worktree) {
       if (sparse) {
-        const unlink = await sparse.leaving(
-          worktree,
-          (p) => (removes.has(p) ? undefined : (target.get(p) ?? indexEntries.get(p))),
-          { trust },
-        );
+        const resultOf = (p: string) =>
+          removes.has(p) ? undefined : (target.get(p) ?? indexEntries.get(p));
+        const unlink = await sparse.leaving(worktree, resultOf, { trust });
         await sparse.unlink(worktree, unlink);
+        // the entries coming back, written in index order with the others
+        planTarget = withReentering(target, writing, await sparse.reentering(worktree, resultOf));
       }
       for (const path of removes) {
         if (quiet(path)) continue;
@@ -892,7 +893,9 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       }
       // what verify_clean_subdirectory took as tracked goes with the directory
       await removeCaseVariants(worktree, caseVariants);
-      if (writing.size > 0) await this.writeFiles(ctx, worktree, target, writing, indexEntries);
+      if (writing.size > 0) {
+        await this.writeFiles(ctx, worktree, planTarget, writing, indexEntries);
+      }
       for (const path of writing) {
         const stat = await worktree.getEntry(path);
         const e = changes.get(path)?.[0];

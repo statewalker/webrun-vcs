@@ -12,9 +12,11 @@
  * and `check_updates` removes and writes. A command takes a {@link SparseUnpack} before it
  * changes anything, asks it which paths it may check, write and remove
  * ({@link SparseUnpack.leavesAlone}, {@link SparseUnpack.writes}), unlinks the files
- * {@link SparseUnpack.leaving} returns with its own removals, and once its result is
- * written lets {@link SparseUnpack.finish} set the flags and write the entries that came
- * back. Nothing is written first and taken out again.
+ * {@link SparseUnpack.leaving} returns with its own removals, writes the entries coming back
+ * that {@link SparseUnpack.reentering} returns in the same plan as its own files (so they go
+ * in index order, as check_updates writes them), and once its result is written lets
+ * {@link SparseUnpack.finish} set the flags (and write any entry coming back that the
+ * command did not plan). Nothing is written first and taken out again.
  */
 
 import type { Blobs } from "@statewalker/vcs-core";
@@ -216,6 +218,8 @@ async function blockedLeadingPath(
  * // before writing: the files that leave the checkout (verify_uptodate_sparse)
  * const unlink = await sparse.leaving(worktree, (p) => result.get(p));
  * await sparse.unlink(worktree, unlink);
+ * // the entries coming back, written in the command's own plan
+ * const back = await sparse.reentering(worktree, (p) => result.get(p));
  * // ...the command's own removals and writes, only of paths sparse.writes() accepts...
  * const outcome = await sparse.finish(ctx, { written });
  * ```
@@ -237,6 +241,12 @@ export class SparseUnpack {
   private readonly reports: { kind: SparseReportKind; path: string }[] = [];
   private readonly removed: string[] = [];
   private readonly unlinkWarnings: string[] = [];
+  /**
+   * The skip-worktree entries back in the patterns that {@link reentering} looked at, each
+   * mapped to whether it passed `verify_absent_sparse` (the command writes it in its own
+   * plan); undefined while the command has not asked
+   */
+  private reentered: Map<string, boolean> | undefined;
 
   private constructor(
     readonly patterns: SparseCheckoutPatterns,
@@ -389,6 +399,89 @@ export class SparseUnpack {
   }
 
   /**
+   * `mark_new_skip_worktree`/`apply_sparse_checkout` for the source entries coming back into
+   * the checkout (`was_skip_worktree && !ce_skip_worktree`), decided before anything is
+   * written: each skip-worktree entry the result keeps as it is and the patterns now take
+   * in gets `CE_UPDATE` unless `verify_absent_sparse` finds something in its way (an
+   * untracked file is kept and reported as orphaned; see {@link finish} for the rules).
+   * Returns the entries to write, which the command merges into its own write plan, so
+   * `check_updates` writes them with every other entry in index order; it then lists them
+   * in the `written` it gives {@link finish}, which records their stat and flags. Paths
+   * the command conflicts or changes are its own.
+   */
+  async reentering(
+    worktree: Worktree | undefined,
+    result: SparseResultLookup,
+    options: { overwrite?: boolean; preserveIgnored?: boolean } = {},
+  ): Promise<Map<string, { objectId: ObjectId; mode: number }>> {
+    const writes = new Map<string, { objectId: ObjectId; mode: number }>();
+    this.reentered = new Map();
+    if (!worktree) return writes;
+    const back: StagingEntry[] = [];
+    for (const old of this.src.values()) {
+      if (!old.skipWorktree || this.conflicts.has(old.path) || this.outside(old.path)) continue;
+      const now = result(old.path);
+      if (!now || now.objectId !== old.objectId || now.mode !== old.mode) continue;
+      back.push(old);
+    }
+    if (back.length === 0) return writes;
+    back.sort((a, b) => pathOrder(a.path, b.path));
+    const passing = await this.absentSparse(worktree, back, (p) => this.src.has(p), options);
+    for (const entry of back) this.reentered.set(entry.path, false);
+    for (const entry of passing) {
+      this.reentered.set(entry.path, true);
+      writes.set(entry.path, { objectId: entry.objectId, mode: entry.mode });
+    }
+    return writes;
+  }
+
+  /**
+   * `verify_absent_sparse` of the entries coming back: those nothing stands in the way of.
+   * The others are reported as orphaned, or (a directory holding untracked files) kept
+   * unwritten in silence.
+   */
+  private async absentSparse(
+    worktree: Worktree,
+    back: readonly StagingEntry[],
+    isTracked: (path: string) => boolean,
+    options: { overwrite?: boolean; preserveIgnored?: boolean },
+  ): Promise<StagingEntry[]> {
+    const writing: StagingEntry[] = [];
+    const found = options.overwrite
+      ? []
+      : await getWorktreeEntries(
+          worktree,
+          back.map((e) => e.path),
+        );
+    for (let i = 0; i < back.length; i++) {
+      const entry = back[i] as StagingEntry;
+      const current = found[i];
+      let present: boolean;
+      if (options.overwrite) present = false;
+      else if (!current) {
+        present = await blockedLeadingPath(worktree, entry.path, options.preserveIgnored);
+      } else if (current.isDirectory && current.mode !== FileMode.SYMLINK) {
+        // verify_clean_subdirectory: what is untracked there would be lost
+        // ERROR_NOT_UPTODATE_DIR: the entry stays unwritten, and nothing is printed
+        if (
+          entry.mode !== FileMode.GITLINK &&
+          (await untrackedUnder(worktree, entry.path, isTracked, options.preserveIgnored === true))
+        ) {
+          continue;
+        }
+        present = false;
+      } else {
+        // the rules read now (never the entry's lazy `isIgnored`, which answers before the
+        // ignore files are read)
+        present = options.preserveIgnored === true || !(await worktree.isIgnored(entry.path));
+      }
+      if (present) this.reports.push({ kind: "orphaned", path: entry.path });
+      else writing.push(entry);
+    }
+    return writing;
+  }
+
+  /**
    * `check_updates`' `unlink_entry` of the files {@link leaving} gave: a submodule's
    * directory only when empty, the directories left empty after (`schedule_dir_for_removal`).
    * Nothing beneath a symbolic link is touched.
@@ -443,6 +536,10 @@ export class SparseUnpack {
     const entries = await entryList(staging);
     const flags = new Map<string, boolean>();
     const back: StagingEntry[] = [];
+    /** Entries coming back that the command wrote in its own plan (see reentering) */
+    const planned: string[] = [];
+    /** Entries coming back that reentering() passed but the command did not write */
+    const unplanned: StagingEntry[] = [];
     let lastUnmerged: string | undefined;
     for (const entry of entries) {
       const path = entry.path;
@@ -455,55 +552,36 @@ export class SparseUnpack {
         continue;
       }
       const outside = this.outside(path);
-      if (!outside && entry.skipWorktree && worktree && !options.written?.has(path)) {
+      const reentered = this.reentered?.get(path);
+      if (reentered !== undefined) {
+        // decided by reentering(): written in the command's plan (else here, unchecked
+        // again), or kept and reported
+        if (reentered && worktree) {
+          if (options.written?.has(path)) planned.push(path);
+          else unplanned.push(entry);
+        }
+      } else if (!outside && entry.skipWorktree && worktree && !options.written?.has(path)) {
         back.push(entry);
       }
       const flag = outside && !this.kept.has(path);
       if (flag !== (entry.skipWorktree === true)) flags.set(path, flag);
     }
 
-    const writing: StagingEntry[] = [];
+    let writing: StagingEntry[] = [];
     if (worktree && back.length > 0) {
-      const found = options.overwrite
-        ? []
-        : await getWorktreeEntries(
-            worktree,
-            back.map((e) => e.path),
-          );
       let tracked: Set<string> | undefined;
-      for (let i = 0; i < back.length; i++) {
-        const entry = back[i] as StagingEntry;
-        const current = found[i];
-        let present: boolean;
-        if (options.overwrite) present = false;
-        else if (!current) {
-          present = await blockedLeadingPath(worktree, entry.path, options.preserveIgnored);
-        } else if (current.isDirectory && current.mode !== FileMode.SYMLINK) {
-          // verify_clean_subdirectory: what is untracked there would be lost
+      writing = await this.absentSparse(
+        worktree,
+        back,
+        (p) => {
           tracked ??= new Set(entries.map((e) => e.path));
-          const known = tracked;
-          // ERROR_NOT_UPTODATE_DIR: the entry stays unwritten, and nothing is printed
-          if (
-            entry.mode !== FileMode.GITLINK &&
-            (await untrackedUnder(
-              worktree,
-              entry.path,
-              (p) => known.has(p),
-              options.preserveIgnored === true,
-            ))
-          ) {
-            continue;
-          }
-          present = false;
-        } else {
-          // the rules read now (never the entry's lazy `isIgnored`, which answers before the
-          // ignore files are read)
-          present = options.preserveIgnored === true || !(await worktree.isIgnored(entry.path));
-        }
-        if (present) this.reports.push({ kind: "orphaned", path: entry.path });
-        else writing.push(entry);
-      }
+          return tracked.has(p);
+        },
+        options,
+      );
     }
+    if (unplanned.length > 0)
+      writing = [...writing, ...unplanned].sort((a, b) => pathOrder(a.path, b.path));
     const written: string[] = [];
     if (worktree && writing.length > 0) {
       const target = new Map<string, { objectId: ObjectId; mode: number }>();
@@ -536,6 +614,10 @@ export class SparseUnpack {
         ...(options.metadata ? { metadata: options.metadata } : {}),
       });
       written.push(...writing.map((e) => e.path));
+    }
+    if (planned.length > 0) {
+      written.push(...planned);
+      written.sort(pathOrder);
     }
 
     const outcome = this.outcome(written, false);
@@ -583,6 +665,30 @@ export class SparseUnpack {
       unlinkWarnings: [...this.unlinkWarnings],
     };
   }
+}
+
+/**
+ * A command's write plan with the entries coming back into the sparse checkout
+ * ({@link SparseUnpack.reentering}) merged in: each added to `writing`, and to the plan's
+ * target where it holds another entry at that path (a copy is made then; `target` itself is
+ * returned when it holds them all already, so a stored tree of it stays valid).
+ */
+export function withReentering<E extends { objectId: ObjectId; mode: number }>(
+  target: Map<string, E>,
+  writing: Set<string>,
+  back: ReadonlyMap<string, E>,
+): Map<string, E> {
+  let planned = target;
+  for (const [path, entry] of back) {
+    if (writing.has(path)) continue;
+    const t = target.get(path);
+    if (!t || t.objectId !== entry.objectId || t.mode !== entry.mode) {
+      if (planned === target) planned = new Map(target);
+      planned.set(path, entry);
+    }
+    writing.add(path);
+  }
+  return planned;
 }
 
 /**
