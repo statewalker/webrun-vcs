@@ -31,8 +31,6 @@
     "format": "biome format --write .",
     "format:check": "biome format .",
     "format:fix": "biome check --write --unsafe .",
-    "docs:dev": "pnpm --filter @statewalker/vcs-docs dev",
-    "docs:build": "pnpm --filter @statewalker/vcs-docs build",
     "deps:check": "./scripts/update-deps.sh --check-only",
     "deps:update": "./scripts/update-deps.sh",
     "deps:update:safe": "./scripts/update-deps.sh --test --build",

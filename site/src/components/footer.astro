@@ -1,5 +1,5 @@
 ---
-import { OBSERVABLE_DOCS, REPO, repoFile } from "@/lib/site";
+import { REPO, repoFile } from "@/lib/site";
 import Logo from "./logo.astro";
 ---
 
@@ -28,7 +28,6 @@ import Logo from "./logo.astro";
       <ul class="space-y-1.5 text-muted-foreground">
         <li><a href={REPO} class="hover:text-foreground">GitHub</a></li>
         <li><a href={repoFile("CHANGELOG.md")} class="hover:text-foreground">Changelog</a></li>
-        <li><a href={OBSERVABLE_DOCS} class="hover:text-foreground">Observable summary</a></li>
       </ul>
     </div>
     <div class="space-y-2 text-sm">
