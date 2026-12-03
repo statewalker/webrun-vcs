@@ -8,6 +8,7 @@
  */
 
 import { isValidRefName } from "@statewalker/vcs-core";
+import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import type { PktLineResult } from "../../api/transport-api.js";
 import type { ProcessContext } from "../../context/process-context.js";
 import { isRefHidden, visibleRefs } from "../../protocol/hidden-refs.js";
@@ -1222,14 +1223,14 @@ async function readArgument(ctx: ProcessContext): Promise<PktLineResult> {
  */
 function writeFetchLine(ctx: ProcessContext, line: string): Promise<void> {
   if ((ctx.state as ServerV2State).fetchRequest?.sidebandAll) {
-    return ctx.transport.writeSideband(1, textEncoder.encode(`${line}\n`));
+    return ctx.transport.writeSideband(1, encodeGitPath(`${line}\n`));
   }
   return ctx.transport.writeLine(line);
 }
 
 /** A pkt-line written as git's `packet_writer_write` does: the text, no newline added. */
 function writeRaw(ctx: ProcessContext, text: string): Promise<void> {
-  return ctx.transport.writePktLine(textEncoder.encode(text));
+  return ctx.transport.writePktLine(encodeGitPath(text));
 }
 
 function advertisedCapabilities(ctx: ProcessContext): string[] {

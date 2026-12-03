@@ -11,6 +11,7 @@
  * Based on JGit's PacketLineIn.java and PacketLineOut.java
  */
 
+import { decodeGitPath, encodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { MAX_PACKET_SIZE, MIN_PACKET_LENGTH, PKT_DELIM, PKT_END, PKT_FLUSH } from "./constants.js";
 
 // Re-export for convenience
@@ -22,6 +23,21 @@ import type { Packet } from "./types.js";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+/**
+ * A packet's payload as text. Ref names and refspecs are git bytes that may not be UTF-8
+ * (`refs/heads/caf\xe9`), so payloads decode with `decodeGitPath` (the identity on valid
+ * UTF-8; other bytes become U+DC80..U+DCFF), never `TextDecoder`, whose U+FFFD names
+ * another ref.
+ */
+export function pktText(payload: Uint8Array): string {
+  return decodeGitPath(payload);
+}
+
+/** The bytes of a payload's text: {@link pktText}'s inverse (`encodeGitPath`). */
+export function pktBytes(text: string): Uint8Array {
+  return encodeGitPath(text);
+}
 
 /**
  * Check if a string represents the END marker.
@@ -42,7 +58,7 @@ export function isDelimiter(s: string): boolean {
  * Length includes the 4-byte prefix itself.
  */
 export function encodePacket(data: Uint8Array | string): Uint8Array {
-  const payload = typeof data === "string" ? textEncoder.encode(data) : data;
+  const payload = typeof data === "string" ? encodeGitPath(data) : data;
 
   const length = payload.length + 4;
   if (length > MAX_PACKET_SIZE) {
@@ -250,7 +266,7 @@ export function packetDataToString(packet: Packet): string {
     return "";
   }
 
-  let str = textDecoder.decode(packet.data);
+  let str = decodeGitPath(packet.data);
   // Strip trailing newline if present
   if (str.endsWith("\n")) {
     str = str.slice(0, -1);
@@ -275,14 +291,14 @@ export function packetDataToStringRaw(packet: Packet): string {
     return "";
   }
 
-  return textDecoder.decode(packet.data);
+  return decodeGitPath(packet.data);
 }
 
 /**
  * Create a data packet from a string.
  */
 export function dataPacket(content: string): Packet {
-  return { type: "data", data: textEncoder.encode(content) };
+  return { type: "data", data: encodeGitPath(content) };
 }
 
 /**
