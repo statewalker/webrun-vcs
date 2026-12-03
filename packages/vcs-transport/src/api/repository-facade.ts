@@ -240,6 +240,14 @@ export interface RepositoryFacade {
   repackLocalLinks?(links: Iterable<string>): Promise<string | undefined>;
 
   /**
+   * git's `is_promisor_object` as receive-pack's connectivity check asks it (rev-list's
+   * `--exclude-promisor-objects`, given only when the repository has a promisor remote):
+   * false without a promisor remote; else whether a promisor pack holds `id` or an object one
+   * holds names it. Never fetches. Absent: no object is a promisor object.
+   */
+  isPromisorObject?(id: string): Promise<boolean>;
+
+  /**
    * Exports objects as a pack stream.
    * Collects reachable objects and serializes to pack format.
    *
