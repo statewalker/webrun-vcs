@@ -811,6 +811,33 @@ describeGit("sparse checkout and ignore rules, against native git", () => {
       });
     }
   }
+
+  // review of statewalker/webrun-vcs#745: the autostash's reset (reset_head, UNPACK_RESET_PROTECT_UNTRACKED)
+  // still runs verify_absent_sparse, so a directory holding an untracked file where an entry
+  // returns is kept and the entry left unwritten; the stash comes back
+  it("merge --autostash keeps a directory where an entry returns into the patterns", async () => {
+    const { native, ours } = twins((dir) => {
+      base(dir);
+      gitOk(root, dir, "checkout", "-q", "-b", "other");
+      put(dir, "top", "other\n");
+      gitOk(root, dir, "commit", "-qam", "o");
+      gitOk(root, dir, "checkout", "-q", "main");
+      gitOk(root, dir, "sparse-checkout", "set", "k");
+      gitOk(root, dir, "config", "sparse.expectFilesOutsideOfPatterns", "true");
+      put(dir, ".git/info/sparse-checkout", "/*\n!/*/\n/k/\n/s/\n");
+    });
+    for (const dir of [native, ours]) {
+      put(dir, "s/c/mine", "MINE\n");
+      put(dir, "k/a", "dirty\n");
+    }
+    const repo = await openOurs(ours, INTEROP_AUTHOR_ENV);
+    const r = run(native, ["merge", "-q", "--autostash", "other"]);
+    expect(r.status).toBe(0);
+    await repo.merge().include("other").setAutoStash(true).call();
+    expect(readFileSync(join(ours, "k/a"), "utf8")).toBe("dirty\n");
+    expect(readFileSync(join(ours, "s/c/mine"), "utf8")).toBe("MINE\n");
+    expect(rawState(ours)).toEqual(rawState(native));
+  });
 });
 
 describeGit(

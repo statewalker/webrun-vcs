@@ -95,7 +95,9 @@ export async function resetMerge(
   if (sparse && !options.checkOnly) {
     const outcome = await sparse.finish(ctx, {
       written: done.written,
-      overwrite: options.hard === true,
+      // verify_absent_1 skips only under UNPACK_RESET_OVERWRITE_UNTRACKED (read-tree --reset),
+      // not under reset_head's UNPACK_RESET_PROTECT_UNTRACKED (autostash, rebase --skip)
+      overwrite: options.overwriteUntracked === true,
     });
     pushSparseWarnings(ctx.sparseWarnings, sparse, outcome, false);
   }
@@ -340,7 +342,9 @@ async function resetMergeWith(
       planTarget = withReentering(
         target,
         writing,
-        await sparse.reentering(worktree, resultOf, { overwrite: options.hard === true }),
+        await sparse.reentering(worktree, resultOf, {
+          overwrite: options.overwriteUntracked === true,
+        }),
       );
     }
     for (const path of changes) {
