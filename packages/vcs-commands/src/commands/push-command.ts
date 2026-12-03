@@ -20,6 +20,7 @@ import {
   PushRefusedByHookError,
   parseRefSpec,
   pushToConnection,
+  type RemoteRef,
   type PushOptions as TransportPushOptions,
 } from "@statewalker/vcs-transport";
 import { parseGitBool, parseGitInt } from "@statewalker/vcs-utils/encoding";
@@ -40,10 +41,16 @@ import { RemoteConfigStore } from "../remote-config/index.js";
 import { type PushResult, PushStatus, type RemoteRefUpdate } from "../results/push-result.js";
 import { TransportCommand } from "../transport-command.js";
 import { endOfSymbolicChain, installTracking, pushTrackingPlan } from "./branch-tracking.js";
+import {
+  CONFLICT_TREE_ENTRIES,
+  conflictedHeaderOf,
+  messageIsConflictedB,
+} from "./conflicted-commit.js";
 import { FetchCommand } from "./fetch-command.js";
 import { committerIdentOf, hostEnvironmentOf, localTimezoneOffset } from "./git-ident.js";
 import { remoteHookSession } from "./local-transport.js";
 import { withRemoteReceivePack } from "./remote-transport.js";
+import { RevListCommand } from "./rev-list-command.js";
 import { clientSessionIdOf } from "./session-id.js";
 import { sidebandAllowControlCharacters } from "./sideband-config.js";
 import {
@@ -191,6 +198,22 @@ export class PushCommand extends TransportCommand<PushResult> {
   setNoVerify(noVerify: boolean): this {
     this.checkCallable();
     this.noVerify = noVerify;
+    return this;
+  }
+
+  private allowConflicted = false;
+
+  /**
+   * Allow pushing GitButler conflicted commits (no git counterpart; see
+   * `conflicted-commit.ts`). By default a push whose new commits (those the remote does not
+   * have) include a conflicted one (the `gitbutler-conflicted` header, or the
+   * `GitButler-Conflict` trailer with the synthetic tree entries) is refused before the
+   * pre-push hook, nothing sent ({@link ConflictedCommitPushError}): conflicted commits must
+   * not reach a shared branch.
+   */
+  setAllowConflicted(allow: boolean): this {
+    this.checkCallable();
+    this.allowConflicted = allow;
     return this;
   }
   private thin = true;
@@ -851,9 +874,12 @@ export class PushCommand extends TransportCommand<PushResult> {
         ),
       },
       abbrev: parseCoreAbbrev(RemoteConfigStore.from(this._workingCopy).value("core.abbrev")) ?? -1,
-      ...((!this.noVerify && this.hooks.enabled) || recurseOnPush
+      ...((!this.noVerify && this.hooks.enabled) || recurseOnPush || !this.allowConflicted
         ? {
-            prePush: async (updates) => {
+            prePush: async (updates, remoteRefs) => {
+              if (!this.allowConflicted) {
+                await this.refuseConflictedCommits(updates, remoteRefs, remoteUrl);
+              }
               if (
                 !this.noVerify &&
                 this.hooks.enabled &&
@@ -1337,6 +1363,71 @@ export class PushCommand extends TransportCommand<PushResult> {
    * to be pushed (not those up to date, non-fast-forward or with a stale lease). Its stdout
    * stays git's stdout (`getHookStdout`). Whether the push may go on.
    */
+  /**
+   * Throws {@link ConflictedCommitPushError} for the first conflicted commit an update would
+   * send: the commits reachable from the updates' new ids and not from the remote's refs.
+   */
+  private async refuseConflictedCommits(
+    updates: readonly PushRefUpdate[],
+    remoteRefs: readonly RemoteRef[],
+    remoteUrl: string,
+  ): Promise<void> {
+    const objects = this._workingCopy.history?.objects;
+    if (!objects) return;
+    const resolver = this.revisionResolver();
+    const tips: { id: string; ref: string }[] = [];
+    for (const u of updates) {
+      if (u.status !== "ok" || isNullObjectId(u.newOid)) continue;
+      const commit = await resolver.commitReference(u.newOid).catch(() => undefined);
+      if (commit) tips.push({ id: commit, ref: u.remoteRef });
+    }
+    if (tips.length === 0) return;
+    const have: string[] = [];
+    for (const r of remoteRefs) {
+      if (r.oid && !isNullObjectId(r.oid) && (await objects.has(r.oid).catch(() => false))) {
+        have.push(r.oid);
+      }
+    }
+    for (const tip of tips) {
+      const walk = new RevListCommand(this._workingCopy).addRevision(tip.id);
+      for (const id of have) walk.addRevision(`^${id}`);
+      for await (const commit of await walk.call()) {
+        if (await this.isConflictedCommit(commit.id)) {
+          throw new ConflictedCommitPushError(commit.id, tip.ref, remoteUrl);
+        }
+      }
+    }
+  }
+
+  /** Whether a commit is a GitButler conflicted commit (see `setAllowConflicted`). */
+  private async isConflictedCommit(id: string): Promise<boolean> {
+    const object = await this._workingCopy.history?.objects?.get(id);
+    if (!object) return false;
+    let raw = "";
+    const decode = (bytes: Uint8Array) => {
+      for (let i = 0; i < bytes.length; i += 8192) {
+        raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      }
+    };
+    if (object.bytes) decode(object.bytes);
+    else for await (const chunk of object.content) decode(chunk);
+    const split = raw.indexOf("\n\n");
+    const header = split >= 0 ? raw.slice(0, split) : raw;
+    if (conflictedHeaderOf(header) !== undefined) return true;
+    if (!messageIsConflictedB(split >= 0 ? raw.slice(split + 2) : "")) return false;
+    const tree = await this.commits.getTree(id);
+    if (!tree) return false;
+    for await (const entry of this.trees.loadTree(tree)) {
+      if (
+        entry.name === CONFLICT_TREE_ENTRIES.autoResolution ||
+        entry.name.startsWith(".conflict-")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async runPrePush(
     updates: readonly PushRefUpdate[],
     remoteUrl: string,
@@ -1953,4 +2044,28 @@ export function pushSucceeded(result: PushResult): boolean {
       (u) => u.status === PushStatus.OK || u.status === PushStatus.UP_TO_DATE,
     )
   );
+}
+
+/**
+ * A push refused because it would send a GitButler conflicted commit (see
+ * `PushCommand.setAllowConflicted`); exit status 1 and git's `failed to push some refs` line.
+ */
+export class ConflictedCommitPushError extends TransportError {
+  constructor(
+    readonly commit: string,
+    readonly remoteRef: string,
+    remoteUrl: string,
+  ) {
+    super(
+      [
+        `error: refusing to push conflicted commit ${commit} to ${remoteRef}`,
+        "hint: resolve its conflicts first (ConflictResolveCommand), or allow conflicted",
+        "hint: commits explicitly (PushCommand.setAllowConflicted(true))",
+        `error: failed to push some refs to '${remoteUrl}'`,
+      ].join("\n"),
+      undefined,
+      { exitCode: 1 },
+    );
+    this.name = "ConflictedCommitPushError";
+  }
 }

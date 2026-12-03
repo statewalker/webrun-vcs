@@ -187,6 +187,9 @@ lacks), maintenance (`gc`, `repack`, `prune`, `maintenance`,
 ...). Each factory returns a `GitCommand` with setters that mirror git's options and a `call()`.
 Plumbing commands that git defines by their output return git's stdout, stderr and exit status,
 so a caller can stand in for the `git` binary.
+One mode has no git counterpart: `replay().setConflicts("keep")` writes a conflicting pick as a
+conflicted commit in GitButler's format (`conflicted-commit.ts`) and goes on, `conflictResolve()`
+resolves such a commit later without a checkout, and `push()` refuses to send one unless allowed.
 
 Commands resolve identities, configuration, revisions, pathspecs and merges as git does, and
 share engines for what git shares: one merge-ort, one diff pipeline (rename detection, word

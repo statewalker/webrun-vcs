@@ -137,9 +137,13 @@ export interface PushClientOptions {
   /**
    * git's pre-push hook (transport.c `run_pre_push_hook`): called with every update once
    * each has its status, before anything is sent (a dry run included); false refuses the
-   * whole push, which then throws {@link PushRefusedByHookError}
+   * whole push, which then throws {@link PushRefusedByHookError}. `remoteRefs` is the
+   * remote's advertisement (what it already has).
    */
-  prePush?: (updates: readonly PushRefUpdate[]) => Promise<boolean>;
+  prePush?: (
+    updates: readonly PushRefUpdate[],
+    remoteRefs: readonly RemoteRef[],
+  ) => Promise<boolean>;
   /**
    * `push.negotiate`: called with the new id of every ref the push matched, none for a push
    * of deletions only (send-pack's get_commons_through_negotiation, git's child `git fetch
@@ -411,7 +415,7 @@ async function sendPack(
     }),
     remoteRefs,
   );
-  if (options.prePush && !(await options.prePush(updates))) {
+  if (options.prePush && !(await options.prePush(updates, remoteRefs))) {
     throw new PushRefusedByHookError(updates);
   }
   // send_pack: a remote with no refs that nothing is pushed to (`git push <empty> :`): nothing
