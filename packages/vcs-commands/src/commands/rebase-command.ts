@@ -2333,8 +2333,14 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
     if (conflicts.length > 0 || !merge.clean) {
       const paths = [...new Set(conflicts.map((c) => c.stagePath))].sort(compareGitPaths);
       // do_recursive_merge adds the conflicts hint (append_conflicts_hint, commented with
-      // core.commentChar); another strategy's MERGE_MSG has none
-      const hint = conflictsComment(paths, true, commentPrefixOf(this.workingCopy));
+      // core.commentChar, below the cut line under the sequencer's default_msg_cleanup:
+      // commit.cleanup=scissors); another strategy's MERGE_MSG has none
+      const hint = conflictsComment(
+        paths,
+        true,
+        commentPrefixOf(this.workingCopy),
+        RemoteConfigStore.from(this.workingCopy).value("commit.cleanup") === "scissors",
+      );
       await state.write("MERGE_MSG", merge.external ? merged : `${merged}${hint}`);
       if (!fixup) {
         // do_pick_commit writes CHERRY_PICK_HEAD after a conflicted merge too; the rebase

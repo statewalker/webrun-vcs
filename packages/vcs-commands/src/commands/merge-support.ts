@@ -41,6 +41,7 @@ import {
 } from "@statewalker/vcs-working-tree";
 import type { CommandRefs, CommandTrees } from "../git-command.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
+import { cutLine } from "./message-cleanup.js";
 import type { OrtConflict } from "./ort-merge.js";
 import { markIndexUpdate } from "./post-index-change.js";
 import type { RevisionResolver } from "./revision-resolver.js";
@@ -1499,15 +1500,26 @@ export function firstPlainError(
 
 /**
  * git's `# Conflicts:` block appended to MERGE_MSG, commented with `comment`
- * (`core.commentChar`/`core.commentString`: strbuf_commented_addf puts no space before a tab).
+ * (`core.commentChar`/`core.commentString`: strbuf_commented_addf puts no space before a tab);
+ * under the `scissors` cleanup the cut line comes first, so the list is cut off with it
+ * (sequencer.c's `append_conflicts_hint`).
+ *
+ * @example
+ * ```typescript
+ * conflictsComment(["f"], true, "#"); // "\n# Conflicts:\n#\tf\n"
+ * conflictsComment(["f"], true, "#", true); // "\n# ---- >8 ----...\n#\n# Conflicts:\n#\tf\n"
+ * ```
  */
 export function conflictsComment(
   paths: string[],
   unclean = paths.length > 0,
   comment = "#",
+  /** the caller's cleanup mode is `scissors`: the list goes below the cut line */
+  scissors = false,
 ): string {
   if (!unclean) return "";
-  return `\n${comment} Conflicts:\n${paths.map((p) => `${comment}\t${p}\n`).join("")}`;
+  const cut = scissors ? `\n${cutLine(comment)}${comment}` : "";
+  return `${cut}\n${comment} Conflicts:\n${paths.map((p) => `${comment}\t${p}\n`).join("")}`;
 }
 
 /** The commit's first line (git's subject, as in `<abbrev> (<subject>)`). */
