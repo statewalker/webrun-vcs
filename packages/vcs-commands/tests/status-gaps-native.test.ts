@@ -749,8 +749,9 @@ describeGit("clean -d and absolute gitfile targets (native git)", () => {
     // Native `remove_dirs` asks `is_nonbare_repository_dir` of each directory of `u/` as
     // readdir lists it: `w` first keeps `u/w` (a repository) and removes `store.git`;
     // `store.git` first removes the repository, so `u/w` is no repository any more and goes
-    // too. Ours decides repository state before removing anything, so it always keeps
-    // `u/w`: the deliberate divergence CLAUDE.md's "Sorted directory listings" note records.
+    // too. Ours decides repository state before removing anything, so it never removes a
+    // worktree's files because of removal order and always keeps `u/w`: a deliberate safety
+    // divergence, recorded beside CLAUDE.md's "Sorted directory listings" note.
     const nativeDir = join(root, "native");
     const oursDir = join(root, "ours");
     const setup = (dir: string) => {
