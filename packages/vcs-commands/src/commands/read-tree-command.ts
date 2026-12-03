@@ -5,7 +5,7 @@
 
 import { FileMode, type ObjectId } from "@statewalker/vcs-core";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
-import { readFile } from "@statewalker/vcs-utils/files";
+import { type FilesApi, readFile } from "@statewalker/vcs-utils/files";
 import {
   attributesIndexOf,
   cacheTreeOfTree,
@@ -21,6 +21,8 @@ import { InvalidPathError } from "../errors/checkout-errors.js";
 import { IndexUnreadableError, ReadTreeFailedError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { coreBool, worktreeModeTrust } from "./core-config.js";
+import { hookHostOf } from "./git-hooks.js";
+import { hostEnvironmentOf } from "./git-ident.js";
 import {
   firstPlainError,
   flatTree,
@@ -207,10 +209,15 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
 
   /** `--no-sparse-checkout`: the sparse-checkout patterns are not applied. */
   /**
-   * `--index-output=<file>`: the resulting index is written to `<file>` (relative to the
-   * worktree top) instead of the index, which stays as it was; `-u` still updates the
-   * worktree. As git's `commit_lock_file_to`: the index's lock is written, then moved to
-   * `<file>`, so an empty name dies `fatal: unable to write new index file` after the merge.
+   * `--index-output=<file>`: the resulting index is written to `<file>` instead of the index,
+   * which stays as it was; `-u` still updates the worktree. As git's `commit_lock_file_to`:
+   * the index's lock is written, then renamed to `<file>`, so an empty name, a missing
+   * directory or a directory at the name die `fatal: unable to write new index file` after the
+   * merge. A relative name resolves from the directory git's setup went to: the worktree top,
+   * else (a bare repository, `$GIT_DIR` without a worktree) the directory git started in,
+   * `GitHostEnvironment.currentDirectory` (the git directory when the host gives none), never
+   * the index file's directory; an absolute name is a host path (`hostFilesOf`, or the
+   * repository's FilesApi when it lies below its root).
    */
   setIndexOutput(path: string): this {
     this.checkCallable();
@@ -266,23 +273,63 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
     try {
       await lock.write();
       const bytes = await readFile(location.files, `${location.path}.lock`);
-      const files = this.optionalWorktree?.getFiles?.();
-      const slash = path.lastIndexOf("/");
-      const parent = slash > 0 ? path.slice(0, slash) : "";
+      const target =
+        path === "" || path.endsWith("/") ? undefined : await this.indexOutputTarget(path);
+      const files = target?.files;
+      const name = target?.path ?? "";
+      const slash = name.lastIndexOf("/");
+      const parent = slash > 0 ? name.slice(0, slash) : "";
       // rename(2) needs the target's directory and refuses onto a directory
       if (
         !files ||
-        path === "" ||
-        path.endsWith("/") ||
+        name === "" ||
         (parent && (await files.stats(parent))?.kind !== "directory") ||
-        (await files.stats(path))?.kind === "directory"
+        (await files.stats(name))?.kind === "directory"
       ) {
         throw fail();
       }
-      await files.write(path, [bytes]);
+      await files.write(name, [bytes]);
     } finally {
       await lock.rollback();
     }
+  }
+
+  /**
+   * The storage and path `--index-output`'s name lands at (see {@link setIndexOutput});
+   * undefined when nothing can reach it (no host access to an outside path).
+   */
+  private async indexOutputTarget(
+    path: string,
+  ): Promise<{ files: FilesApi; path: string } | undefined> {
+    const worktreeFiles = this.optionalWorktree?.getFiles?.();
+    if (!path.startsWith("/") && worktreeFiles) return { files: worktreeFiles, path };
+    const environment = hostEnvironmentOf(this.workingCopy);
+    const layout = await hookHostOf(this.workingCopy).layout();
+    const rootOf = (files: FilesApi) =>
+      (files as { rootDirectory?: string }).rootDirectory?.replace(/\/+$/, "");
+    let hostPath = path;
+    if (!path.startsWith("/")) {
+      const gitDirRoot = layout ? rootOf(layout.files) : undefined;
+      const base =
+        environment?.currentDirectory ??
+        (layout && gitDirRoot !== undefined
+          ? `${gitDirRoot}/${layout.gitDir.replace(/^\/+|\/+$/g, "")}`
+          : undefined);
+      if (base === undefined) {
+        // no host paths: the git directory inside the repository's own FilesApi
+        if (!layout) return undefined;
+        const dir = layout.gitDir.replace(/^\/+|\/+$/g, "");
+        return { files: layout.files, path: dir ? `${dir}/${path}` : path };
+      }
+      hostPath = `${base.replace(/\/+$/, "")}/${path}`;
+    }
+    hostPath = normalizeHostPath(hostPath);
+    const root = layout ? rootOf(layout.files) : undefined;
+    if (layout && root !== undefined && (root === "" || hostPath.startsWith(`${root}/`))) {
+      return { files: layout.files, path: hostPath.slice(root.length + 1) };
+    }
+    const host = await environment?.hostFilesOf?.(hostPath).catch(() => undefined);
+    return host ?? undefined;
   }
 
   /**
@@ -1072,4 +1119,15 @@ async function verifyAbsent(
   if (await worktree.isIgnored(path)) return undefined;
   if (await options.folding?.exists(worktree, path, entry)) return undefined;
   return firstPlainError({ [kind]: [path] });
+}
+
+/** `.` and `..` components of an absolute host path resolved (as the kernel's lookup would). */
+function normalizeHostPath(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") parts.pop();
+    else parts.push(part);
+  }
+  return `/${parts.join("/")}`;
 }

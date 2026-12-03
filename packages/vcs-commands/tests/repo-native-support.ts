@@ -170,7 +170,11 @@ export async function openOursFromEnvironment(
   env: Record<string, string> = {},
 ): Promise<{ git: Git; prefix: string; cwd: string; warnings: string[] }> {
   const files = createNodeFilesApi({ rootDir: "/" });
-  const environment = createNodeGitHostEnvironment({ env: { ...nativeGitEnv(home), ...env } });
+  // git started in `cwd`: where its setup stays when it does not move to the worktree top
+  const environment = createNodeGitHostEnvironment({
+    env: { ...nativeGitEnv(home), ...env },
+    currentDirectory: realpathSync(cwd),
+  });
   const { admin, setup } = await openRepositoryFromEnvironment({
     files,
     cwd: realpathSync(cwd).slice(1),
