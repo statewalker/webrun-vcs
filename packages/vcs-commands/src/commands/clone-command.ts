@@ -1559,8 +1559,10 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     if (this.dissociate) await history.objects?.alternates?.dissociate?.();
 
     if (checkoutId) {
-      // what the checkout's lazy fetches print (git's child `git fetch` shares its stderr)
-      const promisorWarnings = promisorOf(this._workingCopy)?.warnings;
+      // what the checkout's lazy fetches print (git's child `git fetch` shares its stderr):
+      // this run's lines, never those of a command running alongside
+      const promisorWarnings = (this.promisorRun() ?? promisorOf(this._workingCopy)?.currentRun())
+        ?.lines;
       const warned = promisorWarnings?.length ?? 0;
       try {
         const collided = await this.checkoutHead(checkoutId);

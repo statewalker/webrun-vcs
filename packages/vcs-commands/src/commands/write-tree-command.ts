@@ -73,10 +73,12 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
     const fetching = lazy?.hasPromisorRemote() ? lazy : undefined;
     // what the fetches of this call print (`warning: lazy fetching disabled; ...` when
     // GIT_NO_LAZY_FETCH refuses a batch without dying: fetch_objects's warning), before
-    // whatever this call prints next, as git's stderr has them; never an earlier command's
-    const warningsBefore = lazy?.warnings.length ?? 0;
+    // whatever this call prints next, as git's stderr has them; never an earlier command's,
+    // nor those of a command running alongside (its own run, statewalker/webrun-vcs#824)
+    const run = this.promisorRun() ?? lazy?.currentRun();
+    const warningsBefore = run?.lines.length ?? 0;
     const withWarnings = (out: PlumbingTextOutput, more: readonly string[] = []) => {
-      const warnings = lazy?.warnings.slice(warningsBefore) ?? [];
+      const warnings = run?.lines.slice(warningsBefore) ?? [];
       warnings.push(...more.filter((w) => !warnings.includes(w)));
       if (warnings.length === 0) return out;
       return { ...out, stderr: `${warnings.map((l) => `${l}\n`).join("")}${out.stderr}` };
@@ -86,7 +88,7 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
       if (!stored) return false;
       if (await stored.has(id)) return true;
       if (!fetching?.lazyFetchEnabled) return false;
-      await fetching.fetchObjects([id]);
+      await fetching.fetchObjects([id], run);
       return stored.has(id);
     };
     const cacheTree = this.staging.getCacheTree?.();
@@ -99,6 +101,7 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
             .filter((e) => e.mode !== FileMode.GITLINK && !(promisor && e.skipWorktree))
             .map((e) => e.objectId)
             .filter((id) => id !== nullId),
+          run,
         );
       }
       return withWarnings(

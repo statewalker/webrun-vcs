@@ -1044,7 +1044,7 @@ export class GrepCommand extends GitCommand<GrepResult> implements GrepSetters {
       },
       prefetch: async (ids) => {
         const promisor = wc.history?.objects?.promisor;
-        if (promisor?.hasPromisorRemote()) await promisor.prefetch(ids);
+        if (promisor?.hasPromisorRemote()) await promisor.prefetch(ids, this.promisorRun());
       },
       treeEntries: async (id) =>
         (await this.treeEntries(id)).map((e) => ({ name: e.name, mode: e.mode, id: e.id })),
