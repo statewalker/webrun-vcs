@@ -84,7 +84,7 @@ console.log((await git.status().call()).isClean());
 | Commits | `commit()`, `log()`, `show()`, `reflog()`, `blame()`, `shortlog()`, `notes(ref?)` |
 | Branches | `branchCreate()`, `branchDelete()`, `branchList()`, `branchRename()`, `branchCopy()`, `branchSetUpstream()`, `branchUnsetUpstream()`, `branchShowCurrent()`, `branchEditDescription()`, `checkout()`, `switch()`, `showBranch()` |
 | Tags | `tag()`, `tagDelete()`, `tagList()`, `verifyTag()`, `mktag()` |
-| Merging and rewriting | `reset()`, `merge()`, `mergeBase()`, `mergeTree()`, `rebase()`, `cherryPick()`, `revert()`, `replay()`, `conflictResolve()`, `rerere()`, `fmtMergeMsg()`, `replace()`, `historyReword()`, `historySplit()`, `historyDrop()`, `historyFixup()`, `historySquash()` |
+| Merging and rewriting | `reset()`, `merge()`, `mergeBase()`, `mergeTree()`, `rebase()`, `cherryPick()`, `revert()`, `replay()`, `conflictResolve()`, `rerere()`, `fmtMergeMsg()`, `replace()`, `historyReword()`, `historySplit()`, `historyDrop()`, `historyFixup()`, `historySquash()`, `hunkDependencies()`, `absorb()` |
 | Patches | `diff()`, `apply()`, `am()`, `formatPatch()`, `rangeDiff()`, `cherry()`, `patchId()`, `requestPull()` |
 | Bisect | `bisect()`, `bisectStart()`, `bisectState(term)`, `bisectSkip()`, `bisectNext()`, `bisectReset()`, `bisectTerms()`, `bisectLog()`, `bisectReplay()`, `bisectRun()` |
 | Stash | `stashCreate()`, `stashApply()`, `stashPop()`, `stashDrop()`, `stashList()`, `stashShow()`, `stashBranch()`, `stashStore()`, `stashExport()`, `stashImport()` |
@@ -287,6 +287,26 @@ and `git add` would in a checkout (a side without the path removes it, as `git r
 stage entry is at another path, a rename, is refused: resolve it with a blob); resolving
 only some paths writes a commit still conflicted on the rest. Neither touches the index or the
 worktree. `push()` refuses to send a conflicted commit unless `setAllowConflicted(true)`.
+
+### Absorb: fold fixes into the commits they belong to
+
+The changes you have not committed often fix lines that one commit of your branch wrote. `hunkDependencies()` maps each uncommitted hunk to the commits of `base..tip` whose lines it touches, and `absorb()` folds every hunk that depends on exactly one commit into that commit:
+
+```typescript
+const map = await git.hunkDependencies().setBase("main").call();
+for (const hunk of map.hunks) {
+  console.log(hunk.path, hunk.oldStart, hunk.oldLines, hunk.commits); // [] when free
+}
+
+const result = await git.absorb().setBase("main").call();
+for (const { hunk, commit } of result.absorbed) console.log("folded", hunk.path, "into", commit);
+for (const { hunk, reason, commits } of result.left) console.log("left", hunk.path, reason, commits);
+
+// a branch that is not checked out absorbs a tree's changes
+await git.absorb().setBase("main").setTip("topic").setTree(treeId).call();
+```
+
+Git has no such command; the algorithm is GitButler's `but-hunk-dependency` (first-parent diffs without context merged base to tip into per-path line ranges owned by commits). For the lines a hunk removes, its commits are the ones `git blame base..tip` names; lines it inserts between two lines follow GitButler's rules, adjacent ranges included where GitButler counts them, and a rename carries the ranges along. The result of `absorb()` is what `git commit --fixup=<commit>` per commit followed by `git rebase -i --autosquash <base>` gives, computed in memory with merge-ort picks: messages and authors stay, the branches on the range (and a detached HEAD) move in one ref transaction. Hunks with no dependency, several, a binary file's, a dependency followed by a merge, or a fold that conflicts stay uncommitted and are reported (`setFallbackCommit()` takes the free and ambiguous ones it can). The worktree is never written: with the worktree as the source (default) the absorbed paths' index entries that still hold the tip's version are reset to the new HEAD (staged changes stay staged); with `setSource("index")` the index stays as it is too.
 
 ### Bisect
 
