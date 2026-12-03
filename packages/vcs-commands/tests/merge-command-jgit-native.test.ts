@@ -496,6 +496,43 @@ describeGit("JGit MergeCommandTest: git merge as native git", () => {
     });
   }
 
+  /**
+   * `-X debug-unpack`: git-merge-resolve's read-tree prints unpack-trees' dump on stdout and
+   * merges nothing, so the merge commits HEAD's tree (statewalker/webrun-vcs#815). The dump
+   * and the merge's lines are compared in order.
+   */
+  it("git merge -s resolve -X debug-unpack", async () => {
+    const DUMP_OR_MERGE = (l: string) => /^(\* |ent#\d|index )/.test(l) || MERGE_LINE.test(l);
+    const build = contentMergeBuild("4\n");
+    const probe = twins(build).native;
+    const dirs = twins(build);
+    const step = byId(probe, ["-s", "resolve", "-X", "debug-unpack"], (m) =>
+      m.setStrategy(MergeStrategy.RESOLVE).setStrategyOptions(["debug-unpack"]),
+    );
+    const native = git(root, dirs.native, "merge", ...step.args);
+    const command = (await openOurs(dirs.ours))
+      .merge()
+      .setAuthor(INTEROP_IDENT)
+      .setCommitter(INTEROP_IDENT)
+      .setCompatibility(modern ? "2.56" : "2.43");
+    step.configure(command);
+    const result = await command.call();
+    const what = `git merge ${step.args.join(" ")}: ${native.stderr}${native.stdout}`;
+    expect(native.status, what).toBe(0);
+    expect(result.status, what).toBe(MergeStatus.MERGED);
+    expect((result.output ?? []).filter(DUMP_OR_MERGE), what).toEqual(
+      native.stdout.split("\n").filter(DUMP_OR_MERGE),
+    );
+    expect(
+      result.output?.some((l) => l.startsWith("* unpack mask")),
+      what,
+    ).toBe(true);
+    expect(evenOut(snapshot(root, dirs.ours, normalizeState)), what).toEqual(
+      evenOut(snapshot(root, dirs.native, normalizeState)),
+    );
+    expect(history(dirs.ours), what).toEqual(history(dirs.native));
+  });
+
   it("git merge -s resolve -X theirs --no-commit (no trivial in-index merge first)", async () => {
     await withIds(contentMergeBuild("4\n"), (dir) => [
       byId(dir, ["-s", "resolve", "-X", "aggressive", "--no-commit"], (m) =>
