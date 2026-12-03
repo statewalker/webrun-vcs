@@ -12,6 +12,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  opendirSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -67,6 +68,18 @@ function listing(dir: string, prefix = ""): string[] {
     if (entry.isDirectory()) out.push(...listing(dir, path));
   }
   return out.sort();
+}
+
+/** The names of `dir` in the filesystem's own readdir order (`readdirSync` may sort). */
+function rawReaddir(dir: string): string[] {
+  const handle = opendirSync(dir);
+  const names: string[] = [];
+  try {
+    for (let entry = handle.readSync(); entry; entry = handle.readSync()) names.push(entry.name);
+  } finally {
+    handle.closeSync();
+  }
+  return names;
 }
 
 /** Our working copy over a repository native git made in `dir`. */
@@ -716,15 +729,57 @@ describeGit("clean -d and absolute gitfile targets (native git)", () => {
   });
 
   it("an absolute gitfile target inside the root with HEAD is a repository: kept", async () => {
+    // The bare repository lies inside the root but in a directory `.git/info/exclude`
+    // ignores, so `clean -d` never removes it and native's outcome does not depend on
+    // readdir order (statewalker/webrun-vcs#808; the order-dependent layout is the next twin).
     const { native, ours } = await bothClean((dir) => {
+      repo(dir);
+      writeFileSync(join(dir, ".git/info/exclude"), "/keep/\n");
+      mkdirSync(join(dir, "u/w"), { recursive: true });
+      run(dir, "init", "-q", "--bare", join(dir, "keep/store.git"));
+      writeFileSync(join(dir, "u/w/.git"), `gitdir: ${join(dir, "keep/store.git")}\n`);
+      put(dir, "u/w/f.txt", "f\n");
+    });
+    expect(native).toContain("u/w/f.txt");
+    expect(native).toContain("keep/store.git/HEAD");
+    expect(ours).toEqual(native);
+  });
+
+  it("a gitfile target inside the cleaned directory: native follows readdir order", async () => {
+    // Native `remove_dirs` asks `is_nonbare_repository_dir` of each directory of `u/` as
+    // readdir lists it: `w` first keeps `u/w` (a repository) and removes `store.git`;
+    // `store.git` first removes the repository, so `u/w` is no repository any more and goes
+    // too. Ours decides repository state before removing anything, so it never removes a
+    // worktree's files because of removal order and always keeps `u/w`: a deliberate safety
+    // divergence, recorded beside CLAUDE.md's "Sorted directory listings" note.
+    const nativeDir = join(root, "native");
+    const oursDir = join(root, "ours");
+    const setup = (dir: string) => {
       repo(dir);
       mkdirSync(join(dir, "u/w"), { recursive: true });
       run(dir, "init", "-q", "--bare", join(dir, "u/store.git"));
       writeFileSync(join(dir, "u/w/.git"), `gitdir: ${join(dir, "u/store.git")}\n`);
       put(dir, "u/w/f.txt", "f\n");
-    });
-    expect(native).toContain("u/w/f.txt");
-    expect(ours).toEqual(native);
+    };
+    setup(nativeDir);
+    setup(oursDir);
+    const order = rawReaddir(join(nativeDir, "u"));
+    expect([...order].sort()).toEqual(["store.git", "w"]);
+    const storeFirst = order[0] === "store.git";
+    exec(nativeDir, "clean", "-d", "-f", "-q");
+    const { ours } = await open(oursDir);
+    await ours.clean().setCleanDirectories(true).setDryRun(false).call();
+    const native = listing(nativeDir);
+    const oursListing = listing(oursDir);
+    if (storeFirst) {
+      expect(native.filter((p) => p.startsWith("u"))).toEqual([]);
+      expect(oursListing).toContain("u/w/f.txt");
+      expect(oursListing).not.toContain("u/store.git");
+    } else {
+      expect(native).toContain("u/w/f.txt");
+      expect(native).not.toContain("u/store.git");
+      expect(oursListing).toEqual(native);
+    }
   });
 
   it("an absolute gitfile target outside the root is kept whatever it holds (safe)", async () => {
