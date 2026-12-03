@@ -38,6 +38,7 @@ import {
   abortedTransactionUpdates,
   compareRefNames,
   deleteReflogLine,
+  gitTransactionOrder,
   isRefObjectId,
   isUpdatableRefName,
   isValidRefName,
@@ -49,6 +50,7 @@ import {
   RefTransactionAbortedError,
   type RefTransactionHook,
   type RefTransactionUpdate,
+  reflogAlsoOldId,
   refusedInPrepare,
   symrefReflogWrites,
 } from "@statewalker/vcs-core";
@@ -179,6 +181,13 @@ type Update = PlannedRefUpdate & {
   viaHead?: boolean;
   /** The symbolic refs between the one asked for and the ref (see `RefTransactionUpdate.through`) */
   through?: string[];
+  /**
+   * The levels git's transaction splits the update into: the name asked for, the symbolic
+   * refs after it, the ref (`[name]` for a ref written by its own name)
+   */
+  levels: string[];
+  /** Where HEAD's log-only update is appended, an index into `levels` (split_head_update) */
+  headSplit?: number;
 };
 
 /** What a batch tells its hook once its locks are released (see `afterLocks`). */
@@ -743,7 +752,14 @@ export function createFilesRefOps(
         // REF_FORCE_CREATE_REFLOG reaches the symbolic refs the update went through
         // (split_symref_update keeps the flags), not HEAD logging its branch's update
         for (const n of u.reflogAlso) {
-          await append(n, line, o.createReflog === true);
+          const alsoOld = reflogAlsoOldId(u, n, known);
+          const alsoLine =
+            alsoOld === known
+              ? line
+              : encodeGitPath(
+                  `${alsoOld ?? nullObjectIdLike(u.newValue ?? undefined)} ${next} ${ident}${text ? `\t${text}` : ""}\n`,
+                );
+          await append(n, alsoLine, o.createReflog === true);
         }
       } catch (error) {
         if (strict) {
@@ -1066,51 +1082,30 @@ export function createFilesRefOps(
   } {
     const slotOf = new Map<string, number>();
     const deletions: [string, number][] = [];
-    // HEAD's branch (planRefBatch adds HEAD last to the reflogs of the update of the branch
-    // HEAD names), and each update's levels after its own name: the symbolic refs on the
-    // way, then the ref itself
-    let headBranch: string | undefined;
-    const viaHead: boolean[] = [];
-    const levels = updates.map((u, i) => {
-      const via = u.reflogAlso.filter((n) => n !== u.requested);
-      if (via[via.length - 1] === "HEAD" && u.requested !== "HEAD") {
-        via.pop();
-        headBranch = u.name;
+    for (const [p, e] of gitTransactionOrder(updates).entries()) {
+      if (!slotOf.has(e.name)) slotOf.set(e.name, p);
+      const u = updates[e.update] as Update;
+      if (!e.head && e.level === u.levels.length - 1 && u.newValue === null) {
+        deletions.push([u.name, p]);
       }
-      viaHead[i] = u.requested === "HEAD" || via.includes("HEAD");
-      return u.requested === u.name ? [] : [...via, u.name];
-    });
-    type Entry = { i: number; level: number; head?: boolean };
-    const list: Entry[] = updates.map((_, i) => ({ i, level: -1 }));
-    for (let p = 0; p < list.length; p++) {
-      const { i, level, head } = list[p] as Entry;
-      const u = updates[i] as Update;
-      if (head) {
-        if (!slotOf.has("HEAD")) slotOf.set("HEAD", p);
-        continue;
-      }
-      const chain = levels[i] ?? [];
-      const name = level < 0 ? u.requested : (chain[level] as string);
-      // (a level past HEAD carries REF_UPDATE_VIA_HEAD: no second HEAD update)
-      const pastHead = viaHead[i] && (level >= 0 || u.requested === "HEAD");
-      if (name === headBranch && name !== "HEAD" && !pastHead) list.push({ i, level, head: true });
-      if (!slotOf.has(name)) slotOf.set(name, p);
-      if (level + 1 < chain.length) list.push({ i, level: level + 1 });
-      else if (u.newValue === null) deletions.push([u.name, p]);
     }
     return { slotOf, deletions: deletions.filter(([d]) => d.startsWith("refs/")) };
   }
 
   /** The updates as the transaction hook is told them. */
   function transactionUpdates(updates: Update[]): RefTransactionUpdate[] {
-    return updates.map((u) => ({
-      requested: u.requested,
-      name: u.name,
-      ...(u.old !== undefined ? { old: u.old } : {}),
-      new: u.newValue,
-      ...(u.viaHead ? { viaHead: true } : {}),
-      ...(u.through?.length ? { through: u.through } : {}),
-    }));
+    return updates.map((u) => {
+      const through = u.levels.slice(1, -1);
+      return {
+        requested: u.requested,
+        name: u.name,
+        ...(u.old !== undefined ? { old: u.old } : {}),
+        new: u.newValue,
+        ...(u.viaHead ? { viaHead: true } : {}),
+        ...(through.length ? { through } : {}),
+        ...(u.headSplit !== undefined ? { headSplit: u.headSplit } : {}),
+      };
+    });
   }
 
   /**
@@ -1708,21 +1703,36 @@ export function createFilesRefOps(
       }
       return fail(plan.rejected);
     }
-    const updates: Update[] = plan.updates.map((u, i) => ({
-      ...u,
-      ...(requestedAs !== undefined ? { requested: requestedAs } : {}),
-      ...(options.logHeadUpdates === false && u.name !== "HEAD"
-        ? { reflogAlso: u.reflogAlso.filter((n) => n !== "HEAD") }
-        : {}),
-      old: commands[i]?.old,
-      noDeref: commands[i]?.noDeref === true,
-      viaHead:
-        u.requested !== "HEAD" &&
-        !through.includes("HEAD") &&
-        u.name !== "HEAD" &&
-        u.reflogAlso.includes("HEAD"),
-      ...(through.length ? { through } : {}),
-    }));
+    const updates: Update[] = plan.updates.map((u, i) => {
+      // a root ref written through (`requestedAs`): its symbolic refs come before the ref
+      // planned by its own name, HEAD split at that ref unless reached through HEAD
+      const levels =
+        requestedAs !== undefined
+          ? [requestedAs, ...through, u.name]
+          : [...(u.chain ?? []), u.name];
+      let headSplit =
+        requestedAs !== undefined
+          ? u.headSplit !== undefined && !levels.slice(0, -1).includes("HEAD")
+            ? levels.length - 1
+            : undefined
+          : u.headSplit;
+      // (a store whose HEAD logs elsewhere: a linked worktree's repository refs)
+      if (options.logHeadUpdates === false && u.name !== "HEAD") headSplit = undefined;
+      const { headSplit: _planned, ...rest } = u;
+      return {
+        ...rest,
+        ...(requestedAs !== undefined ? { requested: requestedAs } : {}),
+        ...(options.logHeadUpdates === false && u.name !== "HEAD"
+          ? { reflogAlso: u.reflogAlso.filter((n) => n !== "HEAD") }
+          : {}),
+        old: commands[i]?.old,
+        noDeref: commands[i]?.noDeref === true,
+        levels,
+        ...(headSplit !== undefined ? { headSplit } : {}),
+        viaHead: headSplit !== undefined && headSplit === levels.length - 1,
+        ...(through.length ? { through } : {}),
+      };
+    });
     if (updates.length > 1) {
       // Replacing a symbolic ref (noDeref) cannot join the packed-refs commit: its loose
       // file would shadow the packed value. git can; this store refuses it as a whole.

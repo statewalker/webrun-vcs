@@ -28,7 +28,15 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { git3, type NativeGit, PATH_GIT, RefTwins, refusalOf } from "./jgit-refs-native-support.js";
+import {
+  git3,
+  IDENT,
+  type NativeGit,
+  PATH_GIT,
+  RefTwins,
+  refusalOf,
+  supportsFormat,
+} from "./jgit-refs-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const gits = [PATH_GIT, git3()].filter((g): g is NativeGit => g !== undefined);
@@ -386,3 +394,150 @@ for (const git of gits) {
     }
   });
 }
+
+/**
+ * HEAD's immediate referent (statewalker/webrun-vcs#801). files_transaction_prepare reads HEAD
+ * one level (`RESOLVE_REF_NO_RECURSE`): split_head_update appends HEAD's log-only update only
+ * for an update of that ref (not one reached through HEAD, `REF_UPDATE_VIA_HEAD`), before the
+ * update's own lock. With HEAD naming a symbolic ref (`HEAD -> symm -> master`), an update of
+ * master is no update of HEAD's referent: no HEAD reflog line, no HEAD lock; an update of
+ * symm appends HEAD before symm's lock. A symbolic ref naming HEAD (`x -> HEAD -> master`)
+ * reaches HEAD as a level of its own split, locked at its own slot.
+ */
+const HEAD_CASES: Record<
+  string,
+  {
+    head: string;
+    x?: boolean;
+    pack?: boolean;
+    lock?: string;
+    step: Step;
+    /**
+     * HEAD splits at a symbolic level: git 2.5x writes HEAD's line with the old id that
+     * level's lock read (REF_LOG_VIA_SPLIT: none, as a symbolic level is not read), git 2.43
+     * the id HEAD resolves to. Our ref stores carry no git version and follow 2.5x: under
+     * 2.43 the twin compares HEAD's line with its old id nulled
+     */
+    headOldFrom25?: boolean;
+  }
+> = {
+  "HEAD -> symm -> master, master updated": {
+    head: "refs/heads/symm",
+    step: { kind: "update", name: "refs/heads/master", value: "A" },
+  },
+  "HEAD -> symm -> master, master updated with HEAD's lock held": {
+    head: "refs/heads/symm",
+    lock: "HEAD",
+    step: { kind: "update", name: "refs/heads/master", value: "A" },
+  },
+  "HEAD -> symm -> master, symm updated": {
+    head: "refs/heads/symm",
+    step: { kind: "update", name: "refs/heads/symm", value: "A" },
+    headOldFrom25: true,
+  },
+  "HEAD -> symm -> master, symm updated with HEAD's lock held": {
+    head: "refs/heads/symm",
+    lock: "HEAD",
+    step: { kind: "update", name: "refs/heads/symm", value: "A" },
+  },
+  "x -> HEAD -> master, x updated": {
+    head: "refs/heads/master",
+    x: true,
+    step: { kind: "update", name: "refs/heads/x", value: "A" },
+  },
+  "x -> HEAD -> master (packed), x deleted with HEAD's lock held": {
+    head: "refs/heads/master",
+    x: true,
+    pack: true,
+    lock: "HEAD",
+    step: del("refs/heads/x"),
+  },
+  "x -> HEAD -> master (packed), x updated with HEAD's lock held": {
+    head: "refs/heads/master",
+    x: true,
+    pack: true,
+    lock: "HEAD",
+    step: { kind: "update", name: "refs/heads/x", value: "A" },
+  },
+};
+
+for (const git of gits) {
+  describe(`HEAD read one level in ref transactions (${git.label}, statewalker/webrun-vcs#801)`, () => {
+    let root = "";
+    beforeEach(() => {
+      root = mkdtempSync(join(tmpdir(), "head-split-"));
+    });
+    afterEach(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+    for (const [label, c] of Object.entries(HEAD_CASES)) {
+      it(`update-ref -m m: ${label}`, async () => {
+        const twins = new RefTwins(root, git, "files");
+        const ids = twins.objects();
+        setup(twins, ids);
+        twins.writeGitFile("HEAD", `ref: ${c.head}\n`);
+        if (c.x) twins.writeGitFile("refs/heads/x", "ref: HEAD\n");
+        if (c.pack) twins.g(twins.base, ["pack-refs", "--all"]);
+        if (c.lock) twins.writeGitFile(`${c.lock}.lock`, "");
+        twins.split();
+        const s = c.step;
+        const args =
+          s.kind === "delete"
+            ? ["update-ref", "-m", "m", "-d", s.name]
+            : ["update-ref", "-m", "m", s.name, ids[s.value as keyof Ids]];
+        const theirs = twins.run(twins.theirs, args);
+        const refs = await twins.oursRefs();
+        const ours = await refs.batch(
+          [{ name: s.name, new: s.kind === "delete" ? null : ids[s.value as keyof Ids] }],
+          { ident: IDENT, message: "m" },
+        );
+        expect(ours.ok, theirs.stderr).toBe(theirs.status === 0);
+        expect(twins.ourHookLog).toEqual(twins.theirHookLog());
+        expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
+        expect(twins.packedRefs(twins.ours)).toBe(twins.packedRefs(twins.theirs));
+        const theirLogs = twins.reflogs(twins.theirs);
+        const head = theirLogs["logs/HEAD"];
+        if (c.headOldFrom25 && git.compatibility === "2.43" && head !== undefined) {
+          const lines = head.split("\n");
+          const last = lines.length - 2;
+          lines[last] = `${"0".repeat(40)}${(lines[last] as string).slice(40)}`;
+          theirLogs["logs/HEAD"] = lines.join("\n");
+        }
+        expect(twins.reflogs(twins.ours)).toEqual(theirLogs);
+      });
+    }
+  });
+}
+
+// the reftable backend reads HEAD's referent one level too (reftable-backend.c's
+// `head_referent`): an update of master under HEAD -> symm -> master logs no HEAD line
+const reftableGit = git3();
+(reftableGit && supportsFormat(reftableGit, "reftable") ? describe : describe.skip)(
+  "HEAD read one level in reftable transactions ($GIT3, statewalker/webrun-vcs#801)",
+  () => {
+    let root = "";
+    beforeEach(() => {
+      root = mkdtempSync(join(tmpdir(), "head-split-reftable-"));
+    });
+    afterEach(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+    for (const name of ["refs/heads/master", "refs/heads/symm"]) {
+      it(`HEAD -> symm -> master, ${name} updated`, async () => {
+        const git = reftableGit as NativeGit;
+        const twins = new RefTwins(root, git, "reftable");
+        const ids = twins.objects();
+        twins.g(twins.base, ["update-ref", "refs/heads/master", ids.B]);
+        twins.g(twins.base, ["symbolic-ref", "refs/heads/symm", "refs/heads/master"]);
+        twins.g(twins.base, ["symbolic-ref", "HEAD", "refs/heads/symm"]);
+        twins.split();
+        const theirs = twins.run(twins.theirs, ["update-ref", "-m", "m", name, ids.A]);
+        const refs = await twins.oursRefs();
+        const ours = await refs.batch([{ name, new: ids.A }], { ident: IDENT, message: "m" });
+        expect(theirs.status, theirs.stderr).toBe(0);
+        expect(ours.ok).toBe(true);
+        expect(twins.ourHookLog).toEqual(twins.theirHookLog());
+        expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
+        expect(twins.reflogs(twins.ours)).toEqual(twins.reflogs(twins.theirs));
+      });
+    }
+  },
+);
