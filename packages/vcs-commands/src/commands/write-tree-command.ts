@@ -15,7 +15,7 @@ import { IndexUnreadableError } from "../errors/index.js";
 import { GitCommand } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
 import type { PlumbingTextOutput } from "./check-ref-format-command.js";
-import { writeIndexAsTree } from "./merge-support.js";
+import { verifyCacheLines, writeIndexAsTree } from "./merge-support.js";
 import { hasPromisorRemote, promisorOf } from "./promisor-remote.js";
 
 /**
@@ -59,6 +59,10 @@ export class WriteTreeCommand extends GitCommand<PlumbingTextOutput> {
       .map((e) => `${e.path}: unmerged (${e.objectId})`);
     if (unmerged.length > 10) unmerged.splice(10, unmerged.length - 10, "...");
     if (unmerged.length > 0) return die(unmerged);
+    // verify_cache's second check: a file and a directory of one name (an index git's
+    // update-index of 2.43 lets through), before update_one looks at any object
+    const clashes = verifyCacheLines(entries);
+    if (clashes.length > 0) return die(clashes);
     // update_one: a null id is invalid even under --missing-ok
     const stored = this.workingCopy.history.objects;
     const objects = this.missingOk ? undefined : stored;
