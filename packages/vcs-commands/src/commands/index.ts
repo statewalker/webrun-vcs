@@ -124,6 +124,7 @@ export {
 } from "./notes-tree.js";
 export * from "./object-disk-info.js";
 export * from "./object-store/index.js";
+export * from "./oplog/index.js";
 export * from "./pack-refs-command.js";
 export { type PatchIdTextOptions, patchIdsOfPatchText } from "./patch-id.js";
 export * from "./patch-id-command.js";
