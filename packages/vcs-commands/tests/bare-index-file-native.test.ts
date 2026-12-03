@@ -823,11 +823,46 @@ describeGit("the corrupt bare index's path as git's setup spells it", () => {
     });
   }
 
-  // A `.git` link to a non-bare repository's `.git`: setup follows it (vcs-store-files'
-  // repo-setup twins), but opening a working copy over a corrupt index still fails as a
-  // whole, where git dies only in the commands reading it (`fatal: .git/index: ...`):
-  // statewalker/webrun-vcs#803
-  it.todo("a .git link to a non-bare .git with a corrupt index: status dies, log succeeds");
+  // A `.git` link to a non-bare repository's `.git` (statewalker/webrun-vcs#800, #803): the
+  // working copy opens over the corrupt index, `status` dies naming `.git/index` (git moved
+  // to the top) and `log` gives native's output
+  it("a .git link to a non-bare .git with a corrupt index: status dies, log succeeds", async () => {
+    const fixtureDir = fixture();
+    const outcomes: Record<string, Outcome[]> = {};
+    for (const side of ["native", "ours"] as const) {
+      const dir = `${fixtureDir}-${side}`;
+      execFileSync("cp", ["-a", fixtureDir, dir]);
+      writeFileSync(join(dir, "src", ".git", "index"), "garbage\n");
+      mkdirSync(join(dir, "m", "sub"), { recursive: true });
+      symlinkSync("../src/.git", join(dir, "m", ".git"));
+      const results: Outcome[] = [];
+      for (const cwd of [join(dir, "m"), join(dir, "m", "sub")]) {
+        if (side === "native") {
+          results.push(run(cwd, ["status", "--porcelain"]), run(cwd, ["log", "--oneline"]));
+          continue;
+        }
+        const { git } = await openOursFromEnvironment(root, cwd, {});
+        try {
+          const text = (await git.status().callText({ format: "porcelain" })).text;
+          results.push({ status: 0, stdout: text, stderr: "" });
+        } catch (error) {
+          results.push(died(error));
+        }
+        results.push({
+          status: 0,
+          stdout: await git.log().callText({ oneline: true }),
+          stderr: "",
+        });
+      }
+      outcomes[side] = results;
+    }
+    expect(outcomes.ours).toEqual(outcomes.native);
+    expect(outcomes.native?.[0]).toEqual({
+      status: 128,
+      stdout: "",
+      stderr: "fatal: .git/index: index file smaller than expected\n",
+    });
+  });
 });
 
 // statewalker/webrun-vcs#803: a corrupt index never fails the opening of a repository, with
