@@ -1505,13 +1505,20 @@ export class MergeCommand extends GitCommand<MergeResult> {
   ): Promise<MergeResult> {
     const remoteIds = [remote.id];
     const mergedCommits = [headId, remote.id];
+    const headTree = (await this.commits.getTree(headId)) as ObjectId;
+    // builtin/merge.c's save_state runs before the strategy: read-tree -u can write the
+    // worktree and still die (`--index-output=` it cannot write), then the reset puts back
+    // what was clean before
+    const cleanBefore = worktree
+      ? !(await this.stashProvider(worktree, headTree).hasLocalChanges())
+      : undefined;
     const run = await runGitMergeResolve(
       {
         owner: this,
         workingCopy: this.workingCopy,
         staging: this.staging,
         trees: this.trees,
-        headTree: await this.commits.getTree(headId),
+        headTree,
         compatibility: this.gitCompatibility(),
       },
       [...basesArgs, "--", "HEAD", remote.id],
@@ -1519,8 +1526,7 @@ export class MergeCommand extends GitCommand<MergeResult> {
     const output = run.stdout;
     const errors = run.stderr;
     if (run.exitCode === 2) {
-      const tree = (await this.commits.getTree(headId)) as ObjectId;
-      const restored = await this.restoreStateQuirk(state, tree, worktree);
+      const restored = await this.restoreStateQuirk(state, headTree, worktree, cleanBefore);
       return {
         status: MergeStatus.FAILED,
         newHead: headId,
@@ -1899,6 +1905,18 @@ export class MergeCommand extends GitCommand<MergeResult> {
     };
   }
 
+  /** save_state's view of the local changes against `headTree`. */
+  private stashProvider(worktree: Worktree, headTree: ObjectId): WorkingCopyStashProvider {
+    return new WorkingCopyStashProvider({
+      workingCopy: this.workingCopy,
+      trees: this.trees,
+      blobs: this.blobs,
+      staging: this.staging,
+      worktree,
+      headTree: async () => headTree,
+    });
+  }
+
   /**
    * A failed strategy leaves AUTO_MERGE as git leaves it: git's merge restores the local
    * changes it saved (`restore_state`, a stash of them applied by merge-ort), so AUTO_MERGE
@@ -1910,29 +1928,32 @@ export class MergeCommand extends GitCommand<MergeResult> {
     state: OperationState,
     headTree: ObjectId,
     worktree: Worktree | undefined,
+    /**
+     * Whether save_state found nothing to save before the strategy ran (default: looked at
+     * now, as the strategies that give up have written nothing; a strategy that wrote the
+     * worktree before it died, git-merge-resolve's `read-tree -u --index-output=`, passes it)
+     */
+    cleanBefore?: boolean,
   ): Promise<string> {
     await state.removeRef("AUTO_MERGE");
     if (!worktree) return "";
-    const provider = new WorkingCopyStashProvider({
-      workingCopy: this.workingCopy,
-      trees: this.trees,
-      blobs: this.blobs,
-      staging: this.staging,
-      worktree,
-      headTree: async () => headTree,
-    });
+    const provider = this.stashProvider(worktree, headTree);
     // save_state's `stash create`, then the reset. The stash writes the index's tree first
     // (write_index_as_tree, the index file written with its cache-tree), and fails before
     // the reset where it cannot save the worktree (an intent-to-add entry)
     let savedTree: ObjectId | undefined;
     let indexTree: ObjectId | undefined;
-    if (await provider.hasLocalChanges()) {
+    if (cleanBefore !== true && (await provider.hasLocalChanges())) {
       indexTree = await writeIndexAsTree(this.staging, this.trees, this.objectFormat);
       savedTree = await provider.getWorkingTree();
     }
     // nothing saved: the reset alone, which leaves the index exactly HEAD (read-tree's
     // prime_cache_tree: a fully valid cache-tree)
-    await this.resetAssumeUnchanged(worktree, savedTree ? undefined : headTree);
+    await this.resetAssumeUnchanged(
+      worktree,
+      savedTree ? undefined : headTree,
+      cleanBefore === true,
+    );
     if (!savedTree) return "";
     let warnings = "";
     // a sparse checkout: the reset leaves what is outside its patterns to unpack-trees, which
@@ -2053,11 +2074,21 @@ export class MergeCommand extends GitCommand<MergeResult> {
    * the index when it no longer matches (oneway_merge compares with CE_MATCH_IGNORE_VALID),
    * so the local change is lost, as in git. The entry keeps its flag and takes the new stat.
    * With `cacheTree` (the index is that tree's), the index is written with its cache-tree.
+   * `every`: each stage-0 entry is checked, not only the flagged ones (the strategy wrote the
+   * worktree after save_state found it clean).
    */
-  private async resetAssumeUnchanged(worktree: Worktree, cacheTree?: ObjectId): Promise<void> {
+  private async resetAssumeUnchanged(
+    worktree: Worktree,
+    cacheTree?: ObjectId,
+    every = false,
+  ): Promise<void> {
     const marked: IndexEntryOptions[] = [];
     for await (const entry of this.staging.entries()) {
-      if (entry.stage === 0 && entry.assumeValid && entry.mode !== FileMode.GITLINK) {
+      if (
+        entry.stage === 0 &&
+        (entry.assumeValid || (every && !entry.skipWorktree)) &&
+        entry.mode !== FileMode.GITLINK
+      ) {
         marked.push(entry);
       }
     }
