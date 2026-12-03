@@ -15,6 +15,20 @@ import type { BlobRead, Blobs } from "./blobs.js";
 /** git's `core.bigFileThreshold`: larger blobs are binary to diff and merge, and never deltified. */
 export const DEFAULT_BIG_FILE_THRESHOLD = 50 * 2 ** 20;
 
+/**
+ * A blob `probeBlob` could not read: absent from the store (and not fetched). Callers turn it
+ * into git's line where git dies reading a blob (`fatal: unable to read <id>`,
+ * `diff_populate_filespec`).
+ */
+export class BlobNotFoundError extends Error {
+  readonly objectId: ObjectId;
+  constructor(objectId: ObjectId) {
+    super(`Blob not found: ${objectId}`);
+    this.name = "BlobNotFoundError";
+    this.objectId = objectId;
+  }
+}
+
 /** Options for `probeBlob`. */
 export interface ProbeBlobOptions {
   /** Blobs larger than this are binary and are not read at all. Default 50 MiB. */
@@ -54,7 +68,7 @@ export interface BlobProbe {
  * if (!binary) diffText(content);
  * ```
  *
- * @throws Error when the blob is missing
+ * @throws BlobNotFoundError when the blob is missing
  */
 export async function probeBlob(
   blobs: Blobs,
@@ -64,7 +78,7 @@ export async function probeBlob(
   const threshold = options.bigFileThreshold ?? DEFAULT_BIG_FILE_THRESHOLD;
   if (blobs.open) return probeOpened(await blobs.open(id), id, threshold, options);
   const size = await blobs.size(id);
-  if (size < 0) throw new Error(`Blob not found: ${id}`);
+  if (size < 0) throw new BlobNotFoundError(id);
   if (size > threshold) return { size, binary: true, big: true };
   if (size === 0) {
     return options.loadText
@@ -72,7 +86,7 @@ export async function probeBlob(
       : { size, binary: false, big: false };
   }
   const content = await blobs.load(id);
-  if (!content) throw new Error(`Blob not found: ${id}`);
+  if (!content) throw new BlobNotFoundError(id);
   if (!options.loadText) {
     const head = await readPrefix(content, RawText.BINARY_PROBE_LENGTH);
     return { size, binary: RawText.isBinary(head), big: false };
@@ -87,7 +101,7 @@ async function probeOpened(
   threshold: number,
   options: ProbeBlobOptions,
 ): Promise<BlobProbe> {
-  if (!blob) throw new Error(`Blob not found: ${id}`);
+  if (!blob) throw new BlobNotFoundError(id);
   const { size, bytes } = blob;
   const release = async () => {
     if (!bytes) await blob.content[Symbol.asyncIterator]().return?.();
