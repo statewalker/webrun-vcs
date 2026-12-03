@@ -1144,6 +1144,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
       abbreviate: (id: ObjectId) => this.abbreviateObjectId(id),
       resolveTree: (rev: string) => this.resolveSourceTree(rev),
       checkoutRefOf: (rev: string, id: ObjectId) => this.checkoutRefOf(rev, id),
+      commandRunner: this.mergeDriverCommands,
     };
   }
 

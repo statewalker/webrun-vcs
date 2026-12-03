@@ -83,6 +83,8 @@ import { indexHostOf, indexReadErrorsOf, indexVersionConfigError } from "./comma
 import { loadLegacyRemote } from "./commands/legacy-remotes.js";
 import { type Mailmap, readRepositoryMailmap } from "./commands/mailmap.js";
 import type { MergeBaseGraph } from "./commands/merge-bases.js";
+import { mergeDriverCommandRunnerOf } from "./commands/merge-driver-command.js";
+import type { MergeDriverCommandRunner } from "./commands/merge-drivers.js";
 import type { NotesContext } from "./commands/notes-support.js";
 import { commonGitFileDisplay } from "./commands/object-store/objects-directory.js";
 import { walkTreeDesc } from "./commands/plumbing-shared.js";
@@ -647,6 +649,15 @@ export abstract class GitCommand<T> {
   protected get hooks(): HookSession {
     if (!this.hookSession) this.hookSession = new HookSession(this._workingCopy);
     return this.hookSession;
+  }
+
+  /**
+   * Runs configured merge drivers' commands (`merge.<name>.driver`, git's `ll_ext_merge`)
+   * through {@link hooks}: their output joins the hooks', and without a hook runner a path
+   * is a conflict keeping ours, with a warning.
+   */
+  protected get mergeDriverCommands(): MergeDriverCommandRunner {
+    return mergeDriverCommandRunnerOf(this.hooks);
   }
 
   /**
@@ -1402,6 +1413,7 @@ export abstract class GitCommand<T> {
       worktree,
       blobs: this.blobs,
       objectFormat: this.objectFormat,
+      commandRunner: this.mergeDriverCommands,
     };
     return (await runRerere(host, options)).messages;
   }

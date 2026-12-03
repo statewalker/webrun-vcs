@@ -436,7 +436,7 @@ export class ReplayCommand extends PlumbingCommand {
     const common = {
       style: conflictStyleOf(this.workingCopy),
       ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
-      ...ortConfigOptions(this.workingCopy, worktree),
+      ...ortConfigOptions(this.workingCopy, worktree, { commandRunner: this.mergeDriverCommands }),
     };
     const [ancestorTree, theirsTree, ancestorLabel, theirsLabel] = reverting
       ? [pickTree, parentTree, pickName, `parent of ${pickName}`]
