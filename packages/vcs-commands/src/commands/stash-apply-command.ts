@@ -443,19 +443,23 @@ export class StashApplyCommand extends GitCommand<StashApplyResult> {
     // apply_sparse_checkout before check_updates: the files leaving the checkout (a
     // conflicted path is checked against one of its stages: unlinked unless its file
     // changed, CE_WT_REMOVE)
+    /** The entries coming back into the sparse checkout, written with the merge's files */
+    const reentering: string[] = [];
     if (sparse) {
       const removing = new Set(removes);
-      const unlink = await sparse.leaving(
-        worktree,
-        (p) => {
-          if (removing.has(p)) return undefined;
-          const conflict = conflicts.get(p);
-          if (conflict) return conflict.ours ?? conflict.theirs ?? conflict.base;
-          return merge.result.get(p) ?? index.get(p);
-        },
-        { trust },
-      );
+      const resultOf = (p: string) => {
+        if (removing.has(p)) return undefined;
+        const conflict = conflicts.get(p);
+        if (conflict) return conflict.ours ?? conflict.theirs ?? conflict.base;
+        return merge.result.get(p) ?? index.get(p);
+      };
+      const unlink = await sparse.leaving(worktree, resultOf, { trust });
       await sparse.unlink(worktree, unlink);
+      // ...and those coming back (CE_UPDATE), written in index order with the others (those
+      // the result's plan holds as they are; finish writes any other)
+      for (const [path, entry] of await sparse.reentering(worktree, resultOf)) {
+        if (sameEntry(merge.result.get(path), entry)) reentering.push(path);
+      }
     }
     // core.ignorecase: what verify_clean_subdirectory took as tracked in a directory a file
     // replaces goes with the directory (checkout_entry removes the subtree)
@@ -495,7 +499,7 @@ export class StashApplyCommand extends GitCommand<StashApplyResult> {
       await worktree.remove(path);
       await pruneEmptyParents(worktree, path);
     }
-    const writing = new Set(writes.filter((p) => merge.result.has(p)));
+    const writing = new Set([...writes.filter((p) => merge.result.has(p)), ...reentering]);
     await writeTreeRestorePlan(
       worktree,
       this.blobs,
