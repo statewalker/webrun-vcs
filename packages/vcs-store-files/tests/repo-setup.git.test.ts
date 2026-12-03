@@ -35,6 +35,19 @@ import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
 const nativeGit = spawnSync("git", ["--version"]).status === 0;
 const describeGit = nativeGit && process.platform !== "win32" ? describe : describe.skip;
+/** The native git's minor version (2.<minor>). */
+const nativeMinor = Number(
+  /^git version 2\.(\d+)/.exec(
+    spawnSync("git", ["--version"], { encoding: "utf8" }).stdout ?? "",
+  )?.[1] ?? "0",
+);
+/**
+ * Our rules for the native git where versions differ: 2.56's from 2.56 on (gitfile errors
+ * reworded), else 2.43's. git 2.54 and 2.55 already die on a `.git` link loop but keep the
+ * old wording, which neither set of rules gives: those twins skip there.
+ */
+const compatibility: "2.43" | "2.56" = nativeMinor >= 56 ? "2.56" : "2.43";
+const betweenRules = nativeMinor >= 54 && nativeMinor < 56;
 
 let here = "";
 
@@ -100,7 +113,7 @@ async function ours(cwd: string, over: Record<string, string>): Promise<Setup> {
   const files = createNodeFilesApi({ rootDir: "/" });
   const environment = createNodeGitHostEnvironment({ env: envOf(over), effectiveUid: null });
   try {
-    const s = await setupGitDirectory({ files, cwd, environment });
+    const s = await setupGitDirectory({ files, cwd, environment, compatibility });
     return {
       status: 0,
       gitDir: s.gitDir,
@@ -579,7 +592,10 @@ describeGit("repository setup (t1510, t1501 native twins)", () => {
     await expectSameThroughLinks(join(root, "g"), { GIT_DIR: ".git" });
     // a gitfile named by a link ($GIT_DIR) and a .git link to a gitfile
     symlinkSync("g/.git", join(root, "gitfile-link"));
-    await expectSameThroughLinks(root, { GIT_DIR: "gitfile-link", GIT_WORK_TREE: "g" });
+    // (its relative target read from the link's directory names no repository)
+    if (!betweenRules) {
+      await expectSameThroughLinks(root, { GIT_DIR: "gitfile-link", GIT_WORK_TREE: "g" });
+    }
     mkdirSync(join(root, "h"));
     symlinkSync("../g/.git", join(root, "h", ".git"));
     await expectSameThroughLinks(join(root, "h"), {});
@@ -594,7 +610,15 @@ describeGit("repository setup (t1510, t1501 native twins)", () => {
     symlinkSync(".git", join(root, "loop", ".git"));
     await expectSameThroughLinks(join(root, "d"), {});
     await expectSameThroughLinks(join(root, "d", "sub"), {});
-    await expectSameThroughLinks(join(root, "loop"), {});
+    if (!betweenRules) await expectSameThroughLinks(join(root, "loop"), {});
     await expectSameThroughLinks(root, { GIT_DIR: "d/.git" });
+    // a gitfile (through a link, and directly) naming no repository: 2.43 and 2.5x word it
+    // differently
+    mkdirSync(join(root, "bad", "sub"), { recursive: true });
+    writeFileSync(join(root, "bad", "gitfile"), "gitdir: ../nowhere\n");
+    symlinkSync("gitfile", join(root, "bad", ".git"));
+    if (betweenRules) return;
+    await expectSameThroughLinks(join(root, "bad", "sub"), {});
+    await expectSameThroughLinks(root, { GIT_DIR: "bad/gitfile" });
   });
 });

@@ -208,9 +208,13 @@ async function discoverFrom(options: DiscoverRepositoryOptions): Promise<Discove
   for (;;) {
     const dotGit = joinPath(dir, ".git");
     // read_gitfile_gently's stat(2): a link is followed (a link to a regular file is a
-    // gitfile, to a directory a candidate git directory); a dangling link or a loop is
-    // nothing, and the climb goes on
+    // gitfile, to a directory a candidate git directory); a dangling link is nothing, and
+    // the climb goes on; a loop (ELOOP) too before 2.54, which dies there
+    // (READ_GITFILE_ERR_STAT_FAILED; "2.56" rules)
     const at = await followLinks(files, dotGit);
+    if (at.loop && compatibility !== "2.43") {
+      throw new GitSetupError(`fatal: error reading '${hostPathOf(files, dotGit)}'`);
+    }
     let gitDir: string | undefined;
     let gitfile: string | undefined;
     // the git directory git checks the owner of: the `.git` entry itself (lstat), or the
@@ -220,11 +224,13 @@ async function discoverFrom(options: DiscoverRepositoryOptions): Promise<Discove
       const text = decodeGitPath(await readFile(files, at.path));
       const target = parseGitfile(text);
       if (target === undefined) {
-        throw new Error(`fatal: invalid gitfile format: ${hostPathOf(files, dotGit)}`);
+        throw new GitSetupError(`fatal: invalid gitfile format: ${hostPathOf(files, dotGit)}`);
       }
       const resolved = await gitfileTarget(files, dir, target);
       if (resolved === undefined || !(await isGitDirectory(files, resolved))) {
-        throw new Error(`fatal: not a git repository: ${target}`);
+        throw new GitSetupError(
+          gitfileNotARepository(compatibility, hostPathOf(files, dotGit), target),
+        );
       }
       gitDir = resolved;
       ownedGitDir = resolved;
@@ -390,7 +396,7 @@ export async function setupGitDirectory(
 ): Promise<GitDirectorySetup> {
   const { files, environment } = options;
   const cwd = await physicalPath(files, environment, normalizePath(options.cwd ?? "/"));
-  const paths = new SetupPaths(files, environment);
+  const paths = new SetupPaths(files, environment, options.compatibility ?? "2.56");
   const explicit = options.gitDir ?? environment?.gitDir;
   const workTreeEnv = environment?.workTree;
   let core: Omit<GitDirectorySetup, "commonDir" | "indexFile" | "objectDirectory" | "bare">;
@@ -602,6 +608,7 @@ class SetupPaths {
   constructor(
     readonly files: FilesApi,
     readonly environment: GitHostEnvironment | undefined,
+    readonly compatibility: RepositorySafetyCompatibility = "2.56",
   ) {}
 
   /** `value` (a host path, or relative to the FilesApi directory `dir`) as a FilesApi path */
@@ -656,6 +663,23 @@ class SetupPaths {
       return path;
     }
   }
+}
+
+/**
+ * read_gitfile_error_die's READ_GITFILE_ERR_NOT_A_REPO for the gitfile `path` (as git names
+ * it) holding `target`: before 2.56 the target joined to the gitfile's directory, from 2.56
+ * the gitfile.
+ */
+function gitfileNotARepository(
+  compatibility: RepositorySafetyCompatibility,
+  path: string,
+  target: string,
+): string {
+  if (compatibility !== "2.43")
+    return `fatal: gitfile does not point to a valid repository: ${path}`;
+  const slash = path.lastIndexOf("/");
+  const dir = target.startsWith("/") || slash < 0 ? target : `${path.slice(0, slash + 1)}${target}`;
+  return `fatal: not a git repository: ${dir}`;
 }
 
 /** Whether FilesApi path `path` is `dir` or below it (git's `is_inside_dir`). */
@@ -714,7 +738,7 @@ async function setupExplicit(
         paths.environment?.commonDir,
       ))
     ) {
-      throw new GitSetupError(`fatal: not a git repository: ${target}`);
+      throw new GitSetupError(gitfileNotARepository(paths.compatibility, gitDirValue, target));
     }
     gitfile = gitDir;
     gitDir = await paths.realPath(resolved);
