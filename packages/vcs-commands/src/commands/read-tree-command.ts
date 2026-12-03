@@ -32,6 +32,7 @@ import {
   rewriteIndex,
   switchTrees,
 } from "./merge-support.js";
+import { debugUnpack } from "./read-tree-debug-unpack.js";
 import { resetMerge } from "./sequencer-support.js";
 import { pushSparseWarnings, SparseUnpack, withReentering } from "./sparse-checkout-support.js";
 import { recursesIntoSubmodules, SubmoduleUnpack } from "./submodule-unpack.js";
@@ -58,6 +59,8 @@ export interface ReadTreeResult {
   warnings: string[];
   /** The paths left unmerged (three-way merge stages 1-3) */
   unmerged: string[];
+  /** What git prints on stdout: `--debug-unpack`'s dump (see {@link ReadTreeCommand.setDebugUnpack}) */
+  output?: string[];
 }
 
 const same = (a: CheckedEntry | undefined, b: CheckedEntry | undefined) =>
@@ -208,6 +211,19 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
   }
 
   /** `--no-sparse-checkout`: the sparse-checkout patterns are not applied. */
+  /**
+   * `--debug-unpack`: unpack-trees' traversal dump on stdout ({@link ReadTreeResult.output},
+   * `* unpack mask ...` for each name, `* <n>-way merge` with the stages when merging), with
+   * read-tree's `debug_merge` as the merge: nothing is merged, the index and worktree stay
+   * as they are. With `--prefix` git crashes (a NULL name in `debug_path`): refused here.
+   */
+  setDebugUnpack(debugUnpack: boolean): this {
+    this.checkCallable();
+    this.debugUnpack = debugUnpack;
+    return this;
+  }
+  private debugUnpack = false;
+
   /**
    * `--index-output=<file>`: the resulting index is written to `<file>` instead of the index,
    * which stays as it was; `-u` still updates the worktree. As git's `commit_lock_file_to`:
@@ -427,6 +443,44 @@ export class ReadTreeCommand extends GitCommand<ReadTreeResult> {
       fatal(`${this.update ? "-u" : "-i"} is meaningless without -m, --reset, or --prefix`);
     }
     if (merge && treeIds.length === 0) fatal("you must specify at least one tree to merge");
+    if (this.debugUnpack) {
+      if (prefixSet) {
+        fatal("read-tree --debug-unpack with --prefix is not supported by webrun-vcs");
+      }
+      // debug_merge merges nothing and read-tree writes no index after it
+      const index: { path: string; mode: number; stage: number; objectId: ObjectId }[] = [];
+      if (merge && !this.indexUnreadable) {
+        for await (const e of this.staging.entries()) {
+          if (e.stage !== 0 && this.reset) {
+            // repo_read_index_unmerged: an unmerged path becomes one stage-0 entry, its
+            // first stage's mode, the null id (`--reset` takes an unmerged index)
+            if (index[index.length - 1]?.path === e.path) continue;
+            index.push({
+              path: e.path,
+              mode: e.mode,
+              stage: 0,
+              objectId: this.objectFormat.nullId,
+            });
+            continue;
+          }
+          index.push({ path: e.path, mode: e.mode, stage: e.stage, objectId: e.objectId });
+        }
+      }
+      const trees = this.trees;
+      result.output = await debugUnpack({
+        trees: treeIds,
+        merge,
+        index,
+        loadTree: async (id) => {
+          const entries = [];
+          for await (const e of trees.loadTree(id)) {
+            entries.push({ name: e.name, mode: e.mode, id: e.id });
+          }
+          return entries;
+        },
+      });
+      return result;
+    }
     // every argument checked: the unreadable file is replaced (refused again if the run
     // dies or is a dry run: `call`)
     if (this.indexUnreadable) await this.staging.clear();

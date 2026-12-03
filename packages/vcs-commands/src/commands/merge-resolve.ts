@@ -95,10 +95,6 @@ export async function runGitMergeResolve(
     return giveUp();
   }
   const o = parsed.options;
-  if (o.debugUnpack) {
-    stderr.push("fatal: read-tree --debug-unpack is not supported by webrun-vcs");
-    return giveUp();
-  }
   const readTree = new ReadTreeCommand(workingCopy)
     .shareHooksOf(owner)
     .setCompatibility(compatibility)
@@ -115,10 +111,16 @@ export async function runGitMergeResolve(
   if (o.recurseSubmodules !== undefined) readTree.setRecurseSubmodules(o.recurseSubmodules);
   if (o.superPrefix) readTree.setSuperPrefix(o.superPrefix);
   if (o.indexOutput !== undefined) readTree.setIndexOutput(o.indexOutput);
+  if (o.debugUnpack) readTree.setDebugUnpack(true);
   for (const tree of parsed.trees) readTree.addTree(tree);
   try {
     // `--help` under 2.56: read-tree printed its usage and exits 0, having read nothing
-    if (!parsed.help) stderr.push(...(await readTree.call()).warnings);
+    if (!parsed.help) {
+      const read = await readTree.call();
+      // read-tree's stdout (`--debug-unpack`'s dump) comes before the script's own lines
+      stdout.push(...(read.output ?? []));
+      stderr.push(...read.warnings);
+    }
   } catch (error) {
     if (!(error instanceof GitApiError)) throw error;
     // `--quiet`: unpack-trees reports no refusal (its deaths still print)
