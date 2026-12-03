@@ -97,6 +97,9 @@ import {
   MvCommand,
   NameRevCommand,
   NotesCommands,
+  OplogListCommand,
+  OplogRestoreCommand,
+  OplogSnapshotCommand,
   PackRefsCommand,
   PatchIdCommand,
   PruneCommand,
@@ -2844,6 +2847,48 @@ export class Git implements Disposable {
   stashExport(): StashExportCommand {
     this.checkClosed();
     return new StashExportCommand(this._workingCopy);
+  }
+
+  /**
+   * The operations log's snapshot (no git counterpart, statewalker/webrun-vcs#855): the
+   * repository's refs, index, worktree and operation in progress recorded as a commit on
+   * `refs/oplog`, nothing else changed.
+   *
+   * @example
+   * ```typescript
+   * const { commit } = await git.oplogSnapshot().setOperation("rebase").call();
+   * ```
+   */
+  oplogSnapshot(): OplogSnapshotCommand {
+    this.checkClosed();
+    return new OplogSnapshotCommand(this._workingCopy);
+  }
+
+  /**
+   * Brings an operations-log snapshot back (refs, index, worktree, operation in progress),
+   * after snapshotting the current state so the restore can be undone.
+   *
+   * @example
+   * ```typescript
+   * const { snapshot } = await git.oplogRestore().setSnapshot("refs/oplog~1").call();
+   * ```
+   */
+  oplogRestore(): OplogRestoreCommand {
+    this.checkClosed();
+    return new OplogRestoreCommand(this._workingCopy);
+  }
+
+  /**
+   * The operations log, newest first: each snapshot's commit, time, operation and arguments.
+   *
+   * @example
+   * ```typescript
+   * const entries = await git.oplogList().call();
+   * ```
+   */
+  oplogList(): OplogListCommand {
+    this.checkClosed();
+    return new OplogListCommand(this._workingCopy);
   }
 
   /**

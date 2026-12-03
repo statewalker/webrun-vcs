@@ -195,6 +195,11 @@ Commands resolve identities, configuration, revisions, pathspecs and merges as g
 share engines for what git shares: one merge-ort, one diff pipeline (rename detection, word
 diff, colors, pickaxe), one revision walk, one ref filter, one trailer engine, one rerere.
 
+One feature has no git counterpart: the operations log (`oplogSnapshot`, `oplogRestore`,
+`oplogList`). A snapshot is a commit on `refs/oplog` whose tree holds the refs, the index, the
+worktree and the state of an operation in progress, so native git keeps and checks it as any
+other history; a restore brings it back after snapshotting the state it replaces.
+
 ## The host: `GitHostEnvironment`
 
 Everything that is not portable, and everything git asks of the operating system, comes in
