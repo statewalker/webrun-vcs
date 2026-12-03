@@ -5290,33 +5290,31 @@ export class RebaseCommand extends GitCommand<RebaseResult> {
   }
 
   /**
-   * The text after a pick's id, as git 2.5x's sequencer_make_script writes it: the commit
-   * through `rebase.instructionFormat` (default `# %s`; a format that does not start with
-   * `#` gets `# ` before it), `%h` unabbreviated (its pretty context has abbrev 0), trailing
-   * blanks dropped.
+   * The text after a plain pick's id: {@link instructionText}, except that git 2.43's
+   * sequencer_make_script takes the format as it is (default `%s`, no `# ` added; its
+   * rebase-merges lines have it).
    */
-  /**
-   * The text after a plain pick's id: {@link instructionText}, without the `# ` git 2.43's
-   * sequencer_make_script never put before a pick's subject (its merges' lines have it).
-   */
-  private async pickText(id: ObjectId): Promise<string> {
-    const text = await this.instructionText(id);
-    return (this.compatibility ?? this.hooks.compatibility) === "2.43" && text.startsWith("# ")
-      ? text.slice(2)
-      : text;
+  private pickText(id: ObjectId): Promise<string> {
+    return this.instructionText(id, (this.compatibility ?? this.hooks.compatibility) !== "2.43");
   }
 
-  private async instructionText(id: ObjectId): Promise<string> {
+  /**
+   * The text after a pick's id, as git 2.5x's sequencer_make_script writes it: the commit
+   * through `rebase.instructionFormat` (default `# %s`; a format that does not start with
+   * `#` gets `# ` before it; `hashed` false: neither), `%h` unabbreviated (its pretty
+   * context has abbrev 0), trailing blanks dropped.
+   */
+  private async instructionText(id: ObjectId, hashed = true): Promise<string> {
     let format = configValue(this.workingCopy, "rebase.instructionFormat") ?? "";
-    if (format === "") format = "# %s";
-    if (!format.startsWith("#")) format = `# ${format}`;
-    if (format === "# %s") {
+    if (format === "") format = hashed ? "# %s" : "%s";
+    if (hashed && !format.startsWith("#")) format = `# ${format}`;
+    if (format === "# %s" || format === "%s") {
       let subject = this.subjects.get(id);
       if (subject === undefined) {
         subject = subjectOf((await this.commits.load(id))?.message ?? "");
         this.subjects.set(id, subject);
       }
-      return `# ${subject}`;
+      return format === "%s" ? subject : `# ${subject}`;
     }
     const commit = await this.commits.load(id);
     if (!commit) return format;
