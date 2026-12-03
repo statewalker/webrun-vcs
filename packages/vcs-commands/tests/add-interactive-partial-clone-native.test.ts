@@ -149,6 +149,17 @@ describeGit("add -i reads each blob on its own in a partial clone (#822)", () =>
     },
   );
 
+  // a `diff` attribute answers "text" without probing the blob: the read itself must die
+  it.runIf(nativeIs25x)("with a diff attribute too, fatal: unable to read <id>", async () => {
+    const dir = unknownBlobClone("a");
+    for (const d of [dir, join(root, "a-ours")]) sh(d, "printf 'd/* diff\\n' >.gitattributes");
+    const native = nativeAddI(dir, ["1", "q"], { GIT_NO_LAZY_FETCH: "1" });
+    const ours = await oursAddI("a-ours", ["1", "q"], { GIT_NO_LAZY_FETCH: "1" });
+    expect(native.exitCode).toBe(128);
+    expect(native.stderr).toBe(`fatal: unable to read ${"1".repeat(40)}\n`);
+    expect({ ...ours, fetches: undefined }).toEqual({ ...native, fetches: undefined });
+  });
+
   it("one lazy fetch per absent blob, as native add -i (status, then quit)", async () => {
     const dir = twoChangedPathsClone("c");
     const r = spawnSync(
