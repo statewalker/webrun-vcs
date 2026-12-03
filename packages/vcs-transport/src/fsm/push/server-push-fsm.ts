@@ -721,11 +721,15 @@ export const serverPushHandlers = new Map<string, FsmStateHandler<ProcessContext
         // One analysis for the push: the shallow commits are grafts (git's shallow file), each
         // ref's verdict is read off the new history without walking again
         // in a repository with a promisor remote, git's rev-list runs with
-        // --exclude-promisor-objects: absent promisor objects are not missing
+        // --exclude-promisor-objects: absent promisor objects are not missing, a promisor
+        // pack's objects are uninteresting (and a push of tips all held there needs no walk:
+        // check_connected_promisor)
         const isPromisorObject = repository.isPromisorObject?.bind(repository);
+        const inPromisorPack = repository.isInPromisorPack?.bind(repository);
         const conn = new PushConnectivity(repository, known, {
           shallow: theirs,
           ...(isPromisorObject ? { isPromisorObject } : {}),
+          ...(isPromisorObject && inPromisorPack ? { inPromisorPack } : {}),
         });
         await conn.analyze(tips);
         // git's check_connected runs rev-list with --progress, whose "Checking connectivity"
