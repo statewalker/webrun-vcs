@@ -59,8 +59,6 @@ own README files, rendered at build time (`src/lib/docs.ts`, loaded as the `repo
 `src/lib/docs.ts`, and to the `paths` filters of `.github/workflows/site.yml` if it is outside
 the ones listed there.
 
-The older Observable Framework site in `docs/` (GitHub Pages, `deploy-docs.yml`) is unchanged.
-
 ## Publishing
 
 `.github/workflows/site.yml` builds the site on every pull request that touches it (or the
