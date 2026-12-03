@@ -916,6 +916,10 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
                 return true;
               }
             : undefined;
+        // create_pack_file's --progress: pack-objects' phases go to band 2 as written
+        const relayProgress =
+          !(req?.noProgress ?? false) && !hook && ctx.state.capabilities.has("side-band-64k");
+        let progressBuffer = "";
         let packStream: AsyncIterable<Uint8Array> = configDeath
           ? failingStream(configDeath)
           : hook
@@ -940,6 +944,15 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
                 (chunk) => void ctx.transport.writeSideband(2, chunk).catch(() => {}),
               )
             : ctx.repository.exportPack(wants, haves, {
+                // pack-objects' --progress (unless no-progress), relayed on band 2
+                ...(relayProgress
+                  ? {
+                      onProgressText: (text: string) => {
+                        progressBuffer += text;
+                      },
+                      ...(ctx.config.uploadPackBefore245 ? { progressBefore244: true } : {}),
+                    }
+                  : {}),
                 thin,
                 ofsDelta: req?.ofsDeltas ?? false,
                 includeTag: req?.includeTags,
@@ -1002,7 +1015,12 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
         // server): keep-alives until the first byte, an error on band 3 after it
         const sent = await sendPackStream(ctx.transport, packStream, {
           sideband: ctx.state.capabilities.has("side-band-64k"),
-          progress: false,
+          progress: relayProgress,
+          progressText: () => {
+            const text = progressBuffer;
+            progressBuffer = "";
+            return text;
+          },
           keepAliveMs: ctx.config.keepAliveMs,
         });
         if (sent.ok) {

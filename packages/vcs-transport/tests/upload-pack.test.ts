@@ -1053,10 +1053,15 @@ describe("Upload-Pack: Packfile Generation", () => {
 
     await runHandler("SEND_PACK", ctx);
 
-    // Channel 2 is used for progress
+    // Channel 2 carries pack-objects' progress text as it is written
     const sidebandCalls = transport.writeSideband.mock.calls;
-    const progressCalls = sidebandCalls.filter((call: unknown[]) => call[0] === 2);
-    expect(progressCalls.length).toBeGreaterThan(0);
+    const progress = sidebandCalls
+      .filter((call: unknown[]) => call[0] === 2)
+      .map((call: unknown[]) => new TextDecoder().decode(call[1] as Uint8Array))
+      .join("");
+    expect(progress).toBe(
+      "Enumerating objects: 1, done.\nTotal 1 (delta 0), reused 0 (delta 0), pack-reused 0 (from 0)\n",
+    );
   });
 
   it("should suppress progress when no-progress capability set", async () => {
