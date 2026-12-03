@@ -40,6 +40,12 @@ export interface SendPackStreamOptions {
   /** Send progress on band 2 (side-band only; off when the client sent `no-progress`). */
   progress?: boolean;
   /**
+   * The progress text written since the last call (pack-objects' phases and its `Total` line,
+   * `ExportPackOptions.onProgressText`): sent on band 2 as it comes, before each band-1 frame,
+   * on a keep-alive tick and before the final flush, when `progress` is on
+   */
+  progressText?: () => string;
+  /**
    * Keep-alive interval until the first pack byte, side-band only (0: none). Default 5000.
    * After it, a partial frame is sent when the pack source gives nothing for this long.
    */
@@ -105,14 +111,16 @@ export async function sendPackStream(
   const frame = new Uint8Array(maxPayload);
   let fill = 0;
   let bytes = 0;
-  let sent = 0;
+  // upload-pack relays pack-objects' stderr as it comes: whatever was written so far
+  const sendProgress = async () => {
+    if (!options.progress || !options.progressText) return;
+    const text = options.progressText();
+    if (text) await transport.writeSideband(2, textEncoder.encode(text));
+  };
   const sendFrame = async (data: Uint8Array) => {
+    await sendProgress();
     // writeSideband copies the payload into the packet: the frame buffer can be refilled
     await transport.writeSideband(1, data);
-    sent += data.length;
-    if (options.progress) {
-      await transport.writeSideband(2, textEncoder.encode(`Sending objects: ${sent}\r`));
-    }
   };
   const flushFrame = async () => {
     if (fill === 0) return;
@@ -139,9 +147,10 @@ export async function sendPackStream(
 
   const it = pack[Symbol.asyncIterator]();
   try {
-    let result = await firstChunk(it.next(), keepAliveMs, () =>
-      transport.writePktLine(KEEP_ALIVE_PAYLOAD),
-    );
+    let result = await firstChunk(it.next(), keepAliveMs, async () => {
+      await sendProgress();
+      await transport.writePktLine(KEEP_ALIVE_PAYLOAD);
+    });
     while (!result.done) {
       bytes += result.value.length;
       await append(result.value);
@@ -149,6 +158,7 @@ export async function sendPackStream(
       result = await firstChunk(it.next(), keepAliveMs, flushFrame);
     }
     await flushFrame();
+    await sendProgress();
     await transport.writeFlush();
     return { ok: true, bytes };
   } catch (error) {
@@ -156,6 +166,8 @@ export async function sendPackStream(
     // Not awaited: a read still pending (keep-alive path) settles first, then it closes.
     void Promise.resolve(it.return?.())?.catch(() => {});
     try {
+      // what pack-objects had written before it died goes first
+      await sendProgress();
       if (error instanceof PackObjectsError) {
         // create_pack_file: pack-objects' stderr (its warnings, then its death) on the
         // progress band, then the abort

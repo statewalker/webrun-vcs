@@ -103,3 +103,63 @@ export async function withProgress<T>(
   task.stop();
   return result;
 }
+
+/** git's `term_columns` when stderr is no terminal and `COLUMNS` is unset. */
+const PROGRESS_COLUMNS = 80;
+
+/**
+ * A monitor writing each phase as git's progress.c writes it when stderr is no terminal:
+ * with a total, `<phase>: <percent>% (<done>/<total>)\r` each time the percentage changes
+ * (`%3u%%`), then `<phase>: 100% (<done>/<total>), done.\n`; without one, only the final
+ * `<phase>: <done>, done.\n` (git's other updates come from a one-second timer). A line longer
+ * than 80 columns is split as git splits it (the title on a line of its own). What git's
+ * upload-pack relays of pack-objects' `--progress` on side band 2.
+ *
+ * @example
+ * ```typescript
+ * let text = "";
+ * const monitor = progressText((t) => (text += t));
+ * const task = startProgress(monitor, "Counting objects", 2);
+ * task.update(1); task.update(2); task.stop();
+ * // "Counting objects:  50% (1/2)\rCounting objects: 100% (2/2)\r" +
+ * // "Counting objects: 100% (2/2), done.\n"
+ * ```
+ */
+export function progressText(write: (text: string) => void): ProgressMonitor {
+  let phase: string | undefined;
+  let lastPercent = -1;
+  let lastCounters = 0;
+  let split = false;
+  return ({ phase: title, done, total, finished }) => {
+    if (title !== phase) {
+      phase = title;
+      lastPercent = -1;
+      lastCounters = 0;
+      split = false;
+    }
+    let counters: string;
+    if (total !== undefined && total > 0) {
+      const percent = Math.floor((done * 100) / total);
+      if (percent === lastPercent && !finished) return;
+      lastPercent = percent;
+      counters = `${String(percent).padStart(3)}% (${done}/${total})`;
+    } else {
+      // without a total only the final (forced) update shows
+      if (!finished) return;
+      counters = String(done);
+    }
+    const eol = finished ? ", done.\n" : "\r";
+    const clear = counters.length < lastCounters ? lastCounters - counters.length + 1 : 0;
+    lastCounters = counters.length;
+    const padded = eol.padStart(clear);
+    if (split) {
+      write(`  ${counters}${padded}`);
+    } else if (!finished && PROGRESS_COLUMNS < title.length + counters.length + 2) {
+      const fill = title.length + 1 < PROGRESS_COLUMNS ? PROGRESS_COLUMNS - title.length - 1 : 0;
+      write(`${title}:${" ".repeat(fill)}\n  ${counters}${eol}`);
+      split = true;
+    } else {
+      write(`${title}: ${counters}${padded}`);
+    }
+  };
+}

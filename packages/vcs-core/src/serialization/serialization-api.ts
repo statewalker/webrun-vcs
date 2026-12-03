@@ -15,6 +15,7 @@ import type { ProgressMonitor } from "@statewalker/vcs-utils";
 import type { ObjectId } from "../common/id/index.js";
 import type { ObjectQuarantine } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
+import type { WrittenPackEntry } from "../pack/index.js";
 import type { ResolvedObjectFilter } from "../pack/object-filter/index.js";
 import type { PackEntryInfo } from "../pack/unpack-objects.js";
 
@@ -110,6 +111,13 @@ export interface PackOptions {
  * Options for exporting the objects between wants and haves
  */
 export interface ExportOptions extends PackOptions {
+  /**
+   * pack-objects' `--progress`: "Enumerating objects" while the objects are listed (no
+   * total), then `writePack`'s "Counting objects" and "Compressing objects"
+   */
+  progress?: ProgressMonitor;
+  /** Called for each entry written (its kind and whether it was copied as stored) */
+  onEntry?: (entry: WrittenPackEntry) => void;
   /** A thin pack: deltas against objects the receiver has, not sent (default: false) */
   thinPack?: boolean;
   /**

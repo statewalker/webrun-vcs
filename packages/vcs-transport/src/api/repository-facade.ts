@@ -150,6 +150,15 @@ export interface ExportPackOptions {
    * lacks are left out instead of failing the pack (nor fetched)
    */
   missingAllowPromisor?: boolean;
+  /**
+   * pack-objects' `--progress` as upload-pack relays it on side band 2: the text of its
+   * phases ("Enumerating objects", "Counting objects", "Compressing objects", as progress.c
+   * writes them) and its `Total N (delta D), reused R (delta RD), pack-reused P` line once the
+   * pack is written, each piece as it is written
+   */
+  onProgressText?: (text: string) => void;
+  /** git 2.43's `Total` line, without git 2.44's ` (from M)` (default: with it) */
+  progressBefore244?: boolean;
 }
 
 /**
