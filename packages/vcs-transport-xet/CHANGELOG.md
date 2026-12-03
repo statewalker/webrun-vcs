@@ -1,5 +1,18 @@
 # @statewalker/vcs-transport-xet
 
+## 0.12.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-transport-lfs crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies
+  - @statewalker/vcs-transport-lfs@0.12.0
+
 ## 0.11.2
 
 ### Patch Changes
