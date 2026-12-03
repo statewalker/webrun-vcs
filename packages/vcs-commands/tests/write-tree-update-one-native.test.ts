@@ -297,3 +297,83 @@ git commit -q -m one`,
     );
   });
 });
+
+/**
+ * git's fetch_objects warns `lazy fetching disabled` once per process, that is once per
+ * command run here, not once per working copy (statewalker/webrun-vcs#787): runs on one `Git`
+ * each warn as native git's processes do, and one run warns once however many fetches it
+ * refuses. GIT_NO_LAZY_FETCH is 2.45+.
+ */
+describe("the lazy-fetch warning is given once per command run", () => {
+  const WARNING = "warning: lazy fetching disabled; some objects may not be available";
+  /** The #768 setup: a clone whose index names an object no promisor pack names. */
+  function setup(name: string): string {
+    sh(
+      root,
+      `git init -q -b main src
+cd src
+mkdir d
+echo x >d/x
+git add .
+git commit -q -m one
+git config uploadpack.allowFilter true
+cd ..
+git clone -q --filter=blob:none "file://${root}/src" ${name}
+cd ${name}
+git update-index --add --cacheinfo 100644,${"1".repeat(40)},d/new`,
+    );
+    return join(root, name);
+  }
+
+  const native = (dir: string, args: string[]) => {
+    const r = spawnSync("git", args, {
+      cwd: dir,
+      env: env({ GIT_NO_LAZY_FETCH: "1" }),
+      encoding: "utf8",
+    });
+    return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr };
+  };
+
+  it.runIf(nativeIs25x)("two write-tree runs on one Git both warn", async () => {
+    const dir = setup("a");
+    execFileSync("cp", ["-a", dir, join(root, "a-ours")]);
+    const first = native(dir, ["write-tree"]);
+    const second = native(dir, ["write-tree"]);
+    const git = await openOursGc(root, root, "a-ours", env({ GIT_NO_LAZY_FETCH: "1" }));
+    expect(await git.writeTree().call()).toEqual(first);
+    expect(await git.writeTree().call()).toEqual(second);
+    expect(second.stderr.split("\n")[0]).toBe(WARNING);
+  });
+
+  // write-tree is the one command printing the promisor's warnings yet: the diff's run is
+  // checked on the store's promisor, where a refused fetch records its warning
+  it.runIf(nativeIs25x)("another command after a refused write-tree warns too", async () => {
+    const dir = setup("b");
+    execFileSync("cp", ["-a", dir, join(root, "b-ours")]);
+    const writeTree = native(dir, ["write-tree"]);
+    const diff = native(dir, ["diff", "--cached"]);
+    expect(diff.stderr.split("\n")[0]).toBe(WARNING);
+    const git = await openOursGc(root, root, "b-ours", env({ GIT_NO_LAZY_FETCH: "1" }));
+    expect(await git.writeTree().call()).toEqual(writeTree);
+    const promisor = git.workingCopy.history.objects?.promisor;
+    const before = promisor?.warnings.length ?? 0;
+    await git
+      .diff()
+      .setCached(true)
+      .callText("patch")
+      .catch(() => undefined);
+    expect(promisor?.warnings.slice(before)).toEqual([WARNING]);
+  });
+
+  it.runIf(nativeIs25x)("one run refusing several fetches warns once", async () => {
+    const dir = setup("c");
+    // a second entry no promisor pack names, below another directory: two refused fetches
+    sh(dir, `git update-index --add --cacheinfo 100644,${"2".repeat(40)},e/new`);
+    execFileSync("cp", ["-a", dir, join(root, "c-ours")]);
+    const first = native(dir, ["write-tree"]);
+    const git = await openOursGc(root, root, "c-ours", env({ GIT_NO_LAZY_FETCH: "1" }));
+    const ours = await git.writeTree().call();
+    expect(ours).toEqual(first);
+    expect(ours.stderr.split(WARNING).length - 1).toBe(1);
+  });
+});
