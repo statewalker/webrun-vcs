@@ -196,7 +196,8 @@ export function createPromisorFetcher(
     options.compatibility ?? hostEnvironmentOf(workingCopy)?.hookRunner?.compatibility ?? "2.56";
   const noLazyFetch = () =>
     compatibilityOf() !== "2.43" && hostEnvironmentOf(workingCopy)?.noLazyFetch === true;
-  // git's fetch_objects warns once per process: once per outermost command run here
+  // git's fetch_objects warns once per process: once per outermost command run here (runs
+  // that overlap in time on one working copy share the fetcher, so they count as one)
   let warned = false;
   let runs = 0;
   const promisor = () => workingCopy.history.objects?.promisor;
