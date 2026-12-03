@@ -16,6 +16,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -708,6 +709,53 @@ describeGit("the corrupt bare index's path as git's setup spells it", () => {
         writeFileSync(join(dir, "w", ".git"), "gitdir: ../bare.git\n");
       },
     },
+    // statewalker/webrun-vcs#800: through symbolic links, $GIT_DIR keeps its spelling, a
+    // discovered `.git` link is `.git` at the top and the real path once discovery climbed
+    {
+      title: "GIT_DIR=l.git, a link to the bare repository",
+      cwd: ".",
+      env: () => ({ GIT_DIR: "l.git" }),
+      prepare: (dir) => symlinkSync("bare.git", join(dir, "l.git")),
+    },
+    {
+      title: "GIT_DIR=../l.git (a link) from a subdirectory",
+      cwd: "n",
+      env: () => ({ GIT_DIR: "../l.git" }),
+      prepare: (dir) => {
+        mkdirSync(join(dir, "n"));
+        symlinkSync("bare.git", join(dir, "l.git"));
+      },
+    },
+    {
+      title: "a .git link to a core.bare .git, at the top",
+      cwd: "m",
+      env: () => ({}),
+      prepare: (dir) => {
+        dotGitBare(dir);
+        mkdirSync(join(dir, "m", "sub"), { recursive: true });
+        symlinkSync("../n/.git", join(dir, "m", ".git"));
+      },
+    },
+    {
+      title: "a .git link to a core.bare .git, from sub/",
+      cwd: "m/sub",
+      env: () => ({}),
+      prepare: (dir) => {
+        dotGitBare(dir);
+        mkdirSync(join(dir, "m", "sub"), { recursive: true });
+        symlinkSync("../n/.git", join(dir, "m", ".git"));
+      },
+    },
+    {
+      title: "a gitfile naming a link to the bare repository",
+      cwd: "w",
+      env: () => ({}),
+      prepare: (dir) => {
+        mkdirSync(join(dir, "w"));
+        symlinkSync("bare.git", join(dir, "l.git"));
+        writeFileSync(join(dir, "w", ".git"), "gitdir: ../l.git\n");
+      },
+    },
   ];
 
   for (const setup of setups) {
@@ -740,6 +788,46 @@ describeGit("the corrupt bare index's path as git's setup spells it", () => {
       expect(outcomes.native?.status).toBe(128);
     });
   }
+
+  // statewalker/webrun-vcs#800: commands that do not read the index give native's output
+  // through the same links, the corrupt index notwithstanding
+  for (const setup of setups.filter((s) => /link/.test(s.title))) {
+    it(`rev-parse HEAD and rev-list --count HEAD: ${setup.title}`, async () => {
+      const fixtureDir = fixture();
+      const outcomes: Record<string, Outcome[]> = {};
+      for (const side of ["native", "ours"] as const) {
+        const dir = `${fixtureDir}-${side}`;
+        execFileSync("cp", ["-a", fixtureDir, dir]);
+        writeFileSync(join(dir, "bare.git", "index"), "garbage\n");
+        setup.prepare?.(dir);
+        const cwd = join(dir, setup.cwd);
+        const vars = setup.env(dir);
+        if (side === "native") {
+          outcomes[side] = [
+            run(cwd, ["rev-parse", "HEAD"], vars),
+            run(cwd, ["rev-list", "--count", "HEAD"], vars),
+          ];
+        } else {
+          const { git } = await openOursFromEnvironment(root, cwd, vars);
+          const parsed = await git.revParse().addArgument("HEAD").call();
+          let count = 0;
+          for await (const _ of await git.log().call()) count++;
+          outcomes[side] = [
+            { status: 0, stdout: parsed.lines.map((l) => `${l}\n`).join(""), stderr: "" },
+            { status: 0, stdout: `${count}\n`, stderr: "" },
+          ];
+        }
+      }
+      expect(outcomes.ours).toEqual(outcomes.native);
+      expect(outcomes.native?.[1]).toEqual({ status: 0, stdout: "2\n", stderr: "" });
+    });
+  }
+
+  // A `.git` link to a non-bare repository's `.git`: setup follows it (vcs-store-files'
+  // repo-setup twins), but opening a working copy over a corrupt index still fails as a
+  // whole, where git dies only in the commands reading it (`fatal: .git/index: ...`):
+  // statewalker/webrun-vcs#803
+  it.todo("a .git link to a non-bare .git with a corrupt index: status dies, log succeeds");
 });
 
 // statewalker/webrun-vcs#803: a corrupt index never fails the opening of a repository, with
