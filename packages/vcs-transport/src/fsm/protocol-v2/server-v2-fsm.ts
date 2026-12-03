@@ -1139,7 +1139,7 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
         // git's packet_writer_error, then it dies: no newline, no flush; on band 3 (without
         // `ERR `) once the fetch asked for sideband-all
         if ((ctx.state as ServerV2State).fetchRequest?.sidebandAll) {
-          await ctx.transport.writeSideband(3, textEncoder.encode(errorMsg));
+          await ctx.transport.writeSideband(3, encodeGitPath(errorMsg));
         } else {
           await writeRaw(ctx, `ERR ${errorMsg}`);
         }
@@ -1197,8 +1197,6 @@ const V2_COMMANDS = new Set(["ls-refs", "fetch", "object-info", "bundle-uri"]);
 
 /** Object formats git knows (`object-format=` of a request). */
 const KNOWN_OBJECT_FORMATS = new Set(["sha1", "sha256"]);
-
-const textEncoder = new TextEncoder();
 
 /** The next argument line of the current command (a flush READ_COMMAND already read counts). */
 /** A pack stream that fails at once (pack-objects dying before it writes anything). */
