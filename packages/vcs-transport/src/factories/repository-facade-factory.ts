@@ -25,7 +25,9 @@ import {
   type SparseFilterMatcher,
   type SymbolicRef,
   TreeDepthError,
+  type WrittenPackEntry,
 } from "@statewalker/vcs-core";
+import { type ProgressMonitor, progressText } from "@statewalker/vcs-utils";
 import type {
   CommitGraphInfo,
   ExportPackOptions,
@@ -256,8 +258,34 @@ function createRepositoryFacadeFromHistory(
       const excludeObjects = options?.missingAllowPromisor
         ? await absentPromisorObjects(history)
         : [];
+      // pack-objects' --progress: its phases, then its Total line (written, written as deltas,
+      // reused, reused deltas; no verbatim pack reuse here)
+      const write = options?.onProgressText;
+      const total = { written: 0, delta: 0, reused: 0, reusedDelta: 0 };
+      const progress = write
+        ? {
+            // a pack written to stdout shows no "Writing objects" (progress > pack_to_stdout:
+            // only under --all-progress)
+            progress: (
+              (render: ProgressMonitor): ProgressMonitor =>
+              (update) => {
+                if (update.phase !== "Writing objects") render(update);
+              }
+            )(progressText(write)),
+            onEntry: (entry: WrittenPackEntry) => {
+              const delta = entry.kind > 4;
+              total.written++;
+              if (delta) total.delta++;
+              if (entry.reused) {
+                total.reused++;
+                if (delta) total.reusedDelta++;
+              }
+            },
+          }
+        : {};
       // listObjects + writePack: streamed, stored entries reused, deltas searched
       const pack = serialization.exportPack(wants, exclude, {
+        ...progress,
         ...(excludeObjects.length > 0 ? { excludeObjects } : {}),
         ...(filter ? { filter } : {}),
         ...(maxTreeDepth !== undefined ? { maxTreeDepth } : {}),
@@ -272,6 +300,10 @@ function createRepositoryFacadeFromHistory(
       });
       try {
         yield* pack;
+        write?.(
+          `Total ${total.written} (delta ${total.delta}), reused ${total.reused} (delta ` +
+            `${total.reusedDelta}), pack-reused 0${options?.progressBefore244 ? "" : " (from 0)"}\n`,
+        );
       } catch (error) {
         // the walk dies before any pack byte (it lists everything first): pack-objects' death
         if (error instanceof TreeDepthError) throw new PackObjectsError(error.message);

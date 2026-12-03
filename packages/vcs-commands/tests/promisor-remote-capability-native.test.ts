@@ -1154,8 +1154,15 @@ describeGit("promisor-remote capability (t5710) against native git", () => {
             status = 1;
             failure = error instanceof Error ? error.message.split("\n") : [];
           }
-          // pack-objects' stderr on the progress band, then what the local transport printed
-          fatal = [...progress, ...failure];
+          // pack-objects' stderr on the progress band, then what the local transport printed;
+          // its --progress phases left out (native's `pull -q` asks for no-progress, ours asks
+          // for progress to read the band)
+          fatal = [
+            ...progress.filter(
+              (m) => !/^(Enumerating|Counting|Compressing) objects|^Total /.test(m),
+            ),
+            ...failure,
+          ];
         }
         return {
           status,
