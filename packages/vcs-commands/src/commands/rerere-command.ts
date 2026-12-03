@@ -191,6 +191,7 @@ export class RerereCommand extends GitCommand<PlumbingTextOutput> {
       worktree,
       blobs: this.blobs,
       objectFormat: this.objectFormat,
+      commandRunner: this.mergeDriverCommands,
     };
   }
 }
