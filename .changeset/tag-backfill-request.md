@@ -1,0 +1,6 @@
+---
+"@statewalker/vcs-transport": patch
+"@statewalker/vcs-commands": patch
+---
+
+The fetch's tag backfill round follows git's `backfill_tags` (statewalker/webrun-vcs#786). It asks for no `include-tag` (v0 and v2, stateful and over smart HTTP), wants each sought tag at the id the round's own listing gives (fetch-pack's `filter_refs`: a tag that moved between the two connections is wanted at its new id, one that went is not wanted), and skips only the tags COMPLETE by the refs stored by then (git 2.5x's one transaction stores none, so a lightweight tag of a fetched commit is wanted too). A stateful v2 connection is reopened for the round, as git closes its builtin transport after each fetch. A sought tag whose object still did not come fails the fetch with rev-list's `fatal: bad object <id>` and `did not send all necessary objects` (new `FetchClientResult.backfillCheckLines`), the first round's refs and FETCH_HEAD lines still written unless `--atomic`, with git 2.43's and 2.5x's line order. v0 requests now carry find_common's capabilities in its order, `deepen-since`/`deepen-not` whenever the server advertises them, and `no-done` over stateless smart HTTP (the exchange then ends at the server's `ready` without a `done`).
