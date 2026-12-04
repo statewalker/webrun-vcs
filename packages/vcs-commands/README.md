@@ -84,10 +84,11 @@ console.log((await git.status().call()).isClean());
 | Commits | `commit()`, `log()`, `show()`, `reflog()`, `blame()`, `shortlog()`, `notes(ref?)` |
 | Branches | `branchCreate()`, `branchDelete()`, `branchList()`, `branchRename()`, `branchCopy()`, `branchSetUpstream()`, `branchUnsetUpstream()`, `branchShowCurrent()`, `branchEditDescription()`, `checkout()`, `switch()`, `showBranch()` |
 | Tags | `tag()`, `tagDelete()`, `tagList()`, `verifyTag()`, `mktag()` |
-| Merging and rewriting | `reset()`, `merge()`, `mergeBase()`, `mergeTree()`, `rebase()`, `cherryPick()`, `revert()`, `replay()`, `rerere()`, `fmtMergeMsg()`, `replace()`, `historyReword()`, `historySplit()`, `historyDrop()`, `historyFixup()`, `historySquash()` |
+| Merging and rewriting | `reset()`, `merge()`, `mergeBase()`, `mergeTree()`, `rebase()`, `cherryPick()`, `revert()`, `replay()`, `conflictResolve()`, `rerere()`, `fmtMergeMsg()`, `replace()`, `historyReword()`, `historySplit()`, `historyDrop()`, `historyFixup()`, `historySquash()`, `hunkDependencies()`, `absorb()` |
 | Patches | `diff()`, `apply()`, `am()`, `formatPatch()`, `rangeDiff()`, `cherry()`, `patchId()`, `requestPull()` |
 | Bisect | `bisect()`, `bisectStart()`, `bisectState(term)`, `bisectSkip()`, `bisectNext()`, `bisectReset()`, `bisectTerms()`, `bisectLog()`, `bisectReplay()`, `bisectRun()` |
 | Stash | `stashCreate()`, `stashApply()`, `stashPop()`, `stashDrop()`, `stashList()`, `stashShow()`, `stashBranch()`, `stashStore()`, `stashExport()`, `stashImport()` |
+| Operations log | `oplogSnapshot()`, `oplogRestore()`, `oplogList()` (no git counterpart) |
 | Worktrees | `worktreeAdd()`, `worktreeList()`, `worktreePrune()`, `worktreeLock()`, `worktreeUnlock()`, `worktreeRemove()`, `worktreeMove()`, `worktreeRepair()` |
 | Submodules | `submoduleAdd()`, `submoduleUpdate()`, `submoduleStatus()`, `submoduleInit()`, `submoduleDeinit()`, `submoduleAbsorbGitDirs()`, `submoduleSync()`, `submoduleSetUrl()`, `submoduleSetBranch()`, `submoduleForeach()`, `submoduleSummary()` |
 | Inspection | `revParse()`, `revList()`, `describe()`, `nameRev()`, `grep()`, `lastModified()`, `forEachRef()`, `showRef()`, `lsTree()`, `lsFiles()`, `catFile()`, `checkIgnore()`, `checkAttr()`, `checkMailmap()`, `checkRefFormat()`, `formatRev()`, `repoInfo()`, `repoStructure()`, `verifyCommit()`, `var()`, `column()`, `stripspace()`, `urlParse()`, `interpretTrailers()` |
@@ -241,6 +242,74 @@ await git.cherryPick().include(commitId).call();
 await git.revert().include(commitId).setNoCommit(true).call();
 ```
 
+### Replays that keep conflicts (GitButler's format)
+
+```typescript
+// a conflicting pick no longer stops the replay: it is written as a conflicted commit
+const replay = git.replay().setConflicts("keep").setOnto("main").addRevision("main..topic");
+await replay.call(); // exitCode 0; topic moved in one ref transaction
+replay.getConflictedCommits(); // [{ original, replayed, entries }]
+
+// later, without a checkout: list the paths, pick a side (or a blob) per path
+const { paths } = await git.conflictResolve().setCommit("topic~1").callList();
+const result = await git
+  .conflictResolve()
+  .setCommit("topic~1")
+  .resolve("a.txt", "theirs") // "ours" | "theirs" | "base" | { blob, mode? }
+  .call();
+// result.resolved: true once no path is left; the descendants are replayed onto
+// result.commit and the branches move in one transaction
+
+await git.push().setRefSpecs("topic").call(); // refused: ConflictedCommitPushError
+await git.push().setRefSpecs("topic").setAllowConflicted(true).call(); // explicit
+```
+
+git has no such mode: `git replay` exits 1 on a conflict and moves no ref, which stays the
+default (`setConflicts("stop")`). With `setConflicts("keep")` a conflicting commit is written in
+[GitButler's conflicted-commit format](https://github.com/gitbutlerapp/gitbutler/blob/989c470dbb96756c7cf392d296b4eeae49614c89/crates/but-core/src/commit/conflict.rs)
+(`crates/but-core/src/commit/conflict.rs` and `mod.rs` at commit 989c470), so GitButler and
+this library read each other's commits:
+
+- a `gitbutler-conflicted <n>` commit header (`n` conflicted paths), `[conflict] ` before the
+  subject and a multi-line `GitButler-Conflict:` trailer after the other trailers; the author,
+  the rest of the message and other headers are the original's;
+- a tree holding the auto-resolved files at the top level (merge-ort's result with conflicting
+  hunks taken from our side, `-X ours`), plus `.conflict-side-0` (our tree: the new base),
+  `.conflict-side-1` (their tree: the commit replayed), `.conflict-base-0` (the base: its
+  parent's tree), `.auto-resolution` (the auto-resolved tree) and `.conflict-files` (TOML:
+  `ancestorEntries`, `ourEntries`, `theirEntries`, the paths of index stages 1, 2 and 3).
+
+The three trees hold what `git merge-tree --write-tree` stages for the same merge, and native
+git reads every object (`git fsck --strict`). Descendants are replayed onto the auto-resolution
+(and may be conflicted in turn); a conflicted commit replayed again merges its own sides, and
+loses its marks when that merge is clean. `conflictResolve()` takes each path from a side,
+the base or a blob, as `git checkout --ours|--theirs`, `git show :1:<path>` or an edited file
+and `git add` would in a checkout (a side's entry is its index stage, from the merge made again,
+so a rename's or a directory/file conflict's stage from another path is taken as git takes it;
+a side with no stage at the path removes it, as `git rm`); resolving
+only some paths writes a commit still conflicted on the rest. Neither touches the index or the
+worktree. `push()` refuses to send a conflicted commit unless `setAllowConflicted(true)`.
+
+### Absorb: fold fixes into the commits they belong to
+
+The changes you have not committed often fix lines that one commit of your branch wrote. `hunkDependencies()` maps each uncommitted hunk to the commits of `base..tip` whose lines it touches, and `absorb()` folds every hunk that depends on exactly one commit into that commit:
+
+```typescript
+const map = await git.hunkDependencies().setBase("main").call();
+for (const hunk of map.hunks) {
+  console.log(hunk.path, hunk.oldStart, hunk.oldLines, hunk.commits); // [] when free
+}
+
+const result = await git.absorb().setBase("main").call();
+for (const { hunk, commit } of result.absorbed) console.log("folded", hunk.path, "into", commit);
+for (const { hunk, reason, commits } of result.left) console.log("left", hunk.path, reason, commits);
+
+// a branch that is not checked out absorbs a tree's changes
+await git.absorb().setBase("main").setTip("topic").setTree(treeId).call();
+```
+
+Git has no such command; the algorithm is GitButler's `but-hunk-dependency` (first-parent diffs without context merged base to tip into per-path line ranges owned by commits). For the lines a hunk removes, its commits are the ones `git blame base..tip` names; lines it inserts between two lines follow GitButler's rules, adjacent ranges included where GitButler counts them, and a rename carries the ranges along. The result of `absorb()` is what `git commit --fixup=<commit>` per commit followed by `git rebase -i --autosquash <base>` gives, computed in memory with merge-ort picks: messages and authors stay, the branches on the range (and a detached HEAD) move in one ref transaction. Hunks with no dependency, several, a binary file's, a dependency followed by a merge, or a fold that conflicts stay uncommitted and are reported (`setFallbackCommit()` takes the free and ambiguous ones it can). The worktree is never written: with the worktree as the source (default) the absorbed paths' index entries that still hold the tip's version are reset to the new HEAD (staged changes stay staged); with `setSource("index")` the index stays as it is too.
+
 ### Bisect
 
 ```typescript
@@ -338,7 +407,7 @@ const cloned = await Git.fromWorkingCopy(emptyWorkingCopy)
 console.log(cloned.defaultBranch, cloned.headCommit);
 ```
 
-All transport commands share `setTransports(registry)`, `setCredentials({ username?, password?, token? })`, `setCredentialsProvider(username, password)`, `setCredentialHelper(helper)` (git's `credential.helper` protocol: asked on a 401, told `approve`/`reject`; without one, the configuration's `credential.helper` programs run through the host's `hookRunner`), `setHeaders()`, `setTimeout(ms)`, `setGzipRequests(bool)`, `setWarningCallback(cb)` and `setProgressMessageCallback(cb)` (the server's `remote:` progress lines). `setProgress(monitor)`, which every command has, reports git's own phases (`Receiving objects`, `Resolving deltas`, `Updating files`, ...) with their counts; `setProgressMonitor(cb)` is still accepted but no longer reports anything.
+All transport commands share `setTransports(registry)`, `setCredentials({ username?, password?, token? })`, `setCredentialsProvider(username, password)`, `setCredentialHelper(helper)` (git's `credential.helper` protocol: asked on a 401, told `approve`/`reject`; without one, the configuration's `credential.helper` programs run through the host's `hookRunner`), `setHeaders()`, `setTimeout(ms)`, `setGzipRequests(bool)`, `setWarningCallback(cb)` and `setProgressMessageCallback(cb)` (the server's `remote:` progress lines). `setProgress(monitor)`, which every command has, reports git's own phases (`Receiving objects`, `Resolving deltas`, `Updating files`, ...) with their counts; `setProgressMonitor(cb)` is deprecated: it is accepted and ignored.
 
 Commands that may reach several remotes named by configuration (`pull()`, `fetchMultiple()`, `remoteShow()`, `remotePrune()`, `remoteUpdate()`, `maintenanceRun()`'s prefetch) extend `GuardedTransportCommand`: static credentials and headers go only to the origins they were given for (those added with `addCredentialOrigin`, else the default remote's), never to another host a remote list names. The submodule commands apply the same rule to the URLs a `.gitmodules` names (`setCredentialsForUrl`/`setHeadersForUrl` answer per URL).
 
@@ -358,6 +427,36 @@ await git.stashPop().call(); // apply, then drop when it applied cleanly
 ```
 
 `stashPop()`, `stashShow()`, `stashBranch()` and `stashStore()` follow `git stash pop|show|branch|store` (git's stdout through `getOutput()`), and `stashExport()`/`stashImport()` write and read git 2.51's exported stash chain byte for byte. `refs/stash` lives in the common git directory, so linked worktrees share one stash, as in git.
+
+### Operations log
+
+The operations log is undo for whole operations, history rewrites above all; it has no git counterpart. A snapshot records the repository's state as an ordinary commit on `refs/oplog`; a restore brings any snapshot back.
+
+```typescript
+// before a rewrite
+const { commit } = await git.oplogSnapshot().setOperation("rebase").setArguments(["main"]).call();
+await git.rebase().setUpstream("main").call();
+
+// undo it: refs, index, worktree and any operation in progress as they were
+const { snapshot } = await git.oplogRestore().setSnapshot(commit).call();
+// the restore snapshotted the state it replaced: restoring that undoes the restore
+await git.oplogRestore().setSnapshot(snapshot).call();
+
+for (const e of await git.oplogList().call()) {
+  console.log(e.commit, new Date(e.time * 1000), e.operation, e.arguments.join(" "));
+}
+```
+
+A snapshot records every ref (or the prefixes given to `setRefs()`), HEAD and the root refs (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, `REBASE_HEAD`, `AUTO_MERGE`, ...), the index with its conflict stages and flags, the worktree as `git stash -u` stores it (`setIncludeUntracked(false)` leaves untracked files out, `setIncludeIgnored(true)` adds ignored ones) and the files of an operation in progress (`rebase-merge/`, `rebase-apply/`, `sequencer/`, `MERGE_*`, `BISECT_*`). Its tree:
+
+```text
+index/stage0/<path>   index/stage1..3/<path>   index/flags
+worktree/<path>
+refs/<i>/name   refs/<i>/target ("<id>" or "ref: <name>")   refs/<i>/tag/<k>   refs/<i>/peeled
+state/<path in git's directory>   keep/<id>
+```
+
+The first parent is the previous snapshot, the others are the commits the refs and state files name, and the message is the operation's name with `Oplog-Operation:`, `Oplog-Arguments:` (a JSON array) and kin as trailers, so native git keeps every snapshot's objects through `gc` and checks them with `fsck`. `oplogRestore()` first takes a `restore` snapshot, then moves the refs under `refs/` in one transaction (refs created since the snapshot are deleted unless `setKeepNewRefs(true)`; HEAD, symbolic refs and root refs follow on their own, and tag objects deleted since are written back), brings the worktree and the index to the snapshot (untracked files go only when the snapshot recorded them; ignored files stay) and replaces the operation's state files, so a snapshot of a stopped rebase restores the stop and native `git rebase --continue` takes it up. `refs/stash` is never recorded nor moved (its entries live in its reflog). `refs/oplog` is shared by every worktree and each snapshot names the worktree it was taken in (`Oplog-Worktree:`, a bare repository's own `main` included): restoring another worktree's snapshot, or moving (or pointing HEAD at) a branch checked out in another worktree, refuses the restore before anything changes (`OplogRestoreRefusedError`) unless `setForce(true)`. A restore that would overwrite what its own snapshot cannot give back (an ignored file, a nested repository or a submodule standing where a recorded file goes) is refused whatever the options, and its snapshot is taken back. Reflogs are not rewound: a restore logs `oplog: restore <id>` instead.
 
 ### Tags
 

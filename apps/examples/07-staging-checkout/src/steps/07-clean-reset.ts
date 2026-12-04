@@ -136,9 +136,10 @@ export async function step07CleanReset(): Promise<void> {
   git.clean() removes untracked files from working tree.
 
   Options:
-    setDryRun(true)   - Show what would be removed
-    setForce(true)    - Required to actually delete
-    setDirectories(true) - Also remove untracked directories
+    setDryRun(true)                  - Show what would be removed (the default)
+    setDryRun(false)                 - Actually delete
+    setCleanDirectories(true)        - Also remove untracked directories
+    setForceNestedRepositories(true) - Also remove nested repositories
 
   Note: In this in-memory demo, we don't have actual untracked files.
   `);
@@ -149,7 +150,7 @@ export async function step07CleanReset(): Promise<void> {
   // Soft reset
   await git.reset()
     .setRef("HEAD~1")
-    .setMode("soft")
+    .setMode(ResetMode.SOFT)
     .call();
 
   // Mixed reset (default)
@@ -160,7 +161,7 @@ export async function step07CleanReset(): Promise<void> {
   // Hard reset
   await git.reset()
     .setRef(commitId)
-    .setMode("hard")
+    .setMode(ResetMode.HARD)
     .call();
 
   // Reset specific file

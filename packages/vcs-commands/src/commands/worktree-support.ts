@@ -74,6 +74,8 @@ export function worktreeAdminWorkingCopy(admin: WorktreeAdmin): WorkingCopy {
     config: admin.config,
     worktrees: admin.worktrees,
     ...(admin.bareRepository ? { bareRepository: admin.bareRepository } : {}),
+    // how git names the index file (repo->index_file), when the opener knew it
+    ...(admin.indexFileName !== undefined ? { indexFileName: admin.indexFileName } : {}),
     // the index ($GIT_INDEX_FILE) for index-only plumbing (`GitCommand.resolveStaging`); no
     // `checkout`, which commands test for to tell a bare repository
     // `readStaging` (`GitCommand.readCurrentIndex`): an index file that could not be read on

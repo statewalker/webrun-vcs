@@ -29,6 +29,8 @@ export * from "./column-command.js";
 export * from "./comment-char-config.js";
 export * from "./commit-command.js";
 export * from "./config-command.js";
+export * from "./conflict-resolve-command.js";
+export * from "./conflicted-commit.js";
 export * from "./credential-helper.js";
 export * from "./daemon-access-hook.js";
 export * from "./date-format.js";
@@ -55,6 +57,7 @@ export * from "./grep/index.js";
 export * from "./history-command.js";
 export * from "./hook-command.js";
 export * from "./http-config.js";
+export * from "./hunk-dependency/index.js";
 export {
   IndexConfigError,
   IndexVersionConfigError,
@@ -123,6 +126,7 @@ export {
 } from "./notes-tree.js";
 export * from "./object-disk-info.js";
 export * from "./object-store/index.js";
+export * from "./oplog/index.js";
 export * from "./pack-refs-command.js";
 export { type PatchIdTextOptions, patchIdsOfPatchText } from "./patch-id.js";
 export * from "./patch-id-command.js";

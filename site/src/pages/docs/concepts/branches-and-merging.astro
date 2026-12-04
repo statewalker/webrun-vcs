@@ -101,7 +101,18 @@ const graph = `      A ── B ── D        main      D: "Add a second idea"
     in the files, the three versions staged at index stages 1 to 3, and git's state files
     (<code>MERGE_HEAD</code>, <code>MERGE_MSG</code>, <code>ORIG_HEAD</code>), so native git can
     continue or abort a merge this code started, and the other way round. The same machinery runs
-    cherry-pick, revert, rebase and stash apply.
+    cherry-pick, revert, rebase and stash apply, and <code>git.absorb()</code>, which git lacks: it
+    folds each uncommitted hunk into the one commit of the branch whose lines it touches (the commits
+    <code>git blame</code> names, after GitButler's hunk dependency map), as
+    <code>commit --fixup</code> plus <code>rebase -i --autosquash</code> would, in memory.
+  </p>
+  <p>
+    One mode goes beyond git: <code>git.replay().setConflicts("keep")</code> does not stop at a
+    conflict. It writes the conflicting commit in GitButler's conflicted-commit format (the
+    auto-resolved files, plus the base, ours and theirs trees and the list of conflicted paths in
+    its tree), replays the descendants on top and moves the branches.
+    <code>git.conflictResolve()</code> resolves such a commit later, path by path, without a
+    checkout, and <code>push()</code> refuses to send one unless explicitly allowed.
   </p>
   <CodeBlock code={merge} lang="ts" title="merge in vcs-commands" />
   <p>

@@ -52,16 +52,29 @@ import {
   isValidRefName,
   type ObjectId,
   overlayMethods,
+  type RefLogOptions,
 } from "@statewalker/vcs-core";
+import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
 
-import type { CommandTrees } from "../git-command.js";
+import type { CommandRefs, CommandTrees } from "../git-command.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
+import {
+  addConflictMarkersB,
+  CONFLICT_TREE_ENTRIES,
+  type ConflictEntries,
+  conflictedHeaderOf,
+  conflictTreeEntries,
+  HEADERS_CONFLICTED_FIELD,
+  messageIsConflictedB,
+  stripConflictMarkersB,
+  writeConflictedTree,
+} from "./conflicted-commit.js";
 import { coreBool } from "./core-config.js";
 import { authorIdentOf, committerIdentOf } from "./git-ident.js";
 import { conflictStyleOf } from "./merge-config.js";
-import { ortConfigOptions } from "./merge-drivers.js";
+import { type MergeDriverCommandRunner, ortConfigOptions } from "./merge-drivers.js";
 import { flatTree, storeFlatTreeOver } from "./merge-support.js";
-import { ortResultEntries } from "./ort-merge.js";
+import { type OrtConflict, ortResultEntries } from "./ort-merge.js";
 import { mergeStoredTrees, storedBase } from "./ort-recursive.js";
 import { PlumbingCommand, PlumbingError } from "./plumbing-command.js";
 import { RevListCommand } from "./rev-list-command.js";
@@ -72,8 +85,27 @@ export type ReplayCompatibility = "2.52" | "2.53" | "2.56";
 /** `--ref-action`: update the refs (one transaction) or print `update-ref --stdin` lines. */
 export type ReplayRefAction = "update" | "print";
 
+/**
+ * What a replay does with a commit whose pick conflicts: stop (git's behaviour: exit 1, no ref
+ * moves) or keep the conflict in the commit, in GitButler's format, and go on.
+ */
+export type ReplayConflicts = "stop" | "keep";
+
+/** A commit the replay wrote conflicted (`setConflicts("keep")`). */
+export interface ReplayConflictedCommit {
+  /** The commit replayed */
+  original: ObjectId;
+  /** The conflicted commit written for it */
+  replayed: ObjectId;
+  /** Its `.conflict-files` */
+  entries: ConflictEntries;
+}
+
+/** A conflicted commit's synthetic trees, by entry name (none: not conflicted). */
+type ConflictTrees = Map<string, ObjectId> | undefined;
+
 /** One ref the replay moves (replay_ref_update). */
-interface RefUpdate {
+export interface RefUpdate {
   name: string;
   old: ObjectId;
   new: ObjectId;
@@ -103,6 +135,9 @@ export class ReplayCommand extends PlumbingCommand {
   private readonly revisions: string[] = [];
   private readonly walkSteps: ((walk: RevListCommand) => void)[] = [];
   private compatibility: ReplayCompatibility = "2.56";
+  private conflicts: ReplayConflicts = "stop";
+  private readonly conflictedCommits: ReplayConflictedCommit[] = [];
+  private readonly conflictTreesCache = new Map<ObjectId, Promise<ConflictTrees>>();
 
   /** `--onto <newbase>`: replay onto this commit-ish, moving the branches of the range. */
   setOnto(revision: string): this {
@@ -170,6 +205,27 @@ export class ReplayCommand extends PlumbingCommand {
     return this;
   }
 
+  /**
+   * What a conflicting pick does (no git counterpart): `stop` (the default, git's: exit 1, no
+   * ref moves) or `keep`: the commit is written conflicted in GitButler's format (see
+   * `conflicted-commit.ts`), its descendants are replayed onto it, and the refs move as for a
+   * clean replay. In `keep` mode the trees of conflicted commits are read as GitButler reads
+   * them (`find_cherry_pick_trees`): a conflicted commit replayed again merges its own sides
+   * (`.conflict-base-0` to `.conflict-side-1`), a commit onto or after a conflicted one merges
+   * with its `.auto-resolution` tree, and a conflicted commit that replays cleanly loses its
+   * marks.
+   */
+  setConflicts(mode: ReplayConflicts): this {
+    this.checkCallable();
+    this.conflicts = mode;
+    return this;
+  }
+
+  /** The commits the last run wrote conflicted, in replay order (`setConflicts("keep")`). */
+  getConflictedCommits(): ReplayConflictedCommit[] {
+    return [...this.conflictedCommits];
+  }
+
   /** The git version to follow (default 2.56; see the module documentation). */
   setCompatibility(version: ReplayCompatibility): this {
     this.checkCallable();
@@ -178,6 +234,23 @@ export class ReplayCommand extends PlumbingCommand {
   }
 
   protected async run(): Promise<number> {
+    const plan = await this.plan();
+    if (plan === undefined) return 1;
+    if (plan.print) {
+      for (const update of plan.updates) await this.write(updateLine(update));
+      return 0;
+    }
+    await this.applyUpdates(plan.updates, plan.message);
+    return 0;
+  }
+
+  /**
+   * @internal The replay without its ref updates: the objects are written, the updates (and
+   * their reflog message) returned; undefined on a conflict in `stop` mode. A command that
+   * replays as part of its work (the conflict resolution) adds its own updates and applies
+   * them all through `applyUpdates`, one transaction.
+   */
+  async plan(): Promise<{ updates: RefUpdate[]; message: string; print: boolean } | undefined> {
     const v = this.compatibility;
     const modern = v === "2.56";
     // parse_options: options a version lacks are left for setup_revisions, which refuses them
@@ -296,6 +369,7 @@ export class ReplayCommand extends PlumbingCommand {
     }
 
     // the walk
+    this.conflictedCommits.length = 0;
     const decorations = await this.localDecorations(modern && detachedHead);
     const replayed = new Map<ObjectId, ObjectId>();
     const updates: RefUpdate[] = [];
@@ -334,23 +408,18 @@ export class ReplayCommand extends PlumbingCommand {
         else updates.push(update);
       }
     }
-    if (!clean) return 1;
+    if (!clean) return undefined;
     if (ref !== undefined) {
       const update = { name: ref, old: refOld, new: last as ObjectId };
       if (!modern && print) await this.write(updateLine(update));
       else updates.push(update);
     }
 
-    if (print) {
-      for (const update of updates) await this.write(updateLine(update));
-      return 0;
-    }
     let message: string;
     if (reverting) message = `replay --revert ${this.revert}`;
     else if (this.advance !== undefined) message = `replay --advance ${this.advance}`;
     else message = `replay --onto ${onto}`;
-    await this.applyUpdates(updates, message);
-    return 0;
+    return { updates, message, print };
   }
 
   /** get_ref_action_mode: the option, else `replay.refAction`, else `update`. */
@@ -426,18 +495,23 @@ export class ReplayCommand extends PlumbingCommand {
     reverting: boolean,
   ): Promise<ObjectId | undefined> {
     const { trees, blobs } = stores;
-    const pickTree = await this.commits.getTree(id);
-    const parentTree =
-      parent !== undefined ? await this.commits.getTree(parent) : this.objectFormat.emptyTreeId;
-    const baseTree = await this.commits.getTree(base);
+    const keep = this.conflicts === "keep";
+    // find_cherry_pick_trees (keep mode): a conflicted commit's own sides, the auto-resolution
+    // of a conflicted parent or base
+    const own = keep ? await this.conflictTrees(id) : undefined;
+    const pickTree = own
+      ? (own.get(CONFLICT_TREE_ENTRIES.theirs) as ObjectId)
+      : await this.commits.getTree(id);
+    const parentTree = own
+      ? (own.get(CONFLICT_TREE_ENTRIES.base) as ObjectId)
+      : parent !== undefined
+        ? await this.realTree(parent)
+        : this.objectFormat.emptyTreeId;
+    const baseTree = await this.realTree(base);
     const pickName = await this.abbreviateObjectId(id);
     const baseName = await this.abbreviateObjectId(base);
     const worktree = this.worktreeOrNone();
-    const common = {
-      style: conflictStyleOf(this.workingCopy),
-      ignoreCase: coreBool(this.workingCopy, "ignorecase", false),
-      ...ortConfigOptions(this.workingCopy, worktree, { commandRunner: this.mergeDriverCommands }),
-    };
+    const common = replayMergeOptions(this.workingCopy, worktree, this.mergeDriverCommands);
     const [ancestorTree, theirsTree, ancestorLabel, theirsLabel] = reverting
       ? [pickTree, parentTree, pickName, `parent of ${pickName}`]
       : [
@@ -470,11 +544,100 @@ export class ReplayCommand extends PlumbingCommand {
     // merge-ort writes its result tree (and conflicted blobs) whether clean or not
     const target = await ortResultEntries(blobs, merge);
     const resultTree = await storeFlatTreeOver(trees, baseTree, merge.ours, target);
-    if (!merge.clean) return undefined;
+    if (!merge.clean) {
+      if (!keep) return undefined;
+      // the auto-resolution: the same merge with conflicting hunks taken from ours (-X ours,
+      // GitButler's merge_options_force_ours for file content)
+      const favored = await mergeStoredTrees(
+        { trees, blobs },
+        storedBase(ancestorTree, ancestorLabel, () => flatTree(trees, ancestorTree)),
+        baseTree,
+        theirsTree,
+        {
+          ...common,
+          favor: "ours",
+          oursLabel: baseName,
+          theirsLabel,
+          baseLabel: ancestorLabel,
+        },
+      );
+      const autoResolution = await storeFlatTreeOver(
+        trees,
+        baseTree,
+        favored.ours,
+        await ortResultEntries(blobs, favored),
+      );
+      const entries = conflictEntriesOf(merge);
+      const tree = await writeConflictedTree(trees, blobs, {
+        autoResolution,
+        base: ancestorTree as ObjectId,
+        ours: baseTree,
+        theirs: theirsTree as ObjectId,
+        entries,
+      });
+      const count = new Set([
+        ...entries.ancestorEntries,
+        ...entries.ourEntries,
+        ...entries.theirEntries,
+      ]).size;
+      const replayed = await this.createCommit(id, tree, base, reverting, { conflicted: count });
+      this.conflictedCommits.push({ original: id, replayed, entries });
+      return replayed;
+    }
     if (this.compatibility === "2.56" && resultTree === baseTree && pickTree !== parentTree) {
       return base;
     }
-    return this.createCommit(id, resultTree, base, reverting);
+    return this.createCommit(id, resultTree, base, reverting, { clearConflict: own !== undefined });
+  }
+
+  /**
+   * The synthetic trees of a conflicted commit (GitButler's `Commit::is_conflicted`: the
+   * trailer or the header, and a synthetic tree entry), undefined for any other commit.
+   */
+  private conflictTrees(id: ObjectId): Promise<ConflictTrees> {
+    let found = this.conflictTreesCache.get(id);
+    if (!found) {
+      found = (async () => {
+        const raw = latin1(await this.readObject(id));
+        const split = raw.indexOf("\n\n");
+        const header = split >= 0 ? raw.slice(0, split) : raw;
+        const message = split >= 0 ? raw.slice(split + 2) : "";
+        if (conflictedHeaderOf(header) === undefined && !messageIsConflictedB(message)) {
+          return undefined;
+        }
+        const entries = await conflictTreeEntries(this.trees, await this.treeOf(id));
+        const synthetic = [...entries.keys()].some(
+          (name) => name === CONFLICT_TREE_ENTRIES.autoResolution || name.startsWith(".conflict-"),
+        );
+        if (!synthetic) return undefined;
+        for (const name of [
+          CONFLICT_TREE_ENTRIES.autoResolution,
+          CONFLICT_TREE_ENTRIES.base,
+          CONFLICT_TREE_ENTRIES.theirs,
+        ]) {
+          if (!entries.has(name)) throw die(`malformed conflicted commit ${id}: no ${name}`);
+        }
+        return entries;
+      })();
+      this.conflictTreesCache.set(id, found);
+    }
+    return found;
+  }
+
+  /** A commit's tree, its `.auto-resolution` for a conflicted commit in keep mode. */
+  private async realTree(id: ObjectId): Promise<ObjectId> {
+    if (this.conflicts === "keep") {
+      const own = await this.conflictTrees(id);
+      if (own) return own.get(CONFLICT_TREE_ENTRIES.autoResolution) as ObjectId;
+    }
+    return this.treeOf(id);
+  }
+
+  /** A commit's own tree. */
+  private async treeOf(id: ObjectId): Promise<ObjectId> {
+    const tree = await this.commits.getTree(id);
+    if (tree === undefined) throw die(`unable to read ${id}`);
+    return tree;
   }
 
   /** create_commit: the original's author, message and extra headers on the new tree. */
@@ -483,6 +646,7 @@ export class ReplayCommand extends PlumbingCommand {
     tree: ObjectId,
     parent: ObjectId,
     reverting: boolean,
+    marks: { conflicted?: number; clearConflict?: boolean } = {},
   ): Promise<ObjectId> {
     const objects = this._workingCopy.history?.objects;
     if (!objects) throw new Error("WorkingCopy.history.objects is required for git replay");
@@ -492,6 +656,10 @@ export class ReplayCommand extends PlumbingCommand {
     const lines = headerText.split("\n");
     // standard_header_field (encoding among them) and the signatures
     const excluded = new Set(["tree", "parent", "author", "committer", "encoding", "gpgsig"]);
+    // the conflict header is rewritten (keep mode)
+    if (marks.conflicted !== undefined || marks.clearConflict) {
+      excluded.add(HEADERS_CONFLICTED_FIELD);
+    }
     if (this.compatibility !== "2.52") excluded.add("gpgsig-sha256");
     let author: string | undefined;
     let extra = "";
@@ -538,6 +706,13 @@ export class ReplayCommand extends PlumbingCommand {
     } else {
       message = body;
     }
+    if (marks.conflicted !== undefined) {
+      message = addConflictMarkersB(message);
+      extra += `${HEADERS_CONFLICTED_FIELD} ${marks.conflicted}\n`;
+    } else if (marks.clearConflict) {
+      message = stripConflictMarkersB(message);
+      if (message !== "" && !message.endsWith("\n")) message += "\n";
+    }
     const committer = latin1(utf8(formatPersonIdent(committerIdentOf(this._workingCopy, { now }))));
     const text =
       `tree ${tree}\nparent ${parent}\nauthor ${author ?? ""}\ncommitter ${committer}\n` +
@@ -570,33 +745,12 @@ export class ReplayCommand extends PlumbingCommand {
 
   /** The refs moved in one transaction (a detached HEAD in a second one: see the module). */
   private async applyUpdates(updates: RefUpdate[], message: string): Promise<void> {
-    if (updates.length === 0) return;
-    const nullId = this.objectFormat.nullId;
-    const command = (u: RefUpdate) => ({
-      name: u.name,
-      old: u.old === nullId ? null : u.old,
-      new: u.new,
-      ...(u.name === "HEAD" ? { noDeref: true } : {}),
-    });
-    const refsFirst = updates.filter((u) => u.name.startsWith("refs/"));
-    const others = updates.filter((u) => !u.name.startsWith("refs/"));
-    const batches = refsFirst.length > 0 && others.length > 0 ? [refsFirst, others] : [updates];
-    for (const batch of batches) {
-      const result = await this.refsStore.batch(batch.map(command), this.reflogLine(message));
-      if (!result.ok) {
-        const rejected = result.rejected[0];
-        const name = rejected?.name ?? (batch[0] as RefUpdate).name;
-        const update = batch.find((u) => u.name === name);
-        let reason = `cannot lock ref '${name}'`;
-        if (rejected?.reason === "mismatch" && update) {
-          const current = await this.refsStore.resolve(name).catch(() => undefined);
-          reason += current?.objectId
-            ? `: is at ${current.objectId} but expected ${update.old}`
-            : `: unable to resolve reference '${name}'`;
-        }
-        throw error(`failed to commit ref transaction: ${reason}`);
-      }
-    }
+    await commitRefUpdates(
+      this.refsStore,
+      updates,
+      this.reflogLine(message),
+      this.objectFormat.nullId,
+    );
   }
 
   /** The stores the merge reads: a missing tree is merge-ort's `Could not read`. */
@@ -619,6 +773,79 @@ export class ReplayCommand extends PlumbingCommand {
       return undefined;
     }
   }
+}
+
+/**
+ * @internal The merge-ort options of a replayed pick (the conflict style, `core.ignorecase`, the
+ * merge drivers and renames of the configuration), shared with the conflict resolve command,
+ * which makes a conflicted commit's merge again for its stages.
+ */
+export function replayMergeOptions(
+  workingCopy: Parameters<typeof ortConfigOptions>[0],
+  worktree: Parameters<typeof ortConfigOptions>[1],
+  commandRunner: MergeDriverCommandRunner,
+) {
+  return {
+    style: conflictStyleOf(workingCopy),
+    ignoreCase: coreBool(workingCopy, "ignorecase", false),
+    ...ortConfigOptions(workingCopy, worktree, { commandRunner }),
+  };
+}
+
+/**
+ * @internal Replay's ref transaction: the updates in one batch, except that a detached HEAD
+ * moved with refs goes in a second one (a batch of HEAD with other refs is not atomic in our
+ * stores); a refusal is git's `failed to commit ref transaction`.
+ */
+export async function commitRefUpdates(
+  refs: CommandRefs,
+  updates: RefUpdate[],
+  reflog: RefLogOptions,
+  nullId: ObjectId,
+): Promise<void> {
+  if (updates.length === 0) return;
+  const command = (u: RefUpdate) => ({
+    name: u.name,
+    old: u.old === nullId ? null : u.old,
+    new: u.new,
+    ...(u.name === "HEAD" ? { noDeref: true } : {}),
+  });
+  const refsFirst = updates.filter((u) => u.name.startsWith("refs/"));
+  const others = updates.filter((u) => !u.name.startsWith("refs/"));
+  const batches = refsFirst.length > 0 && others.length > 0 ? [refsFirst, others] : [updates];
+  for (const batch of batches) {
+    const result = await refs.batch(batch.map(command), reflog);
+    if (!result.ok) {
+      const rejected = result.rejected[0];
+      const name = rejected?.name ?? (batch[0] as RefUpdate).name;
+      const update = batch.find((u) => u.name === name);
+      let reason = `cannot lock ref '${name}'`;
+      if (rejected?.reason === "mismatch" && update) {
+        const current = await refs.resolve(name).catch(() => undefined);
+        reason += current?.objectId
+          ? `: is at ${current.objectId} but expected ${update.old}`
+          : `: unable to resolve reference '${name}'`;
+      }
+      throw error(`failed to commit ref transaction: ${reason}`);
+    }
+  }
+}
+
+/**
+ * GitButler's `conflict_entries_from_merge_outcome`: the paths of the index stages the merge
+ * leaves (base, ours, theirs), each list in index (path) order.
+ */
+function conflictEntriesOf(merge: { conflicts: Map<string, OrtConflict> }): ConflictEntries {
+  const out: ConflictEntries = { ancestorEntries: [], ourEntries: [], theirEntries: [] };
+  const paths = [...merge.conflicts.values()].sort((a, b) =>
+    compareGitPaths(a.stagePath, b.stagePath),
+  );
+  for (const c of paths) {
+    if (c.base) out.ancestorEntries.push(c.stagePath);
+    if (c.ours) out.ourEntries.push(c.stagePath);
+    if (c.theirs) out.theirEntries.push(c.stagePath);
+  }
+  return out;
 }
 
 /** die_for_incompatible_opt4's message for the options set. */

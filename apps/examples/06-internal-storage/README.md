@@ -40,8 +40,6 @@ Steps 01-04 share state through the `state` object in `shared/index.ts`: step 01
 
 ## How to run it
 
-> **Known issue: the example currently fails in step 01.** Step 01 deletes `test-repo/` (`cleanupRepo()`) and then opens a Node FilesApi rooted at the now missing `test-repo/` (`createNodeFilesApi({ rootDir: REPO_DIR })` in `shared/index.ts`). That FilesApi creates missing directories below its root but not the root itself, so the first `mkdir(".git")` fails with `ENOENT: no such file or directory, mkdir '.../test-repo/.git'` and the run exits with code 1, for `start` and every `step:NN` alike. Until the source is fixed, the walk-through below describes what each step does rather than output you can reproduce.
-
 Requires Node 24 and pnpm. From the repository root:
 
 1. Install the workspace:
