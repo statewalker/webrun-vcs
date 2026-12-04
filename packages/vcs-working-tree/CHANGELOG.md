@@ -1,5 +1,26 @@
 # @statewalker/vcs-working-tree
 
+## 0.17.0
+
+### Minor Changes
+
+- 918865d: A corrupt index no longer fails the opening of a repository (statewalker/webrun-vcs#803): as git, only the commands reading the index die (`fatal: .git/index: index file smaller than expected`, exit 128), while `log`, `rev-parse` and the like work. A working copy keeps the read error the way a bare repository's admin did (`deferIndexReadError`, new in `@statewalker/vcs-working-tree`), and a repository git's setup finds no worktree for (a directory inside a non-bare `.git`, `GIT_IMPLICIT_WORK_TREE=0`) opens without a working copy whatever `core.bare` says. `setupGitDirectory` now gives `gitDirName`/`indexFileName` for worktrees too, as git's setup spells the git directory.
+
+### Patch Changes
+
+- 754425c: `read-tree --index-output=<file>` (statewalker/webrun-vcs#798): `ReadTreeCommand.setIndexOutput` writes the resulting index to `<file>` and leaves the index as it was, as git's `commit_lock_file_to` (the index's lock written, then moved; `-u` still updates the worktree; an empty or unwritable name dies `fatal: unable to write new index file`). `git merge -s resolve -X index-output[=<file>]` passes it to git-merge-resolve's read-tree instead of refusing it: the merge commits HEAD's tree, as native git does, and a read-tree that dies after updating the worktree is restored from the index. `Staging.holdWrites`' release takes `{ write: false }` to let held writes go unwritten.
+- Updated dependencies [9a41021]
+- Updated dependencies [2d95729]
+- Updated dependencies [360acda]
+- Updated dependencies [f38963f]
+- Updated dependencies [8286f93]
+- Updated dependencies [d32e6d7]
+- Updated dependencies [a575eab]
+- Updated dependencies [37c1514]
+- Updated dependencies [0cda87d]
+  - @statewalker/vcs-core@0.17.0
+  - @statewalker/vcs-utils@0.14.0
+
 ## 0.16.0
 
 ### Minor Changes

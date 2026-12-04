@@ -1,5 +1,36 @@
 # @statewalker/vcs-transport
 
+## 0.19.0
+
+### Minor Changes
+
+- 3f19842: `ReplayCommand.setConflicts("keep")`: a conflicting pick is written as a GitButler conflicted commit (the `gitbutler-conflicted` header, the `[conflict] ` prefix and `GitButler-Conflict` trailer, the auto-resolved tree with `.conflict-side-0`, `.conflict-side-1`, `.conflict-base-0`, `.auto-resolution` and `.conflict-files`) and the replay goes on; `git.conflictResolve()` lists and resolves such a commit's paths without a checkout and replays its descendants; `push()` refuses to send a conflicted commit unless `setAllowConflicted(true)`. send-pack's `prePush` callback now also receives the remote's advertised refs (statewalker/webrun-vcs#853).
+
+### Patch Changes
+
+- 9a41021: API typing and comment cleanups (statewalker/webrun-vcs#813):
+  
+  - `createHistory(type, config)` is typed per backend: the new `HistoryBackendConfigs` map gives each type its config (`"git-files"`: `GitFilesBackendConfig`, `"memory"`: `MemoryBackendConfig`), and `@statewalker/vcs-store-sql` adds `sql: SQLStorageBackendConfig` by module augmentation. `createHistory("sql", { db })` now typechecks, while another backend's config or an unknown key is a type error. `HistoryBackendType` is the map's keys, and `registerHistoryBackendFactory(type, factory)` hands the factory that type's config (`HistoryBackendFactoryFunction`). vcs-core's `SQLBackendConfig` (`connectionString`, which no backend read) is removed, and so is `"kv"`, which no backend registers. An unregistered type still fails at run time with `Unknown history backend type`.
+  - `WebSocketLikeEvent` gains `type`, so the `ws` package's `WebSocket` fits `WebSocketLike` (`serveGitOverWebSocket`, `webSocketDuplex`, `createWebSocketConnector({ createWebSocket })`) without a cast.
+  - `TransportCommand.setProgressMonitor(cb)` is deprecated: it is accepted and ignored, as it already was in effect. Use `setProgress(monitor)`. The dead protected `progressCallback` field, `getTransportOptions()` and the internal `TransportOptions` type are gone (a breaking change for subclasses that read them), and child commands no longer receive the callback.
+  - Doc comments corrected: the working-copy config evaluates `includeIf.hasconfig:remote.*.url:`, and `FsckCommand` verifies reverse indexes and the commit-graphs of alternates.
+- 5c6fcdb: receive-pack decides each command's connectivity as git's `set_connectivity_errors`: after a failed combined check every command is checked alone, and the leading tips a promisor pack holds are left out of the walk as `check_connected` does.
+- 2612cb0: receive-pack's (and fetch's) connectivity check reads absent objects as rev-list does: an absent tree or blob the trees of the edge commits name counts as present (`mark_edges_uninteresting`), and in a repository with a promisor remote an absent promisor object is not followed (`--exclude-promisor-objects`, `RepositoryFacade.isPromisorObject`), so a push into a partial clone is accepted without a lazy fetch (statewalker/webrun-vcs#783).
+- 37c1514: receive-pack's connectivity check skips what git's `check_connected` never looks at: in a repository with a promisor remote an object a promisor pack holds is uninteresting from the start (`RepositoryFacade.isInPromisorPack`), so a push whose every tip a promisor pack holds needs no walk (`check_connected_promisor`) and a new commit on a promisor-pack commit is not walked into its history; the trees of commits found reachable from the refs late (`limit_list`) count as edges, painted as git's revision walk paints them (statewalker/webrun-vcs#819). `ObjectPromisor.promisorPackObjects` lists the promisor packs' ids from their indexes alone, inflating no object.
+- 7f0f6ae: Ref names that are not UTF-8 keep their bytes on the wire: pkt-line payloads (advertisements, `ls-refs` answers, `symref` targets, `want-ref`, push commands, report-status, push certificates, the dumb protocol's `info/refs` and `HEAD`) decode with `decodeGitPath` and encode with `encodeGitPath` instead of `TextDecoder`/`TextEncoder`, so a ref such as `refs/heads/caf\xe9` is listed, fetched, cloned and pushed under its own name, client and server alike (statewalker/webrun-vcs#780). New helpers `pktText`/`pktBytes` in the protocol module.
+- 8c94270: The fetch's tag backfill round follows git's `backfill_tags` (statewalker/webrun-vcs#786). It asks for no `include-tag` (v0 and v2, stateful and over smart HTTP), wants each sought tag at the id the round's own listing gives (fetch-pack's `filter_refs`: a tag that moved between the two connections is wanted at its new id, one that went is not wanted), and skips only the tags COMPLETE by the refs stored by then (git 2.5x's one transaction stores none, so a lightweight tag of a fetched commit is wanted too). A stateful v2 connection is reopened for the round, as git closes its builtin transport after each fetch. A sought tag whose object still did not come fails the fetch with rev-list's `fatal: bad object <id>` and `did not send all necessary objects` (new `FetchClientResult.backfillCheckLines`), the first round's refs and FETCH_HEAD lines still written unless `--atomic`, with git 2.43's and 2.5x's line order. v0 requests now carry find_common's capabilities in its order, `deepen-since`/`deepen-not` whenever the server advertises them, and `no-done` over stateless smart HTTP (the exchange then ends at the server's `ready` without a `done`).
+- Updated dependencies [9a41021]
+- Updated dependencies [2d95729]
+- Updated dependencies [360acda]
+- Updated dependencies [f38963f]
+- Updated dependencies [8286f93]
+- Updated dependencies [d32e6d7]
+- Updated dependencies [a575eab]
+- Updated dependencies [37c1514]
+- Updated dependencies [0cda87d]
+  - @statewalker/vcs-core@0.17.0
+  - @statewalker/vcs-utils@0.14.0
+
 ## 0.18.0
 
 ### Minor Changes

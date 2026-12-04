@@ -1,5 +1,0 @@
----
-"@statewalker/vcs-commands": patch
----
-
-`cherry-pick`/`rebase` with `--strategy=resolve` run git-merge-resolve as git's sequencer does (`try_merge_command`: `git merge-resolve --<xopt>... <parent> -- <head> <commit>`), through the helper `git merge -s resolve` now shares (`runGitMergeResolve`, vcs-commands `merge-resolve.ts`) instead of an in-memory plan (statewalker/webrun-vcs#807). `-X` reaches the script's read-tree (unknown options die there with `error: could not apply`, exit 2 for cherry-pick, a stop under 2.43 and a rescheduled pick under 2.5x for rebase), directory/file paths are left to git-merge-one-file and write-tree as native git leaves them (`error: git write-tree failed to write a tree` when the index holds a file and a directory of one name), and an unborn branch fails git-merge-resolve's index check. Also as native git: a 2.43 pick or revert with `recursive` or another strategy records no AUTO_MERGE (2.43's merge-recursive), cherry-pick's conflict advice ends with 2.5x's `advice.mergeConflict` hint, and 2.43's rebase todo lines carry the subject without `# `.
