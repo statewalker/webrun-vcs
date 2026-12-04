@@ -180,7 +180,7 @@ export class ShowCommand extends GitCommand<ShowResult> {
       entries = [{ id: await this.defaultHead(), exclude: false, name: "HEAD" }];
     }
     const { textconv, firstParent, ...logOptions } = this.options;
-    const log = new LogCommand(this._workingCopy);
+    const log = new LogCommand(this._workingCopy).sharePromisorRunOf(this);
     for (const path of parsed.paths) log.addPath(path);
     if (firstParent) log.setFirstParent(true);
     log.setDiffOptions({
@@ -314,7 +314,9 @@ export class ShowCommand extends GitCommand<ShowResult> {
     if (textconv) {
       const where = await this.blobPath(name);
       if (where) {
-        const diff = new DiffCommand(this._workingCopy).setOptions(this.diffOptions);
+        const diff = new DiffCommand(this._workingCopy)
+          .sharePromisorRunOf(this)
+          .setOptions(this.diffOptions);
         const converted = await diff.textconvBlob(where.path, where.mode, read, id);
         if (converted) return converted;
       }

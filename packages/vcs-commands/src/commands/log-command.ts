@@ -2272,6 +2272,7 @@ export class LogCommand extends GitCommand<AsyncIterable<LogResult>> {
     const host = this.lineLogHost();
     const tree = await host.treeOf(found.id);
     const drivers = new DiffCommand(this._workingCopy)
+      .sharePromisorRunOf(this)
       .setOldTree(tree)
       .setNewTree(tree)
       .shareReadsOf(this)
@@ -2353,6 +2354,7 @@ export class LogCommand extends GitCommand<AsyncIterable<LogResult>> {
               const entries = new Map<DiffEntry, LineLogPair>();
               for (const pair of pairs) entries.set(lineLogEntry(pair), pair);
               const kept = await new DiffCommand(this._workingCopy)
+                .sharePromisorRunOf(this)
                 .shareReadsOf(this)
                 .setOptions(this.lineLogDiffOptions())
                 .filterQueue([...entries.keys()]);
@@ -3070,7 +3072,7 @@ export class LogCommand extends GitCommand<AsyncIterable<LogResult>> {
       prepare?: (diff: DiffCommand) => void,
     ) => {
       // the trees themselves: a full id names its object, so no revision is looked up
-      const diff = new DiffCommand(this._workingCopy);
+      const diff = new DiffCommand(this._workingCopy).sharePromisorRunOf(this);
       prepare?.(diff);
       diff
         .setOldTree(oldTree)
@@ -3190,6 +3192,7 @@ export class LogCommand extends GitCommand<AsyncIterable<LogResult>> {
         if (!lineLog) return {};
         const tree = entry.commit.tree;
         const diff = new DiffCommand(this._workingCopy)
+          .sharePromisorRunOf(this)
           .setOldTree(tree)
           .setNewTree(tree)
           .setRotateStrict(false)
@@ -3481,6 +3484,7 @@ export class LogCommand extends GitCommand<AsyncIterable<LogResult>> {
     for (const p of entry.parents) {
       const commit = await this.commits.load(p);
       const diff = new DiffCommand(this._workingCopy)
+        .sharePromisorRunOf(this)
         .setOldTree(commit ? commit.tree : this.objectFormat.emptyTreeId)
         .setNewTree(entry.commit.tree)
         .shareReadsOf(this)

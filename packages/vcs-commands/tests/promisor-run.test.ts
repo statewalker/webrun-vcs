@@ -132,3 +132,65 @@ describe("promisor runs of commands (statewalker/webrun-vcs#824)", () => {
     expect(command.runOf()?.lines).toEqual([WARNING, "marked a", "marked c"]);
   });
 });
+
+/**
+ * Commands a command runs in process join its promisor run (statewalker/webrun-vcs#845): a child
+ * linked with `sharePromisorRunOf` (log's diffs, status's verbose diffs, checkout's autostash)
+ * warns in the parent's run, so the once-per-process warning is given once for both; a child
+ * over another store (a submodule's, its own git process) keeps a run of its own.
+ */
+describe("in-process child commands share the parent's run (statewalker/webrun-vcs#845)", () => {
+  /** A parent whose child, linked with sharePromisorRunOf, prefetches through its own entry point */
+  class ParentCommand extends PrefetchCommand {
+    childOf?: WorkingCopy;
+    async callLinkedChild(batches: string[][]): Promise<string[]> {
+      await this.blobs.prefetch?.([id("a")]);
+      const child = new PrefetchCommand(this.childOf ?? this.workingCopy, batches);
+      const childLines = await child.sharePromisorRunOf(this).call();
+      return [...(this.runOf()?.lines ?? []), "--child--", ...childLines];
+    }
+  }
+
+  it("a linked child warns in the parent's run: once for both", async () => {
+    const { git } = await setup();
+    const promisor = git.workingCopy.history.objects?.promisor;
+    const before = promisor?.warnings.length ?? 0;
+    const lines = await new ParentCommand(git.workingCopy, []).callLinkedChild([[id("b")]]);
+    expect(lines).toEqual([
+      WARNING,
+      "marked a",
+      "marked b",
+      "--child--",
+      WARNING,
+      "marked a",
+      "marked b",
+    ]);
+    expect(promisor?.warnings.slice(before)).toEqual([WARNING, "marked a", "marked b"]);
+  });
+
+  it("an unlinked child warns again: a git process of its own", async () => {
+    const { git } = await setup();
+    const promisor = git.workingCopy.history.objects?.promisor;
+    const before = promisor?.warnings.length ?? 0;
+    const parent = new PrefetchCommand(git.workingCopy, [[id("a")]]);
+    await parent.call();
+    await new PrefetchCommand(git.workingCopy, [[id("b")]]).call();
+    expect(promisor?.warnings.slice(before)).toEqual([WARNING, "marked a", WARNING, "marked b"]);
+  });
+
+  it("a child over another store keeps a run of its own", async () => {
+    const { git } = await setup();
+    execFileSync("git", ["init", "-q", "-b", "main", "other"], {
+      cwd: root,
+      env: nativeGitEnv(root),
+    });
+    const other = await openOursGc(root, root, "other", nativeGitEnv(root));
+    const otherPromisor = other.workingCopy.history.objects?.promisor;
+    otherPromisor?.setFetcher(git.workingCopy.history.objects?.promisor?.fetcher);
+    const parent = new ParentCommand(git.workingCopy, []);
+    parent.childOf = other.workingCopy;
+    const lines = await parent.callLinkedChild([[id("b")]]);
+    // the parent's run saw only its own fetch; the child warned in its store's own run
+    expect(lines).toEqual([WARNING, "marked a", "--child--", WARNING, "marked b"]);
+  });
+});

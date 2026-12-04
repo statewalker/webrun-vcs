@@ -860,6 +860,7 @@ export class StatusCommand extends GitCommand<Status> {
     // color.status's); into the commit message file it never has any
     const color = o.toFile ? { color: false } : {};
     const cached = new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
       .setCached(true)
       .setOldTree(o.referenceId ?? this.objectFormat.emptyTreeId)
       .setOptions({ ...(cachedPrefixes ?? {}), ...color });
@@ -871,6 +872,7 @@ export class StatusCommand extends GitCommand<Status> {
       // run_diff_files without combine_merges (a conflicted path listed as unmerged and
       // diffed as its stage 2) nor dirty_submodules (git sets it after diff_setup_done)
       const files = new DiffCommand(this.workingCopy)
+        .sharePromisorRunOf(this)
         .setCombineMerges(false)
         .setDirtySubmodules(false)
         .setOptions({ srcPrefix: "i/", dstPrefix: "w/", ...color });

@@ -727,6 +727,7 @@ export class FormatPatchCommand extends RangeDiffBase<FormatPatchResult> {
           `Content-Disposition: ${mime.inline ? "inline" : "attachment"}; filename="${part}"\n\n`;
       }
       const log = new LogCommand(this.workingCopy)
+        .sharePromisorRunOf(this)
         .add(id)
         .setMaxCount(1)
         .setDiffOptions({
@@ -833,6 +834,7 @@ export class FormatPatchCommand extends RangeDiffBase<FormatPatchResult> {
       const id = await resolver.resolve(this.interdiff).catch(() => undefined);
       if (id === undefined) throw new FormatPatchError(`Not a git revision: ${this.interdiff}`);
       const diff = new DiffCommand(this.workingCopy)
+        .sharePromisorRunOf(this)
         .setOldTree(id)
         .setNewTree(head)
         .setOptions({
@@ -984,7 +986,7 @@ export class FormatPatchCommand extends RangeDiffBase<FormatPatchResult> {
       if (pending[0]?.uninteresting === pending[1]?.uninteresting)
         throw new FormatPatchError("not a range");
       upstream = new Set();
-      const check = new LogCommand(this.workingCopy);
+      const check = new LogCommand(this.workingCopy).sharePromisorRunOf(this);
       check.add(negative[0] as ObjectId);
       check.not(positive[0] as ObjectId);
       for await (const c of await check.call()) {
@@ -992,7 +994,7 @@ export class FormatPatchCommand extends RangeDiffBase<FormatPatchResult> {
         upstream.add(await this.commitPatchId(c.id, c.parents[0], false));
       }
     }
-    const log = new LogCommand(this.workingCopy);
+    const log = new LogCommand(this.workingCopy).sharePromisorRunOf(this);
     for (const p of positive) log.add(p);
     for (const n of negative) log.not(n);
     const list: ObjectId[] = [];
@@ -1028,7 +1030,10 @@ export class FormatPatchCommand extends RangeDiffBase<FormatPatchResult> {
     parent: ObjectId | undefined,
     renames: boolean,
   ): Promise<string> {
-    const diff = new DiffCommand(this.workingCopy).setNewTree(id).setRenames(renames);
+    const diff = new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
+      .setNewTree(id)
+      .setRenames(renames);
     if (parent) diff.setOldTree(parent);
     else diff.setOldTree(this.objectFormat.emptyTreeId);
     const changes: PatchIdChange[] = [];
@@ -1070,7 +1075,7 @@ export class FormatPatchCommand extends RangeDiffBase<FormatPatchResult> {
     if (list.includes(base))
       throw new FormatPatchError("base commit shouldn't be in revision list");
     // the commits between the base and the series (topological, merges left out)
-    const log = new LogCommand(this.workingCopy);
+    const log = new LogCommand(this.workingCopy).sharePromisorRunOf(this);
     for (const id of list) log.add(id);
     log.not(base);
     const inList = new Set(list);
@@ -1264,10 +1269,13 @@ export class FormatPatchCommand extends RangeDiffBase<FormatPatchResult> {
 
   /** `--stat --summary` of two trees, as format-patch's cover letter shows them. */
   private async treeDiffstat(a: ObjectId | undefined, b: ObjectId): Promise<string> {
-    const diff = new DiffCommand(this.workingCopy).setNewTree(b).setOptions({
-      stat: { width: MAIL_DEFAULT_WRAP },
-      uiConfig: false,
-    });
+    const diff = new DiffCommand(this.workingCopy)
+      .sharePromisorRunOf(this)
+      .setNewTree(b)
+      .setOptions({
+        stat: { width: MAIL_DEFAULT_WRAP },
+        uiConfig: false,
+      });
     if (a) diff.setOldTree(a);
     const r = await diff.callFormats(["stat", "summary"]);
     return r.bytes ? decodeGitPath(r.bytes) : "";
