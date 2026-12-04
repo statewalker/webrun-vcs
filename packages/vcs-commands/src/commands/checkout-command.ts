@@ -1072,6 +1072,7 @@ export class CheckoutCommand extends GitCommand<CheckoutResult> {
   private copy(): CheckoutCommand {
     const copy = new CheckoutCommand(this._workingCopy)
       .shareHooksOf(this)
+      .sharePromisorRunOf(this)
       .withoutPostCheckout()
       .setCreateBranch(this.createBranch)
       .setForceCreateBranch(this.forceCreateBranch)

@@ -598,6 +598,7 @@ export class AddCommand extends GitCommand<AddResult> {
     }
     if (edited.length === 0)
       throw new GitApiError("fatal: empty patch. aborted", { exitCode: 128 });
+    // edit_patch's `git apply --recount --cached`: a child process
     const apply = await new ApplyCommand(this.workingCopy)
       .sharePromisorRunOf(this)
       .shareHooksOf(this)

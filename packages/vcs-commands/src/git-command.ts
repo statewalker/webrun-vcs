@@ -396,8 +396,8 @@ export abstract class GitCommand<T> {
    * Each outermost entry point is a run of the store's promisor (git's process,
    * statewalker/webrun-vcs#824): its batch fetches print to it, and its once-per-process
    * `lazy fetching disabled` warning is its own, whatever runs overlapping it do. A command
-   * sharing another's hooks or reads ({@link shareHooksOf}, {@link shareReadsOf}) runs in that
-   * command's run, as git's child of it would share its stderr.
+   * git runs in the same process, linked with {@link sharePromisorRunOf} or
+   * {@link shareReadsOf}, runs in that command's run.
    */
   private startPromisorRunDuringCalls(): void {
     this.aroundEntryPoints(() => {
@@ -422,7 +422,7 @@ export abstract class GitCommand<T> {
   private promisorRunDepth = 0;
   private activePromisorRun?: PromisorRun;
   private lastPromisorRun?: PromisorRun;
-  /** The command whose run this one shares ({@link shareHooksOf}, {@link shareReadsOf}) */
+  /** The command whose run this one shares ({@link sharePromisorRunOf}, {@link shareReadsOf}) */
   private promisorRunSource?: GitCommand<unknown>;
 
   /**
@@ -755,7 +755,7 @@ export abstract class GitCommand<T> {
    */
   shareHooksOf(source: GitCommand<unknown>, env?: Record<string, string>): this {
     this.hookSession = env ? source.hooks.withEnv(env) : source.hooks;
-    return this.sharePromisorRunOf(source);
+    return this;
   }
 
   /**
@@ -763,10 +763,10 @@ export abstract class GitCommand<T> {
    * a command git runs in the same process (log's diff per commit, status's verbose diff), so
    * the once-per-process `lazy fetching disabled` warning is given once for both. A child git
    * runs as a process of its own (bisect's `git checkout`, checkout's `git stash create`) is
-   * not linked and keeps a run of its own, as does one over another store (a submodule's).
-   * `shareHooksOf`, `configureChild` and `shareReadsOf` link too, whatever git does: pull's
-   * `git merge`/`git fetch` and cherry-pick's `git commit` share the parent's run, a known
-   * difference that only an output after a refused batch fetch would show.
+   * not linked and keeps a run of its own (statewalker/webrun-vcs#847), as does one over
+   * another store (a submodule's). `shareHooksOf` and `configureChild` do not link: pull's
+   * `git merge`/`git fetch` and cherry-pick's `git commit` warn once more, as git's child
+   * processes do; `shareReadsOf` (an in-process diff of log or show) links.
    */
   sharePromisorRunOf(source: GitCommand<unknown>): this {
     if (source === this) return this;

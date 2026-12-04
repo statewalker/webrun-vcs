@@ -283,8 +283,10 @@ export class SwitchCommand extends GitCommand<CheckoutResult> {
 
     await this.refuseInProgress();
 
+    // switch is checkout's code in git: one process
     const checkout = new CheckoutCommand(this._workingCopy)
       .shareHooksOf(this)
+      .sharePromisorRunOf(this)
       .setForced(this.force || this.discardChanges)
       .setProtectUntracked(!this.force)
       .setIgnoreOtherWorktrees(this.ignoreOtherWorktrees)

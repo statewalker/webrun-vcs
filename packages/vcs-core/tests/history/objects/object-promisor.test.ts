@@ -414,6 +414,36 @@ describe("a read whose fetch leaves the object absent (statewalker/webrun-vcs#84
   });
 });
 
+describe("interleaved reads in one run (statewalker/webrun-vcs#847)", () => {
+  it("each PromisorFetchError carries only its own fetch's lines", async () => {
+    const local = createGitObjects(rawStorageStaging(new MemoryRawStorage()));
+    const promisor = createObjectPromisor({ objects: local, promisorPacks: async () => [] });
+    const gates: Array<() => void> = [];
+    promisor.setFetcher({
+      hasPromisorRemote: () => true,
+      async fetch(ids, context) {
+        // reports before and after a pause, so the two fetches' lines interleave in the run
+        context?.report(`start ${ids[0]?.slice(0, 1)}`);
+        await new Promise<void>((resolve) => gates.push(resolve));
+        context?.report(`end ${ids[0]?.slice(0, 1)}`);
+        return [];
+      },
+    });
+    const { run, end } = promisor.startRun();
+    const objects = withLazyFetch(local, promisor);
+    const a = objects.get("a".repeat(40)).catch((e) => e);
+    const b = objects.get("b".repeat(40)).catch((e) => e);
+    while (gates.length < 2) await new Promise((r) => setTimeout(r, 1));
+    for (const open of gates.splice(0)) open();
+    const [ea, eb] = await Promise.all([a, b]);
+    end();
+    expect(run.lines).toEqual(["start a", "start b", "end a", "end b"]);
+    expect(ea).toBeInstanceOf(PromisorFetchError);
+    expect(ea.warnings).toEqual(["start a", "end a"]);
+    expect(eb.warnings).toEqual(["start b", "end b"]);
+  });
+});
+
 describe("promisorPackObjects (statewalker/webrun-vcs#819)", () => {
   it("lists the promisor packs' ids without reading any object", async () => {
     const local = createGitObjects(rawStorageStaging(new MemoryRawStorage()));
