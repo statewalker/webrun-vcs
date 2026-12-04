@@ -1,5 +1,33 @@
 # @statewalker/vcs-store-sql
 
+## 0.17.0
+
+### Minor Changes
+
+- 9a41021: API typing and comment cleanups (statewalker/webrun-vcs#813):
+  
+  - `createHistory(type, config)` is typed per backend: the new `HistoryBackendConfigs` map gives each type its config (`"git-files"`: `GitFilesBackendConfig`, `"memory"`: `MemoryBackendConfig`), and `@statewalker/vcs-store-sql` adds `sql: SQLStorageBackendConfig` by module augmentation. `createHistory("sql", { db })` now typechecks, while another backend's config or an unknown key is a type error. `HistoryBackendType` is the map's keys, and `registerHistoryBackendFactory(type, factory)` hands the factory that type's config (`HistoryBackendFactoryFunction`). vcs-core's `SQLBackendConfig` (`connectionString`, which no backend read) is removed, and so is `"kv"`, which no backend registers. An unregistered type still fails at run time with `Unknown history backend type`.
+  - `WebSocketLikeEvent` gains `type`, so the `ws` package's `WebSocket` fits `WebSocketLike` (`serveGitOverWebSocket`, `webSocketDuplex`, `createWebSocketConnector({ createWebSocket })`) without a cast.
+  - `TransportCommand.setProgressMonitor(cb)` is deprecated: it is accepted and ignored, as it already was in effect. Use `setProgress(monitor)`. The dead protected `progressCallback` field, `getTransportOptions()` and the internal `TransportOptions` type are gone (a breaking change for subclasses that read them), and child commands no longer receive the callback.
+  - Doc comments corrected: the working-copy config evaluates `includeIf.hasconfig:remote.*.url:`, and `FsckCommand` verifies reverse indexes and the commit-graphs of alternates.
+
+### Patch Changes
+
+- Updated dependencies [9a41021]
+- Updated dependencies [2d95729]
+- Updated dependencies [360acda]
+- Updated dependencies [918865d]
+- Updated dependencies [f38963f]
+- Updated dependencies [8286f93]
+- Updated dependencies [d32e6d7]
+- Updated dependencies [a575eab]
+- Updated dependencies [754425c]
+- Updated dependencies [37c1514]
+- Updated dependencies [0cda87d]
+  - @statewalker/vcs-core@0.17.0
+  - @statewalker/vcs-working-tree@0.17.0
+  - @statewalker/vcs-utils@0.14.0
+
 ## 0.16.0
 
 ### Minor Changes

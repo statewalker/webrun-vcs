@@ -1,5 +1,38 @@
 # @statewalker/vcs-store-files
 
+## 0.17.0
+
+### Minor Changes
+
+- 7f7efe1: gc, repack and prune die with git's lines when a worktree's index cannot be read (statewalker/webrun-vcs#837). The reachability walk throws the new `WorktreeIndexUnreadableError` (which worktree's index, its `IndexCorruptError` as `cause`) before the repack changes anything; `git.gc()` dies with `fatal: <index>: index file smaller than expected` and then `fatal: failed to run repack` (2.43) or `error: failed to run (null)` (2.5x), exit 128, and `git.repack()` and `git.prune()` die with the index line alone. The index is named as git names it: `.git/worktrees/<id>/index` from the main worktree, absolute paths from a linked one, `worktrees/<id>/index` in a bare repository, `<git-dir>/worktrees/<id>/index` for an explicit git directory.
+
+### Patch Changes
+
+- 9a41021: API typing and comment cleanups (statewalker/webrun-vcs#813):
+  
+  - `createHistory(type, config)` is typed per backend: the new `HistoryBackendConfigs` map gives each type its config (`"git-files"`: `GitFilesBackendConfig`, `"memory"`: `MemoryBackendConfig`), and `@statewalker/vcs-store-sql` adds `sql: SQLStorageBackendConfig` by module augmentation. `createHistory("sql", { db })` now typechecks, while another backend's config or an unknown key is a type error. `HistoryBackendType` is the map's keys, and `registerHistoryBackendFactory(type, factory)` hands the factory that type's config (`HistoryBackendFactoryFunction`). vcs-core's `SQLBackendConfig` (`connectionString`, which no backend read) is removed, and so is `"kv"`, which no backend registers. An unregistered type still fails at run time with `Unknown history backend type`.
+  - `WebSocketLikeEvent` gains `type`, so the `ws` package's `WebSocket` fits `WebSocketLike` (`serveGitOverWebSocket`, `webSocketDuplex`, `createWebSocketConnector({ createWebSocket })`) without a cast.
+  - `TransportCommand.setProgressMonitor(cb)` is deprecated: it is accepted and ignored, as it already was in effect. Use `setProgress(monitor)`. The dead protected `progressCallback` field, `getTransportOptions()` and the internal `TransportOptions` type are gone (a breaking change for subclasses that read them), and child commands no longer receive the callback.
+  - Doc comments corrected: the working-copy config evaluates `includeIf.hasconfig:remote.*.url:`, and `FsckCommand` verifies reverse indexes and the commit-graphs of alternates.
+- 360acda: Ref batches read HEAD one level, as git's ref transactions do (statewalker/webrun-vcs#801). `planRefBatch` records HEAD's log-only update (split_head_update) only for an update of HEAD's immediate referent not reached through HEAD: with HEAD naming a symbolic ref (`HEAD -> symm -> master`), an update of master no longer writes a HEAD reflog line nor takes HEAD's lock, and an update of symm splits HEAD before symm's lock; a symbolic ref naming HEAD (`x -> HEAD -> master`) reaches HEAD as a level of its chain. New on `PlannedRefUpdate`: `chain` (the symbolic refs as read), `headSplit` and `headLogOld`; on `RefTransactionUpdate`: `headSplit`. New vcs-core helpers `gitTransactionOrder`, `headSplitLevel`, `transactionUpdateLevels` and `reflogAlsoOldId`. The files store's held-lock positions and packed deletions, and git 2.43's reference-transaction hook lines, follow git's transaction order from them; the files store writes HEAD's split line at a symbolic level with git 2.5x's old id (the command's, else the null id). A symbolic root ref written through (`ORIG_HEAD -> symm -> master`) splits HEAD the same way over its whole chain, and the files store logs every symbolic level on the way, as git's split_symref_update does.
+- 918865d: A corrupt index no longer fails the opening of a repository (statewalker/webrun-vcs#803): as git, only the commands reading the index die (`fatal: .git/index: index file smaller than expected`, exit 128), while `log`, `rev-parse` and the like work. A working copy keeps the read error the way a bare repository's admin did (`deferIndexReadError`, new in `@statewalker/vcs-working-tree`), and a repository git's setup finds no worktree for (a directory inside a non-bare `.git`, `GIT_IMPLICIT_WORK_TREE=0`) opens without a working copy whatever `core.bare` says. `setupGitDirectory` now gives `gitDirName`/`indexFileName` for worktrees too, as git's setup spells the git directory.
+- 754425c: `read-tree --index-output=<file>` (statewalker/webrun-vcs#798): `ReadTreeCommand.setIndexOutput` writes the resulting index to `<file>` and leaves the index as it was, as git's `commit_lock_file_to` (the index's lock written, then moved; `-u` still updates the worktree; an empty or unwritable name dies `fatal: unable to write new index file`). `git merge -s resolve -X index-output[=<file>]` passes it to git-merge-resolve's read-tree instead of refusing it: the merge commits HEAD's tree, as native git does, and a read-tree that dies after updating the worktree is restored from the index. `Staging.holdWrites`' release takes `{ write: false }` to let held writes go unwritten.
+- 0cda87d: Repository setup and discovery follow symbolic links as git does (statewalker/webrun-vcs#800): a `$GIT_DIR`, a `.git`, a gitfile's target or a `commondir` that is a link now opens the repository it leads to, with the session's paths physical and `gitDirName` spelled as git spells it; a dangling link or a loop is no repository, and a link leading outside the FilesApi's root is refused. `resolveFilesLinks`, `physicalFilesPath` and `lstatKind` move to `@statewalker/vcs-utils/files` beside the new `followFilesLinks` (an answer no directory name can be mistaken for: `physicalFilesPath` no longer returns `loop` or `outside` as a path); vcs-commands re-exports them.
+- Updated dependencies [9a41021]
+- Updated dependencies [2d95729]
+- Updated dependencies [360acda]
+- Updated dependencies [918865d]
+- Updated dependencies [f38963f]
+- Updated dependencies [8286f93]
+- Updated dependencies [d32e6d7]
+- Updated dependencies [a575eab]
+- Updated dependencies [754425c]
+- Updated dependencies [37c1514]
+- Updated dependencies [0cda87d]
+  - @statewalker/vcs-core@0.17.0
+  - @statewalker/vcs-working-tree@0.17.0
+  - @statewalker/vcs-utils@0.14.0
+
 ## 0.16.0
 
 ### Minor Changes
