@@ -19,7 +19,7 @@ import { render, text } from "@site/lib/render.ts";
 
 ## The origin
 
-```js cell echo
+```js cell echo run
 const origin = await step(null, "the origin repository", async (repo) => {
   await repo.write("README.md", "# Shared project\n");
   await repo.commitAll("Add README.md");
@@ -30,7 +30,7 @@ const origin = await step(null, "the origin repository", async (repo) => {
 
 ## git clone
 
-```js cell echo
+```js cell echo run
 const cloned = await step(origin, "git clone /demo /clone", async (repo) => {
   const clone = await repo.workspace.repo("/clone");
   await clone.git.clone().setURI("/demo").call();
@@ -48,7 +48,7 @@ render(cloned, ["/clone", "/demo"])
 `/demo` has `main` checked out, and git refuses to update a checked-out branch
 (`receive.denyCurrentBranch`), so the clone pushes to a new branch, `from-clone`.
 
-```js cell echo
+```js cell echo run
 const pushed = await step(cloned, "git push origin main:from-clone", async (repo) => {
   const clone = await repo.workspace.repo("/clone");
   await clone.write("plan.md", "1. sync with git's own protocol\n2. push back\n");
@@ -63,7 +63,7 @@ render(pushed, ["/clone", "/demo"])
 
 ## A commit on the origin, git fetch
 
-```js cell echo
+```js cell echo run
 const fetched = await step(pushed, "git fetch origin", async (repo) => {
   await repo.write("README.md", "# Shared project\n\nNow with a plan.\n");
   await repo.commitAll("Describe the project");
@@ -84,7 +84,7 @@ render(fetched, ["/clone", "/demo"])
 protocol. Its handler takes the place of `fetch` for the client's transports, so nothing leaves
 the tab and every request is recorded.
 
-```js cell echo
+```js cell echo run
 const overHttp = await step(origin, "clone and push over HTTP", async (repo) => {
   const remote = serveOverHttp(repo);
   const clone = await repo.workspace.repo("/clone");

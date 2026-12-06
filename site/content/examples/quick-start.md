@@ -14,7 +14,7 @@ import { render, text } from "@site/lib/render.ts";
 
 ## The first commit
 
-```js cell echo
+```js cell echo run
 const first = await step(null, "Initial commit", async (repo) => {
   await repo.write("README.md", "# Hello\n");
   await repo.write("src/index.ts", 'export const greeting = "hello";\n');
@@ -33,7 +33,7 @@ date: run the same commit with `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` set to
 
 ## A change: status and diff
 
-```js cell echo
+```js cell echo run
 const changed = await step(first, "README.md changed, not staged", async (repo) => {
   await repo.write("README.md", "# Hello\n\nA repository that lives in this tab.\n");
   return repo.git.diff().callText();
@@ -52,7 +52,7 @@ render(changed)
 
 ## The second commit and the log
 
-```js cell echo
+```js cell echo run
 const second = await step(changed, "Describe the project", async (repo) => {
   await repo.git.add().addFilepattern("README.md").call();
   await repo.commit("Describe the project");
