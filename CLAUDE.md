@@ -101,6 +101,7 @@ git push                                        # MANDATORY
 ## Common Pitfalls
 
 - **Import extensions**: Always use `.js` in imports, never `.ts` or extensionless
+- **Lazy imports (`await import()`)**: use the module object (`const m = await import("./x.js"); m.f()`), never `const { f } = await import(...)`, not even through a variable (Rolldown folds it back): Rolldown chains an import of a shared chunk (`.then((n) => n.r)`) and Vite 5/6's build rewrites the destructuring onto the wrong object, so the name is undefined in consumers' bundles. `tests/dynamic-import-shape.test.ts` (vcs-commands) checks the built chunks with Vite 6's own pattern
 - **`git-cli-sandbox`**: `apps/demos/git-cli-sandbox/` is stale — ignore its test failures
 - **`split()` limit**: `"a b".split(" ", 2)` gives `["a","b"]` not `["a","b c"]` — use `indexOf` + `slice`
 - **Refs vs Checkout**: `CommitCommand` uses `history.refs`, not `checkout.head`

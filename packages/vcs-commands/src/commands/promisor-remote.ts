@@ -223,12 +223,13 @@ export function createPromisorFetcher(
     report: (line: string) => void,
   ): Promise<HttpCredentialHelper | undefined> => {
     // loaded when first needed: the hook session's module imports GitCommand
-    const { configuresCredentialHelper, credentialHelperOf } = await import(
-      "./credential-helper.js"
-    );
-    const { hookRunnerOf } = await import("./git-hooks.js");
-    if (!hookRunnerOf(workingCopy) || !configuresCredentialHelper(workingCopy)) return undefined;
-    return credentialHelperOf(workingCopy, {
+    // module objects, never destructured: tests/dynamic-import-shape.test.ts
+    const credentials = await import("./credential-helper.js");
+    const hooks = await import("./git-hooks.js");
+    if (!hooks.hookRunnerOf(workingCopy) || !credentials.configuresCredentialHelper(workingCopy)) {
+      return undefined;
+    }
+    return credentials.credentialHelperOf(workingCopy, {
       onStderr: (text) => {
         for (const line of text.split("\n")) {
           if (line) report(line);
@@ -263,11 +264,11 @@ export function createPromisorFetcher(
     const run = async () => {
       // fetch-pack's --fsck-objects (fetch.fsckObjects, else transfer.fsckObjects); loaded
       // when first needed, as the transport's modules (fsck imports GitCommand)
-      const { fetchFsckOf } = await import("./fsck/index.js");
+      const fsckModule = await import("./fsck/index.js");
       const environment = hostEnvironmentOf(workingCopy);
       const fsckWarnings: string[] = [];
       const unpackLimit = unpackLimitOf({ getAll: (key) => config.values(key) }, "fetch");
-      const fsck = await fetchFsckOf({
+      const fsck = await fsckModule.fetchFsckOf({
         value: (key) => config.value(key),
         entries: (prefix) => config.entriesWithPrefix(prefix),
         warnings: fsckWarnings,
@@ -278,25 +279,25 @@ export function createPromisorFetcher(
       });
       // loaded when first needed: GitCommand installs this fetcher, and the transport's
       // modules (local remotes run commands) import GitCommand
-      const { localLazyFetchOf, prepareRemote, protocolVersionOf, withRemoteUploadPack } =
-        await import("./remote-transport.js");
-      const { remoteHookSession } = await import("./local-transport.js");
-      const { HookSession } = await import("./git-hooks.js");
+      // module objects, never destructured: tests/dynamic-import-shape.test.ts
+      const remoteTransport = await import("./remote-transport.js");
+      const localTransport = await import("./local-transport.js");
+      const hooks = await import("./git-hooks.js");
       const credentialHelper =
         options.credentialHelper ??
         (options.configuredCredentialHelper === false ? undefined : await configuredHelper(report));
-      const prepared = await prepareRemote(
+      const prepared = await remoteTransport.prepareRemote(
         workingCopy,
         url,
         options.transports ?? createDefaultTransports(),
       );
-      await withRemoteUploadPack(
+      await remoteTransport.withRemoteUploadPack(
         prepared,
         {
           ...(options.credentials ? { credentials: options.credentials } : {}),
           ...(options.headers ? { headers: options.headers } : {}),
           ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
-          protocolVersion: protocolVersionOf(config),
+          protocolVersion: remoteTransport.protocolVersionOf(config),
           httpSettings: (remoteUrl) => {
             const settings = httpClientSettingsOf(config, remoteUrl, environment, {
               compatibility,
@@ -308,14 +309,15 @@ export function createPromisorFetcher(
           },
           ...(credentialHelper ? { credentialHelper } : {}),
           // a local promisor's upload-pack runs the protected uploadpack.packObjectsHook
-          localHooks: (remote) => remoteHookSession(workingCopy, remote, { localPush: true }),
+          localHooks: (remote) =>
+            localTransport.remoteHookSession(workingCopy, remote, { localPush: true }),
           // a remote helper (ext::) of the child fetch: git's exported GIT_DIR, in git's
           // directory (the worktree top), as any fetch's get_helper
-          localRepository: () => new HookSession(workingCopy).helperRepository(),
+          localRepository: () => new hooks.HookSession(workingCopy).helperRepository(),
           // the child fetch's local upload-pack inherits GIT_NAMESPACE
           ...(environment?.namespace ? { namespace: environment.namespace } : {}),
           // and its GIT_NO_LAZY_FETCH=0: a local promisor's upload-pack fetches what it lacks
-          ...localLazyFetchOf(environment, {
+          ...remoteTransport.localLazyFetchOf(environment, {
             transports: options.transports ?? createDefaultTransports(),
             // the local promisor's own fetch: never this repository's configured helpers
             // (git's child would read the promisor's own; served lazy fetches run none), only

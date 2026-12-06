@@ -440,8 +440,9 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       ...(options.compatibility !== "2.43"
         ? {
             fsckObjects: async () => {
-              const { fetchFsckOf } = await import("./commands/fsck/index.js");
-              return fetchFsckOf({
+              // the module object, never destructured: tests/dynamic-import-shape.test.ts
+              const fsck = await import("./commands/fsck/index.js");
+              return fsck.fetchFsckOf({
                 value: (key) => (/^fetch\.fsck\./i.test(key) ? undefined : store.value(key)),
                 compatibility: options.compatibility,
                 ...(environment
