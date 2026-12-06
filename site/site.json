@@ -1,0 +1,211 @@
+{
+  "title": "StateWalker VCS",
+  "description": "A Git-compatible version control system written in TypeScript: objects, packs, refs, the fetch/push protocol and Git LFS, with no native git. It runs in browsers, Node.js and workers over pluggable storage.",
+  "url": "https://vcs.statewalker.com",
+  "repo": "statewalker/webrun-vcs",
+  "nav": [
+    {
+      "label": "Start",
+      "items": [
+        {
+          "page": "docs",
+          "label": "Getting started"
+        },
+        {
+          "page": "docs/architecture",
+          "label": "Architecture"
+        },
+        {
+          "page": "docs/examples",
+          "label": "Apps & demos"
+        },
+        {
+          "page": "docs/example-applications",
+          "label": "Example applications"
+        },
+        {
+          "page": "docs/transports",
+          "label": "Transports"
+        },
+        {
+          "page": "docs/port-stream",
+          "label": "Port streams"
+        },
+        {
+          "page": "docs/publishing",
+          "label": "Publishing"
+        },
+        {
+          "page": "docs/releasing",
+          "label": "Releasing"
+        }
+      ]
+    },
+    {
+      "label": "Concepts",
+      "items": [
+        {
+          "page": "docs/concepts",
+          "label": "Overview"
+        },
+        {
+          "page": "docs/concepts/object-model",
+          "label": "The object model"
+        },
+        {
+          "page": "docs/concepts/branches-and-merging",
+          "label": "Branches, refs and merging"
+        },
+        {
+          "page": "docs/concepts/storage",
+          "label": "Storage and the .git layout"
+        },
+        {
+          "page": "docs/concepts/transport",
+          "label": "The transport"
+        }
+      ]
+    },
+    {
+      "label": "Live examples",
+      "items": [
+        {
+          "page": "examples",
+          "label": "Overview"
+        },
+        {
+          "page": "examples/quick-start",
+          "label": "Quick start"
+        },
+        {
+          "page": "examples/branching-merging",
+          "label": "Branching & merging"
+        },
+        {
+          "page": "examples/object-model",
+          "label": "Object model"
+        },
+        {
+          "page": "examples/git-directory",
+          "label": "A real .git directory"
+        },
+        {
+          "page": "examples/fetch-push",
+          "label": "Fetch & push"
+        },
+        {
+          "page": "examples/playground",
+          "label": "Playground"
+        }
+      ]
+    },
+    {
+      "label": "Packages",
+      "items": [
+        {
+          "page": "docs/packages/vcs-utils",
+          "label": "vcs-utils"
+        },
+        {
+          "page": "docs/packages/vcs-utils-node",
+          "label": "vcs-utils-node"
+        },
+        {
+          "page": "docs/packages/vcs-core",
+          "label": "vcs-core"
+        },
+        {
+          "page": "docs/packages/vcs-working-tree",
+          "label": "vcs-working-tree"
+        },
+        {
+          "page": "docs/packages/vcs-store-mem",
+          "label": "vcs-store-mem"
+        },
+        {
+          "page": "docs/packages/vcs-store-files",
+          "label": "vcs-store-files"
+        },
+        {
+          "page": "docs/packages/vcs-store-sql",
+          "label": "vcs-store-sql"
+        },
+        {
+          "page": "docs/packages/vcs-store-kv",
+          "label": "vcs-store-kv"
+        },
+        {
+          "page": "docs/packages/vcs-transport",
+          "label": "vcs-transport"
+        },
+        {
+          "page": "docs/packages/vcs-transport-adapters",
+          "label": "vcs-transport-adapters"
+        },
+        {
+          "page": "docs/packages/vcs-transport-lfs",
+          "label": "vcs-transport-lfs"
+        },
+        {
+          "page": "docs/packages/vcs-transport-xet",
+          "label": "vcs-transport-xet"
+        },
+        {
+          "page": "docs/packages/vcs-transport-httpeers",
+          "label": "vcs-transport-httpeers"
+        },
+        {
+          "page": "docs/packages/vcs-commands",
+          "label": "vcs-commands"
+        },
+        {
+          "page": "docs/packages/vcs-workspace",
+          "label": "vcs-workspace"
+        }
+      ]
+    },
+    {
+      "label": "Test infrastructure",
+      "collapsed": true,
+      "items": [
+        {
+          "page": "docs/packages/vcs-testing",
+          "label": "vcs-testing"
+        },
+        {
+          "page": "docs/packages/vcs-testing-gitea",
+          "label": "vcs-testing-gitea"
+        },
+        {
+          "page": "docs/packages/vcs-integration-tests",
+          "label": "vcs-integration-tests"
+        }
+      ]
+    }
+  ],
+  "files": {
+    "packages/vcs-utils/README.md": "docs/packages/vcs-utils",
+    "packages/vcs-utils-node/README.md": "docs/packages/vcs-utils-node",
+    "packages/vcs-core/README.md": "docs/packages/vcs-core",
+    "packages/vcs-working-tree/README.md": "docs/packages/vcs-working-tree",
+    "packages/vcs-store-mem/README.md": "docs/packages/vcs-store-mem",
+    "packages/vcs-store-files/README.md": "docs/packages/vcs-store-files",
+    "packages/vcs-store-sql/README.md": "docs/packages/vcs-store-sql",
+    "packages/vcs-store-kv/README.md": "docs/packages/vcs-store-kv",
+    "packages/vcs-transport/README.md": "docs/packages/vcs-transport",
+    "packages/vcs-transport-adapters/README.md": "docs/packages/vcs-transport-adapters",
+    "packages/vcs-transport-lfs/README.md": "docs/packages/vcs-transport-lfs",
+    "packages/vcs-transport-xet/README.md": "docs/packages/vcs-transport-xet",
+    "packages/vcs-transport-httpeers/README.md": "docs/packages/vcs-transport-httpeers",
+    "packages/vcs-commands/README.md": "docs/packages/vcs-commands",
+    "packages/vcs-workspace/README.md": "docs/packages/vcs-workspace",
+    "packages/vcs-testing/README.md": "docs/packages/vcs-testing",
+    "packages/vcs-testing-gitea/README.md": "docs/packages/vcs-testing-gitea",
+    "packages/vcs-integration-tests/README.md": "docs/packages/vcs-integration-tests",
+    "docs/example-applications.md": "docs/example-applications",
+    "packages/vcs-transport/docs/transports.md": "docs/transports",
+    "packages/vcs-utils/docs/PORT-STREAM.md": "docs/port-stream",
+    "docs/publishing.md": "docs/publishing",
+    "docs/releasing.md": "docs/releasing"
+  }
+}

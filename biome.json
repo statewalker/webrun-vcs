@@ -43,7 +43,7 @@
   },
   "overrides": [
     {
-      "includes": ["site/**/*.astro"],
+      "includes": ["site/design/**/*.astro"],
       "linter": {
         "rules": {
           "correctness": {
@@ -59,7 +59,7 @@
         "!packages/*/src/**/__tests__/**",
         "apps/*/*/src/**",
         "!apps/*/*/src/**/__tests__/**",
-        "site-next/lib/**"
+        "site/lib/**"
       ],
       "linter": {
         "rules": {

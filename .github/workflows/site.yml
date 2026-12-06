@@ -1,29 +1,22 @@
 name: site
 
-# The website (site/): built on every pull request that touches it, and published from main to
-# the httpeers static-site host, as statewalker/cellb.dev publishes cellb.dev's site. A site there
-# is a first-level prefix of the `sites` bucket named after its domain (https://s3.httpeers.net,
-# S3 on RustFS); the host serves `<domain>/…` for `Host: <domain>`. vcs.statewalker.com reaches
-# that host through its own DNS record and an exact-name block in statewalker/httpeers
-# deploy/Caddyfile (site/README.md, Publishing).
-#
-# Settings (repository → Settings → Secrets and variables → Actions):
-#   secret   HTTPEERS_S3_ACCESS_KEY_ID, HTTPEERS_S3_SECRET_ACCESS_KEY   credentials that can write
-#            the site's prefix of the `sites` bucket (site/README.md: not RustFS's own pair)
-#   variable SITE_DOMAIN                       where to publish (default: vcs.statewalker.com)
-# Without the secrets the site is built and the publish step says it was skipped.
+# The website in site/, vcs.statewalker.com, built with the statewalker site kit,
+# @statewalker/site-astro from npm, through statewalker/statewalker-ci's reusable site.yml
+# (statewalker/statewalker-root#573): every pull request that touches it is built and checked
+# (`sw-site check`: every page in Chromium, the live examples' cells included) with a preview at
+# pr-<n>-vcs.httpeers.net, and main is published to vcs.statewalker.com with the `site-publish`
+# environment's SITES_S3_* key (without it the publish step warns and skips). See site/README.md.
 on:
   push:
     branches: [main]
-    paths:
+    paths: &paths
       - "site/**"
-      # The live examples bundle these packages, and /docs/packages/… renders their READMEs
-      # (site/src/lib/docs.ts).
+      # The live examples bundle these packages, and /docs/packages/… renders their READMEs and
+      # docs (site/site.json `files`).
       - "packages/*/src/**"
       - "packages/*/package.json"
       - "packages/*/README.md"
       - "packages/*/docs/**"
-      # /docs/example-applications, /docs/publishing, /docs/releasing (site/src/lib/docs.ts).
       - "docs/example-applications.md"
       - "docs/publishing.md"
       - "docs/releasing.md"
@@ -31,92 +24,22 @@ on:
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - ".github/workflows/site.yml"
-      - ".github/scripts/install-chromium.sh"
-      - ".github/scripts/install-rclone.sh"
   pull_request:
-    paths:
-      - "site/**"
-      - "packages/*/src/**"
-      - "packages/*/package.json"
-      - "packages/*/README.md"
-      - "packages/*/docs/**"
-      - "docs/example-applications.md"
-      - "docs/publishing.md"
-      - "docs/releasing.md"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "pnpm-workspace.yaml"
-      - ".github/workflows/site.yml"
-      - ".github/scripts/install-chromium.sh"
-      - ".github/scripts/install-rclone.sh"
+    types: [opened, synchronize, reopened, closed]
+    paths: *paths
   workflow_dispatch:
 
-# One publish at a time, the latest commit last; pull requests cancel their own older runs.
 concurrency:
-  group: site-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  group: site-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   site:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    env:
-      SITE_DOMAIN: ${{ vars.SITE_DOMAIN || 'vcs.statewalker.com' }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      # The packages' exports point at dist/: the site's workspace dependencies are built first,
-      # in dependency order.
-      - name: Build the packages the site imports
-        run: pnpm --filter "@statewalker/vcs-site^..." run build
-      - name: Build
-        run: pnpm --filter @statewalker/vcs-site build
-      # Every internal href/src of the built pages resolves, #fragments included.
-      - name: Internal links
-        run: pnpm --filter @statewalker/vcs-site check:links
-      # Every live example and the playground, run in Chromium as a visitor runs them.
-      - run: bash ${{ github.workspace }}/.github/scripts/install-chromium.sh pnpm --filter @statewalker/vcs-site exec playwright
-      - name: Live examples
-        run: pnpm --filter @statewalker/vcs-site check:examples
-
-      - name: Publish to https://${{ env.SITE_DOMAIN }}
-        if: github.event_name != 'pull_request'
-        env:
-          RCLONE_CONFIG_HTTPEERS_TYPE: s3
-          RCLONE_CONFIG_HTTPEERS_PROVIDER: Other
-          RCLONE_CONFIG_HTTPEERS_ENDPOINT: https://s3.httpeers.net
-          # Path-style addressing: virtual-host style would look up sites.s3.httpeers.net.
-          RCLONE_CONFIG_HTTPEERS_FORCE_PATH_STYLE: "true"
-          RCLONE_CONFIG_HTTPEERS_ACCESS_KEY_ID: ${{ secrets.HTTPEERS_S3_ACCESS_KEY_ID }}
-          RCLONE_CONFIG_HTTPEERS_SECRET_ACCESS_KEY: ${{ secrets.HTTPEERS_S3_SECRET_ACCESS_KEY }}
-        run: |
-          set -euo pipefail
-          if [ -z "$RCLONE_CONFIG_HTTPEERS_ACCESS_KEY_ID" ] || [ -z "$RCLONE_CONFIG_HTTPEERS_SECRET_ACCESS_KEY" ]; then
-            echo "::notice::Not published: the HTTPEERS_S3_* secrets are not set."
-            exit 0
-          fi
-          # The prefix is the site. A name the host would not serve (lowercase labels, at least
-          # one dot) would only hide a mistake, and an empty one would be the bucket's root,
-          # where `rclone sync` would delete every other site.
-          label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
-          if ! [[ "$SITE_DOMAIN" =~ ^$label(\.$label)+$ ]]; then
-            echo "::error::SITE_DOMAIN '$SITE_DOMAIN' is not a host name the sites host serves."
-            exit 1
-          fi
-          # An incomplete build must not replace the published site.
-          test -f site/dist/index.html || { echo "::error::site/dist/index.html is missing."; exit 1; }
-          test -f site/dist/examples/playground/index.html || { echo "::error::site/dist/examples/playground/index.html is missing."; exit 1; }
-          test -f site/dist/.site/config.json || { echo "::error::site/dist/.site/config.json is missing."; exit 1; }
-
-          bash "${{ github.workspace }}/.github/scripts/install-rclone.sh"
-          # Within the site's own prefix: files the build no longer has are removed, after the
-          # new ones are uploaded (rclone's default), so the site is never half missing.
-          rclone sync site/dist "httpeers:sites/$SITE_DOMAIN" --checksum --stats-one-line -v
-          echo "::notice::Published https://$SITE_DOMAIN (the host may serve old files for up to 60 s)."
+    uses: statewalker/statewalker-ci/.github/workflows/site.yml@main
+    with:
+      domain: vcs.statewalker.com
+      preview-name: vcs
+      site-astro-version: "^0.2.1"
+      # The cells import the workspace's packages, whose exports point at dist/.
+      setup: pnpm --filter "@statewalker/vcs-site^..." run build
+    secrets: inherit

@@ -1,0 +1,28 @@
+---
+// Starlight's own footer (edit link, pagination), then the old site's footer: the mark, a line
+// about the project, and its columns. The privacy link the site standard asks for, when the site
+// names one (site.json `privacy`), since this replaces the kit's footer.
+import Default from "@astrojs/starlight/components/Footer.astro";
+import { footer as columns } from "../config.ts";
+import Logo from "./Logo.astro";
+
+const privacy = process.env.SITE_PRIVACY;
+---
+<Default {...Astro.props}><slot /></Default>
+<div class="vcs-footer">
+  <div class="vcs-footer-about">
+    <Logo />
+    <p>
+      A Git-compatible version control system in TypeScript, for browsers, Node.js and workers.
+      Part of the <a href="https://github.com/statewalker" class="vcs-footer-strong">statewalker</a> projects.
+    </p>
+    {privacy && <p><a href={privacy}>Privacy</a></p>}
+  </div>
+  {columns.map((c) => (
+    <div class="vcs-footer-col">
+      <p class="vcs-footer-title">{c.title}</p>
+      {c.text && <p>{c.text}</p>}
+      {c.links && <ul>{c.links.map((l) => <li><a href={l.link}>{l.label}</a></li>)}</ul>}
+    </div>
+  ))}
+</div>
