@@ -1,0 +1,19 @@
+---
+// The VCS mark, vcs-core's version, and the top bar's links (the old site's top bar).
+import { badge, header as links } from "../config.ts";
+import Logo from "./Logo.astro";
+
+const path = Astro.url.pathname;
+// The deepest link the page is under is the current one ("/docs/" only for the pages no other
+// link claims); links to a section (#) never are.
+const current = links
+  .filter((l) => !l.link.includes("#") && path.startsWith(l.link))
+  .sort((a, b) => b.link.length - a.link.length)[0]?.link;
+---
+<div class="vcs-title">
+  <Logo />
+  <span class="vcs-badge">{badge}</span>
+  <nav class="vcs-nav" aria-label="Main">
+    {links.map((l) => <a href={l.link} aria-current={l.link === current ? "page" : undefined}>{l.label}</a>)}
+  </nav>
+</div>
