@@ -63,9 +63,10 @@ export function render(step: Step, dirs?: string[]): HTMLElement {
         return found;
       })
     : [...step.snapshots].sort((a, b) => Number(b.dir === "/demo") - Number(a.dir === "/demo"));
+  // not-content: Starlight's prose spacing stays out of the panes.
   return el(
     "figure",
-    "git-step",
+    "git-step not-content",
     el("figcaption", "git-step-label", step.label),
     ...snapshots.map(renderSnapshot),
   );

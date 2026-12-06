@@ -68,7 +68,7 @@ export async function playground(): Promise<HTMLElement> {
     textContent: "Merge into current",
   });
   const reset = control("button", { "data-pg": "reset", type: "button", textContent: "Reset" });
-  const fileList = control("ul", { className: "git-files" });
+  const fileList = control("ul", { className: "git-files git-playground-files" });
   const state = control("div", { className: "git-playground-state" });
   const messages = control("pre", { className: "git-text", "data-pg": "messages" });
   messages.textContent = "Ready.";
@@ -158,12 +158,16 @@ export async function playground(): Promise<HTMLElement> {
     return "a new repository";
   });
 
-  const row = (...nodes: Node[]) => {
+  // A field and its buttons: fields share one column and the buttons start at one edge.
+  const row = (field: HTMLElement, ...buttons: HTMLButtonElement[]) => {
+    const actions = control("div", { className: "git-playground-actions" });
+    actions.append(...buttons);
     const div = control("div", { className: "git-playground-row" });
-    div.append(...nodes);
+    div.append(field, actions);
     return div;
   };
-  const root = control("div", { className: "git-playground" });
+  // not-content: Starlight's prose spacing (a margin above each sibling) would misalign the form.
+  const root = control("div", { className: "git-playground not-content" });
   root.dataset.playground = "";
   root.append(
     row(path, save, remove),

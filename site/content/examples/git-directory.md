@@ -15,7 +15,7 @@ import { zipFiles } from "@site/lib/zip.ts";
 import { render } from "@site/lib/render.ts";
 ```
 
-```js cell echo
+```js cell echo run
 const tagged = await step(null, "two commits and a tag", async (repo) => {
   await repo.write("README.md", "# Made in a browser tab\n");
   await repo.write("src/app.ts", 'console.log("hello from a tab");\n');
@@ -32,7 +32,7 @@ render(tagged)
 
 ## What was written
 
-```js cell echo
+```js cell echo run
 const written = [];
 for await (const entry of tagged.workspace.files.list("/demo", { recursive: true })) {
   if (entry.kind !== "file") continue;
@@ -56,7 +56,7 @@ ${written.length} files, ${inGitDir} of them in `.git`.
 
 ## Take it to native git
 
-```js cell echo
+```js cell echo run
 const archive = zipFiles(written);
 const href = URL.createObjectURL(new Blob([archive], { type: "application/zip" }));
 display(html`<a download="repository.zip" href=${href}>Download repository.zip (${(archive.length / 1024).toFixed(1)} KB)</a>`);

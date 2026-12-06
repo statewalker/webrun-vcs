@@ -14,7 +14,7 @@ import { createMemoryHistoryWithOperations, FileMode } from "@statewalker/vcs-co
 import { checkLooseObjects } from "@site/lib/objects.ts";
 ```
 
-```js cell echo
+```js cell echo run
 const history = createMemoryHistoryWithOperations();
 await history.initialize();
 
@@ -32,7 +32,7 @@ const commit = await history.commits.store({
 });
 ```
 
-```js cell echo
+```js cell echo run
 const checks = await checkLooseObjects(history, [
   ["blob", blob],
   ["tree", tree],
@@ -50,7 +50,7 @@ Inputs.table(checks, {
 
 `printf 'hello\n' | git hash-object --stdin` prints the blob's id too:
 
-```js cell echo
+```js cell echo run
 const gitHashObject = "ce013625030ba8dba906f756967f9e9ca394464a";
 const sameAsGit = blob === gitHashObject;
 ```

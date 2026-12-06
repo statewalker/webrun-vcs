@@ -4,7 +4,8 @@ description: Git in your browser tab, with the StateWalker VCS packages.
 ---
 
 Each page runs the packages in your browser: no server, nothing installed. A page is a
-sequence of steps. Every step works on a copy of the previous step's repositories, so editing or
+sequence of steps: press a step's **Run** button to run its code (the steps before it run
+first), and its repositories appear below it. Every step works on a copy of the previous step's repositories, so editing or
 running one cell again never changes what another cell shows. Commits carry a fixed author and
 fixed dates, so their ids are the ones native git gives the same content, and they are the same
 for every visitor.
