@@ -58,7 +58,8 @@
         "packages/*/src/**",
         "!packages/*/src/**/__tests__/**",
         "apps/*/*/src/**",
-        "!apps/*/*/src/**/__tests__/**"
+        "!apps/*/*/src/**/__tests__/**",
+        "site-next/lib/**"
       ],
       "linter": {
         "rules": {
