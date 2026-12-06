@@ -4,6 +4,7 @@ packages:
   - "apps/demos/*"
   - "apps/benchmarks/*"
   - "site"
+  - "site-next"
 
 catalog:
   "@changesets/cli": "^3.0.3"

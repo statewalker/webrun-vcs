@@ -1,0 +1,113 @@
+/* The example pages' git panes, on Starlight's color variables (light and dark themes). */
+.git-step {
+  margin: 1rem 0;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+}
+.git-step-label {
+  font-weight: 600;
+  margin-bottom: 0.5rem;
+}
+.git-repo + .git-repo {
+  margin-top: 0.75rem;
+  border-top: 1px dashed var(--sl-color-gray-5);
+  padding-top: 0.75rem;
+}
+.git-repo-header {
+  font-size: var(--sl-text-sm);
+  margin-bottom: 0.5rem;
+}
+.git-panes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.75rem;
+}
+.git-pane {
+  min-width: 0;
+}
+/* the graph gets a row of its own: its lines must never wrap */
+.git-pane:first-child {
+  grid-column: 1 / -1;
+}
+.git-pane-title {
+  font-size: var(--sl-text-xs);
+  font-family: var(--sl-font-mono);
+  color: var(--sl-color-gray-3);
+  margin: 0 0 0.25rem;
+}
+/* scoped like Starlight's own pre rule, which would wrap the lines */
+.sl-markdown-content .git-text {
+  margin: 0;
+  padding: 0.5rem;
+  font-size: var(--sl-text-xs);
+  background: var(--sl-color-gray-6);
+  border-radius: 0.25rem;
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.git-files {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.git-files li + li {
+  margin-top: 0.5rem;
+}
+.git-file-name {
+  font-size: var(--sl-text-xs);
+}
+.git-empty {
+  color: var(--sl-color-gray-3);
+  font-size: var(--sl-text-xs);
+}
+.git-playground {
+  display: grid;
+  gap: 0.5rem;
+}
+.git-playground-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.git-playground input,
+.git-playground select,
+.git-playground textarea {
+  font: inherit;
+  font-size: var(--sl-text-sm);
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.25rem;
+  background: var(--sl-color-bg);
+  color: var(--sl-color-text);
+}
+.git-playground textarea {
+  font-family: var(--sl-font-mono);
+  width: 100%;
+}
+.git-playground button {
+  font: inherit;
+  font-size: var(--sl-text-sm);
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--sl-color-accent);
+  border-radius: 0.25rem;
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-text);
+  cursor: pointer;
+}
+.git-playground .git-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+.git-playground .git-files li + li {
+  margin-top: 0;
+}
+.git-playground .git-files button {
+  font-family: var(--sl-font-mono);
+  font-size: var(--sl-text-xs);
+  border-color: var(--sl-color-gray-5);
+  background: none;
+}

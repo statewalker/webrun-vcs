@@ -1,0 +1,73 @@
+---
+title: "A repository in memory: add, commit, log"
+description: The porcelain API end to end, in your browser tab.
+---
+
+The porcelain API end to end. `Git.init()` creates a repository over an in-memory FilesApi:
+a worktree in `/demo` and git's own `.git` layout beside it. Commands are built with chainable
+setters and run once with `call()`, as in JGit.
+
+```js cell hidden
+import { step } from "@site/lib/git-demo.ts";
+import { render, text } from "@site/lib/render.ts";
+```
+
+## The first commit
+
+```js cell echo
+const first = await step(null, "Initial commit", async (repo) => {
+  await repo.write("README.md", "# Hello\n");
+  await repo.write("src/index.ts", 'export const greeting = "hello";\n');
+  await repo.git.add().addFilepattern(".").call();
+  return repo.commit("Initial commit");
+});
+```
+
+```js cell
+render(first)
+```
+
+The commit's id is ${first.output}. It is native git's id for the same two files, author and
+date: run the same commit with `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` set to
+`1767225600 +0000` and git prints the same id.
+
+## A change: status and diff
+
+```js cell echo
+const changed = await step(first, "README.md changed, not staged", async (repo) => {
+  await repo.write("README.md", "# Hello\n\nA repository that lives in this tab.\n");
+  return repo.git.diff().callText();
+});
+```
+
+`git diff`, as git prints it:
+
+```js cell
+text(changed.output)
+```
+
+```js cell
+render(changed)
+```
+
+## The second commit and the log
+
+```js cell echo
+const second = await step(changed, "Describe the project", async (repo) => {
+  await repo.git.add().addFilepattern("README.md").call();
+  await repo.commit("Describe the project");
+  return repo.git.log().callText({ oneline: true });
+});
+```
+
+```js cell
+text(second.output)
+```
+
+```js cell
+render(second)
+```
+
+The worktree is clean again: `git status` says so in its own words. The repository's own
+tutorial covers the same ground with more commands:
+[apps/examples/02-porcelain-commands](../../../apps/examples/02-porcelain-commands).
