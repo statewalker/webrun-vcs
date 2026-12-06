@@ -869,8 +869,9 @@ function afterPushOf(
             lines = [...(result.errors ?? []), ...(result.warnings ?? [])];
           } else {
             // loaded lazily: maintenance-run-command reaches this module again (through fetch)
-            const { MaintenanceRunCommand } = await import("./maintenance-run-command.js");
-            const result = await new MaintenanceRunCommand(workingCopy)
+            // the module object, never destructured: tests/dynamic-import-shape.test.ts
+            const maintenance = await import("./maintenance-run-command.js");
+            const result = await new maintenance.MaintenanceRunCommand(workingCopy)
               .setAuto(true)
               .setQuiet(true)
               // a fetch it starts (prefetch, which `--auto` never runs) asks no helper of the
