@@ -55,10 +55,13 @@ jobs:
 
       - uses: pnpm/action-setup@v6
 
+      # No pnpm cache yet: a shard that skips installs nothing, and setup-node's post step then
+      # fails saving a cache whose path does not exist (on a cache miss, as on a pull request that
+      # changes pnpm-lock.yaml but not vcs-commands' inputs). The cache is set up below, only when
+      # the shard installs.
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
-          cache: pnpm
 
       # git and node versions are part of the hash, as in the ci job; a fork's pull request may not
       # change the records (--records-unchanged-from), as there.
@@ -78,6 +81,13 @@ jobs:
       - name: Tests of scripts/tested.mjs
         if: matrix.shard == 1
         run: node --test scripts/tested.test.mjs
+
+      - name: pnpm cache
+        if: steps.needs.outputs.test == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: pnpm
 
       - name: Install
         if: steps.needs.outputs.test == 'true'
