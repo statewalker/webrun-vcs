@@ -211,7 +211,8 @@ header.header {
   margin-top: 0.25rem;
   font-family: var(--sl-font-mono);
   font-size: 0.625rem;
-  color: color-mix(in oklch, var(--muted-foreground) 80%, transparent);
+  /* Solid, not faded: the tinted cards need the full muted foreground for 4.5:1. */
+  color: var(--muted-foreground);
 }
 .sl-markdown-content .vcs-layers figcaption {
   padding-top: 0.5rem;

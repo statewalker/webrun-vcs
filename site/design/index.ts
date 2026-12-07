@@ -54,6 +54,8 @@ export default function vcs(): StarlightPlugin {
                 terminalBackground: "var(--code)",
                 editorTabBarBackground: "var(--code)",
                 terminalTitlebarBackground: "var(--code)",
+                // The title bar shows the page's background: the theme's gray title is 3.6:1 there.
+                terminalTitlebarForeground: "var(--muted-foreground)",
                 frameBoxShadowCssValue: "none",
               },
             },
