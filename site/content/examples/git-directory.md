@@ -38,7 +38,7 @@ for await (const entry of tagged.workspace.files.list("/demo", { recursive: true
 }
 display(Inputs.table(
   written.map(({ path, bytes }) => ({ path, size: bytes.length })),
-  { header: { size: "bytes" }, rows: 30 },
+  { header: { size: "bytes" }, rows: 30, select: false },
 ));
 ```
 

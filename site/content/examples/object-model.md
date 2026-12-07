@@ -34,7 +34,7 @@ display(Inputs.table([
   { object: "blob", id: blob },
   { object: "tree", id: tree },
   { object: "commit", id: commit },
-]));
+], { select: false }));
 ```
 
 Each id is the SHA-1 of the object's bytes. The browser checks them below: it inflates each
@@ -50,6 +50,7 @@ display(Inputs.table(checks, {
   columns: ["label", "path", "stored", "inflated", "ok"],
   header: { stored: "zlib bytes", inflated: "inflated bytes", ok: "SHA-1 = id" },
   format: { ok: (ok) => (ok ? "✓" : "✗") },
+  select: false,
 }));
 ```
 

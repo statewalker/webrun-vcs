@@ -207,5 +207,6 @@
     "packages/vcs-utils/docs/PORT-STREAM.md": "docs/port-stream",
     "docs/publishing.md": "docs/publishing",
     "docs/releasing.md": "docs/releasing"
-  }
+  },
+  "check": "lib/check.ts"
 }
