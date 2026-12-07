@@ -9,6 +9,5 @@ interface CheckContext {
 export default function check({ path, expect }: CheckContext) {
   // Observable Inputs' table scrolls in a box holding nothing a keyboard can focus once its
   // selection checkboxes are off (statewalker/statewalker-root#601 re-implements it).
-  if (path === "/examples/object-model/")
-    expect("a11y", /^scrollable-region-focusable .*#inputs-/);
+  if (path === "/examples/object-model/") expect("a11y", /^scrollable-region-focusable .*#inputs-/);
 }
