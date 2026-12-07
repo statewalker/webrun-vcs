@@ -5,7 +5,7 @@ description: Git in your browser tab, with the StateWalker VCS packages.
 
 Each page runs the packages in your browser: no server, nothing installed. A page is a
 sequence of steps: press a step's **Run** button to run its code (the steps before it run
-first), and its repositories appear below it. Every step works on a copy of the previous step's repositories, so editing or
+first), and its result (repositories, command output) appears right under the button. Every step works on a copy of the previous step's repositories, so editing or
 running one cell again never changes what another cell shows. Commits carry a fixed author and
 fixed dates, so their ids are the ones native git gives the same content, and they are the same
 for every visitor.
@@ -25,7 +25,9 @@ The examples share one small helper of the site, `lib/git-demo.ts`:
   repository and snapshots every repository afterwards;
 - `repo.commit(message)` is `git.commit().setMessage(message)` with the next fixed date
   (`commitAll` stages everything first, as `git add -A`);
-- `render(step)` shows each repository's `git log --graph`, `git status` and files.
+- `render(step)` shows each repository's `git log --graph`, `git status` and files; a step's
+  cell ends with `display(render(step))`, so its Run button shows the result right under it
+  (`display(text(output))` shows a command's output as git prints it).
 
 The packages themselves are the npm packages `@statewalker/vcs-commands`,
 `@statewalker/vcs-core`, `@statewalker/vcs-utils` and `@statewalker/vcs-transport`.

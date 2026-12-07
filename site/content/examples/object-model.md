@@ -30,7 +30,15 @@ const commit = await history.commits.store({
   committer: who,
   message: "Say hello\n",
 });
+display(Inputs.table([
+  { object: "blob", id: blob },
+  { object: "tree", id: tree },
+  { object: "commit", id: commit },
+]));
 ```
+
+Each id is the SHA-1 of the object's bytes. The browser checks them below: it inflates each
+loose object and hashes it again.
 
 ```js cell echo run
 const checks = await checkLooseObjects(history, [
@@ -38,14 +46,11 @@ const checks = await checkLooseObjects(history, [
   ["tree", tree],
   ["commit", commit],
 ]);
-```
-
-```js cell
-Inputs.table(checks, {
+display(Inputs.table(checks, {
   columns: ["label", "path", "stored", "inflated", "ok"],
   header: { stored: "zlib bytes", inflated: "inflated bytes", ok: "SHA-1 = id" },
   format: { ok: (ok) => (ok ? "✓" : "✗") },
-})
+}));
 ```
 
 `printf 'hello\n' | git hash-object --stdin` prints the blob's id too:
@@ -53,6 +58,7 @@ Inputs.table(checks, {
 ```js cell echo run
 const gitHashObject = "ce013625030ba8dba906f756967f9e9ca394464a";
 const sameAsGit = blob === gitHashObject;
+display(html`<p><code>${blob}</code> ${sameAsGit ? "=" : "≠"} <code>${gitHashObject}</code></p>`);
 ```
 
 The blob's id here is ${blob}: equal to git hash-object's, ${sameAsGit}. The fixed author time
