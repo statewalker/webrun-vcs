@@ -391,7 +391,8 @@ header.header {
 .vcs-footer a.vcs-footer-strong {
   color: var(--foreground);
 }
-.vcs-footer a.vcs-footer-strong:hover {
+/* A link inside the footer's sentence: underlined, so it reads as a link without its color. */
+.vcs-footer a.vcs-footer-strong {
   text-decoration: underline;
   text-underline-offset: 4px;
 }

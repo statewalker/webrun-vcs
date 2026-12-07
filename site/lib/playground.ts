@@ -40,23 +40,36 @@ function control<K extends keyof HTMLElementTagNameMap>(
 export async function playground(): Promise<HTMLElement> {
   let repo = await createPlaygroundRepo();
 
-  const path = control("input", { "data-pg": "path", value: "README.md", placeholder: "path" });
-  const editor = control("textarea", { "data-pg": "editor", rows: 5 });
+  const path = control("input", {
+    "data-pg": "path",
+    value: "README.md",
+    placeholder: "path",
+    ariaLabel: "File path",
+  });
+  const editor = control("textarea", { "data-pg": "editor", rows: 5, ariaLabel: "File content" });
   const save = control("button", { "data-pg": "save", type: "button", textContent: "Save file" });
   const remove = control("button", { "data-pg": "remove", type: "button", textContent: "Delete" });
-  const message = control("input", { "data-pg": "message", placeholder: "commit message" });
+  const message = control("input", {
+    "data-pg": "message",
+    placeholder: "commit message",
+    ariaLabel: "Commit message",
+  });
   const commit = control("button", {
     "data-pg": "commit",
     type: "button",
     textContent: "Commit all",
   });
-  const newBranch = control("input", { "data-pg": "new-branch", placeholder: "new branch" });
+  const newBranch = control("input", {
+    "data-pg": "new-branch",
+    placeholder: "new branch",
+    ariaLabel: "New branch name",
+  });
   const create = control("button", {
     "data-pg": "create",
     type: "button",
     textContent: "Create & switch",
   });
-  const branches = control("select", { "data-pg": "branches" });
+  const branches = control("select", { "data-pg": "branches", ariaLabel: "Branch" });
   const switchTo = control("button", {
     "data-pg": "switch",
     type: "button",
