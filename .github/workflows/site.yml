@@ -39,7 +39,7 @@ jobs:
     with:
       domain: vcs.statewalker.com
       preview-name: vcs
-      site-astro-version: "^0.2.1"
+      site-astro-version: "^0.3.0"
       # The cells import the workspace's packages, whose exports point at dist/.
       setup: pnpm --filter "@statewalker/vcs-site^..." run build
     secrets: inherit
