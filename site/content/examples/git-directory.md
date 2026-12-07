@@ -24,10 +24,7 @@ const tagged = await step(null, "two commits and a tag", async (repo) => {
   await repo.commitAll("Say how to open it");
   await repo.git.tag().setName("v1.0").call();
 });
-```
-
-```js cell
-render(tagged)
+display(render(tagged));
 ```
 
 ## What was written
@@ -39,13 +36,10 @@ for await (const entry of tagged.workspace.files.list("/demo", { recursive: true
   const bytes = await readBytes(tagged.workspace.files, entry.path);
   written.push({ path: entry.path.slice("/demo/".length), bytes });
 }
-```
-
-```js cell
-Inputs.table(
+display(Inputs.table(
   written.map(({ path, bytes }) => ({ path, size: bytes.length })),
   { header: { size: "bytes" }, rows: 30 },
-)
+));
 ```
 
 ```js cell

@@ -20,10 +20,7 @@ const start = await step(null, "Start the notes", async (repo) => {
   await repo.write("greet.txt", "hello\n");
   return repo.commitAll("Start the notes");
 });
-```
-
-```js cell
-render(start)
+display(render(start));
 ```
 
 ## Two branches, different files
@@ -39,10 +36,7 @@ const diverged = await step(start, "feature and main diverge", async (repo) => {
   await repo.write("notes.md", "# Notes\n\n- first idea\n- second idea\n");
   await repo.commitAll("Add a second idea");
 });
-```
-
-```js cell
-render(diverged)
+display(render(diverged));
 ```
 
 ## A three-way merge
@@ -51,14 +45,11 @@ render(diverged)
 const merged = await step(diverged, "git merge feature", (repo) =>
   repo.git.merge().include("feature").setMessage("Merge branch 'feature'").call(),
 );
+display(render(merged));
 ```
 
 The merge's status is **${String(merged.output.status)}**. The merge commit has two parents, and
-its tree holds both changes:
-
-```js cell
-render(merged)
-```
+its tree holds both changes.
 
 ## The same line on both sides: a conflict
 
@@ -72,14 +63,11 @@ const conflicting = await step(start, "both branches change greet.txt", async (r
   await repo.commitAll("Main greeting");
   return repo.git.merge().include("feature").call();
 });
+display(render(conflicting));
 ```
 
 The merge stops: **${String(conflicting.output.status)}**. `greet.txt` holds both sides between
-conflict markers, and `git status` lists it under "Unmerged paths":
-
-```js cell
-render(conflicting)
-```
+conflict markers, and `git status` lists it under "Unmerged paths".
 
 ## Resolve and commit
 
@@ -90,14 +78,8 @@ const resolved = await step(conflicting, "resolved", async (repo) => {
   await repo.commit("Merge branch 'feature'");
   return repo.git.log().callText({ graph: true, oneline: true });
 });
-```
-
-```js cell
-text(resolved.output)
-```
-
-```js cell
-render(resolved)
+display(text(resolved.output));
+display(render(resolved));
 ```
 
 The repository's own tutorial goes further (fast-forward, rebase):

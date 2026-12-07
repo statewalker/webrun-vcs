@@ -26,21 +26,19 @@ const origin = await step(null, "the origin repository", async (repo) => {
   await repo.write("plan.md", "1. sync with git's own protocol\n");
   await repo.commitAll("Add plan.md");
 });
+display(render(origin));
 ```
 
 ## git clone
+
+The clone has `origin/main` and `origin/HEAD`, as git sets them:
 
 ```js cell echo run
 const cloned = await step(origin, "git clone /demo /clone", async (repo) => {
   const clone = await repo.workspace.repo("/clone");
   await clone.git.clone().setURI("/demo").call();
 });
-```
-
-The clone has `origin/main` and `origin/HEAD`, as git sets them:
-
-```js cell
-render(cloned, ["/clone", "/demo"])
+display(render(cloned, ["/clone", "/demo"]));
 ```
 
 ## Commit in the clone, git push
@@ -55,13 +53,12 @@ const pushed = await step(cloned, "git push origin main:from-clone", async (repo
   await clone.commitAll("Extend the plan");
   return clone.git.push().setRemote("origin").add("main:refs/heads/from-clone").call();
 });
-```
-
-```js cell
-render(pushed, ["/clone", "/demo"])
+display(render(pushed, ["/clone", "/demo"]));
 ```
 
 ## A commit on the origin, git fetch
+
+`origin/main` moves in the clone; its own `main` stays where it was until it merges:
 
 ```js cell echo run
 const fetched = await step(pushed, "git fetch origin", async (repo) => {
@@ -70,19 +67,15 @@ const fetched = await step(pushed, "git fetch origin", async (repo) => {
   const clone = await repo.workspace.repo("/clone");
   await clone.git.fetch().setRemote("origin").call();
 });
-```
-
-`origin/main` moves in the clone; its own `main` stays where it was until it merges:
-
-```js cell
-render(fetched, ["/clone", "/demo"])
+display(render(fetched, ["/clone", "/demo"]));
 ```
 
 ## The same over smart HTTP
 
 `serveOverHttp(repo)` serves `/demo` at `https://git.example/demo/.git` with git's smart HTTP
 protocol. Its handler takes the place of `fetch` for the client's transports, so nothing leaves
-the tab and every request is recorded.
+the tab and every request is recorded. The step returns the requests, in order: the clone's ref
+advertisement and its two upload-pack rounds, then the push's advertisement and its pack.
 
 ```js cell echo run
 const overHttp = await step(origin, "clone and push over HTTP", async (repo) => {
@@ -95,17 +88,8 @@ const overHttp = await step(origin, "clone and push over HTTP", async (repo) => 
   await git.push().setRemote("origin").add("main:refs/heads/over-http").call();
   return remote.requests;
 });
-```
-
-The requests, in order: the clone's ref advertisement and its two upload-pack rounds, then the
-push's advertisement and its pack.
-
-```js cell
-text(overHttp.output.join("\n"))
-```
-
-```js cell
-render(overHttp, ["/clone", "/demo"])
+display(text(overHttp.output.join("\n")));
+display(render(overHttp, ["/clone", "/demo"]));
 ```
 
 The transports are [packages/vcs-transport](../../../packages/vcs-transport); the same client
