@@ -208,5 +208,9 @@
     "docs/publishing.md": "docs/publishing",
     "docs/releasing.md": "docs/releasing"
   },
-  "check": "lib/check.ts"
+  "check": "lib/check.ts",
+  "analytics": {
+    "websiteId": "b05a939e-9cbf-4b36-8220-7da6ef0025fa"
+  },
+  "privacy": "https://statewalker.com/privacy/"
 }
