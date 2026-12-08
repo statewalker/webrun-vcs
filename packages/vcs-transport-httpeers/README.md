@@ -239,14 +239,20 @@ as against any LFS server (it sends the token through `http.extraHeader`).
 `lfsSwarmDownload` asks every source with one batch which objects it holds, cuts the ranges
 still missing into chunks, and runs one worker per holder over a shared queue. Chunks are
 written in object order as they arrive, so at most `windowBytes` wait in memory (two chunks
-per source by default). A source that fails is dropped and the rest of its chunk is queued
+per source by default).
+
+A source that fails is dropped and the rest of its chunk is queued
 again: no byte is received twice. A request that brings nothing for `idleTimeoutMs` (30 s)
 fails and its source is dropped; before that, a source with nothing to do takes over a chunk
 another source has sent nothing for `reassignAfterMs` (at most 5 s), so one stalled peer does
 not stall the download. A source ignoring `Range` (answering 200) is read on from the same
 response through the ranges nobody else has taken, and then does no more ranged work: it is
-never read from the start once per chunk. Into a store with partials (`createFilesLfsStore`), what
-arrived stays when every source fails, and the next call resumes from there. When the last
+never read from the start once per chunk.
+
+Into a store with partials (`createFilesLfsStore`), what
+arrived stays when every source fails, and the next call resumes from there.
+
+When the last
 byte is in, the object is verified as a whole before it becomes visible; on a mismatch, or when
 no source is left, the holders are tried one at a time (those that failed first, last) until a
 copy verifies. A copy that fails after resuming from held bytes, which another source may have

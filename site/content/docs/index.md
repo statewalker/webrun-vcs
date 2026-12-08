@@ -16,13 +16,14 @@ pnpm add @statewalker/vcs-commands @statewalker/vcs-core @statewalker/vcs-workin
 ```
 
 Add a storage backend when the repository must outlive the process: `@statewalker/vcs-store-files`
-(a real `.git` directory over a `FilesApi`), `vcs-store-sql`, `vcs-store-kv` (IndexedDB and
-similar), and `@statewalker/vcs-transport` to fetch and push.
+(a real `.git` directory over a `FilesApi`), `@statewalker/vcs-store-sql` (with `sql.js`) or
+`@statewalker/vcs-store-kv` (IndexedDB and similar), and `@statewalker/vcs-transport` to fetch
+and push. Deno, import maps and CDNs: [Installing](/docs/installing/).
 
 ## A first commit
 
-The minimal program, in memory. It is also the [first live example](/examples/quick-start/): run it
-in this tab.
+The minimal program, in memory. The [first live example](/examples/quick-start/) does the same
+through `Git.init()` over an in-memory FilesApi; run it in this tab.
 
 ```ts title="first-commit.ts"
 import { Git } from "@statewalker/vcs-commands";
@@ -59,7 +60,7 @@ Commands are objects: configure them with chainable setters, then `call()` once.
 `@statewalker/vcs-store-files` reads and writes git's own layout: loose objects, packs and their
 indexes, loose and packed refs, reflogs, the binary index. A repository written here is one `git
 log`, `git status` and `git fsck` accept, and the reverse. Hooks, gpg or ssh signing and the user's
-global configuration come from a host environment ([architecture](/docs/architecture/#host)). In a
+global configuration come from a host environment ([architecture](/docs/architecture/#the-host-supplies-what-a-browser-does-not-have)). In a
 browser, pass any other `FilesApi` (memory, OPFS); the [.git directory
 example](/examples/git-directory/) builds one in a tab and lets you download it.
 
@@ -127,7 +128,7 @@ the repository, and the guides on this site are the Markdown files in
 
 ## Next
 
-- [Architecture](/docs/architecture/): the layers and why they are separate.
-- [Concepts](/docs/concepts/): objects, refs and merging, storage and the wire protocol, explained.
 - [Live examples](/examples/) and the [playground](/examples/playground/).
-- [Apps & demos](/docs/examples/): the tutorials and demos in the repository.
+- [Concepts](/docs/concepts/): objects, refs and merging, storage and the wire protocol, explained.
+- [Architecture](/docs/architecture/): the layers and why they are separate.
+- [vcs-commands](/docs/packages/vcs-commands/): the `Git` facade's reference.

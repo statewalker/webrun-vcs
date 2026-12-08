@@ -1,6 +1,7 @@
 ---
 title: Git's bytes, checked by the browser
 description: A blob, a tree and a commit, inflated and hashed by the browser itself.
+tableOfContents: false
 ---
 
 A blob, a tree holding it, and a commit of that tree: git's object model. Each object is
@@ -47,8 +48,8 @@ const checks = await checkLooseObjects(history, [
   ["commit", commit],
 ]);
 display(Inputs.table(checks, {
-  columns: ["label", "path", "stored", "inflated", "ok"],
-  header: { stored: "zlib bytes", inflated: "inflated bytes", ok: "SHA-1 = id" },
+  columns: ["label", "ok", "stored", "path"],
+  header: { ok: "SHA-1 = id", stored: "zlib bytes" },
   format: { ok: (ok) => (ok ? "✓" : "✗") },
   select: false,
 }));
@@ -59,11 +60,11 @@ display(Inputs.table(checks, {
 ```js cell echo run
 const gitHashObject = "ce013625030ba8dba906f756967f9e9ca394464a";
 const sameAsGit = blob === gitHashObject;
-display(html`<p><code>${blob}</code> ${sameAsGit ? "=" : "≠"} <code>${gitHashObject}</code></p>`);
+display(html`<p>The blob's id <code>${blob}</code> ${sameAsGit ? "equals" : "differs from"} git's
+  <code>${gitHashObject}</code>.</p>`);
 ```
 
-The blob's id here is ${blob}: equal to git hash-object's, ${sameAsGit}. The fixed author time
-makes the tree and commit ids the same on every run.
+The fixed author time makes the tree and commit ids the same on every run.
 
 The repository's own tutorial covers the object model in more depth:
 [apps/examples/03-object-model](../../../apps/examples/03-object-model).

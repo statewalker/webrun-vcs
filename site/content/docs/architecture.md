@@ -41,7 +41,7 @@ serving with git's `uploadpack.*`/`receive.*` configuration and hooks (`servedRe
 <figcaption>Each box lists the packages it depends on at run time (<code>vcs-</code> left out); every dependency is in the same layer or below. Files come in through <code>@statewalker/webrun-files</code> (a <code>FilesApi</code>) and byte streams through <code>MessagePort</code>s, so only <code>vcs-utils-node</code> imports <code>node:*</code>.</figcaption>
 </figure>
 
-<h2 id="portable">Web APIs only, Node behind one adapter</h2>
+## Web APIs only, Node behind one adapter
 
 Library code uses only APIs that exist in browsers, workers and server runtimes alike (the WinterTC
 common minimum): files through a `FilesApi` (`@statewalker/webrun-files`), Web Streams, Web Crypto,
@@ -59,17 +59,21 @@ end of a `MessageChannel`, with backpressure and half-close), `createNodeHookRun
 `createNodeSigner` and `createNodeVerifier` (git's child processes), and
 `createNodeGitHostEnvironment` (git's environment variables, home and system configuration).
 
-<h2 id="host">The host supplies what a browser does not have</h2>
+## The host supplies what a browser does not have
 
 git runs programs: hooks, gpg and ssh-keygen, filter and diff drivers, an fsmonitor daemon, the
-operating system's scheduler. Here each of them is a callback of the host, gathered in a
-`GitHostEnvironment` (`vcs-working-tree`): `hookRunner` (every hook, plus credential helpers, the
-sequence editor, external diffs, configured `merge.<driver>.driver` commands and other programs git
-starts), `signer` and `verifier` (signed commits, tags and pushes; signature checks), `fsmonitor`
-and `openIpcPort` (a `core.fsmonitor` hook or daemon), `maintenanceScheduler` (`git maintenance
-start`), plus git's environment variables and configuration files. Content filters
-(`filter=<driver>`) are given to the working copy (`filterDrivers`), merge drivers and textconv
-programs through `installMergeDrivers` and `installTextconvRunner`.
+operating system's scheduler. Here the host supplies each one as a callback on
+`GitHostEnvironment` (`vcs-working-tree`), beside git's environment variables and configuration
+files:
+
+- `hookRunner`: every hook, plus credential helpers, the sequence editor, external diffs,
+  configured `merge.<driver>.driver` commands and the other programs git starts;
+- `signer` and `verifier`: signed commits, tags and pushes, and signature checks;
+- `fsmonitor` and `openIpcPort`: a `core.fsmonitor` hook or daemon;
+- `maintenanceScheduler`: `git maintenance start`.
+
+Content filters (`filter=<driver>`) are given to the working copy (`filterDrivers`), merge drivers
+and textconv programs through `installMergeDrivers` and `installTextconvRunner`.
 
 Without a callback, nothing is started, and the command behaves as git does when it cannot run the
 program: no hook runs, a request to sign fails with git's messages, a signature check reports what
@@ -97,7 +101,7 @@ const worktrees = await openGitLinkedWorktrees({ files, gitDir: ".git", history,
 const git = Git.fromWorkingCopy(await worktrees.openCurrent());
 ```
 
-<h2 id="history-checkout-worktree">History, checkout and worktree are separate</h2>
+## History, checkout and worktree are separate
 
 `vcs-core` knows only immutable objects and refs. The index, the working files and the state of an
 operation in progress change on every command and depend on a filesystem, so they live in
@@ -117,12 +121,12 @@ WorkingCopy = History + Checkout + Worktree  →  Git.fromWorkingCopy(workingCop
 
 The split is what lets one history serve several worktrees (as `git worktree` does), sync
 independently of any checkout, and run every command over memory in tests and over a real directory
-in production. [Checkout](/docs/concepts/branches-and-merging/#checkout) is where the three meet.
+in production. [Checkout](/docs/concepts/branches-and-merging/#checkout-moves-head-and-rewrites-the-worktree) is where the three meet.
 The commands are git's own, ported one by one and checked against native git ("twin" tests run the
 same steps through both and compare the bytes): porcelain and plumbing, from `add` and `commit` to
 `rebase`, `fast-import`, `gc` and `maintenance`.
 
-<h2 id="storage">Storage is a set of small interfaces</h2>
+## Storage is a set of small interfaces
 
 A backend implements object, ref and staging stores; pack formats, deltas and object serialization
 are shared. So the same repository logic runs over memory, a `.git` directory, SQL and key-value
@@ -153,7 +157,7 @@ createHistoryFromComponents({ … })                        // your own raw stor
   would rebuild differently (a `mergetag`, other extra headers) keeps those bytes in a `raw` column,
   so its id stays git's.
 
-<h2 id="transport">One transport for servers and peers</h2>
+## One transport for servers and peers
 
 `vcs-transport` implements git's wire protocol (v0, v1 and v2; push is v0/v1, as in git) for both
 ends: the clients, git's `fetch-pack` and `send-pack`, and the servers, `upload-pack`,
@@ -185,24 +189,26 @@ const remote = await git.lsRemote().setRemote("git://example.com/repo.git").call
 
 Because the machines only see a `Duplex`, a sync between two browser tabs runs the code path that
 talks to a git server. `vcs-transport-adapters` connects any `History` to the transport's
-`RepositoryFacade` and `RefStore`. The [transports guide](/docs/transports/) has a client and a
-server example for each transport, and [the transport](/docs/concepts/transport/) explains the
+`RepositoryFacade` and `RefStore`. The
+[transports reference](/docs/packages/vcs-transport/transports/) has a client and a server example for each transport, and [the transport](/docs/concepts/transport/) explains the
 protocol itself.
 
-<h2 id="serving">Served repositories</h2>
+## Served repositories
 
-The server side is the same machines behind a resolver that maps a request to a repository: a
-repository opened with `Worktree.openRepository` (git's ownership checks) becomes a served one
-through `servedRepositoryOf` (vcs-commands), which applies its configuration (`uploadpack.*`,
-`receive.*`, hidden refs, the receive-side hooks, push certificates), and `createServedFetchHandler`
-answers smart and dumb HTTP as `git http-backend` does, in any runtime with a `Request`/`Response`
-handler. `createGitDaemon` serves git:// over the ports `listenSocketPorts` hands it, and
-`serveOverDuplex` serves any other duplex. A repository opened for serving can be confined to its
-own directories (`openRepository(location, { configIncludes: "files" })`), and settings that name a
-program for the server to run (`uploadpack.packObjectsHook`) are read only from the server's own
-configuration, as git reads them.
+The server side is the same machines behind a resolver that maps a request to a repository:
 
-<h2 id="partial-clone">Partial clones and bundle URIs</h2>
+- **Open**: `Worktree.openRepository` opens it with git's ownership checks, optionally confined to
+  its own directories (`openRepository(location, { configIncludes: "files" })`).
+- **Configure**: `servedRepositoryOf` (vcs-commands) applies its configuration: `uploadpack.*`,
+  `receive.*`, hidden refs, the receive-side hooks, push certificates.
+- **Serve**: `createServedFetchHandler` answers smart and dumb HTTP as `git http-backend` does, in
+  any runtime with a `Request`/`Response` handler; `createGitDaemon` serves git:// over the ports
+  `listenSocketPorts` hands it; `serveOverDuplex` serves any other duplex.
+
+Settings that name a program for the server to run (`uploadpack.packObjectsHook`) are read only
+from the server's own configuration, as git reads them.
+
+## Partial clones and bundle URIs
 
 A clone or fetch with `setFilter("blob:none")` (or any git filter spec) records a promisor remote as
 git does; a missing object is then fetched on first read (a lazy fetch, in batches where git
@@ -211,7 +217,7 @@ batches: checkout, diff, merge), and `backfill()` fetches the rest. Servers offe
 `clone().setBundleUri()`, `transfer.bundleURI` and `fetch.bundleURI` seed a repository from bundles
 before the fetch, as git's bundle URIs do.
 
-<h2 id="large-objects">Large objects go around the object store</h2>
+## Large objects go around the object store
 
 `vcs-transport-lfs` speaks the Git LFS batch protocol with `basic` whole-object transfer;
 `vcs-transport-xet` reads Hugging Face Xet and moves only missing content-defined chunks between
@@ -219,14 +225,14 @@ content stores (the `webrun-chunks` transfer). Large objects travel through a ch
 with its own ids and stay out of packs; the LFS pointer still carries the standard whole-file
 SHA-256.
 
-<h2 id="file-sync">File sync and versioning stay independent</h2>
+## File sync and versioning stay independent
 
 File synchronization (`@statewalker/webrun-files-sync`) knows nothing of git, and the git packages
 know nothing of sync. Only `vcs-workspace` combines them: it runs `publish`, `update`, `checkpoint`
 and `restore` over a working tree and records which commit matches which synced file state. Either
 side works alone.
 
-<h2 id="limits">What is deliberately left out</h2>
+## What is deliberately left out
 
 The aim is git's behaviour, byte for byte, and where this code differs the package READMEs and tests
 name the difference. Some of git is not implemented: delayed checkout of long-running filters
@@ -234,7 +240,7 @@ name the difference. Some of git is not implemented: delayed checkout of long-ru
 part), `fast-import --stats` and crash reports, and git's terminal prompts (credentials come from
 helpers or the host).
 
-<h2 id="further-reading">Further reading</h2>
+## Further reading
 
 - [Concepts](/docs/concepts/): the [object model](/docs/concepts/object-model/), [refs and
   merging](/docs/concepts/branches-and-merging/), [storage](/docs/concepts/storage/) and [the

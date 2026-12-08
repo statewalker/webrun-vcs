@@ -12,32 +12,41 @@
           "label": "Getting started"
         },
         {
-          "page": "docs/architecture",
-          "label": "Architecture"
+          "page": "docs/installing",
+          "label": "Installing"
+        }
+      ]
+    },
+    {
+      "label": "Live examples",
+      "items": [
+        {
+          "page": "examples",
+          "label": "Overview"
         },
         {
-          "page": "docs/examples",
-          "label": "Apps & demos"
+          "page": "examples/quick-start",
+          "label": "A repository in memory"
         },
         {
-          "page": "docs/example-applications",
-          "label": "Example applications"
+          "page": "examples/object-model",
+          "label": "Git's bytes, checked by the browser"
         },
         {
-          "page": "docs/transports",
-          "label": "Transports"
+          "page": "examples/branching-merging",
+          "label": "Branch, diverge, merge"
         },
         {
-          "page": "docs/port-stream",
-          "label": "Port streams"
+          "page": "examples/git-directory",
+          "label": "A real .git directory"
         },
         {
-          "page": "docs/publishing",
-          "label": "Publishing"
+          "page": "examples/fetch-push",
+          "label": "Clone, push, fetch"
         },
         {
-          "page": "docs/releasing",
-          "label": "Releasing"
+          "page": "examples/playground",
+          "label": "Playground"
         }
       ]
     },
@@ -67,35 +76,15 @@
       ]
     },
     {
-      "label": "Live examples",
+      "label": "Going further",
       "items": [
         {
-          "page": "examples",
-          "label": "Overview"
+          "page": "docs/architecture",
+          "label": "Architecture"
         },
         {
-          "page": "examples/quick-start",
-          "label": "Quick start"
-        },
-        {
-          "page": "examples/branching-merging",
-          "label": "Branching & merging"
-        },
-        {
-          "page": "examples/object-model",
-          "label": "Object model"
-        },
-        {
-          "page": "examples/git-directory",
-          "label": "A real .git directory"
-        },
-        {
-          "page": "examples/fetch-push",
-          "label": "Fetch & push"
-        },
-        {
-          "page": "examples/playground",
-          "label": "Playground"
+          "page": "docs/apps",
+          "label": "Apps & demos"
         }
       ]
     },
@@ -103,40 +92,20 @@
       "label": "Packages",
       "items": [
         {
-          "page": "docs/packages/vcs-utils",
-          "label": "vcs-utils"
+          "page": "docs/packages/vcs-commands",
+          "label": "vcs-commands"
         },
         {
-          "page": "docs/packages/vcs-utils-node",
-          "label": "vcs-utils-node"
-        },
-        {
-          "page": "docs/packages/vcs-core",
-          "label": "vcs-core"
-        },
-        {
-          "page": "docs/packages/vcs-working-tree",
-          "label": "vcs-working-tree"
-        },
-        {
-          "page": "docs/packages/vcs-store-mem",
-          "label": "vcs-store-mem"
-        },
-        {
-          "page": "docs/packages/vcs-store-files",
-          "label": "vcs-store-files"
-        },
-        {
-          "page": "docs/packages/vcs-store-sql",
-          "label": "vcs-store-sql"
-        },
-        {
-          "page": "docs/packages/vcs-store-kv",
-          "label": "vcs-store-kv"
+          "page": "docs/packages/vcs-workspace",
+          "label": "vcs-workspace"
         },
         {
           "page": "docs/packages/vcs-transport",
           "label": "vcs-transport"
+        },
+        {
+          "page": "docs/packages/vcs-transport/transports",
+          "label": "Transports reference"
         },
         {
           "page": "docs/packages/vcs-transport-adapters",
@@ -155,12 +124,40 @@
           "label": "vcs-transport-httpeers"
         },
         {
-          "page": "docs/packages/vcs-commands",
-          "label": "vcs-commands"
+          "page": "docs/packages/vcs-store-files",
+          "label": "vcs-store-files"
         },
         {
-          "page": "docs/packages/vcs-workspace",
-          "label": "vcs-workspace"
+          "page": "docs/packages/vcs-store-mem",
+          "label": "vcs-store-mem"
+        },
+        {
+          "page": "docs/packages/vcs-store-sql",
+          "label": "vcs-store-sql"
+        },
+        {
+          "page": "docs/packages/vcs-store-kv",
+          "label": "vcs-store-kv"
+        },
+        {
+          "page": "docs/packages/vcs-working-tree",
+          "label": "vcs-working-tree"
+        },
+        {
+          "page": "docs/packages/vcs-core",
+          "label": "vcs-core"
+        },
+        {
+          "page": "docs/packages/vcs-utils",
+          "label": "vcs-utils"
+        },
+        {
+          "page": "docs/packages/vcs-utils/port-stream",
+          "label": "Port streams"
+        },
+        {
+          "page": "docs/packages/vcs-utils-node",
+          "label": "vcs-utils-node"
         }
       ]
     },
@@ -179,6 +176,16 @@
         {
           "page": "docs/packages/vcs-integration-tests",
           "label": "vcs-integration-tests"
+        }
+      ]
+    },
+    {
+      "label": "Contributing",
+      "collapsed": true,
+      "items": [
+        {
+          "page": "docs/releasing",
+          "label": "Releasing"
         }
       ]
     }
@@ -203,14 +210,24 @@
     "packages/vcs-testing-gitea/README.md": "docs/packages/vcs-testing-gitea",
     "packages/vcs-integration-tests/README.md": "docs/packages/vcs-integration-tests",
     "docs/example-applications.md": "docs/example-applications",
-    "packages/vcs-transport/docs/transports.md": "docs/transports",
-    "packages/vcs-utils/docs/PORT-STREAM.md": "docs/port-stream",
-    "docs/publishing.md": "docs/publishing",
+    "packages/vcs-transport/docs/transports.md": "docs/packages/vcs-transport/transports",
+    "packages/vcs-utils/docs/PORT-STREAM.md": "docs/packages/vcs-utils/port-stream",
+    "docs/publishing.md": "docs/installing",
     "docs/releasing.md": "docs/releasing"
   },
   "check": "lib/check.ts",
   "analytics": {
     "websiteId": "b05a939e-9cbf-4b36-8220-7da6ef0025fa"
   },
-  "privacy": "https://statewalker.com/privacy/"
+  "privacy": "https://statewalker.com/privacy/",
+  "redirects": {
+    "/docs/examples": "/docs/apps/",
+    "/docs/examples/": "/docs/apps/",
+    "/docs/transports": "/docs/packages/vcs-transport/transports/",
+    "/docs/transports/": "/docs/packages/vcs-transport/transports/",
+    "/docs/port-stream": "/docs/packages/vcs-utils/port-stream/",
+    "/docs/port-stream/": "/docs/packages/vcs-utils/port-stream/",
+    "/docs/publishing": "/docs/installing/",
+    "/docs/publishing/": "/docs/installing/"
+  }
 }

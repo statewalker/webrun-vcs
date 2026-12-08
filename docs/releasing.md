@@ -17,7 +17,7 @@ and published to npm from CI. Nobody needs to version or publish by hand.
    first version is published by hand before the version pull request that releases it merges.
 
 Private packages (`@statewalker/vcs-testing`, `@statewalker/vcs-testing-gitea`,
-`@statewalker/vcs-integration-tests`, the docs package, the website in `site/` and everything in
+`@statewalker/vcs-integration-tests`, the website in `site/` and everything in
 `apps/`) are never published to npm.
 
 ## Choosing the bump or the changelog text yourself

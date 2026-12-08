@@ -45,11 +45,12 @@ display(render(diverged));
 const merged = await step(diverged, "git merge feature", (repo) =>
   repo.git.merge().include("feature").setMessage("Merge branch 'feature'").call(),
 );
+display(html`<p>The merge's status: <strong>${merged.output.status}</strong>.</p>`);
 display(render(merged));
 ```
 
-The merge's status is **${String(merged.output.status)}**. The merge commit has two parents, and
-its tree holds both changes.
+The merge returns the status `merged`: a merge commit with two parents, whose tree holds both
+changes.
 
 ## The same line on both sides: a conflict
 
@@ -63,11 +64,12 @@ const conflicting = await step(start, "both branches change greet.txt", async (r
   await repo.commitAll("Main greeting");
   return repo.git.merge().include("feature").call();
 });
+display(html`<p>The merge's status: <strong>${conflicting.output.status}</strong>.</p>`);
 display(render(conflicting));
 ```
 
-The merge stops: **${String(conflicting.output.status)}**. `greet.txt` holds both sides between
-conflict markers, and `git status` lists it under "Unmerged paths".
+This merge stops with the status `conflicting`. `greet.txt` holds both sides between conflict
+markers, and `git status` lists it under "Unmerged paths".
 
 ## Resolve and commit
 

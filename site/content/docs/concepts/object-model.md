@@ -10,7 +10,7 @@ stores and reads them exactly as git does, so the ids it computes are the ids gi
 bytes it writes are bytes git can read. The [object model example](/examples/object-model/) stores a
 blob, a tree and a commit in your tab and checks each id against the bytes.
 
-<h2 id="objects">Four kinds of object, linked by id</h2>
+## Four kinds of object, linked by id
 
 - **blob**: the content of one file, nothing else (no name, no mode).
 - **tree**: a directory: entries of a mode, a name and an id. The modes are `FileMode.TREE` (a
@@ -34,10 +34,11 @@ const commit = await history.commits.store({ tree, parents: [], author: who, com
 
 Because a commit names its tree and its parents by id, the id of the newest commit fixes the whole
 history below it: change one byte of an old file and every id above it changes. `history.blobs`,
-`trees`, `commits` and `tags` are the typed stores; `load` returns `undefined` for a missing id, and
-for an id that names an object of another type ([vcs-core reference](/docs/packages/vcs-core/)).
+`trees`, `commits` and `tags` are the typed stores; `load` returns `undefined` both for a missing id and
+for an id of another type (asking `commits` for a blob's id, say;
+[vcs-core reference](/docs/packages/vcs-core/)).
 
-<h2 id="loose-format">An object is "type size\0content", compressed with zlib</h2>
+## An object is "type size\0content", compressed with zlib
 
 Every object is stored as one byte string: the type, a space, the content's length in decimal, a NUL
 byte, then the content. That string, compressed with zlib, is a git loose object, the file under
@@ -64,7 +65,7 @@ not know it (a download of unknown length), the kernel keeps up to 1 MiB in memo
 anything longer to the store's temporary storage, then reads it again. Content always flows as
 `AsyncIterable<Uint8Array>`, so a large file is never held whole.
 
-<h2 id="ids">An id is the SHA-1 of those bytes</h2>
+## An id is the SHA-1 of those bytes
 
 The id is the SHA-1 of the uncompressed header-and-content string, as 40 lowercase hex digits. That
 is why `printf 'hello\n' | git hash-object --stdin` prints `ce013625…` and why the example can check
@@ -78,7 +79,7 @@ A SHA-256 repository (`git init --object-format=sha256`) works the same way with
 `@statewalker/vcs-utils`) or a SHA-256 `.git` directory opened by `vcs-store-files`, which also
 keeps git's SHA-1/SHA-256 translation table (`extensions.compatObjectFormat`).
 
-<h2 id="packs">Packs hold many objects, some as deltas</h2>
+## Packs hold many objects, some as deltas
 
 Loose objects are one file each. For transfer and for compact storage, git puts many objects in one
 **pack**: a 12-byte header with the object count, the entries, and a SHA-1 trailer, with an `.idx`
@@ -96,12 +97,12 @@ an OFS delta names its base by its offset in the same pack, a REF delta by id.
 - `openPackSet` reads a pack directory, validating every `.idx` and skipping a corrupt pack instead
   of failing the repository.
 
-Packs are how objects travel over [the transport](/docs/concepts/transport/#upload-pack), and the
-`.git` backend reads them before loose objects ([storage](/docs/concepts/storage/#git-layout)), with
+Packs are how objects travel over [the transport](/docs/concepts/transport/#a-fetch-negotiates-then-receives-one-pack), and the
+`.git` backend reads them before loose objects ([storage](/docs/concepts/storage/#the-git-directory-is-the-one-git-writes)), with
 the files git keeps beside them: `.rev` reverse indexes, bitmaps, multi-pack-indexes and
 commit-graphs.
 
-<h2 id="next">Where to go next</h2>
+## Where to go next
 
 - [Branches, refs and merging](/docs/concepts/branches-and-merging/): names for commits, and how two
   lines of history join.

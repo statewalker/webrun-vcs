@@ -1,5 +1,5 @@
 ---
-title: Version control that runs
+title: Version control that runs wherever your code does
 description: "A Git-compatible version control system written in TypeScript: objects, packs, refs, the fetch/push protocol and Git LFS, with no native git. It runs in browsers, Node.js and workers over pluggable storage."
 kind: landing
 tagline: "StateWalker VCS is a Git-compatible version control system written in TypeScript. It reads and writes git objects, packs and refs, speaks git's fetch/push protocol and Git LFS, with no native <code>git</code>, in browsers, Node.js and workers, over storage you plug in."
@@ -12,8 +12,10 @@ links:
 ```ts title="a repository git can read, from any runtime"
 import { Git } from "@statewalker/vcs-commands";
 import { createGitFilesBackend, openGitLinkedWorktrees } from "@statewalker/vcs-store-files";
+import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 
 // Any FilesApi: Node's disk, OPFS, S3, SQLite, memory.
+const files = createNodeFilesApi({ rootDir: "/path/to/repo" });
 const { history } = await createGitFilesBackend({ files, gitDir: ".git", create: true });
 const worktrees = await openGitLinkedWorktrees({ files, gitDir: ".git", history });
 const git = Git.fromWorkingCopy(await worktrees.openCurrent());
@@ -49,8 +51,8 @@ protocol-compatible, and small enough to take only the layers you need.
 `vcs-working-tree`. Storage backends implement a few small interfaces; the transport speaks git's
 protocol over any byte stream; the commands compose them into git's workflows.
 
-A server that only stores and serves repositories needs the core, a store and the transport. A web
-editor adds the working tree and the commands.
+A server that only stores and serves repositories needs a store and the transport. A web editor
+adds the commands.
 
 <!-- The packages as layers, bottom last. Each box's "uses" is its package.json `dependencies` on workspace packages: keep it in sync when one changes (the same figure is on the home page and the architecture page). -->
 <figure class="vcs-layers" aria-label="StateWalker VCS packages as layers">
@@ -107,8 +109,8 @@ These run this repository's packages in your browser. Each page shows the exact 
 
 <div class="vcs-cards vcs-cards--examples">
 <a class="vcs-card vcs-card--link" href="/examples/quick-start/"><span class="vcs-card-eyebrow">01 · live</span><span class="vcs-card-title">A repository in memory</span><span>add, commit, status, diff, log: the porcelain API end to end.</span></a>
-<a class="vcs-card vcs-card--link" href="/examples/branching-merging/"><span class="vcs-card-eyebrow">02 · live</span><span class="vcs-card-title">Branch, diverge, merge</span><span>A three-way merge, then a conflict and its resolution.</span></a>
-<a class="vcs-card vcs-card--link" href="/examples/object-model/"><span class="vcs-card-eyebrow">03 · live</span><span class="vcs-card-title">Git's bytes, checked by the browser</span><span>A blob, a tree and a commit, inflated and hashed by the browser itself.</span></a>
+<a class="vcs-card vcs-card--link" href="/examples/object-model/"><span class="vcs-card-eyebrow">02 · live</span><span class="vcs-card-title">Git's bytes, checked by the browser</span><span>A blob, a tree and a commit, inflated and hashed by the browser itself.</span></a>
+<a class="vcs-card vcs-card--link" href="/examples/branching-merging/"><span class="vcs-card-eyebrow">03 · live</span><span class="vcs-card-title">Branch, diverge, merge</span><span>A three-way merge, then a conflict and its resolution.</span></a>
 <a class="vcs-card vcs-card--link" href="/examples/git-directory/"><span class="vcs-card-eyebrow">04 · live</span><span class="vcs-card-title">A real .git directory</span><span>git's own layout over a FilesApi, offered as a zip native git can read.</span></a>
 <a class="vcs-card vcs-card--link" href="/examples/fetch-push/"><span class="vcs-card-eyebrow">05 · live</span><span class="vcs-card-title">Clone, push, fetch</span><span>Two repositories in the tab, then the same over smart HTTP.</span></a>
 <a class="vcs-card vcs-card--link vcs-card--primary" href="/examples/playground/"><span class="vcs-card-eyebrow">playground</span><span class="vcs-card-title">Drive a repository yourself</span><span>Edit, commit, branch, switch, merge.</span></a>
@@ -120,4 +122,4 @@ These run this repository's packages in your browser. Each page shows the exact 
 pnpm add @statewalker/vcs-commands @statewalker/vcs-core @statewalker/vcs-working-tree
 ```
 
-[Getting started](/docs/) · [Package reference](/docs/packages/vcs-core/)
+[Getting started](/docs/) · [Package reference](/docs/packages/vcs-commands/)

@@ -2,19 +2,23 @@
 // The old home's hero: a grid background fading out, a pill above the headline, the headline's
 // second line in the orange → red gradient, the lead, then Starlight's link buttons.
 import { LinkButton } from "@astrojs/starlight/components";
-import { hero as words } from "../config.ts";
+import { header, hero as words } from "../config.ts";
 
 const { data } = Astro.locals.starlightRoute.entry;
 const { title = data.title, tagline, actions = [] } = data.hero || {};
 // The pill and the gradient line belong to the home page's hero alone.
 const home = Astro.url.pathname === "/";
 const d = home ? words : { eyebrow: undefined, subtitle: undefined };
+// The page's title is the whole headline (the tab and search title); the hero shows its end as the
+// gradient line, so it takes that end off the plain part.
+const head =
+  d.subtitle && title.endsWith(d.subtitle) ? title.slice(0, -d.subtitle.length).trimEnd() : title;
 ---
 <section class="vcs-hero">
   <div class="vcs-hero-grid" aria-hidden="true"></div>
   <div class="vcs-hero-inner">
     {d.eyebrow && <span class="vcs-hero-pill">{d.eyebrow}</span>}
-    <h1 class="vcs-hero-title" id="_top" data-page-title>{title}{d.subtitle && <> <span class="vcs-hero-gradient">{d.subtitle}</span></>}</h1>
+    <h1 class="vcs-hero-title" id="_top" data-page-title>{head}{d.subtitle && <> <span class="vcs-hero-gradient">{d.subtitle}</span></>}</h1>
     {tagline && <p class="vcs-hero-lead" set:html={tagline} />}
     {actions.length > 0 && (
       <div class="vcs-hero-actions">
@@ -22,6 +26,12 @@ const d = home ? words : { eyebrow: undefined, subtitle: undefined };
           <LinkButton href={link} variant={variant} icon={icon?.name}>{text}</LinkButton>
         ))}
       </div>
+    )}
+    {home && (
+      // The top bar's links, for the widths where the top bar has no room for them (theme.css).
+      <nav class="vcs-hero-nav" aria-label="Sections">
+        {header.filter((l) => !l.link.startsWith("/#")).map((l) => <a href={l.link}>{l.label}</a>)}
+      </nav>
     )}
   </div>
 </section>

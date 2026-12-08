@@ -1,4 +1,6 @@
-# Transports: reaching a remote over HTTP, git://, ssh, a MessagePort, a WebSocket, libp2p or an httpeers mesh
+# Transports
+
+Reach a remote over HTTP, git://, ssh, a MessagePort, a WebSocket, libp2p or an httpeers mesh.
 
 ```typescript
 import { Git } from "@statewalker/vcs-commands";
@@ -741,7 +743,9 @@ The protocol on top is the same whatever carries it, so these work over HTTP, gi
   http-backend do the same, so it stays the default. But on a server whose repositories are
   configured by people who must not read the server's files, an include would bring any file
   the server process can read into the repository's settings (and a device or a huge file
-  into its memory). Open served repositories with `configIncludes: "files"`: only files inside
+  into its memory).
+
+  Open served repositories with `configIncludes: "files"`: only files inside
   the repository's own git directory are included (its common directory, and a linked
   worktree's git directory: not another tenant's `../other.git/config`), where their symbolic
   links lead, no `~/` path, an absolute path only inside the storage's `rootDirectory`, and none
@@ -753,7 +757,9 @@ The protocol on top is the same whatever carries it, so these work over HTTP, gi
 - **Alternates borrow from other repositories.** A repository's `objects/info/alternates`
   names object directories its object store reads after its own (git's alternates, written by
   `git clone --shared`/`--reference`), and git always honours it: upload-pack sends what an
-  alternate holds, receive-pack advertises the alternates' refs as `.have` lines. Ours reads
+  alternate holds, receive-pack advertises the alternates' refs as `.have` lines.
+
+  Ours reads
   alternates only through the storage's FilesApi (an absolute path only inside its
   `rootDirectory`, symbolic links followed only there), so no repository borrows from outside the
   storage. Inside it, a repository owner who can write `objects/info/alternates` can read any
@@ -771,11 +777,15 @@ The protocol on top is the same whatever carries it, so these work over HTTP, gi
   `$GIT_CONFIG_PARAMETERS` / `$GIT_CONFIG_COUNT`; never the repository's own config) must list
   it in `safe.directory` (`*`, a path, `<path>/*`); else it throws `DubiousOwnershipError`
   with git's "detected dubious ownership in repository at '<path>'" text, before the
-  repository's config (and its includes) or alternates are read. A resolver that lets it
+  repository's config (and its includes) or alternates are read.
+
+  A resolver that lets it
   through gets git's answers: `createServedFetchHandler` a 500 with no detail (http-backend's
   `die_webcgi`), `serveGitConnection` / `serveGitService` a dropped connection with no `ERR`
   line (git daemon's child dies); a resolver that answers `undefined` serves a "not a
-  repository" refusal instead. Owners come from the storage's
+  repository" refusal instead.
+
+  Owners come from the storage's
   `lstat` (`LinkStats.uid`) and the user from `GitHostEnvironment.effectiveUid`
   (`createNodeGitHostEnvironment` takes `process.geteuid()`, `$SUDO_UID` for root): where
   either is missing (a browser, in-memory, KV/SQL or remote storage, Windows) the check passes,
@@ -784,6 +794,7 @@ The protocol on top is the same whatever carries it, so these work over HTTP, gi
   them (`safe.directory=*`, or `/srv/git/*`) or opens them with `checkOwnership: false`. A
   local fetch, ls-remote and `clone --no-local` open their source whatever its owner (git
   2.48+'s upload-pack); a local push and a local clone's copy check it.
+
   `discoverRepository` (vcs-store-files) is git's setup discovery with both checks:
   dubious ownership, and `safe.bareRepository=explicit` refusing a bare repository found by
   walking up (not a `.git` directory or a linked worktree's or submodule's git directory

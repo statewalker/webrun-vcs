@@ -36,17 +36,13 @@ for await (const entry of tagged.workspace.files.list("/demo", { recursive: true
   const bytes = await readBytes(tagged.workspace.files, entry.path);
   written.push({ path: entry.path.slice("/demo/".length), bytes });
 }
+const inGitDir = written.filter((file) => file.path.startsWith(".git/")).length;
+display(html`<p>${written.length} files, ${inGitDir} of them in <code>.git</code>.</p>`);
 display(Inputs.table(
-  written.map(({ path, bytes }) => ({ path, size: bytes.length })),
+  written.map(({ path, bytes }) => ({ size: bytes.length, path })),
   { header: { size: "bytes" }, rows: 30, select: false },
 ));
 ```
-
-```js cell
-const inGitDir = written.filter((file) => file.path.startsWith(".git/")).length;
-```
-
-${written.length} files, ${inGitDir} of them in `.git`.
 
 ## Take it to native git
 

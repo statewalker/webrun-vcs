@@ -1,4 +1,4 @@
-# Multi-Platform Publishing Guide
+# Installing from npm, Deno and CDNs
 
 ## npm
 
@@ -27,7 +27,7 @@ await history.initialize();
 Deno can use the npm packages directly:
 
 ```typescript
-import { createMemoryHistory } from "npm:@statewalker/vcs-core@^0.15";
+import { createMemoryHistory } from "npm:@statewalker/vcs-core@^0.17";
 ```
 
 `@statewalker/vcs-utils-node` holds the Node adapters (the Node `FilesApi` from `createNodeFilesApi`,
@@ -49,30 +49,27 @@ Packages published to npm are available from npm-backed CDNs without extra steps
 
 ### Import map (JSPM)
 
-```html
-<script type="importmap">
-{
-  "imports": {
-    "@statewalker/vcs-core": "https://ga.jspm.io/npm:@statewalker/vcs-core@0.15.0/dist/index.js"
-  }
-}
-</script>
-<script type="module">
-  import { createMemoryHistory } from "@statewalker/vcs-core";
-</script>
-```
-
-JSPM resolves the package's own dependencies when you generate the map with its generator:
+The packages import each other, and their own dependencies, by bare name, so an import map must
+list all of them. Generate it with JSPM's generator rather than by hand:
 
 ```bash
 npx jspm install @statewalker/vcs-core
+```
+
+It writes `importmap.json` with every package `@statewalker/vcs-core` needs. Put it in a
+`<script type="importmap">` before your module:
+
+```html
+<script type="module">
+  import { createMemoryHistory } from "@statewalker/vcs-core";
+</script>
 ```
 
 ### esm.sh
 
 ```html
 <script type="module">
-  import { createMemoryHistory } from "https://esm.sh/@statewalker/vcs-core@0.15";
+  import { createMemoryHistory } from "https://esm.sh/@statewalker/vcs-core@0.17";
 </script>
 ```
 
