@@ -1,6 +1,4 @@
-# Port Stream Documentation
-
-## Overview
+# Port streams
 
 The port-stream module provides bidirectional streaming over `MessagePortLike` with byte-based sub-stream ACK backpressure. Blocks are sent until `chunkSize` bytes are reached, then acknowledgment is requested before continuing. This reduces round-trip overhead while still preventing memory exhaustion.
 

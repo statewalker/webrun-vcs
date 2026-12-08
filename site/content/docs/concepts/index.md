@@ -1,6 +1,7 @@
 ---
 title: "Concepts"
 description: "The ideas behind the live examples: git's object model, refs and merging, storage and the .git layout, and the wire protocol, as StateWalker VCS implements them."
+tableOfContents: false
 ---
 
 Each [live example](/examples/) runs one idea of git in your tab. These pages explain those ideas

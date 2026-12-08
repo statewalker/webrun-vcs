@@ -6,7 +6,7 @@ The Node.js adapters of the VCS packages: the Node `FilesApi` (`createNodeFilesA
 
 ## Why it exists
 
-The VCS packages use only portable (WinterTC) APIs: files go through `FilesApi`, compression through the Web `CompressionStream` API, hashing through portable code, byte transports through `MessagePort`s. The same code runs in browsers, Node.js and workers, and no library imports a `node:*` module (Biome's `noNodejsModules` is an error there). What a library cannot do itself it asks the host for, through `GitHostEnvironment` callbacks and the `FilesApi` it is given. This package is the Node.js host: apart from the Gitea test harness (`vcs-testing-gitea`), it is the only place in `packages/*/src` that imports `node:*`, and `biome.json`'s overrides list exactly its files: `posix-node-files-api.ts`, `replace-file.ts` and `node-signer.ts` may import any Node module, `git-host-environment.ts`, `node-hook-runner.ts` and `socket-message-port.ts` any but `node:fs` (the environment reads files through a FilesApi).
+The VCS packages use only portable (WinterTC) APIs: files go through `FilesApi`, compression through the Web `CompressionStream` API, hashing through portable code, byte transports through `MessagePort`s. The same code runs in browsers, Node.js and workers, and no library imports a `node:*` module (Biome's `noNodejsModules` is an error there). What a library cannot do itself it asks the host for, through `GitHostEnvironment` callbacks and the `FilesApi` it is given. This package is the Node.js host: apart from the Gitea test harness (`vcs-testing-gitea`), it is the only place in `packages/*/src` that imports `node:*`.
 
 ## How to use it
 

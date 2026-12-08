@@ -1,6 +1,6 @@
 ---
 title: "The transport"
-description: "How StateWalker VCS moves objects and refs: git's wire protocol v1 and v2, upload-pack and receive-pack as state machines, and one implementation over HTTP and any duplex stream."
+description: "How StateWalker VCS moves objects and refs: git's wire protocol v0, v1 and v2, upload-pack and receive-pack as state machines, and one implementation over HTTP and any duplex stream."
 ---
 
 [Concepts](/docs/concepts/) · run it: [Fetch & push example](/examples/fetch-push/)
@@ -8,10 +8,10 @@ description: "How StateWalker VCS moves objects and refs: git's wire protocol v1
 `vcs-transport` speaks git's own wire protocol, so it can fetch from and push to a git server, and
 serve one. It does not need a `git` binary or a socket: the same code runs over an HTTP `fetch`, a
 `MessagePort` between tabs or workers, or a WebRTC data channel. The [fetch & push
-example](/examples/fetch-push/) runs both directions between two repositories in your tab, over a
-`MessageChannel`.
+example](/examples/fetch-push/) clones, pushes and fetches between two repositories in your tab,
+first by local path, then over smart HTTP served in the tab.
 
-<h2 id="services">Two services: upload-pack and receive-pack</h2>
+## Two services: upload-pack and receive-pack
 
 Git has two server roles. **git-upload-pack** sends objects: a fetch or clone talks to it.
 **git-receive-pack** takes objects and ref updates: a push talks to it. Both start the same way,
@@ -19,7 +19,7 @@ with the server **advertising** its refs (`<id> <ref name>` lines) and its capab
 (`side-band-64k`, `ofs-delta`, `multi_ack_detailed`, `report-status`, …). Every message is a
 **pkt-line**: four hex digits of length, then the payload, at most 65520 bytes; `0000` is a flush.
 
-<h2 id="upload-pack">A fetch negotiates, then receives one pack</h2>
+## A fetch negotiates, then receives one pack
 
 ```text title="fetch, protocol v0/v1"
 client (fetch)                               server (git-upload-pack)
@@ -34,14 +34,14 @@ client (fetch)                               server (git-upload-pack)
 The client sends `want` lines for the advertised ids it lacks and `have` lines for commits it
 already has, newest first. The server answers `ACK` for haves it has too: those are common, so
 neither they nor their ancestors need to be sent. When the client has found enough common ground, or
-gives up, it sends `done` and the server streams one [pack](/docs/concepts/object-model/#packs) with
+gives up, it sends `done` and the server streams one [pack](/docs/concepts/object-model/#packs-hold-many-objects-some-as-deltas) with
 exactly what is missing, usually a thin pack whose deltas lean on objects the client already has.
 
 The fetch client gives up as git does: in v0/v1 it counts haves "in vain" since the last newly
 common commit; in v2 any `ACK` resets the count, and after the first `ACK` the first request that
 adds 256 haves says `done`. A clone is a fetch into an empty repository: there is nothing to have.
 
-<h2 id="protocol-v2">Protocol v2 splits the conversation into commands</h2>
+## Protocol v2 splits the conversation into commands
 
 In protocol v2 the server advertises commands instead of refs, and the client asks for what it
 needs: `ls-refs` lists refs (only the prefixes it asks for), `fetch` runs the negotiation and sends
@@ -50,7 +50,7 @@ answers object sizes and types, and `bundle-uri` names bundles to start a clone 
 uses v2 when the server speaks it. Protocol v2 is fetch-only: a push always runs the v1 receive-pack
 exchange.
 
-<h2 id="receive-pack">A push sends commands and a pack, and gets a status per ref</h2>
+## A push sends commands and a pack, and gets a status per ref
 
 ```text title="push"
 client (push)                                server (git-receive-pack)
@@ -64,9 +64,9 @@ Each command carries the old id the client saw, so a ref that moved since the ad
 refused (`ng <ref> failed to update ref`) instead of overwritten. Names must be valid refs under
 `refs/`. The client refuses a non-fast-forward update unless the refspec forces it (`+`), and the
 server refuses one when configured to, as git's `receive.denyNonFastForwards`. An `atomic` push is
-one [ref batch](/docs/concepts/branches-and-merging/#ref-updates): every ref changes or none.
+one [ref batch](/docs/concepts/branches-and-merging/#ref-updates-are-atomic-and-logged): every ref changes or none.
 
-<h2 id="state-machines">Every server role is a state machine over a duplex</h2>
+## Every server role is a state machine over a duplex
 
 ```text title="the layers of vcs-transport"
 HTTP operations: fetch · push · lsRemote          Duplex operations: fetchOverDuplex ·
@@ -80,12 +80,12 @@ HTTP operations: fetch · push · lsRemote          Duplex operations: fetchOver
 ```
 
 Each server role is a table of `[state, event, next state]` transitions and a map of handlers that
-do one protocol step each. Stopping the machine at a state is how the stateless smart-HTTP
-request/response pair maps onto one continuous conversation, and why the same machines serve a
+do one protocol step each. Smart HTTP is stateless: each POST runs the machine from a saved state
+to the next point where it waits for the client. That is also why the same machines can serve a
 `MessagePort`. The clients (git's fetch-pack and send-pack) are plain async code over a connection.
 Storage stays outside: the transport sees a repository only through a `RepositoryFacade` and a
 `RefStore`, which `vcs-transport-adapters` builds from any
-[backend](/docs/concepts/storage/#backends).
+[backend](/docs/concepts/storage/#one-history-several-backends).
 
 ```ts title="connecting a History"
 import { createRepositoryFacade, createTransportRefStore } from "@statewalker/vcs-transport";
@@ -96,11 +96,11 @@ const refStore = createTransportRefStore(history.refs);
 ```
 
 Failures differ by layer: HTTP operations throw with git's words (`fatal: repository '<url>/' not
-found` for a 404, an `AuthenticationError` for 401/403); duplex operations return `{ success: false,
-error }`, which is why the example checks `fetched.success` and `pushed.success`. From a browser, an
+found` for a 404, an `AuthenticationError` for 401/403); duplex operations (`fetchOverDuplex`,
+`pushOverDuplex`) return `{ success: false, error }` instead of throwing. From a browser, an
 HTTP server must allow CORS.
 
-<h2 id="transports">The same protocol over any transport</h2>
+## The same protocol over any transport
 
 A remote command finds its transport by the URL. Smart HTTP (and git's dumb HTTP protocol, for
 fetching) is built in; local paths and `file://` are served in process. `git://`, ssh and `ext::`
@@ -108,13 +108,13 @@ run once the host supplies the byte stream (`createDefaultTransports({ openSocke
 })`), as a `MessagePort` or a `Duplex`: on Node, `connectSocketPort` from
 `@statewalker/vcs-utils-node/files` turns a socket into one. Any other scheme (`ws://`, `libp2p://`,
 `httpeers://`, a worker) is served by a connector registered with `Git.fromWorkingCopy(workingCopy,
-{ transports })`. The [transports guide](/docs/transports/) has a client and a server example for
-each, and the security notes for serving.
+{ transports })`. The [transports reference](/docs/packages/vcs-transport/transports/) has a
+client and a server example for each, and the security notes for serving.
 
-<h2 id="next">Where to go next</h2>
+## Where to go next
 
-- The [transports guide](/docs/transports/): HTTP, git://, ssh, MessagePort, WebSocket, libp2p and
-  HTTPeers, client and server.
+- The [transports reference](/docs/packages/vcs-transport/transports/): HTTP, git://, ssh,
+  MessagePort, WebSocket, libp2p and HTTPeers, client and server.
 - The [vcs-transport reference](/docs/packages/vcs-transport/): entry points, constraints and
   failure messages.
 - [vcs-transport-httpeers](/docs/packages/vcs-transport-httpeers/): git and LFS between the peers of

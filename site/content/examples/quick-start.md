@@ -24,9 +24,10 @@ const first = await step(null, "Initial commit", async (repo) => {
 display(render(first));
 ```
 
-The commit's id is ${first.output}. It is native git's id for the same two files, author and
-date: run the same commit with `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` set to
-`1767225600 +0000` and git prints the same id.
+After Run, the log's first line starts with the commit's id, abbreviated. It is native git's id
+for the same two files, author and date: commit the same files with
+`GIT_AUTHOR_NAME=Ada GIT_AUTHOR_EMAIL=ada@example.com` (and the same `GIT_COMMITTER_*`), both
+dates set to `1767225600 +0000` and `commit.gpgSign` off, and git prints the same id.
 
 ## A change: status and diff
 

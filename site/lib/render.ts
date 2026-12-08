@@ -19,9 +19,32 @@ function pane(title: string, body: Node): HTMLElement {
   return el("section", "git-pane", el("h4", "git-pane-title", title), body);
 }
 
-/** Text as git prints it (status, log, diff): a preformatted block. */
+/** A unified diff (`git diff`'s output): a `diff --git` header or a hunk header first. */
+const DIFF_START = /^(diff --git |@@ )/m;
+
+/** The class a diff line gets: added, removed, a hunk header, or none. */
+function diffLineClass(line: string): string {
+  if (line.startsWith("+++ ") || line.startsWith("--- ")) return "";
+  if (line.startsWith("+")) return "git-diff-add";
+  if (line.startsWith("-")) return "git-diff-del";
+  if (line.startsWith("@@")) return "git-diff-hunk";
+  return "";
+}
+
+/** Text as git prints it (status, log, diff): a preformatted block, a diff's lines coloured. */
 export function text(value: string, className = ""): HTMLElement {
-  return el("pre", `git-text ${className}`.trim(), value.replace(/\n$/, "") || "(nothing)");
+  const content = value.replace(/\n$/, "") || "(nothing)";
+  if (!DIFF_START.test(content)) return el("pre", `git-text ${className}`.trim(), content);
+  const lines = content.split("\n");
+  return el(
+    "pre",
+    `git-text ${className}`.trim(),
+    ...lines.flatMap((line, i) => {
+      const cls = diffLineClass(line);
+      const node: Node | string = cls ? el("span", cls, line) : line;
+      return i < lines.length - 1 ? [node, "\n"] : [node];
+    }),
+  );
 }
 
 /** One repository: its branch, `git log --graph`, `git status` and its worktree files. */

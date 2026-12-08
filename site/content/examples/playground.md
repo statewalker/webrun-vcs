@@ -1,6 +1,7 @@
 ---
 title: Playground
 description: A repository you drive yourself.
+tableOfContents: false
 ---
 
 A repository in memory that you drive: edit a file, commit, create a branch, switch, merge.

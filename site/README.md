@@ -52,11 +52,13 @@ it can go back to jszip once a kit release with the fix (0.2.2) is on npm.
 
 The package reference pages are the packages' own README files, at `/docs/packages/<name>/`
 (the private test packages' too, in the sidebar's "Test infrastructure" group), and the guides
-are `docs/example-applications.md`, `docs/publishing.md`, `docs/releasing.md`,
-`packages/vcs-transport/docs/transports.md` and `packages/vcs-utils/docs/PORT-STREAM.md`, at
-`/docs/<slug>/`. `site.json` `files` maps each file to its page; the kit rewrites relative links
+are `docs/example-applications.md`, `docs/publishing.md` (at `/docs/installing/`) and
+`docs/releasing.md`, at `/docs/<slug>/`; a package's own guides sit under its page
+(`packages/vcs-transport/docs/transports.md` at `/docs/packages/vcs-transport/transports/`,
+`packages/vcs-utils/docs/PORT-STREAM.md` at `/docs/packages/vcs-utils/port-stream/`). `site.json` `files` maps each file to its page; the kit rewrites relative links
 between them (a rendered file goes to its page, anything else to GitHub). To publish another
-file, add it to `files` and to `nav`.
+file, add it to `files` and to `nav`. When a page moves, add its old path to `redirects`, with and
+without the trailing slash.
 
 `content/docs/architecture.md` and the home page draw the packages as layers, each with its
 runtime workspace dependencies: update their `uses` lines when a package's `dependencies`

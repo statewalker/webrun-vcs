@@ -1,4 +1,4 @@
-# Example Applications
+# Example applications
 
 This document catalogs the runnable applications in the StateWalker VCS monorepo. They live under `apps/` in three families:
 
@@ -311,9 +311,7 @@ pnpm --filter @statewalker/vcs-benchmark-real-repo-perf start
 
 ## Related Documentation
 
-- [ADR-0001 — Two-Axis Architecture](https://github.com/statewalker/webrun-vcs/blob/4c61bd89dd7be3bca68442f4c3efbff25a9a36d1/docs/adr/0001-two-axis-architecture.md) — the authoritative design
-- [ADR-0002 — Transport Substrate](https://github.com/statewalker/webrun-vcs/blob/4c61bd89dd7be3bca68442f4c3efbff25a9a36d1/docs/adr/0002-transport-substrate.md)
-- [ADR-0003 — Large-Object Plane](https://github.com/statewalker/webrun-vcs/blob/4c61bd89dd7be3bca68442f4c3efbff25a9a36d1/docs/adr/0003-large-object-plane.md) — LFS/Xet
+- [Getting started](https://vcs.statewalker.com/docs/): install, a first commit, a repository on disk
+- [Architecture](https://vcs.statewalker.com/docs/architecture/): the layers and why they are separate
 - [Package Dependencies](package-dependencies.md) — package relationship diagram
-- [ARCHITECTURE.md](../ARCHITECTURE.md) — system architecture overview
-- [README.md](../README.md) — getting started guide
+- [ARCHITECTURE.md](../ARCHITECTURE.md) — the repository's design notes

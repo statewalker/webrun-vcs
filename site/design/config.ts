@@ -5,7 +5,8 @@ import core from "../../packages/vcs-core/package.json" with { type: "json" };
 
 export const repo = "https://github.com/statewalker/webrun-vcs";
 
-export const badge = `v${core.version} · on npm`;
+// vcs-core's version: the packages are versioned apart (vcs-commands runs ahead of it).
+export const badge = `vcs-core v${core.version} · on npm`;
 
 export const header = [
   { label: "Docs", link: "/docs/" },
@@ -13,7 +14,7 @@ export const header = [
   { label: "Concepts", link: "/docs/concepts/" },
   { label: "Live examples", link: "/examples/" },
   { label: "Playground", link: "/examples/playground/" },
-  { label: "Apps & demos", link: "/docs/examples/" },
+  { label: "Apps & demos", link: "/docs/apps/" },
   { label: "Use cases", link: "/#use-cases" },
 ];
 
@@ -27,7 +28,7 @@ export const footer: { title: string; text?: string; links?: { label: string; li
         { label: "Concepts", link: "/docs/concepts/" },
         { label: "Live examples", link: "/examples/" },
         { label: "Playground", link: "/examples/playground/" },
-        { label: "Apps & demos", link: "/docs/examples/" },
+        { label: "Apps & demos", link: "/docs/apps/" },
       ],
     },
     {

@@ -35,6 +35,16 @@
   margin: 0 0 0.25rem;
 }
 /* scoped like Starlight's own pre rule, which would wrap the lines */
+/* A diff's lines, in Starlight's text-contrast greens and reds (both themes). */
+.sl-markdown-content .git-diff-add {
+  color: var(--sl-color-green-high);
+}
+.sl-markdown-content .git-diff-del {
+  color: var(--sl-color-red-high);
+}
+.sl-markdown-content .git-diff-hunk {
+  color: var(--sl-color-blue-high);
+}
 .sl-markdown-content .git-text {
   margin: 0;
   padding: 0.5rem;

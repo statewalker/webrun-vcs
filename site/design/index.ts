@@ -53,6 +53,9 @@ export default function vcs(): StarlightPlugin {
                 editorBackground: "var(--code)",
                 terminalBackground: "var(--code)",
                 editorTabBarBackground: "var(--code)",
+                // The title tab on the warm code background, not the theme's blue-grey.
+                editorActiveTabBackground: "var(--code)",
+                editorActiveTabForeground: "var(--code-foreground)",
                 terminalTitlebarBackground: "var(--code)",
                 // The title bar shows the page's background: the theme's gray title is 3.6:1 there.
                 terminalTitlebarForeground: "var(--muted-foreground)",

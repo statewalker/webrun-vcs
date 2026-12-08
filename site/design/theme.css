@@ -10,6 +10,20 @@
   --sl-text-body: 0.9375rem;
   --sl-nav-height: 3.5rem;
 }
+/* Pages with live cells get a wider column, so a cell's code fits where the screen has room. */
+html:has(.sw-cell) {
+  --sl-content-width: 60rem;
+}
+/* No ligatures in code: `!==`, `===` and `=>` read as typed, not as ≢, ≡ and ⇒. */
+code,
+pre,
+kbd,
+.expressive-code {
+  font-variant-ligatures: none;
+  font-feature-settings:
+    "liga" 0,
+    "calt" 0;
+}
 header.header {
   backdrop-filter: blur(8px);
   background-color: color-mix(in oklch, var(--background) 85%, transparent);
@@ -177,7 +191,8 @@ header.header {
   margin: 0;
 }
 .sl-markdown-content .vcs-layer-item {
-  flex: 1 1 10rem;
+  /* Wide enough for the longest name (vcs-transport-httpeers) on one line. */
+  flex: 1 1 12.5rem;
   margin: 0;
   border: 1px solid var(--border);
   border-radius: calc(var(--radius) - 2px);
@@ -210,7 +225,7 @@ header.header {
 .sl-markdown-content .vcs-layer-uses {
   margin-top: 0.25rem;
   font-family: var(--sl-font-mono);
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
   /* Solid, not faded: the tinted cards need the full muted foreground for 4.5:1. */
   color: var(--muted-foreground);
 }
@@ -268,7 +283,9 @@ header.header {
 .vcs-nav a[aria-current="page"] {
   color: var(--foreground);
 }
-@media (min-width: 80rem) {
+/* From 90rem the top bar holds every link beside the search box (at 80rem the last one ran under
+   it); below that, the home page repeats them under its hero (.vcs-hero-nav). */
+@media (min-width: 90rem) {
   .vcs-nav {
     display: flex;
   }
@@ -347,6 +364,28 @@ header.header {
   display: flex;
   flex-wrap: wrap;
   gap: 0.75rem;
+}
+.vcs-hero-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+  margin-top: 1.75rem;
+  font-size: 0.875rem;
+}
+.vcs-hero-nav a {
+  color: var(--muted-foreground);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-color: var(--border);
+  padding: 0.25rem 0;
+}
+.vcs-hero-nav a:hover {
+  color: var(--foreground);
+}
+@media (min-width: 90rem) {
+  .vcs-hero-nav {
+    display: none;
+  }
 }
 
 .vcs-footer {
