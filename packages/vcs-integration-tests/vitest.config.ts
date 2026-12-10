@@ -60,6 +60,10 @@ export default defineConfig({
         replacement: path.resolve(import.meta.dirname, "../vcs-store-sql/src/index.ts"),
       },
       {
+        find: "@statewalker/vcs-transport-lfs",
+        replacement: path.resolve(import.meta.dirname, "../vcs-transport-lfs/src/index.ts"),
+      },
+      {
         find: "@statewalker/vcs-transport",
         replacement: path.resolve(import.meta.dirname, "../vcs-transport/src/index.ts"),
       },
