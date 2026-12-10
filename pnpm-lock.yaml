@@ -1009,6 +1009,9 @@ importers:
       '@statewalker/vcs-core':
         specifier: workspace:^
         version: link:../vcs-core
+      '@statewalker/vcs-store-files':
+        specifier: workspace:^
+        version: link:../vcs-store-files
       '@statewalker/vcs-store-mem':
         specifier: workspace:^
         version: link:../vcs-store-mem
@@ -1018,6 +1021,9 @@ importers:
       '@statewalker/vcs-transport':
         specifier: workspace:^
         version: link:../vcs-transport
+      '@statewalker/vcs-transport-lfs':
+        specifier: workspace:^
+        version: link:../vcs-transport-lfs
       '@statewalker/vcs-utils':
         specifier: workspace:^
         version: link:../vcs-utils

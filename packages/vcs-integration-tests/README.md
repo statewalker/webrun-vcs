@@ -10,6 +10,10 @@ tests/
   history-operations, staging-checkout,               apps/examples tutorials
   internal-storage, porcelain-commands .test.ts
   transport-replication.test.ts                       replication over a MessagePort
+  run-repository-{commits,lfs,gc}-native.test.ts      native twins of an FSM run repository:
+  run-repository-native-support.ts                    commits through a FilesApi reusing
+                                                      unchanged subtrees, LFS pointers read by
+                                                      git-lfs, gc keeping every commit restorable
   backend-factories.ts                                storage matrix: Memory and SQL (sql.js)
   test-helper.ts, helpers/                            shared fixtures (mock worktree, simple history)
   transport/
@@ -26,9 +30,11 @@ From the repository root:
 
 ```bash
 pnpm install
-pnpm --filter @statewalker/vcs-integration-tests test         # vitest run, 21 files
+pnpm --filter @statewalker/vcs-integration-tests test         # vitest run, 24 files
 pnpm --filter @statewalker/vcs-integration-tests test:watch   # vitest in watch mode
 ```
+
+The run-repository twins need native git and git-lfs; without git-lfs the LFS and gc twins are skipped, except on CI (`CI` set), where they fail.
 
 No build step is needed: `vitest.config.ts` aliases the `@statewalker/vcs-*` imports to each package's `src/`.
 
