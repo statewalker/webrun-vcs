@@ -5,14 +5,17 @@
 //
 // Each non-private package under packages/ is listed with `npm pack --dry-run --json` (no
 // tarball written; npm-packlist, which the release's `pnpm pack` also uses, so the list is the
-// published one: `pnpm pack --json` gives the same paths, but gzips every file, minutes for all
-// packages once built), and its file list is checked:
+// published one), and its file list is checked:
 // - no test path: a `__tests__`, `__mocks__`, `__fixtures__`, `fixtures`, `tests` or `test`
 //   directory, or a `*.test.*` / `*.spec.*` / `vitest.*` file;
 // - every manifest target (`main`, `module`, `types`, `typings`, `bin`, each `exports` leaf) is in
 //   the list. Targets under `dist/` are checked only once the package is built (dist/ exists), so
 //   the check also runs before a build (the root `lint:check`); publint and attw check the built
 //   tarballs in CI.
+//
+// - every negation in `files` is anchored in a directory the package lists (`!src/**/__tests__`,
+//   not `!**/__tests__`): `pnpm pack` walks far outside the package for an unanchored one, 30 to
+//   70 s per package instead of half a second (statewalker/webrun-vcs#881).
 //
 // Usage: node scripts/check-pack-contents.mjs [root]   (run by the root `lint:check`)
 import { execFileSync } from "node:child_process";
@@ -57,6 +60,15 @@ export function missingTargets(pkg, files, { built }) {
   );
 }
 
+/** The negations of `files` that do not start with one of its listed directories. */
+export function unanchoredNegations(pkg) {
+  const files = pkg.files ?? [];
+  const roots = files.filter((entry) => !entry.startsWith("!")).map((entry) => `!${entry}/`);
+  return files.filter(
+    (entry) => entry.startsWith("!") && !roots.some((root) => entry.startsWith(root)),
+  );
+}
+
 function packedFiles(dir) {
   const json = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
     cwd: dir,
@@ -79,6 +91,9 @@ function main() {
     const pkg = JSON.parse(readFileSync(manifest, "utf8"));
     if (pkg.private === true) continue;
     checked++;
+    for (const entry of unanchoredNegations(pkg)) {
+      problems.push(`${pkg.name}: "files" negation ${entry} is not anchored in a listed directory`);
+    }
     const files = packedFiles(dir);
     for (const path of testPaths(files)) problems.push(`${pkg.name}: ships test file ${path}`);
     const built = existsSync(join(dir, "dist"));
@@ -90,7 +105,7 @@ function main() {
     console.error(problems.join("\n"));
     console.error(
       `\n${problems.length} problem(s). Exclude test code with negations in the package's "files" ` +
-        `(e.g. "!**/__tests__", "!**/*.test.*").`,
+        `anchored in the directory they exclude from (e.g. "!src/**/__tests__", "!src/**/*.test.*").`,
     );
     process.exit(1);
   }

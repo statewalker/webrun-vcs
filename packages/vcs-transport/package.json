@@ -39,14 +39,14 @@
   "files": [
     "dist",
     "src",
-    "!**/__tests__",
-    "!**/__mocks__",
-    "!**/__fixtures__",
-    "!**/fixtures",
-    "!**/tests",
-    "!**/test",
-    "!**/*.test.*",
-    "!**/*.spec.*"
+    "!src/**/__tests__",
+    "!src/**/__mocks__",
+    "!src/**/__fixtures__",
+    "!src/**/fixtures",
+    "!src/**/tests",
+    "!src/**/test",
+    "!src/**/*.test.*",
+    "!src/**/*.spec.*"
   ],
   "scripts": {
     "build": "rm -rf dist && rolldown -c && tsc --emitDeclarationOnly --declaration",
