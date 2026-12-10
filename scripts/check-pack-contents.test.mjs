@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { manifestTargets, missingTargets, testPaths } from "./check-pack-contents.mjs";
+import {
+  manifestTargets,
+  missingTargets,
+  testPaths,
+  unanchoredNegations,
+} from "./check-pack-contents.mjs";
 
 test("testPaths finds test directories and test files", () => {
   const files = [
@@ -55,4 +60,21 @@ test("missingTargets skips dist/ targets before a build", () => {
   assert.deepEqual(missingTargets(pkg, [], { built: false }), ["src/index.ts"]);
   assert.deepEqual(missingTargets(pkg, ["src/index.ts"], { built: true }), ["dist/index.js"]);
   assert.deepEqual(missingTargets(pkg, ["src/index.ts", "dist/index.js"], { built: true }), []);
+});
+
+test("unanchoredNegations finds negations not rooted in a listed directory (#881)", () => {
+  const pkg = {
+    files: [
+      "dist",
+      "src",
+      "!src/**/__tests__",
+      "!dist/**/*.test.*",
+      "!**/fixtures",
+      "!*.spec.*",
+      "!lib/x",
+    ],
+  };
+  assert.deepEqual(unanchoredNegations(pkg), ["!**/fixtures", "!*.spec.*", "!lib/x"]);
+  assert.deepEqual(unanchoredNegations({ files: ["dist"] }), []);
+  assert.deepEqual(unanchoredNegations({}), []);
 });
