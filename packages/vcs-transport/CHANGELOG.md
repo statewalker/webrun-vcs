@@ -1,5 +1,15 @@
 # @statewalker/vcs-transport
 
+## 0.19.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: README.md
+- Updated dependencies
+  - @statewalker/vcs-core@0.17.1
+
 ## 0.19.0
 
 ### Minor Changes

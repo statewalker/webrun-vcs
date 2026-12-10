@@ -1,5 +1,13 @@
 # @statewalker/vcs-core
 
+## 0.17.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: README.md
+
 ## 0.17.0
 
 ### Minor Changes
