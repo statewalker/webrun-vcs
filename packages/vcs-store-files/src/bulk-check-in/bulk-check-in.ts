@@ -73,6 +73,10 @@ export function beginBulkCheckIn(
   backend: GitFilesBackendResult,
   options: BulkCheckInOptions = {},
 ): BulkCheckIn {
+  // a repository with extensions.compatObjectFormat maps every new object's compatibility id
+  // as it is written loose; objects arriving in a pack would get none
+  if (backend.objects.compat)
+    throw new Error("bulk check-in: not supported with extensions.compatObjectFormat");
   const objectFormat = objectFormatOf(backend.objects);
   let batch: GitObjects | undefined = createGitObjects(
     rawStorageStaging(new MemoryRawStorage()),

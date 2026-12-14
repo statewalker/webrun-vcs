@@ -8,7 +8,8 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { History, ObjectId } from "@statewalker/vcs-core";
+import { createInMemoryFilesApi, type History, type ObjectId } from "@statewalker/vcs-core";
+import { SHA256_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 import { afterAll, describe, expect, it } from "vitest";
 import { beginBulkCheckIn, createGitFilesBackend } from "../src/index.js";
@@ -135,5 +136,23 @@ describe("beginBulkCheckIn", () => {
     expect(
       git(dir, ["cat-file", "--batch-all-objects", "--batch-check"]).trim().split("\n"),
     ).toHaveLength(48);
+  });
+
+  it("refuses a repository with extensions.compatObjectFormat (packs get no compat ids)", async () => {
+    const files = createInMemoryFilesApi();
+    const created = await createGitFilesBackend({
+      files,
+      create: true,
+      objectFormat: SHA256_OBJECT_FORMAT,
+    });
+    await created.history.initialize();
+    const chunks: Uint8Array[] = [];
+    for await (const c of files.read(".git/config")) chunks.push(c);
+    const config = Buffer.concat(chunks).toString();
+    await files.write(".git/config", [
+      enc.encode(config.replace(/\[extensions\]\n/, "[extensions]\n\tcompatObjectFormat = sha1\n")),
+    ]);
+    const b = await createGitFilesBackend({ files });
+    expect(() => beginBulkCheckIn(b)).toThrow(/compatObjectFormat/);
   });
 });
