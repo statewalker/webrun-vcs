@@ -316,7 +316,8 @@ export class SQLStaging implements Staging {
   async clear(): Promise<void> {
     await this.db.execute("DELETE FROM staging_entry", []);
     this.treeCache.clear();
-    this.updateTime = Date.now();
+    // a write: other instances' tree caches see it by the stored update time
+    await this._written();
   }
 
   /**
@@ -360,6 +361,10 @@ export class SQLStaging implements Staging {
       throw new Error("Cannot write tree with unresolved conflicts");
     }
 
+    // the stored mark before the entries: a write between the two drops the cache next time
+    const stamp = await this.storedUpdateTime();
+    this.treeCache.check(stamp);
+
     const entries: StagingEntry[] = [];
     for await (const entry of this.listEntries()) {
       // an intent-to-add entry is no part of the tree (git's update_one skips it)
@@ -372,8 +377,6 @@ export class SQLStaging implements Staging {
     verifyTreePaths(entries);
     // the directories no edit touched since the last writeTree keep their trees; an edit
     // through another instance over this database changed the stored update time
-    const stamp = await this.storedUpdateTime();
-    this.treeCache.check(stamp);
     const id = await this.treeCache.writeTree(trees, entries);
     this.treeCache.stamp(stamp);
     return id;
@@ -405,7 +408,8 @@ export class SQLStaging implements Staging {
     const stage = options?.stage ?? MergeStage.MERGED;
 
     await this.addTreeRecursive(trees, treeId, prefix, stage);
-    this.updateTime = Date.now();
+    // a write: other instances' tree caches see it by the stored update time
+    await this._written();
   }
 
   private async addTreeRecursive(

@@ -155,4 +155,35 @@ describe("SQLStaging: incremental edits (webrun-vcs#891)", () => {
     await staging.setEntry(file("d1/f0", 1));
     expect(await staging.writeTree(trees)).toBe(await plainTree(staging, trees));
   });
+
+  it("writeTree rebuilds what another staging's readTree changed (gate review, #898)", async () => {
+    const { db, staging, trees } = await setup();
+    const first = await staging.writeTree(trees);
+
+    // another instance reads a tree in which d3/f0 and d5/f0 differ
+    const other = new SQLStaging(db);
+    await other.setEntry(file("d3/f0", 3_303));
+    await other.setEntry(file("d5/f0", 5_505));
+    const changed = await other.writeTree(trees);
+    await other.setEntry(file("d3/f0", 4));
+    await other.setEntry(file("d5/f0", 6));
+    await other.readTree(trees, changed);
+
+    expect(await staging.writeTree(trees)).toBe(changed);
+    expect(changed).not.toBe(first);
+    await staging.setEntry(file("d7/f1", 7_707));
+    expect(await staging.writeTree(trees)).toBe(await plainTree(staging, trees));
+  });
+
+  it("writeTree rebuilds after another staging's clear and readTree", async () => {
+    const { db, staging, trees } = await setup();
+    const first = await staging.writeTree(trees);
+    await staging.setEntry(file("top.txt", 8_808));
+    const second = await staging.writeTree(trees);
+
+    const other = new SQLStaging(db);
+    await other.readTree(trees, first);
+    expect(await staging.writeTree(trees)).toBe(first);
+    expect(second).not.toBe(first);
+  });
 });
