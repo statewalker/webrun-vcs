@@ -638,3 +638,72 @@ export function cacheTreeNodeAt(tree: CacheTree, dir: string): CacheTree | undef
   }
   return node;
 }
+
+/**
+ * Store the tree `entries` make (stage-0 entries, intent-to-add ones left out, paths from the
+ * root) and return its cache-tree, every node valid. A node of `cached` that is valid,
+ * counts exactly the entries of its directory and names a stored tree is taken as it is,
+ * without storing its directory again (git's `update_one`), so after an edit only the trees
+ * on the edited paths are stored.
+ *
+ * ```typescript
+ * let cached: CacheTree | undefined;
+ * cached = await writeTreeOfEntries(trees, entries, cached);
+ * invalidateCacheTreePath(cached, "src/a.ts"); // after an edit of src/a.ts
+ * cached = await writeTreeOfEntries(trees, edited, cached); // stores src and the root only
+ * ```
+ */
+export async function writeTreeOfEntries(
+  trees: Pick<Trees, "store" | "has">,
+  entries: readonly { path: string; mode: number; objectId: ObjectId }[],
+  cached?: CacheTree,
+): Promise<CacheTree & { id: ObjectId }> {
+  type Entry = (typeof entries)[number];
+  const build = async (
+    list: readonly Entry[],
+    prefix: string,
+    node: CacheTree | undefined,
+  ): Promise<CacheTree & { id: ObjectId }> => {
+    // a valid node stands for these entries only when it counts them and its tree is stored
+    if (
+      node &&
+      node.entryCount >= 0 &&
+      node.id &&
+      node.entryCount === list.length &&
+      (await trees.has(node.id))
+    ) {
+      return node as CacheTree & { id: ObjectId };
+    }
+    const treeEntries: TreeEntry[] = [];
+    const subdirs = new Map<string, Entry[]>();
+    for (const entry of list) {
+      const relative = prefix ? entry.path.slice(prefix.length + 1) : entry.path;
+      const slash = relative.indexOf("/");
+      if (slash < 0) {
+        treeEntries.push({ name: relative, mode: entry.mode, id: entry.objectId });
+        continue;
+      }
+      const name = relative.slice(0, slash);
+      let sub = subdirs.get(name);
+      if (!sub) {
+        sub = [];
+        subdirs.set(name, sub);
+      }
+      sub.push(entry);
+    }
+    const subtrees: { name: string; tree: CacheTree }[] = [];
+    for (const [name, sub] of subdirs) {
+      const child = await build(
+        sub,
+        prefix ? `${prefix}/${name}` : name,
+        node?.subtrees.find((s) => s.name === name)?.tree,
+      );
+      treeEntries.push({ name, mode: FileMode.TREE, id: child.id });
+      subtrees.push({ name, tree: child });
+    }
+    subtrees.sort((a, b) => compareSubtreeNames(a.name, b.name));
+    const id = await trees.store(treeEntries);
+    return { entryCount: list.length, id, subtrees };
+  };
+  return build(entries, "", cached);
+}

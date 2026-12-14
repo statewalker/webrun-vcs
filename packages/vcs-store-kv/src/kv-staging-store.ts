@@ -4,7 +4,7 @@
  * Stores staging area entries using a key-value backend with JSON serialization.
  */
 
-import type { ObjectId, TreeEntry, Trees } from "@statewalker/vcs-core";
+import type { ObjectId, Trees } from "@statewalker/vcs-core";
 import { FileMode } from "@statewalker/vcs-core";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
 import type {
@@ -24,6 +24,7 @@ import {
   MergeStage,
   type RacyCheck,
   RemoveStagingStages,
+  StagingTreeCache,
   smudgeRacilyClean,
   verifyTreePaths,
 } from "@statewalker/vcs-working-tree";
@@ -87,6 +88,8 @@ export class KVStaging implements Staging {
   private racyCheck?: RacyCheck;
   /** The entries as last read or written: only these are checked for smudging */
   private readonly asRead = new EntriesAsRead();
+  /** The trees of the last writeTree, in memory only (webrun-vcs#891) */
+  private readonly treeCache = new StagingTreeCache();
 
   constructor(private kv: KVStore) {}
 
@@ -304,11 +307,11 @@ export class KVStaging implements Staging {
   // ============ Writing Operations ============
 
   createBuilder(): IndexBuilder {
-    return new KVIndexBuilder(this.kv, this);
+    return new KVIndexBuilder(this);
   }
 
   createEditor(): IndexEditor {
-    return new KVIndexEditor(this.kv, this);
+    return new KVIndexEditor(this);
   }
 
   async clear(): Promise<void> {
@@ -321,7 +324,39 @@ export class KVStaging implements Staging {
       await this.kv.delete(key);
     }
 
+    this.treeCache.clear();
     this.updateTime = Date.now();
+  }
+
+  /**
+   * @internal - Used by builder/editor: store `after` over `before` (all the entries, as
+   * read), setting only the keys whose value differs and deleting those `after` lacks, then
+   * record the write.
+   */
+  async _replaceEntries(before: StagingEntry[], after: StagingEntry[]): Promise<void> {
+    const old = new Map<string, { entry: StagingEntry; value: string }>();
+    for (const entry of before) {
+      old.set(entryKey(entry.path, entry.stage), {
+        entry,
+        value: JSON.stringify(serializeEntry(entry)),
+      });
+    }
+    const changed = new Map<string, Uint8Array>();
+    for (const entry of after) {
+      const key = entryKey(entry.path, entry.stage);
+      const prev = old.get(key);
+      old.delete(key);
+      const value = JSON.stringify(serializeEntry(entry));
+      if (prev?.value === value) continue;
+      changed.set(key, encoder.encode(value));
+      this.treeCache.changed(prev?.entry, entry);
+    }
+    if (changed.size > 0) await this.kv.setMany(changed);
+    for (const [key, { entry }] of old) {
+      await this.kv.delete(key);
+      this.treeCache.changed(entry, undefined);
+    }
+    await this._written();
   }
 
   // ============ Tree Operations ============
@@ -341,47 +376,13 @@ export class KVStaging implements Staging {
 
     // never a tree with two entries of one name (git's verify_cache)
     verifyTreePaths(entries);
-    return this.buildTreeRecursive(trees, entries, "");
-  }
-
-  private async buildTreeRecursive(
-    trees: Trees,
-    entries: StagingEntry[],
-    prefix: string,
-  ): Promise<ObjectId> {
-    const treeEntries: TreeEntry[] = [];
-    const subdirs = new Map<string, StagingEntry[]>();
-
-    for (const entry of entries) {
-      const relativePath = prefix ? entry.path.slice(prefix.length + 1) : entry.path;
-      const slashIndex = relativePath.indexOf("/");
-
-      if (slashIndex < 0) {
-        treeEntries.push({
-          name: relativePath,
-          mode: entry.mode,
-          id: entry.objectId,
-        });
-      } else {
-        const dirName = relativePath.slice(0, slashIndex);
-        if (!subdirs.has(dirName)) {
-          subdirs.set(dirName, []);
-        }
-        subdirs.get(dirName)?.push(entry);
-      }
-    }
-
-    for (const [dirName, dirEntries] of subdirs) {
-      const subPrefix = prefix ? `${prefix}/${dirName}` : dirName;
-      const subtreeId = await this.buildTreeRecursive(trees, dirEntries, subPrefix);
-      treeEntries.push({
-        name: dirName,
-        mode: FileMode.TREE,
-        id: subtreeId,
-      });
-    }
-
-    return trees.store(treeEntries);
+    // the directories no edit touched since the last writeTree keep their trees; an edit
+    // through another instance over this store changed the stored update time
+    const stamp = await this.storedUpdateTime();
+    this.treeCache.check(stamp);
+    const id = await this.treeCache.writeTree(trees, entries);
+    this.treeCache.stamp(stamp);
+    return id;
   }
 
   async readTree(trees: Trees, treeId: ObjectId, options?: ReadTreeOptions): Promise<void> {
@@ -404,6 +405,7 @@ export class KVStaging implements Staging {
     if (!options?.keepExisting) {
       await this.clear();
     }
+    this.treeCache.clear();
     const prefix = options?.prefix ?? "";
     const stage = options?.stage ?? MergeStage.MERGED;
     await this.addTreeRecursive(trees, treeId, prefix, stage);
@@ -510,11 +512,15 @@ export class KVStaging implements Staging {
 
   /** @internal - Used by builder/editor: records the time of this write with the entries. */
   async _written(): Promise<void> {
-    this.updateTime = Date.now();
+    // a time after the stored one, so that each write leaves another mark for the tree cache
+    const stored = await this.storedUpdateTime();
+    this.treeCache.check(stored);
+    this.updateTime = Math.max(Date.now(), (stored ?? 0) + 1);
     await this.kv.set(
       STAGING_META_KEY,
       encoder.encode(JSON.stringify({ updateTime: this.updateTime })),
     );
+    this.treeCache.stamp(this.updateTime);
   }
 
   /** The time of the last write, as stored; undefined when none was. */
@@ -577,10 +583,7 @@ class KVIndexBuilder implements IndexBuilder {
   private entries: StagingEntry[] = [];
   private keeping: Array<{ start: number; count: number }> = [];
 
-  constructor(
-    private readonly kv: KVStore,
-    private readonly store: KVStaging,
-  ) {}
+  constructor(private readonly store: KVStaging) {}
 
   add(options: StagingEntryOptions): void {
     if (!options.mode) {
@@ -648,8 +651,9 @@ class KVIndexBuilder implements IndexBuilder {
 
   async finish(): Promise<void> {
     // Get existing entries for keeping
+    let existingEntries: StagingEntry[] | undefined;
     if (this.keeping.length > 0) {
-      const existingEntries: StagingEntry[] = [];
+      existingEntries = [];
       for await (const entry of this.store.listEntries()) {
         existingEntries.push(entry);
       }
@@ -685,18 +689,12 @@ class KVIndexBuilder implements IndexBuilder {
     // entries kept from before this write are smudged when racily clean (git)
     this.entries = await this.store._smudge(this.entries);
 
-    // Clear and rewrite all entries
-    await this.store.clear();
-
-    for (const entry of this.entries) {
-      const serialized = serializeEntry(entry);
-      await this.kv.set(
-        entryKey(entry.path, entry.stage),
-        encoder.encode(JSON.stringify(serialized)),
-      );
+    // only the entries that differ from the stored ones are written
+    if (!existingEntries) {
+      existingEntries = [];
+      for await (const entry of this.store.listEntries()) existingEntries.push(entry);
     }
-
-    await this.store._written();
+    await this.store._replaceEntries(existingEntries, this.entries);
   }
 
   private validateStages(): void {
@@ -723,10 +721,7 @@ class KVIndexBuilder implements IndexBuilder {
 class KVIndexEditor implements IndexEditor {
   private edits: StagingEdit[] = [];
 
-  constructor(
-    private readonly kv: KVStore,
-    private readonly store: KVStaging,
-  ) {}
+  constructor(private readonly store: KVStaging) {}
 
   add(edit: StagingEdit): void {
     this.edits.push(edit);
@@ -822,18 +817,8 @@ class KVIndexEditor implements IndexEditor {
     // entries kept from before this write are smudged when racily clean (git)
     const written = await this.store._smudge(newEntries);
 
-    // Clear and rewrite all entries
-    await this.store.clear();
-
-    for (const entry of written) {
-      const serialized = serializeEntry(entry);
-      await this.kv.set(
-        entryKey(entry.path, entry.stage),
-        encoder.encode(JSON.stringify(serialized)),
-      );
-    }
-
-    await this.store._written();
+    // only the entries that differ from the stored ones are written
+    await this.store._replaceEntries(existingEntries, written);
   }
 
   private applyConflictResolution(
