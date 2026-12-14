@@ -30,7 +30,12 @@ describe("FileRawStorage.remove (statewalker/webrun-vcs#889)", () => {
       return base.remove(p);
     };
     const storage = new FileRawStorage(counted, "/objects", { compress: false });
-    await storage.store("ab".repeat(20), [new Uint8Array([1, 2, 3])]);
+    await storage.store(
+      "ab".repeat(20),
+      (async function* () {
+        yield new Uint8Array([1, 2, 3]);
+      })(),
+    );
     Object.assign(calls, { stats: 0, remove: 0 });
     expect(await storage.remove("ab".repeat(20))).toBe(true);
     expect(await storage.remove("cd".repeat(20))).toBe(false);
