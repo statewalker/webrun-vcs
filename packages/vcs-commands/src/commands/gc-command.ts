@@ -1,5 +1,10 @@
 import type { FilesApi, History } from "@statewalker/vcs-core";
-import { type GcResult, parseExpiryDate, gc as storeGc } from "@statewalker/vcs-store-files";
+import {
+  autoGcWork,
+  type GcResult,
+  parseExpiryDate,
+  gc as storeGc,
+} from "@statewalker/vcs-store-files";
 import { parseGitInt } from "@statewalker/vcs-utils";
 import { parseGitBool } from "@statewalker/vcs-utils/encoding";
 
@@ -194,35 +199,16 @@ export class GarbageCollectCommand extends GitCommand<GCCommandResult> {
     };
     const gcAuto = int("gc.auto", GC_AUTO_DEFAULT);
     if (gcAuto <= 0) return false;
-    const packLimit = int("gc.autoPackLimit", GC_AUTO_PACK_LIMIT_DEFAULT);
+    const autoPackLimit = int("gc.autoPackLimit", GC_AUTO_PACK_LIMIT_DEFAULT);
     const objects = await this.hooks.commonGitFile("objects");
     if (!objects) return false;
-    const names = async (dir: string): Promise<string[]> => {
-      const out: string[] = [];
-      try {
-        for await (const info of objects.files.list(`${objects.path}/${dir}`)) out.push(info.name);
-      } catch {
-        // a directory that cannot be listed counts as empty
-      }
-      return out;
-    };
-    if (packLimit > 0) {
-      const files = new Set(await names("pack"));
-      let packs = 0;
-      // too_many_packs counts the packs git loads (a `.idx` with its `.pack`), not kept
-      for (const name of files) {
-        if (!name.endsWith(".pack")) continue;
-        const base = name.slice(0, -5);
-        if (files.has(`${base}.idx`) && !files.has(`${base}.keep`)) packs++;
-      }
-      if (packs > packLimit) return true;
-    }
-    // the loose objects estimated from one fan-out directory, against the limit rounded up
-    // to a multiple of 256
-    // names of the repository's format only (git's for_each_loose_file_in_objdir)
-    const loose = new RegExp(`^[0-9a-f]{${this.objectFormat.hexLength - 2}}$`);
-    const inSeventeen = (await names("17")).filter((n) => loose.test(n)).length;
-    return inSeventeen * 256 > Math.ceil(gcAuto / 256) * 256;
+    const work = await autoGcWork(
+      objects.files,
+      objects.path,
+      { gcAuto, autoPackLimit },
+      this.objectFormat,
+    );
+    return work !== undefined;
   }
 
   /**
