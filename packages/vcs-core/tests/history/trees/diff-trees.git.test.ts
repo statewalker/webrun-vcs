@@ -29,7 +29,8 @@ const blob = (content: string): ObjectId => createHash("sha1").update(content).d
 
 /** Files of a tree: path → content, or [mode, content]. */
 type Files = Record<string, string | [number, string]>;
-const fileOf = (v: string | [number, string]): [number, string] => (typeof v === "string" ? [0o100644, v] : v);
+const fileOf = (v: string | [number, string]): [number, string] =>
+  typeof v === "string" ? [0o100644, v] : v;
 
 const BASE: Files = {
   README: "readme",
