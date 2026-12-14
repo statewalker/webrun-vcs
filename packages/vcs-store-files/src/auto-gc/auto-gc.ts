@@ -13,6 +13,7 @@
 import type { FilesApi, GitObjects } from "@statewalker/vcs-core";
 import { joinPath, objectFormatOf } from "@statewalker/vcs-core";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
+import type { GitHostEnvironment } from "@statewalker/vcs-working-tree";
 import { type GcOptions, type GcResult, gc, readAutoGcLimits } from "../gc.js";
 import { looseFileNamePattern } from "../object-names.js";
 
@@ -67,6 +68,8 @@ export interface AutoGcTarget {
   gitDir?: string;
   /** The object kernel, for its object format (default SHA-1). */
   objects?: GitObjects;
+  /** The host, whose global and system config git reads too (as `gc` takes it). */
+  environment?: GitHostEnvironment;
 }
 
 /**
@@ -75,7 +78,7 @@ export interface AutoGcTarget {
  */
 export async function needsAutoGc(target: AutoGcTarget): Promise<boolean> {
   const gitDir = target.gitDir ?? ".git";
-  const limits = await readAutoGcLimits(target.files, gitDir);
+  const limits = await readAutoGcLimits(target.files, gitDir, target.environment);
   const format = target.objects ? objectFormatOf(target.objects) : undefined;
   return (
     (await autoGcWork(target.files, joinPath(gitDir, "objects"), limits, format)) !== undefined
@@ -101,6 +104,7 @@ export async function maybeAutoGc(options: Omit<GcOptions, "auto">): Promise<GcR
       files: options.files,
       ...(options.gitDir ? { gitDir: options.gitDir } : {}),
       ...(objects ? { objects } : {}),
+      ...(options.environment ? { environment: options.environment } : {}),
     }))
   )
     return undefined;

@@ -10,7 +10,10 @@ import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
+import {
+  createNodeFilesApi,
+  createNodeGitHostEnvironment,
+} from "@statewalker/vcs-utils-node/files";
 import { afterAll, describe, expect, it } from "vitest";
 import { createGitFilesBackend, maybeAutoGc, needsAutoGc } from "../src/index.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
@@ -115,5 +118,23 @@ describe("auto gc for History users (git gc --auto)", () => {
   it("never runs with gc.auto=0", async () => {
     const r = await twin(repo(5, true, { "gc.auto": "0", "gc.autoPackLimit": "3" }));
     expect(r).toMatchObject({ nativeRan: false, needed: false, ran: false });
+  });
+
+  it("reads gc.auto from the caller's environment (global config), as git does", async () => {
+    const dir = repo(5, true, { "gc.autoPackLimit": "3" });
+    git(dir, ["config", "--unset", "gc.auto"]);
+    const global = join(tmp(), "gitconfig");
+    writeFileSync(global, "[gc]\n\tauto = 0\n");
+    const env = { ...GIT_ENV, GIT_CONFIG_GLOBAL: global };
+    const copy = tmp();
+    cpSync(dir, copy, { recursive: true });
+    execFileSync("git", ["gc", "--auto", "--quiet"], { cwd: copy, env });
+    expect(packs(copy)).toBe(5); // native: gc.auto=0 from the global config, nothing done
+
+    const environment = createNodeGitHostEnvironment({ env });
+    const backend = await createGitFilesBackend({ files: createNodeFilesApi({ rootDir: dir }) });
+    expect(await needsAutoGc({ ...backend, environment })).toBe(false);
+    expect(await maybeAutoGc({ ...backend, environment })).toBeUndefined();
+    expect(packs(dir)).toBe(5);
   });
 });
