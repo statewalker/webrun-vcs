@@ -156,23 +156,73 @@ describe("KVStaging: incremental edits (webrun-vcs#891)", () => {
     expect(await staging.writeTree(trees)).toBe(await plainTree(staging, trees));
   });
 
-  it("writeTree rebuilds what another staging's readTree changed (gate review, #898)", async () => {
+  /** The tree of `staging`'s entries with `edits` applied, built apart (no write to it). */
+  async function treeWith(staging: KVStaging, trees: Trees, edits: StagingEntryOptions[]) {
+    const fresh = new KVStaging(new MemoryKVAdapter());
+    const builder = fresh.createBuilder();
+    for await (const entry of staging.listEntries()) builder.add(entry);
+    await builder.finish();
+    for (const edit of edits) await fresh.setEntry(edit);
+    return fresh.writeTree(trees);
+  }
+
+  for (const keepExisting of [false, true]) {
+    it(`writeTree rebuilds after another staging's readTree, its only write (keepExisting: ${keepExisting}; gate review, #898)`, async () => {
+      const { db, staging, trees } = await setup();
+      const first = await staging.writeTree(trees);
+      const changed = await treeWith(staging, trees, [file("d3/f0", 3_303), file("d5/f0", 5_505)]);
+
+      // keepExisting: the tree's paths under a prefix of their own, beside the entries
+      await new KVStaging(db).readTree(
+        trees,
+        changed,
+        keepExisting ? { keepExisting, prefix: "extra" } : {},
+      );
+
+      expect(changed).not.toBe(first);
+      expect(await staging.writeTree(trees)).toBe(
+        keepExisting ? await plainTree(staging, trees) : changed,
+      );
+      await staging.setEntry(file("d7/f1", 7_707));
+      expect(await staging.writeTree(trees)).toBe(await plainTree(staging, trees));
+    });
+  }
+
+  it("writeTree rebuilds after another staging's readTree on a stopped clock (marks never repeat)", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    try {
+      const { db, staging, trees } = await setup();
+      // the builder's write left the mark at the stopped clock's time; the cache takes it
+      const first = await staging.writeTree(trees);
+      const changed = await treeWith(staging, trees, [file("d1/f0", 12)]);
+
+      const other = new KVStaging(db);
+      await other.clear();
+      await other.readTree(trees, changed);
+
+      expect(changed).not.toBe(first);
+      expect(await staging.writeTree(trees)).toBe(changed);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("writeTree of a staging another one edits while it lists is the tree of the entries it read", async () => {
     const { db, staging, trees } = await setup();
-    const first = await staging.writeTree(trees);
-
-    // another instance reads a tree in which d3/f0 and d5/f0 differ
+    await staging.writeTree(trees);
     const other = new KVStaging(db);
-    await other.setEntry(file("d3/f0", 3_303));
-    await other.setEntry(file("d5/f0", 5_505));
-    const changed = await other.writeTree(trees);
-    await other.setEntry(file("d3/f0", 4));
-    await other.setEntry(file("d5/f0", 6));
-    await other.readTree(trees, changed, { keepExisting: true });
+    const list = staging.listEntries.bind(staging);
+    let edited = false;
+    vi.spyOn(staging, "listEntries").mockImplementation(async function* () {
+      if (!edited) {
+        edited = true;
+        await other.setEntry(file("d1/f0", 9_999));
+      }
+      yield* list();
+    });
 
-    expect(await staging.writeTree(trees)).toBe(changed);
-    expect(changed).not.toBe(first);
-    await staging.setEntry(file("d7/f1", 7_707));
-    expect(await staging.writeTree(trees)).toBe(await plainTree(staging, trees));
+    const written = await staging.writeTree(trees);
+    expect(written).toBe(await plainTree(staging, trees));
   });
 
   it("writeTree rebuilds after another staging's clear and readTree", async () => {

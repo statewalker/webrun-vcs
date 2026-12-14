@@ -314,10 +314,10 @@ export class SQLStaging implements Staging {
   }
 
   async clear(): Promise<void> {
+    // a write: other instances' tree caches see it by the stored update time, moved first
+    await this._written();
     await this.db.execute("DELETE FROM staging_entry", []);
     this.treeCache.clear();
-    // a write: other instances' tree caches see it by the stored update time
-    await this._written();
   }
 
   /**
@@ -330,6 +330,8 @@ export class SQLStaging implements Staging {
     for (const entry of before) {
       old.set(`${entry.stage}:${entry.path}`, { entry, row: entryRow(entry) });
     }
+    // the mark moves before the rows, so a writeTree listing them meanwhile sees it move
+    await this._written();
     await this.db.transaction(async (tx) => {
       for (const entry of after) {
         const key = `${entry.stage}:${entry.path}`;
@@ -351,7 +353,6 @@ export class SQLStaging implements Staging {
         this.treeCache.changed(entry, undefined);
       }
     });
-    await this._written();
   }
 
   // ============ Tree Operations ============
@@ -361,7 +362,8 @@ export class SQLStaging implements Staging {
       throw new Error("Cannot write tree with unresolved conflicts");
     }
 
-    // the stored mark before the entries: a write between the two drops the cache next time
+    // the stored mark before and after listing the entries: a write that began in between
+    // (writes move the mark before their rows) leaves no directory of the cache to reuse
     const stamp = await this.storedUpdateTime();
     this.treeCache.check(stamp);
 
@@ -375,6 +377,7 @@ export class SQLStaging implements Staging {
 
     // never a tree with two entries of one name (git's verify_cache)
     verifyTreePaths(entries);
+    if ((await this.storedUpdateTime()) !== stamp) this.treeCache.clear();
     // the directories no edit touched since the last writeTree keep their trees; an edit
     // through another instance over this database changed the stored update time
     const id = await this.treeCache.writeTree(trees, entries);
@@ -403,13 +406,13 @@ export class SQLStaging implements Staging {
       await this.clear();
     }
     this.treeCache.clear();
+    // a write: other instances' tree caches see it by the stored update time, moved first
+    await this._written();
 
     const prefix = options?.prefix ?? "";
     const stage = options?.stage ?? MergeStage.MERGED;
 
     await this.addTreeRecursive(trees, treeId, prefix, stage);
-    // a write: other instances' tree caches see it by the stored update time
-    await this._written();
   }
 
   private async addTreeRecursive(

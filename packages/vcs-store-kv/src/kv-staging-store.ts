@@ -315,9 +315,11 @@ export class KVStaging implements Staging {
   }
 
   async clear(): Promise<void> {
+    // a write: the mark moves first, and stays (deleted, a later mark could repeat an old one)
+    await this._written();
     const keys: string[] = [];
     for await (const key of this.kv.list(STAGING_PREFIX)) {
-      keys.push(key);
+      if (key !== STAGING_META_KEY) keys.push(key);
     }
 
     for (const key of keys) {
@@ -325,7 +327,6 @@ export class KVStaging implements Staging {
     }
 
     this.treeCache.clear();
-    this.updateTime = Date.now();
   }
 
   /**
@@ -341,6 +342,8 @@ export class KVStaging implements Staging {
         value: JSON.stringify(serializeEntry(entry)),
       });
     }
+    // the mark moves before the rows, so a writeTree listing them meanwhile sees it move
+    await this._written();
     const changed = new Map<string, Uint8Array>();
     for (const entry of after) {
       const key = entryKey(entry.path, entry.stage);
@@ -356,7 +359,6 @@ export class KVStaging implements Staging {
       await this.kv.delete(key);
       this.treeCache.changed(entry, undefined);
     }
-    await this._written();
   }
 
   // ============ Tree Operations ============
@@ -366,7 +368,8 @@ export class KVStaging implements Staging {
       throw new Error("Cannot write tree with unresolved conflicts");
     }
 
-    // the stored mark before the entries: a write between the two drops the cache next time
+    // the stored mark before and after listing the entries: a write that began in between
+    // (writes move the mark before their rows) leaves no directory of the cache to reuse
     const stamp = await this.storedUpdateTime();
     this.treeCache.check(stamp);
 
@@ -380,6 +383,7 @@ export class KVStaging implements Staging {
 
     // never a tree with two entries of one name (git's verify_cache)
     verifyTreePaths(entries);
+    if ((await this.storedUpdateTime()) !== stamp) this.treeCache.clear();
     // the directories no edit touched since the last writeTree keep their trees; an edit
     // through another instance over this store changed the stored update time
     const id = await this.treeCache.writeTree(trees, entries);
@@ -408,11 +412,11 @@ export class KVStaging implements Staging {
       await this.clear();
     }
     this.treeCache.clear();
+    // a write: other instances' tree caches see it by the stored update time, moved first
+    await this._written();
     const prefix = options?.prefix ?? "";
     const stage = options?.stage ?? MergeStage.MERGED;
     await this.addTreeRecursive(trees, treeId, prefix, stage);
-    // a write: other instances' tree caches see it by the stored update time
-    await this._written();
   }
 
   private async addTreeRecursive(
