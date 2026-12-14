@@ -7,7 +7,6 @@
 
 import { upgradeRawStoreTable } from "../binary-storage/sql-raw-store.js";
 import type { DatabaseClient } from "../database-client.js";
-import { decodeInlineBlob, INLINE, INLINE_Z } from "../native/index.js";
 
 /**
  * Migration definition
@@ -373,40 +372,12 @@ export const migrations: Migration[] = [
       }
     },
   },
-  {
-    version: 11,
-    name: "inline_blob_compression",
-    // statewalker/webrun-vcs#890: from this version on, an inline blob row may be stored
-    // deflated (`storage_type = 'inline-z'`, `native/inline-blob-codec.ts`). No table changes
-    // and no rewrite up front: new rows use it, `SqlGcStrategy.compact()` converts old ones.
-    // Builds before it read such rows as raw bytes, so they must refuse this database (newer
-    // builds do: `initializeSchema`). Rolling back inflates every such row again: lossless.
-    up: "",
-    down: "",
-    downgrade: async (db) => {
-      const found = await db.query<{ name: string }>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vcs_blob'",
-      );
-      if (found.length === 0) return;
-      const rows = await db.query<{ id: number; content: Uint8Array }>(
-        "SELECT id, content FROM vcs_blob WHERE storage_type = ?",
-        [INLINE_Z],
-      );
-      for (const { id, content } of rows) {
-        await db.execute("UPDATE vcs_blob SET content = ?, storage_type = ? WHERE id = ?", [
-          await decodeInlineBlob(INLINE_Z, content),
-          INLINE,
-          id,
-        ]);
-      }
-    },
-  },
 ];
 
 /**
  * Throw when `version` is newer than this build's latest migration: a newer build wrote
- * that database, and its rows may hold formats this build cannot read (such as compressed
- * inline blobs, version 11), so it is refused rather than misread.
+ * that database, and its rows may hold formats this build cannot read, so it is refused
+ * rather than misread.
  */
 function assertSchemaReadable(version: number): void {
   const latest = migrations.reduce((max, m) => Math.max(max, m.version), 0);

@@ -207,7 +207,7 @@ describe("migration 10 (raw commit and tag bytes)", () => {
   it("rows written before keep reading; a rollback refuses while raw bytes would be lost", async () => {
     const db = await SqlJsAdapter.create();
     await initializeSchema(db);
-    expect(await getSchemaVersion(db)).toBeGreaterThanOrEqual(10);
+    expect(await getSchemaVersion(db)).toBe(10);
 
     await rollbackMigration(db, 9);
     expect(await getSchemaVersion(db)).toBe(9);
@@ -229,7 +229,7 @@ describe("migration 10 (raw commit and tag bytes)", () => {
     );
 
     await initializeSchema(db);
-    expect(await getSchemaVersion(db)).toBeGreaterThanOrEqual(10);
+    expect(await getSchemaVersion(db)).toBe(10);
     const out = await exported(history, idOf("commit", plain));
     expect(sameBytes(out.bytes, plain)).toBe(true);
 

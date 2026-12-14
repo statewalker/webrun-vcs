@@ -14,8 +14,8 @@ import { SqlNativeTagStoreImpl } from "./sql-native-tag-store.js";
 import { SqlNativeTreeStoreImpl } from "./sql-native-tree-store.js";
 import type { SqlNativeStores } from "./types.js";
 
-// The stored form of inline blobs
-export * from "./inline-blob-codec.js";
+// How blob bytes are kept in rows
+export * from "./small-blob-codec.js";
 // Re-export implementations
 export { SqlNativeBlobStoreImpl } from "./sql-native-blob-store.js";
 export { SqlNativeCommitStoreImpl } from "./sql-native-commit-store.js";

@@ -3,7 +3,8 @@
  *
  * Implements GcStrategy for SQL-backed repositories:
  * - prune: remove unreachable objects from typed stores
- * - compact: rewrites plain inline blob rows as compressed ones (webrun-vcs#890)
+ * - compact: rewrites inline blob rows that compress well as one compressed chunk row each
+ *   (webrun-vcs#890)
  * - deltify: no-op; the native schema has no delta representation
  * - getStats: count objects across stores
  * - sweepStale: placeholder rows of interrupted SQL native blob writes
@@ -71,8 +72,8 @@ export class SqlGcStrategy implements GcStrategy {
   }
 
   /**
-   * Rewrite the plain inline blob rows into compressed ones (`compactInline` of the native
-   * blob store, from schema version 11). No packs: `objectsPacked` counts the rows rewritten.
+   * Rewrite the inline blob rows that compress well as compressed chunk rows (`compactInline`
+   * of the native blob store). No packs: `objectsPacked` counts the rows rewritten.
    */
   async compact(): Promise<CompactResult> {
     const blobs = this.history.blobs as { compactInline?(): Promise<number> };

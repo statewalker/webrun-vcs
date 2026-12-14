@@ -11,33 +11,22 @@ import {
   type ObjectId,
   SizeMismatchError,
 } from "@statewalker/vcs-core";
-import {
-  bytesToHex,
-  compressBlock,
-  createSha1,
-  decompressBlock,
-  randomHexId,
-} from "@statewalker/vcs-utils";
+import { bytesToHex, createSha1, randomHexId } from "@statewalker/vcs-utils";
 import type { DatabaseClient } from "../database-client.js";
-import {
-  decodeInlineBlob,
-  encodeInlineBlob,
-  INLINE,
-  INLINE_Z,
-  INLINE_Z_SCHEMA_VERSION,
-} from "./inline-blob-codec.js";
+import { compressChunk, decompressChunk, encodeSmallBlob } from "./small-blob-codec.js";
 import type { SqlNativeBlobStore } from "./types.js";
 
-/** The schema version recorded in `schema_version`; 0 when there is none. */
-async function schemaVersionOf(db: DatabaseClient): Promise<number> {
-  try {
-    const rows = await db.query<{ version: number | null }>(
-      "SELECT MAX(version) AS version FROM schema_version",
-    );
-    return Number(rows[0]?.version ?? 0);
-  } catch {
-    return 0;
-  }
+/** Insert the one chunk row of a small blob of `length` bytes, `chunk` compressed. */
+async function insertOneChunk(
+  db: DatabaseClient,
+  blobFk: number,
+  length: number,
+  chunk: Uint8Array,
+): Promise<void> {
+  await db.execute(
+    `INSERT INTO ${CHUNK_TABLE} (blob_fk, position, chunk_offset, chunk_length, compressed_length, content) VALUES (?, 0, 0, ?, ?, ?)`,
+    [blobFk, length, chunk.length, chunk],
+  );
 }
 
 /**
@@ -102,8 +91,6 @@ function hashBlob(chunks: Uint8Array[], size: number): ObjectId {
  */
 export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
   private initialized = false;
-  /** Whether inline rows may be written compressed (the schema is at version 11 or above) */
-  private compressInline = false;
 
   constructor(private db: DatabaseClient) {}
 
@@ -159,33 +146,39 @@ export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
       CREATE INDEX IF NOT EXISTS ${CHUNK_TABLE}_blob_fk_idx ON ${CHUNK_TABLE}(blob_fk)
     `);
 
-    this.compressInline = (await schemaVersionOf(this.db)) >= INLINE_Z_SCHEMA_VERSION;
     this.initialized = true;
   }
 
   /**
-   * Store blob inline (single row): compressed when the schema allows it and that saves
-   * enough (`encodeInlineBlob`), else as it is. `size` stays the blob's own size.
+   * Store a small blob (at most 256 KB) in its row shape (`encodeSmallBlob`): one compressed
+   * chunk row when that saves enough, else inline as it is. `size` is the blob's own size.
    */
   private async storeInline(blobId: ObjectId, data: Uint8Array, size: number): Promise<void> {
     const now = Date.now();
-    const { storageType, content } = this.compressInline
-      ? await encodeInlineBlob(data)
-      : { storageType: INLINE, content: data };
-    await this.db.execute(
-      `INSERT INTO ${BLOB_TABLE} (blob_id, content, size, storage_type, created_at) VALUES (?, ?, ?, ?, ?)`,
-      [blobId, content, size, storageType, now],
-    );
+    const row = await encodeSmallBlob(data);
+    if (row.storageType === "inline") {
+      await this.db.execute(
+        `INSERT INTO ${BLOB_TABLE} (blob_id, content, size, storage_type, created_at) VALUES (?, ?, ?, 'inline', ?)`,
+        [blobId, row.content, size, now],
+      );
+      return;
+    }
+    await this.db.transaction(async (tx) => {
+      const inserted = await tx.execute(
+        `INSERT INTO ${BLOB_TABLE} (blob_id, content, size, storage_type, created_at) VALUES (?, NULL, ?, 'chunked', ?)`,
+        [blobId, size, now],
+      );
+      await insertOneChunk(tx, inserted.lastInsertRowId, data.length, row.chunk);
+    });
   }
 
   /**
-   * Rewrite the plain inline rows that compress well into `inline-z` rows (`encodeInlineBlob`),
-   * in batches; rows that do not compress stay. Nothing is done below schema version 11.
+   * Rewrite the inline rows that compress well as one compressed chunk row each
+   * (`encodeSmallBlob`), in batches; rows that do not compress stay inline.
    * `SqlGcStrategy.compact` calls it. Returns the number of rows rewritten.
    */
   async compactInline(batchSize = 200): Promise<number> {
     await this.ensureTable();
-    if ((await schemaVersionOf(this.db)) < INLINE_Z_SCHEMA_VERSION) return 0;
     let rewritten = 0;
     let after = 0;
     for (;;) {
@@ -200,12 +193,16 @@ export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
       for (const { id, content } of rows) {
         after = id;
         if (!content) continue;
-        const encoded = await encodeInlineBlob(content);
-        if (encoded.storageType !== INLINE_Z) continue;
-        await this.db.execute(
-          `UPDATE ${BLOB_TABLE} SET content = ?, storage_type = ? WHERE id = ?`,
-          [encoded.content, encoded.storageType, id],
-        );
+        const row = await encodeSmallBlob(content);
+        if (row.storageType !== "chunked") continue;
+        await this.db.transaction(async (tx) => {
+          await tx.execute(`DELETE FROM ${CHUNK_TABLE} WHERE blob_fk = ?`, [id]);
+          await insertOneChunk(tx, id, content.length, row.chunk);
+          await tx.execute(
+            `UPDATE ${BLOB_TABLE} SET content = NULL, storage_type = 'chunked' WHERE id = ?`,
+            [id],
+          );
+        });
         rewritten++;
       }
     }
@@ -240,7 +237,7 @@ export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
     try {
       for await (const chunk of fixedSizeChunks(content, CHUNK_SIZE)) {
         onBytes?.(chunk);
-        const compressed = await compressBlock(chunk);
+        const compressed = await compressChunk(chunk);
         await this.db.execute(
           `INSERT INTO ${CHUNK_TABLE} (blob_fk, position, chunk_offset, chunk_length, compressed_length, content) VALUES (?, ?, ?, ?, ?, ?)`,
           [blobFk, position++, totalSize, chunk.length, compressed.length, compressed],
@@ -421,7 +418,7 @@ export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
       );
       const row = rows[0];
       if (!row) return;
-      yield await decompressBlock(row.content);
+      yield await decompressChunk(row.content);
     }
   }
 
@@ -453,7 +450,7 @@ export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
       // Handle inline storage (default for existing blobs without storage_type)
       if (storage_type !== "chunked") {
         if (content) {
-          yield await decodeInlineBlob(storage_type, content);
+          yield content;
         }
         return;
       }
