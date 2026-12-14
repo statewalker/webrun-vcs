@@ -1,3 +1,4 @@
+export * from "./diff-trees.js";
 export * from "./edit-tree.js";
 export * from "./tree-entry.js";
 export * from "./tree-format.js";
