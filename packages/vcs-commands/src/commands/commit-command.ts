@@ -1,9 +1,10 @@
 import {
   type Commit,
+  editTree,
   FileMode,
   type ObjectId,
   type PersonIdent,
-  type TreeEntry,
+  type TreeEdit,
 } from "@statewalker/vcs-core";
 import { FileStagingStore } from "@statewalker/vcs-store-files";
 import { compilePosixRegex, type PosixRegex } from "@statewalker/vcs-utils";
@@ -2830,7 +2831,13 @@ export class CommitCommand extends GitCommand<CommitResult> {
 
   /** The tree of a partial commit's false index, stored (with the directories it changes). */
   private async storeFalseIndex(falseIndex: FalseIndex): Promise<ObjectId> {
-    return (await this.editTree(falseIndex.headTree, falseIndex.edits)) ?? this.trees.store([]);
+    return editTree(
+      this.trees,
+      falseIndex.headTree,
+      falseIndex.edits.map(
+        ([path, edit]): TreeEdit => (edit ? { path, ...edit } : { path, remove: true }),
+      ),
+    );
   }
 
   /** The files of a partial commit's false index, without storing a tree. */
@@ -2852,43 +2859,6 @@ export class CommitCommand extends GitCommand<CommitResult> {
       } else flat.delete(path);
     }
     return flat;
-  }
-
-  /**
-   * A tree with the given files set (or removed, for null), only the directories on their
-   * paths stored again; undefined when nothing is left in it.
-   */
-  private async editTree(
-    treeId: ObjectId | undefined,
-    edits: Array<[string, { mode: number; id: ObjectId } | null]>,
-  ): Promise<ObjectId | undefined> {
-    const entries = new Map<string, TreeEntry>();
-    if (treeId) {
-      for await (const entry of this.trees.loadTree(treeId)) entries.set(entry.name, entry);
-    }
-    const subdirs = new Map<string, Array<[string, { mode: number; id: ObjectId } | null]>>();
-    for (const [path, edit] of edits) {
-      const slash = path.indexOf("/");
-      if (slash >= 0) {
-        const dir = path.slice(0, slash);
-        const list = subdirs.get(dir) ?? [];
-        list.push([path.slice(slash + 1), edit]);
-        subdirs.set(dir, list);
-      } else if (edit) {
-        entries.set(path, { name: path, mode: edit.mode, id: edit.id });
-      } else if (entries.get(path)?.mode !== FileMode.TREE) {
-        entries.delete(path);
-      }
-    }
-    for (const [dir, list] of subdirs) {
-      const existing = entries.get(dir);
-      const base = existing?.mode === FileMode.TREE ? existing.id : undefined;
-      const id = await this.editTree(base, list);
-      if (id) entries.set(dir, { name: dir, mode: FileMode.TREE, id });
-      else if (base) entries.delete(dir);
-    }
-    if (entries.size === 0) return undefined;
-    return this.trees.store([...entries.values()]);
   }
 
   /**
