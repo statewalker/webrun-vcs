@@ -3,8 +3,8 @@
  *
  * Implements GcStrategy for SQL-backed repositories:
  * - prune: remove unreachable objects from typed stores
- * - compact, deltify: no-ops; what they would rewrite (compressed inline blobs, deltas, one-row
- *   trees) is a stored-format decision pending on webrun-vcs#890
+ * - compact: rewrites plain inline blob rows as compressed ones (webrun-vcs#890)
+ * - deltify: no-op; the native schema has no delta representation
  * - getStats: count objects across stores
  * - sweepStale: placeholder rows of interrupted SQL native blob writes
  * - collectRoots: the objects a staging holds (all its stages), when one is given
@@ -70,9 +70,14 @@ export class SqlGcStrategy implements GcStrategy {
     return removed;
   }
 
+  /**
+   * Rewrite the plain inline blob rows into compressed ones (`compactInline` of the native
+   * blob store, from schema version 11). No packs: `objectsPacked` counts the rows rewritten.
+   */
   async compact(): Promise<CompactResult> {
-    // SQL storage is already compact — no pack files to consolidate
-    return { packsCreated: 0, objectsPacked: 0, packsMerged: 0 };
+    const blobs = this.history.blobs as { compactInline?(): Promise<number> };
+    const rewritten = (await blobs.compactInline?.()) ?? 0;
+    return { packsCreated: 0, objectsPacked: rewritten, packsMerged: 0 };
   }
 
   async deltify(_candidates: DeltaCandidatePair[]): Promise<number> {
