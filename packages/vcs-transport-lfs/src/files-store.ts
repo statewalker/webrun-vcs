@@ -130,11 +130,14 @@ export function createFilesLfsStore(files: FilesApi, root = ""): LfsObjectStore 
     return { oid: bytesToHex(hash.digest()), size };
   }
 
-  /** Writes `content` to `path`, hashed, then publishes it as `expected` or removes it. */
+  /**
+   * Writes `content` to `path`, hashed, then publishes it under the oid computed (checked
+   * against `expected`, each part when given) or removes it.
+   */
   async function verifyInto(
     path: string,
     content: ByteSource,
-    expected: { oid: string; size?: number },
+    expected: { oid?: string; size?: number },
     maxSize?: number,
   ): Promise<LfsPutResult> {
     let actual: { oid: string; size: number };
@@ -149,7 +152,7 @@ export function createFilesLfsStore(files: FilesApi, root = ""): LfsObjectStore 
     const reason =
       expected.size !== undefined && actual.size !== expected.size
         ? "size mismatch"
-        : actual.oid !== expected.oid
+        : expected.oid !== undefined && actual.oid !== expected.oid
           ? "sha256 mismatch"
           : undefined;
     if (reason) {
@@ -157,7 +160,7 @@ export function createFilesLfsStore(files: FilesApi, root = ""): LfsObjectStore 
       return { ok: false, reason };
     }
     await publish(path, actual.oid, actual.size);
-    return { ok: true, size: actual.size };
+    return { ok: true, oid: actual.oid, size: actual.size };
   }
 
   async function partialSize(oid: string): Promise<number> {
@@ -175,9 +178,11 @@ export function createFilesLfsStore(files: FilesApi, root = ""): LfsObjectStore 
       yield* files.read(objectPath(oid), { start: range.offset, length: range.length });
     },
 
-    async put(content, expected, opts = {}) {
-      if (!OID.test(expected.oid)) return { ok: false, reason: "sha256 mismatch" };
-      return verifyInto(tmpPath(expected.oid), content, expected, opts.maxSize);
+    async put(content, expected = {}, opts = {}) {
+      // without an oid: hashed while written to a temporary file, then moved to the oid computed
+      if (expected.oid !== undefined && !OID.test(expected.oid))
+        return { ok: false, reason: "sha256 mismatch" };
+      return verifyInto(tmpPath(expected.oid ?? "new"), content, expected, opts.maxSize);
     },
 
     partial: {
@@ -247,7 +252,7 @@ export function createFilesLfsStore(files: FilesApi, root = ""): LfsObjectStore 
           return { ok: false, reason };
         }
         await publish(part, pointer.oid, size, true);
-        return { ok: true, size };
+        return { ok: true, oid: pointer.oid, size };
       },
 
       async remove(oid) {

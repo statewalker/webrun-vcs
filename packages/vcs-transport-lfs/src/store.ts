@@ -5,7 +5,7 @@ import { storeVerified } from "./verify.js";
 
 /** What a verified write did: the object is stored (and visible), or why it was refused. */
 export type LfsPutResult =
-  | { ok: true; size: number }
+  | { ok: true; oid: string; size: number }
   | { ok: false; reason: "sha256 mismatch" | "size mismatch" | "too large" };
 
 /**
@@ -51,14 +51,17 @@ export interface LfsObjectStore {
   /** The object's bytes (or a slice of them); empty when it is not held. */
   read(oid: string, range?: { offset?: number; length?: number }): ByteStream;
   /**
-   * Stores `content` as the object `expected.oid`, hashing (and counting) it
-   * as it streams. It becomes visible only when its SHA-256 equals
-   * `expected.oid` and, when given, its size `expected.size`. A stream that
-   * runs past `expected.size` or `opts.maxSize` is cut off there.
+   * Stores `content`, hashing (and counting) it as it streams, in one pass. It
+   * becomes visible only when its SHA-256 equals `expected.oid` and its size
+   * `expected.size`, each when given: a mismatch (a stream shorter or longer
+   * than the size) fails the put and stores nothing. Without `expected.oid`
+   * the object is stored under the oid computed while writing, which the
+   * result gives. A stream that runs past `expected.size` or `opts.maxSize` is
+   * cut off there.
    */
   put(
     content: ByteSource,
-    expected: { oid: string; size?: number },
+    expected?: { oid?: string; size?: number },
     opts?: { maxSize?: number },
   ): Promise<LfsPutResult>;
   /** Partial downloads, when this store can keep them. */
@@ -108,7 +111,7 @@ export function contentStoreLfsObjects(store: ContentStore, resolver: LfsResolve
       if (id === undefined) return;
       yield* store.read(id, range);
     },
-    async put(content, expected, opts = {}) {
+    async put(content, expected = {}, opts = {}) {
       try {
         const stored = await storeVerified(
           store,
@@ -116,7 +119,7 @@ export function contentStoreLfsObjects(store: ContentStore, resolver: LfsResolve
           limited(content, opts.maxSize),
           expected,
         );
-        return stored.ok ? { ok: true, size: stored.descriptor.size } : stored;
+        return stored.ok ? { ok: true, oid: stored.oid, size: stored.descriptor.size } : stored;
       } catch (error) {
         if (error instanceof LfsTooLargeError) return { ok: false, reason: "too large" };
         throw error;
