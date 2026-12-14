@@ -3,19 +3,28 @@
  *
  * Implements GcStrategy for SQL-backed repositories:
  * - prune: remove unreachable objects from typed stores
- * - compact: no-op (SQL storage doesn't need pack files)
- * - deltify: no-op (placeholder for Phase 5)
+ * - compact, deltify: no-ops; what they would rewrite (compressed inline blobs, deltas, one-row
+ *   trees) is a stored-format decision pending on webrun-vcs#890
  * - getStats: count objects across stores
  * - sweepStale: placeholder rows of interrupted SQL native blob writes
+ * - collectRoots: the objects a staging holds (all its stages), when one is given
  */
 
 import type {
   CompactResult,
   DeltaCandidatePair,
+  GcRoots,
   GcStrategy,
   History,
+  ObjectId,
   StorageStats,
 } from "@statewalker/vcs-core";
+import type { Staging } from "@statewalker/vcs-working-tree";
+
+export interface SqlGcStrategyOptions {
+  /** A staging whose entries are gc roots, so a staged blob outlives gc */
+  staging?: Pick<Staging, "entries">;
+}
 
 /**
  * GcStrategy for SQL-backed repositories.
@@ -26,13 +35,23 @@ import type {
  *
  * @example
  * ```typescript
- * const strategy = new SqlGcStrategy(history);
+ * const strategy = new SqlGcStrategy(history, { staging: new SQLStaging(db) });
  * const orchestrator = new GcOrchestrator(history, strategy);
  * await orchestrator.run();
  * ```
  */
 export class SqlGcStrategy implements GcStrategy {
-  constructor(private readonly history: History) {}
+  constructor(
+    private readonly history: History,
+    private readonly options: SqlGcStrategyOptions = {},
+  ) {}
+
+  async collectRoots(): Promise<GcRoots> {
+    const roots: ObjectId[] = [];
+    const staging = this.options.staging;
+    if (staging) for await (const entry of staging.entries()) roots.push(entry.objectId);
+    return { roots };
+  }
 
   async prune(unreachableIds: Set<string>): Promise<number> {
     let removed = 0;
@@ -57,7 +76,8 @@ export class SqlGcStrategy implements GcStrategy {
   }
 
   async deltify(_candidates: DeltaCandidatePair[]): Promise<number> {
-    // Placeholder for Phase 5 delta candidate selection
+    // no delta representation in the native schema yet (webrun-vcs#890); GcOrchestrator
+    // passes no candidates either
     return 0;
   }
 
