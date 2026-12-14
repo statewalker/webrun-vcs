@@ -93,9 +93,11 @@ class GitBlobStore implements Blobs {
       : { size: obj.size, content: obj.content };
   }
 
-  /** in-memory blobs `read` read, most recent last (see `RANGE_CACHE_BYTES`) */
-  private readonly rangeCache = new Map<ObjectId, Uint8Array>();
-  private rangeCacheBytes = 0;
+  /**
+   * In-memory blobs `read` read (see `RANGE_CACHE_BYTES`): one object holding the map and its
+   * byte count, so views made with `Object.create` (git-command's promisor runs) share both.
+   */
+  private readonly rangeCache = new RangeCache(RANGE_CACHE_BYTES);
 
   /**
    * A range of the blob (see `Blobs.read`): cut from the blob in memory (kept for the next range
@@ -104,38 +106,16 @@ class GitBlobStore implements Blobs {
   async read(id: ObjectId, range?: BlobRange): Promise<BlobContent | undefined> {
     const { start, length } = checkBlobRange(range);
     let bytes = this.rangeCache.get(id);
-    if (bytes) {
-      // most recently used last
-      this.rangeCache.delete(id);
-      this.rangeCache.set(id, bytes);
-    } else {
+    if (!bytes) {
       const blob = await this.readObject(id);
       if (!blob) return undefined;
       if (!blob.bytes) return sliceContent(blob.content, start, length);
       bytes = blob.bytes;
-      this.remember(id, bytes);
+      this.rangeCache.set(id, bytes);
     }
     return single(
       bytes.subarray(Math.min(start, bytes.length), Math.min(start + length, bytes.length)),
     );
-  }
-
-  private remember(id: ObjectId, bytes: Uint8Array): void {
-    if (bytes.length > RANGE_CACHE_BYTES / 4) return;
-    this.rangeCache.set(id, bytes);
-    this.rangeCacheBytes += bytes.length;
-    for (const [old, b] of this.rangeCache) {
-      if (this.rangeCacheBytes <= RANGE_CACHE_BYTES) break;
-      this.rangeCache.delete(old);
-      this.rangeCacheBytes -= b.length;
-    }
-  }
-
-  private forget(id: ObjectId): void {
-    const b = this.rangeCache.get(id);
-    if (!b) return;
-    this.rangeCache.delete(id);
-    this.rangeCacheBytes -= b.length;
   }
 
   /**
@@ -155,7 +135,7 @@ class GitBlobStore implements Blobs {
    * Remove blob (new interface)
    */
   async remove(id: ObjectId): Promise<boolean> {
-    this.forget(id);
+    this.rangeCache.delete(id);
     return removeObject(this.objects, id);
   }
 
@@ -196,6 +176,43 @@ class GitBlobStore implements Blobs {
     if (!blob) return -1;
     if (!blob.bytes) await blob.content[Symbol.asyncIterator]().return?.();
     return blob.size;
+  }
+}
+
+/** Buffers by id, least recently used first, evicted past `maxBytes` in all. */
+class RangeCache {
+  private readonly entries = new Map<ObjectId, Uint8Array>();
+  private bytes = 0;
+  constructor(private readonly maxBytes: number) {}
+
+  get(id: ObjectId): Uint8Array | undefined {
+    const b = this.entries.get(id);
+    if (b) {
+      // most recently used last
+      this.entries.delete(id);
+      this.entries.set(id, b);
+    }
+    return b;
+  }
+
+  /** Keeps `bytes` (replacing what `id` held: two reads at once count it once). */
+  set(id: ObjectId, bytes: Uint8Array): void {
+    if (bytes.length > this.maxBytes / 4) return;
+    this.delete(id);
+    this.entries.set(id, bytes);
+    this.bytes += bytes.length;
+    for (const [old, b] of this.entries) {
+      if (this.bytes <= this.maxBytes) break;
+      this.entries.delete(old);
+      this.bytes -= b.length;
+    }
+  }
+
+  delete(id: ObjectId): void {
+    const b = this.entries.get(id);
+    if (!b) return;
+    this.entries.delete(id);
+    this.bytes -= b.length;
   }
 }
 

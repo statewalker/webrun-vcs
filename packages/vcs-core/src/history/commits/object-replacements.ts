@@ -34,7 +34,7 @@
  */
 
 import type { ObjectId } from "../../common/id/index.js";
-import type { Blobs } from "../blobs/blobs.js";
+import type { BlobRange, Blobs } from "../blobs/blobs.js";
 import type { Refs } from "../refs/refs.js";
 import type { Tags } from "../tags/tags.js";
 import type { Trees } from "../trees/trees.js";
@@ -536,7 +536,7 @@ export function createReplacedTrees<T extends Trees>(
 
 /**
  * `blobs` as git reads them: a blob replaced by `refs/replace/<id>` reads as its replacement's
- * content and size (its id kept). Writes and other methods go to `blobs` unchanged.
+ * content, size and ranges (its id kept). Writes and other methods go to `blobs` unchanged.
  */
 export function createReplacedBlobs<B extends Blobs>(
   blobs: B,
@@ -551,6 +551,9 @@ export function createReplacedBlobs<B extends Blobs>(
     load: async (id) => blobs.load(await read(id)),
     size: async (id) => blobs.size(await read(id)),
     ...(blobs.open ? { open: async (id: ObjectId) => blobs.open?.(await read(id)) } : {}),
+    ...(blobs.read
+      ? { read: async (id: ObjectId, range?: BlobRange) => blobs.read?.(await read(id), range) }
+      : {}),
   };
   return overlayMethods(blobs, overrides as Partial<B>);
 }
