@@ -1,3 +1,4 @@
+export * from "./diff-trees.js";
 export * from "./tree-entry.js";
 export * from "./tree-format.js";
 // Git tree store implementation
