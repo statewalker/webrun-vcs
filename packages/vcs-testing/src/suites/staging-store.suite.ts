@@ -606,6 +606,35 @@ export function createStagingStoreTests(name: string, factory: StagingStoreFacto
         expect(await ctx.stagingStore.hasEntry("file.txt")).toBe(true);
       });
 
+      it("keepExisting: the tree's entries replace staged ones of their path, others stay (webrun-vcs#904)", async () => {
+        if (!ctx.trees) return;
+        // native `git read-tree T1 T2` (no -m) overlays T2 on T1 so: a from T2, b from T1, c
+        const builder = ctx.stagingStore.createBuilder();
+        builder.add(createEntry("a", { objectId: fakeObjectId("a1") }));
+        builder.add(createEntry("b", { objectId: fakeObjectId("b") }));
+        builder.add(createEntry("d/x", { objectId: fakeObjectId("x1") }));
+        await builder.finish();
+        const sub = await ctx.trees.store([
+          { name: "x", mode: FileMode.REGULAR_FILE, id: fakeObjectId("x2") },
+        ]);
+        const treeId = await ctx.trees.store([
+          { name: "a", mode: FileMode.EXECUTABLE_FILE, id: fakeObjectId("a2") },
+          { name: "c", mode: FileMode.REGULAR_FILE, id: fakeObjectId("c") },
+          { name: "d", mode: FileMode.TREE, id: sub },
+        ]);
+        await ctx.stagingStore.readTree(ctx.trees, treeId, { keepExisting: true });
+        const entries = await collectEntries(ctx.stagingStore.entries());
+        expect(
+          entries.map((e) => `${e.mode.toString(8)} ${e.objectId} ${e.stage} ${e.path}`),
+        ).toEqual([
+          `100755 ${fakeObjectId("a2")} 0 a`,
+          `100644 ${fakeObjectId("b")} 0 b`,
+          `100644 ${fakeObjectId("c")} 0 c`,
+          `100644 ${fakeObjectId("x2")} 0 d/x`,
+        ]);
+        expect(await ctx.stagingStore.getEntryCount()).toBe(4);
+      });
+
       it("reads a link and a directory of one name as the directory's files (webrun-vcs#247)", async () => {
         if (!ctx.trees) return;
         // a crafted tree (fsck: duplicateEntries) holding a link `d` and a directory `d`, and a

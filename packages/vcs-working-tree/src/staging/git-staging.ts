@@ -24,6 +24,7 @@ import {
   readIndexChecksum,
 } from "./index-file.js";
 import { INDEX_VERSION_2, type IndexVersion, reuseEntryEncoding } from "./index-format.js";
+import { overlayTreeEntries } from "./read-tree-overlay.js";
 import type {
   ConflictResolution,
   EntryIteratorOptions,
@@ -244,16 +245,16 @@ export class GitStaging implements Staging {
   async readTree(trees: Trees, treeId: ObjectId, options?: ReadTreeOptions): Promise<void> {
     this.unwritten = true;
     const before = options?.keepMatching ? this._entries : undefined;
-    if (!options?.keepExisting) {
-      this._entries = [];
-      // a whole tree replaces the index: git's read-tree and unpack-trees drop resolve-undo
-      if (!options?.keepResolveUndo) this.indexFile.clearResolveUndo();
-    }
+    const existing = this._entries;
+    this._entries = [];
+    // a whole tree replaces the index: git's read-tree and unpack-trees drop resolve-undo
+    if (!options?.keepExisting && !options?.keepResolveUndo) this.indexFile.clearResolveUndo();
 
     const prefix = options?.prefix ?? "";
     const stage = options?.stage ?? MergeStage.MERGED;
 
     await this.addTreeRecursive(trees, treeId, prefix, stage);
+    if (options?.keepExisting) this._entries = overlayTreeEntries(existing, this._entries);
     this.sortEntries();
     if (before) {
       this._entries = keepMatchingEntries(before, this._entries, keepMatchingMode(options));
