@@ -4,7 +4,7 @@
  * Stores staging area entries in a SQL database.
  */
 
-import type { ObjectId, TreeEntry, Trees } from "@statewalker/vcs-core";
+import type { ObjectId, Trees } from "@statewalker/vcs-core";
 import { FileMode } from "@statewalker/vcs-core";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
 import type {
@@ -24,6 +24,7 @@ import {
   MergeStage,
   type RacyCheck,
   RemoveStagingStages,
+  StagingTreeCache,
   smudgeRacilyClean,
   verifyTreePaths,
 } from "@statewalker/vcs-working-tree";
@@ -77,6 +78,28 @@ function rowsToSortedEntries(rows: StagingRow[]): StagingEntry[] {
   return entries.sort((a, b) => comparePaths(a.path, b.path) || a.stage - b.stage);
 }
 
+/** The columns of a staging row, in the order {@link entryRow} gives their values. */
+const ROW_COLUMNS = `path, stage, mode, object_id, size, mtime,
+  ctime, dev, ino, assume_valid, intent_to_add, skip_worktree`;
+
+/** The values of the staging row of `entry`: the one place an entry becomes a row. */
+function entryRow(entry: StagingEntry): unknown[] {
+  return [
+    toSqlPath(entry.path),
+    entry.stage,
+    entry.mode,
+    entry.objectId,
+    entry.size,
+    entry.mtime,
+    entry.ctime ?? null,
+    entry.dev ?? null,
+    entry.ino ?? null,
+    entry.assumeValid ? 1 : 0,
+    entry.intentToAdd ? 1 : 0,
+    entry.skipWorktree ? 1 : 0,
+  ];
+}
+
 /**
  * SQL-based Staging implementation.
  */
@@ -85,6 +108,8 @@ export class SQLStaging implements Staging {
   private racyCheck?: RacyCheck;
   /** The entries as last read or written: only these are checked for smudging */
   private readonly asRead = new EntriesAsRead();
+  /** The trees of the last writeTree, in memory only (webrun-vcs#891) */
+  private readonly treeCache = new StagingTreeCache();
 
   constructor(private db: DatabaseClient) {}
 
@@ -289,8 +314,45 @@ export class SQLStaging implements Staging {
   }
 
   async clear(): Promise<void> {
+    // a write: other instances' tree caches see it by the stored update time, moved first
+    await this._written();
     await this.db.execute("DELETE FROM staging_entry", []);
-    this.updateTime = Date.now();
+    this.treeCache.clear();
+  }
+
+  /**
+   * @internal - Used by builder/editor: store `after` over `before` (all the entries, as
+   * read), writing only the rows that differ and deleting those `after` lacks, then record
+   * the write.
+   */
+  async _replaceEntries(before: StagingEntry[], after: StagingEntry[]): Promise<void> {
+    const old = new Map<string, { entry: StagingEntry; row: unknown[] }>();
+    for (const entry of before) {
+      old.set(`${entry.stage}:${entry.path}`, { entry, row: entryRow(entry) });
+    }
+    // the mark moves before the rows, so a writeTree listing them meanwhile sees it move
+    await this._written();
+    await this.db.transaction(async (tx) => {
+      for (const entry of after) {
+        const key = `${entry.stage}:${entry.path}`;
+        const prev = old.get(key);
+        old.delete(key);
+        const row = entryRow(entry);
+        if (prev && row.every((value, i) => value === prev.row[i])) continue;
+        await tx.execute(
+          `INSERT OR REPLACE INTO staging_entry (${ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          row,
+        );
+        this.treeCache.changed(prev?.entry, entry);
+      }
+      for (const { entry } of old.values()) {
+        await tx.execute("DELETE FROM staging_entry WHERE path = ? AND stage = ?", [
+          toSqlPath(entry.path),
+          entry.stage,
+        ]);
+        this.treeCache.changed(entry, undefined);
+      }
+    });
   }
 
   // ============ Tree Operations ============
@@ -299,6 +361,11 @@ export class SQLStaging implements Staging {
     if (await this.hasConflicts()) {
       throw new Error("Cannot write tree with unresolved conflicts");
     }
+
+    // the stored mark before and after listing the entries: a write that began in between
+    // (writes move the mark before their rows) leaves no directory of the cache to reuse
+    const stamp = await this.storedUpdateTime();
+    this.treeCache.check(stamp);
 
     const entries: StagingEntry[] = [];
     for await (const entry of this.listEntries()) {
@@ -310,47 +377,12 @@ export class SQLStaging implements Staging {
 
     // never a tree with two entries of one name (git's verify_cache)
     verifyTreePaths(entries);
-    return this.buildTreeRecursive(trees, entries, "");
-  }
-
-  private async buildTreeRecursive(
-    trees: Trees,
-    entries: StagingEntry[],
-    prefix: string,
-  ): Promise<ObjectId> {
-    const treeEntries: TreeEntry[] = [];
-    const subdirs = new Map<string, StagingEntry[]>();
-
-    for (const entry of entries) {
-      const relativePath = prefix ? entry.path.slice(prefix.length + 1) : entry.path;
-      const slashIndex = relativePath.indexOf("/");
-
-      if (slashIndex < 0) {
-        treeEntries.push({
-          name: relativePath,
-          mode: entry.mode,
-          id: entry.objectId,
-        });
-      } else {
-        const dirName = relativePath.slice(0, slashIndex);
-        if (!subdirs.has(dirName)) {
-          subdirs.set(dirName, []);
-        }
-        subdirs.get(dirName)?.push(entry);
-      }
-    }
-
-    for (const [dirName, dirEntries] of subdirs) {
-      const subPrefix = prefix ? `${prefix}/${dirName}` : dirName;
-      const subtreeId = await this.buildTreeRecursive(trees, dirEntries, subPrefix);
-      treeEntries.push({
-        name: dirName,
-        mode: FileMode.TREE,
-        id: subtreeId,
-      });
-    }
-
-    return trees.store(treeEntries);
+    if ((await this.storedUpdateTime()) !== stamp) this.treeCache.clear();
+    // the directories no edit touched since the last writeTree keep their trees; an edit
+    // through another instance over this database changed the stored update time
+    const id = await this.treeCache.writeTree(trees, entries);
+    this.treeCache.stamp(stamp);
+    return id;
   }
 
   async readTree(trees: Trees, treeId: ObjectId, options?: ReadTreeOptions): Promise<void> {
@@ -373,12 +405,14 @@ export class SQLStaging implements Staging {
     if (!options?.keepExisting) {
       await this.clear();
     }
+    this.treeCache.clear();
+    // a write: other instances' tree caches see it by the stored update time, moved first
+    await this._written();
 
     const prefix = options?.prefix ?? "";
     const stage = options?.stage ?? MergeStage.MERGED;
 
     await this.addTreeRecursive(trees, treeId, prefix, stage);
-    this.updateTime = Date.now();
   }
 
   private async addTreeRecursive(
@@ -485,14 +519,19 @@ export class SQLStaging implements Staging {
    * (in `staging_meta`; a database without that table keeps it in memory only).
    */
   async _written(): Promise<void> {
-    this.updateTime = Date.now();
+    // a time after the stored one, so that each write leaves another mark for the tree cache
+    const stored = await this.storedUpdateTime();
+    this.treeCache.check(stored);
+    this.updateTime = Math.max(Date.now(), (stored ?? 0) + 1);
     try {
       await this.db.execute(
         "INSERT OR REPLACE INTO staging_meta (name, value) VALUES ('update_time', ?)",
         [this.updateTime],
       );
+      this.treeCache.stamp(this.updateTime);
     } catch {
-      // no staging_meta table (a schema older than its migration)
+      // no staging_meta table (a schema older than its migration): no mark, no tree cache
+      this.treeCache.stamp(undefined);
     }
   }
 
@@ -589,12 +628,13 @@ class SQLIndexBuilder implements IndexBuilder {
 
   async finish(): Promise<void> {
     // Get existing entries for keeping
+    let existingEntries: StagingEntry[] | undefined;
     if (this.keeping.length > 0) {
       const existingRows = await this.db.query<StagingRow>(
         "SELECT * FROM staging_entry ORDER BY path, stage",
         [],
       );
-      const existingEntries = rowsToSortedEntries(existingRows);
+      existingEntries = rowsToSortedEntries(existingRows);
 
       for (const { start, count } of this.keeping) {
         for (let i = 0; i < count; i++) {
@@ -627,35 +667,13 @@ class SQLIndexBuilder implements IndexBuilder {
     // entries kept from before this write are smudged when racily clean (git)
     this.entries = await this.store._smudge(this.entries);
 
-    // Replace all entries in a transaction
-    await this.db.transaction(async (tx) => {
-      await tx.execute("DELETE FROM staging_entry", []);
-
-      for (const entry of this.entries) {
-        await tx.execute(
-          `INSERT INTO staging_entry (
-            path, stage, mode, object_id, size, mtime,
-            ctime, dev, ino, assume_valid, intent_to_add, skip_worktree
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            toSqlPath(entry.path),
-            entry.stage,
-            entry.mode,
-            entry.objectId,
-            entry.size,
-            entry.mtime,
-            entry.ctime ?? null,
-            entry.dev ?? null,
-            entry.ino ?? null,
-            entry.assumeValid ? 1 : 0,
-            entry.intentToAdd ? 1 : 0,
-            entry.skipWorktree ? 1 : 0,
-          ],
-        );
-      }
-    });
-
-    await this.store._written();
+    // only the rows that differ from the stored ones are written
+    const existing =
+      existingEntries ??
+      rowsToSortedEntries(
+        await this.db.query<StagingRow>("SELECT * FROM staging_entry ORDER BY path, stage", []),
+      );
+    await this.store._replaceEntries(existing, this.entries);
   }
 
   private validateStages(): void {
@@ -783,35 +801,8 @@ class SQLIndexEditor implements IndexEditor {
     // entries kept from before this write are smudged when racily clean (git)
     const written = await this.store._smudge(newEntries);
 
-    // Replace all entries in a transaction
-    await this.db.transaction(async (tx) => {
-      await tx.execute("DELETE FROM staging_entry", []);
-
-      for (const entry of written) {
-        await tx.execute(
-          `INSERT INTO staging_entry (
-            path, stage, mode, object_id, size, mtime,
-            ctime, dev, ino, assume_valid, intent_to_add, skip_worktree
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            toSqlPath(entry.path),
-            entry.stage,
-            entry.mode,
-            entry.objectId,
-            entry.size,
-            entry.mtime,
-            entry.ctime ?? null,
-            entry.dev ?? null,
-            entry.ino ?? null,
-            entry.assumeValid ? 1 : 0,
-            entry.intentToAdd ? 1 : 0,
-            entry.skipWorktree ? 1 : 0,
-          ],
-        );
-      }
-    });
-
-    await this.store._written();
+    // only the rows that differ from the stored ones are written
+    await this.store._replaceEntries(existingEntries, written);
   }
 
   private applyConflictResolution(
