@@ -1,5 +1,13 @@
 # @statewalker/vcs-utils-node
 
+## 0.15.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: README.md
+
 ## 0.15.0
 
 ### Minor Changes

@@ -1,5 +1,25 @@
 # @statewalker/vcs-store-sql
 
+## 0.18.0
+
+### Minor Changes
+
+- 43a24d9: Native SQL blobs of at most 256 KB that deflate shrinks by 10% or more are stored as one compressed chunk row, a shape every published reader already reads; no schema change. `SqlGcStrategy.compact()` converts old inline rows. `initializeSchema`, and `createHistory`/`createOperations` with `autoMigrate: false`, refuse a database of a newer schema version instead of misreading it.
+
+### Patch Changes
+
+- 43a24d9: `KvGcStrategy`: garbage collection for KV-backed object stores. `KvGcStrategy` and `SqlGcStrategy` take an optional `staging` whose entries are gc roots, so gc no longer prunes a staged blob that no commit holds yet.
+- f268a23: SQL and KV staging edits write only the entries that change; `writeTree` in the SQL, KV and memory staging stores stores only the trees on paths edited since its last call (`StagingTreeCache`, `writeTreeOfEntries`).
+- 5e8f50c: `readTree(trees, tree, { keepExisting: true })` lays the tree over the staged entries in every store, as native `git read-tree T1 T2` (no `-m`) does: an entry of the tree replaces a staged entry with the same path and stage, and the others stay (statewalker/webrun-vcs#904). The SQL staging failed with a UNIQUE constraint error partway through. The mem and Git stagings kept both entries. `FileStagingStore` ignored the option. The KV staging already overwrote. The rule lives in `overlayTreeEntries` (vcs-working-tree), and the Staging contract suite has a case for it.
+- Updated dependencies [ee7d97d]
+- Updated dependencies [4fd6294]
+- Updated dependencies [7a506f2]
+- Updated dependencies [89fce3f]
+- Updated dependencies [f268a23]
+- Updated dependencies [5e8f50c]
+  - @statewalker/vcs-core@0.18.0
+  - @statewalker/vcs-working-tree@0.18.0
+
 ## 0.17.0
 
 ### Minor Changes
