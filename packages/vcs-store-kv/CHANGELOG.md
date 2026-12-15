@@ -1,5 +1,23 @@
 # @statewalker/vcs-store-kv
 
+## 0.18.0
+
+### Minor Changes
+
+- 43a24d9: `KvGcStrategy`: garbage collection for KV-backed object stores. `KvGcStrategy` and `SqlGcStrategy` take an optional `staging` whose entries are gc roots, so gc no longer prunes a staged blob that no commit holds yet.
+
+### Patch Changes
+
+- f268a23: SQL and KV staging edits write only the entries that change; `writeTree` in the SQL, KV and memory staging stores stores only the trees on paths edited since its last call (`StagingTreeCache`, `writeTreeOfEntries`).
+- Updated dependencies [ee7d97d]
+- Updated dependencies [4fd6294]
+- Updated dependencies [7a506f2]
+- Updated dependencies [89fce3f]
+- Updated dependencies [f268a23]
+- Updated dependencies [5e8f50c]
+  - @statewalker/vcs-core@0.18.0
+  - @statewalker/vcs-working-tree@0.18.0
+
 ## 0.17.0
 
 ### Minor Changes
