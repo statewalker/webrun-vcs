@@ -108,7 +108,7 @@ await meta.sync(); // later: pull, then push
 console.log(await meta.get("commit:HEAD")); // [{ key: "agent:model", value: "claude-4.6" }]
 ```
 
-`pull` and `sync` fetch `refs/<ns>/main` and fail (a `TransportError` from the fetch, `couldn't find remote ref`) while the remote has none, so the first clone to publish metadata pushes. `gitMeta(git, options)` takes `MetaCommandsOptions`: `namespace` (else `meta.namespace`, else `meta`), `who` (a `MetaIdentity`, else `user.name`/`user.email`), `now` (a clock in milliseconds) and `maxPushAttempts` (5).
+`pull` and `sync` fetch `refs/<ns>/main`, so while the remote has none they refuse with a `MetaCommandError` carrying the reference CLI's message (`git command failed: git fetch failed: fatal: couldn't find remote ref refs/meta/main`), as `git meta pull` and `git meta sync` do: the first clone to publish metadata pushes. `gitMeta(git, options)` takes `MetaCommandsOptions`: `namespace` (else `meta.namespace`, else `meta`), `who` (a `MetaIdentity`, else `user.name`/`user.email`), `now` (a clock in milliseconds) and `maxPushAttempts` (5).
 
 | Method | `git meta` |
 |---|---|
@@ -129,7 +129,7 @@ await meta.batch(async (m) => {
 });
 ```
 
-`push` follows the CLI's loop: it rewrites the local commit on the last fetched head, pushes, and on a non-fast-forward rejection fetches, merges and tries again (five attempts). Refusals (no metadata remote, nothing to push, a failed push) throw `MetaCommandError`.
+`push` follows the CLI's loop: it rewrites the local commit on the last fetched head, pushes, and on a non-fast-forward rejection fetches, merges and tries again (five attempts). Refusals (no metadata remote, nothing to push, a failed push, a pull from a remote without `refs/<ns>/main`) throw `MetaCommandError`.
 
 Not in this first pass: pruning, `deepen`, side remotes and multi-remote routing, auto-sync and hooks, `setup` from `.git-meta`, and the CLI's blobless promisor fetch (`remoteAdd` configures a plain remote; the metadata is fetched whole).
 
