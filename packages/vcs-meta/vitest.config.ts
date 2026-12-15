@@ -27,6 +27,10 @@ export default defineConfig({
         replacement: path.resolve(import.meta.dirname, "../vcs-utils/src/index.ts"),
       },
       {
+        find: "@statewalker/vcs-commands",
+        replacement: path.resolve(import.meta.dirname, "../vcs-commands/src/index.ts"),
+      },
+      {
         find: "@statewalker/vcs-store-files",
         replacement: path.resolve(import.meta.dirname, "../vcs-store-files/src/index.ts"),
       },

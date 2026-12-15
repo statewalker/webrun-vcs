@@ -59,6 +59,39 @@ Every piece of metadata is a tuple `(target, key, value)`.
 
 There is no local index (the reference CLI keeps `.git/git-meta.sqlite`): the tree on `refs/<ns>/local/main` is the local state.
 
+## Commands
+
+`@statewalker/vcs-meta/commands` puts the reference CLI's commands on a webrun-vcs `Git` facade. Each edit reads `refs/<ns>/local/main`, applies the change and commits it at once; `push`, `pull` and `sync` exchange `refs/<ns>/main` with a metadata remote through the facade's fetch and push, so any transport webrun-vcs speaks works (smart HTTP, git://, local paths, MessagePort duplexes).
+
+```typescript
+import { Git } from "@statewalker/vcs-commands";
+import { gitMeta } from "@statewalker/vcs-meta/commands";
+
+const meta = gitMeta(git); // identity from user.name/user.email, namespace from meta.namespace
+await meta.remoteAdd("https://example.com/project-meta.git"); // remote "meta"
+await meta.set("commit:HEAD", "agent:model", "claude-4.6");
+await meta.listPush("path:src/metrics", "review:comments", "needs a test");
+await meta.setAdd("project", "owners", "alice@example.com");
+await meta.sync(); // pull, then push
+console.log(await meta.get("commit:HEAD")); // [{ key: "agent:model", value: "claude-4.6" }]
+```
+
+| Method | `git meta` |
+|---|---|
+| `set`, `get`, `rm` | `set`, `get`, `rm` |
+| `listPush`, `listPop`, `listRemove` | `list:push`, `list:pop`, removal by index |
+| `setAdd`, `setRm` | `set:add`, `set:rm` |
+| `remoteAdd`, `remoteRemove`, `remotes` | `remote add`, `remote remove`, `remote list` |
+| `pull`, `push`, `sync` | `pull`, `push`, `sync` |
+
+`push` follows the CLI's loop: it rewrites the local commit on the last fetched head, pushes, and on a non-fast-forward rejection fetches, merges and tries again (five attempts). A `commit:` target shorter than a full id is resolved as a revision (`commit:HEAD`).
+
+Not in this first pass: pruning, `deepen`, side remotes and multi-remote routing, auto-sync and hooks, `setup` from `.git-meta`, and the CLI's blobless promisor fetch (`remoteAdd` configures a plain remote; the metadata is fetched whole).
+
+## Compatibility tests
+
+`tests/reference-cli-compat.test.ts` drives the reference `git meta` CLI and these commands against one shared bare remote: our writes read by the CLI, the CLI's writes read by ours, and concurrent edits converging whichever side pushes first. It runs when `$GIT_META` names the CLI binary; CI's `git-meta oracle` workflow builds the CLI at a pinned commit and runs it.
+
 ## Where the reference CLI and the spec disagree
 
 This package follows what the reference CLI (git-meta-lib at `4cdd98c`) does, since that is what interoperates. The spec text says otherwise in these places:

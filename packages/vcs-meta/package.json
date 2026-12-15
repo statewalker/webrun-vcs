@@ -24,6 +24,11 @@
       "source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./commands": {
+      "source": "./src/commands/index.ts",
+      "types": "./dist/commands/index.d.ts",
+      "import": "./dist/commands/index.js"
     }
   },
   "files": [
@@ -50,8 +55,10 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tests"
   },
   "dependencies": {
+    "@statewalker/vcs-commands": "workspace:^",
     "@statewalker/vcs-core": "workspace:^",
-    "@statewalker/vcs-utils": "workspace:^"
+    "@statewalker/vcs-utils": "workspace:^",
+    "@statewalker/vcs-working-tree": "workspace:^"
   },
   "devDependencies": {
     "@statewalker/vcs-store-files": "workspace:^",
