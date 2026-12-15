@@ -635,6 +635,56 @@ export function createStagingStoreTests(name: string, factory: StagingStoreFacto
         expect(await ctx.stagingStore.getEntryCount()).toBe(4);
       });
 
+      it("prefix: the tree's entries are staged under it (webrun-vcs#911)", async () => {
+        if (!ctx.trees) return;
+        // native `git read-tree --prefix=p/ T` stages T's `a` as `p/a`
+        const builder = ctx.stagingStore.createBuilder();
+        builder.add(createEntry("b", { objectId: fakeObjectId("b") }));
+        await builder.finish();
+        const sub = await ctx.trees.store([
+          { name: "x", mode: FileMode.REGULAR_FILE, id: fakeObjectId("x") },
+        ]);
+        const treeId = await ctx.trees.store([
+          { name: "a", mode: FileMode.REGULAR_FILE, id: fakeObjectId("a") },
+          { name: "d", mode: FileMode.TREE, id: sub },
+        ]);
+        await ctx.stagingStore.readTree(ctx.trees, treeId, { keepExisting: true, prefix: "p" });
+        const entries = await collectEntries(ctx.stagingStore.entries());
+        expect(entries.map((e) => `${e.objectId} ${e.stage} ${e.path}`)).toEqual([
+          `${fakeObjectId("b")} 0 b`,
+          `${fakeObjectId("a")} 0 p/a`,
+          `${fakeObjectId("x")} 0 p/d/x`,
+        ]);
+        // the tree written back holds the read tree under `p`
+        const written = await ctx.stagingStore.writeTree(ctx.trees);
+        const top: { name: string; id: string }[] = [];
+        for await (const e of (await ctx.trees.load(written)) ?? []) top.push(e);
+        expect(top.map((e) => e.name)).toEqual(["b", "p"]);
+        expect(top.find((e) => e.name === "p")?.id).toBe(treeId);
+      });
+
+      it("stage: the tree's entries are staged at that stage, beside stage 0 (webrun-vcs#911)", async () => {
+        if (!ctx.trees) return;
+        const builder = ctx.stagingStore.createBuilder();
+        builder.add(createEntry("a", { objectId: fakeObjectId("a0") }));
+        await builder.finish();
+        const treeId = await ctx.trees.store([
+          { name: "a", mode: FileMode.REGULAR_FILE, id: fakeObjectId("a2") },
+        ]);
+        await ctx.stagingStore.readTree(ctx.trees, treeId, {
+          keepExisting: true,
+          stage: MergeStage.OURS,
+        });
+        const entries = await collectEntries(ctx.stagingStore.entries());
+        expect(entries.map((e) => `${e.objectId} ${e.stage} ${e.path}`)).toEqual([
+          `${fakeObjectId("a0")} 0 a`,
+          `${fakeObjectId("a2")} 2 a`,
+        ]);
+        expect((await ctx.stagingStore.getEntry("a", MergeStage.OURS))?.objectId).toBe(
+          fakeObjectId("a2"),
+        );
+      });
+
       it("reads a link and a directory of one name as the directory's files (webrun-vcs#247)", async () => {
         if (!ctx.trees) return;
         // a crafted tree (fsck: duplicateEntries) holding a link `d` and a directory `d`, and a
