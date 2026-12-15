@@ -4,28 +4,17 @@
  * Provides persistent object storage using SQL databases (primarily SQLite).
  * Implements the repository pattern with delta compression support.
  *
- * @example Basic usage with sql.js
+ * @example A History in SQLite (sql.js)
  * ```typescript
- * import { createSQLStorage } from "@statewalker/vcs-store-sql";
+ * import { createHistory } from "@statewalker/vcs-core";
+ * import { registerSqlHistoryFactory } from "@statewalker/vcs-store-sql";
  * import { SqlJsAdapter } from "@statewalker/vcs-store-sql/adapters/sql-js";
  *
- * // Create in-memory SQLite database
- * const db = await SqlJsAdapter.create();
- * const { storage, close } = await createSQLStorage(db);
- *
- * // Store content
- * async function* chunks() {
- *   yield new TextEncoder().encode("Hello, World!");
- * }
- * const id = await storage.store(chunks());
- *
- * // Load content
- * for await (const chunk of storage.load(id)) {
- *   console.log(new TextDecoder().decode(chunk));
- * }
- *
- * // Don't forget to close when done
- * await close();
+ * registerSqlHistoryFactory();
+ * const history = await createHistory("sql", { db: await SqlJsAdapter.create() });
+ * await history.initialize(); // runs initializeSchema
+ * const id = await history.blobs.store([new TextEncoder().encode("Hello, World!")]);
+ * await history.close(); // closes the database
  * ```
  */
 

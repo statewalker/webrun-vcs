@@ -37,18 +37,18 @@ Typical setup:
 | Export | What it is |
 | --- | --- |
 | `DatabaseClient`, `ExecuteResult` (types) | Driver contract: `query`, `execute`, `transaction`, `close`. |
-| `initializeSchema(db)`, `getSchemaVersion(db)`, `rollbackMigration(db, version)`, `migrations` | Versioned schema (currently version 10). |
+| `initializeSchema(db)`, `checkSchemaVersion(db)`, `getSchemaVersion(db)`, `rollbackMigration(db, version)`, `migrations` | Versioned schema (currently version 10). A database of a newer schema version than this build's is refused, never misread: `initializeSchema` throws before migrating, and `checkSchemaVersion` checks without migrating (what `autoMigrate: false` runs). |
 | `createSqlNativeStores(db)` | `{ commits, trees, blobs, tags }` in normalized tables with **Git-compatible SHA-1 ids** and query methods; commits and tags whose bytes the columns cannot rebuild keep them (`storeRaw`). |
 | `toSqlPath`, `fromSqlPath` | The escaping of paths that are not UTF-8 in TEXT columns (drivers turn lone surrogates into U+FFFD). |
 | `SqlNativeCommitStoreImpl`, `SqlNativeTreeStoreImpl`, `SqlNativeBlobStoreImpl`, `SqlNativeTagStoreImpl` | The classes behind `createSqlNativeStores`. |
 | `SQLRefStore` | `Refs` in table `vcs_ref`; a batch of ref updates is planned and written in one transaction, with its reflog lines (table `vcs_reflog`, migration 5). |
-| `SQLStaging` | `Staging` (the index) in table `staging_entry`. |
+| `SQLStaging` | `Staging` (the index) in table `staging_entry`; an edit writes only the entries that change, and `writeTree` stores only the trees on paths edited since its last call. |
 | `createSqlObjectStores({ db, tableName? })` | `{ objects, blobs, trees, commits, tags }`: Git-format bytes in one key/value table (default `raw_objects`), Git ids, no query methods. |
 | `SQLHistoryFactory`, `registerSqlHistoryFactory()` | Build a `HistoryWithOperations` directly, or register it as the `"sql"` backend for `createHistory("sql", { db })` from `@statewalker/vcs-core`. |
 | `SqlDeltaApi`, `SqlTreeDeltaApi` | `DeltaApi` for blobs (table `blob_delta`) and structural tree deltas (`tree_delta`, `tree_delta_entry`). |
 | `SqlRawStore`, `SqlDeltaStore`, `SqlBinStore` + `createSqlRawStore` / `createSqlDeltaStore` / `createSqlBinStore` | `RawStorage` / `DeltaStore` / `BinStore` on tables `raw_store` and `delta_store` (names configurable). |
 | `importToNative`, `exportToGit`, `syncObjects` | Copy objects between any `History` and the native SQL stores. |
-| `SqlGcStrategy` | `GcStrategy` for a `History`: `prune()` deletes rows; `compact()` and `deltify()` do nothing. |
+| `SqlGcStrategy(history, { staging? })` | `GcStrategy` for a `History` of the native stores: `prune()` deletes rows; `compact()` rewrites old inline blob rows that compress well as compressed chunk rows; `deltify()` does nothing. The entries of `staging` are gc roots, so a staged blob no commit holds yet survives gc. |
 | `createGitObjects`, `GitObjects`, `createBlobs`, `createTrees`, `createCommits`, `createTags` | Re-exported from `@statewalker/vcs-core`. |
 
 ## Examples
@@ -144,6 +144,22 @@ await history.close(); // closes the database
 
 Read "What will surprise you" below before using this path where Git ids matter.
 
+### Garbage collection
+
+```ts
+import { GcOrchestrator } from "@statewalker/vcs-core";
+import { SqlGcStrategy, SQLStaging } from "@statewalker/vcs-store-sql";
+
+const strategy = new SqlGcStrategy(history, { staging: new SQLStaging(db) });
+await new GcOrchestrator(history, strategy).run({ compact: true });
+// { prunedObjects, reachableObjects, compactResult: { objectsPacked: <rows compressed>, ... }, ... }
+```
+
+`history` is the `HistoryWithOperations` above. Roots are every ref, HEAD, the reflogs and the
+staging's entries (all stages).
+`compact: true` converts inline blob rows written before 0.18 (see "Large blobs are chunked and
+compressed").
+
 ### Copying objects in from another store
 
 ```ts
@@ -216,6 +232,11 @@ store that owns them: `vcs_blob` and `vcs_blob_chunk` (native blobs), `blob_delt
 (`SqlDeltaStore`). Migrations are split on `;`, so a migration body must not contain a semicolon
 inside a string literal.
 
+A database whose stored version is above the last migration this build knows was written by a
+newer build and may hold rows this one cannot read: `initializeSchema` refuses it before applying
+anything, and `createHistory`/`createOperations` with `autoMigrate: false` refuse it on
+`initialize()` (`checkSchemaVersion`).
+
 ### Why commits, trees and tags are rows, not blobs
 
 The native stores keep each commit field in a column, parents in `commit_parent`, and each tree
@@ -229,7 +250,11 @@ table. Use it when you only need Git-compatible storage in SQLite and no queries
 
 ### Large blobs are chunked and compressed
 
-Blobs up to 256 KiB are stored inline in `vcs_blob`, uncompressed. Larger blobs are split into
+A blob up to 256 KiB that deflate shrinks by 10% or more is stored as one compressed chunk row
+in `vcs_blob_chunk` (the shape of a large blob with one chunk, so every published reader reads
+it; no schema change); any other small blob stays inline in `vcs_blob`, uncompressed. Rows
+written inline by older versions read as they are; `SqlGcStrategy.compact()` (`GcOrchestrator`
+with `compact: true`) rewrites those that compress well. Larger blobs are split into
 256 KiB chunks in `vcs_blob_chunk`, each compressed with `compressBlock` from
 `@statewalker/vcs-utils`, written as they stream in and read back one row at a time on `load`.
 256 KiB keeps each row a reasonable BLOB for SQLite while bounding memory per chunk.
@@ -296,6 +321,7 @@ overwritten or removed may fail with `Missing chunk`. Git objects never meet thi
 
 | Situation | Error |
 | --- | --- |
+| A database of a newer schema version (`initializeSchema`, `checkSchemaVersion`) | `database schema version <n> is newer than this build's (<latest>): open it with a newer @statewalker/vcs-store-sql` |
 | `createHistory("sql", {})` without `db` | `SQL backend requires a database client. Provide 'db' in config, e.g., { db: await SqlJsAdapter.create() }` |
 | `staging.writeTree()` with conflict stages | `Cannot write tree with unresolved conflicts` |
 | `staging.readTree()` of a missing tree | `Tree not found` |

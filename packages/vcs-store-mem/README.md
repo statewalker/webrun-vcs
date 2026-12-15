@@ -145,6 +145,11 @@ Tree entries are sorted in Git canonical order (directories compare as `name/`) 
 binary search. `read()`, `write()` and `isOutdated()` exist for interface compatibility; nothing
 is persisted.
 
+`writeTree` keeps an in-memory cache-tree (`StagingTreeCache` from `@statewalker/vcs-working-tree`)
+and after an edit stores only the trees on the edited paths, reusing the others. `readTree(trees,
+treeId, { keepExisting: true })` lays the tree over the staged entries as `git read-tree T1 T2`
+does: an entry of the tree replaces the staged entry of the same path and stage, the rest stay.
+
 ### What breaks
 
 | Situation | Error |

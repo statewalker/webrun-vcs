@@ -45,7 +45,7 @@ Every suite has the same shape: `createXxxTests(name, factory)`, where `factory`
 | `createCommitStoreTests` | `commitStore: Commits` |
 | `createTagStoreTests` | `tagStore: Tags` |
 | `createRefStoreTests` | `refStore: Refs` |
-| `createRefBatchTests` | `refs: Refs` (atomic `batch`, reflog lines) |
+| `createRefBatchTests` | `refs: Refs` (atomic `batch`, reflog lines); a third argument `{ multiRef?, symbolicRefs?, reflog? }` says what the store supports (reflog cases run only with `reflog: true`) |
 | `createStagingStoreTests` | `stagingStore: Staging`, `trees?: Trees` |
 | `createStashStoreTests` | `stashStore: StashStore`, `setupStagedChanges?` |
 | `createWorktreeStoreTests` | `worktreeStore: Worktree`, `setupFiles?` |
