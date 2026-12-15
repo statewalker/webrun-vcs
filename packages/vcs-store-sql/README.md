@@ -42,7 +42,7 @@ Typical setup:
 | `toSqlPath`, `fromSqlPath` | The escaping of paths that are not UTF-8 in TEXT columns (drivers turn lone surrogates into U+FFFD). |
 | `SqlNativeCommitStoreImpl`, `SqlNativeTreeStoreImpl`, `SqlNativeBlobStoreImpl`, `SqlNativeTagStoreImpl` | The classes behind `createSqlNativeStores`. |
 | `SQLRefStore` | `Refs` in table `vcs_ref`; a batch of ref updates is planned and written in one transaction, with its reflog lines (table `vcs_reflog`, migration 5). |
-| `SQLStaging` | `Staging` (the index) in table `staging_entry`; an edit writes only the entries that change, and `writeTree` stores only the trees on paths edited since its last call. |
+| `SQLStaging` | `Staging` (the index) in table `staging_entry`; an edit writes only the entries that change, and `writeTree` stores only the trees on paths edited since its last call. `addWriteListener` tells each `write()` with the paths changed since the last one (`IndexWrite`), which a working copy's `index-changed` events use. |
 | `createSqlObjectStores({ db, tableName? })` | `{ objects, blobs, trees, commits, tags }`: Git-format bytes in one key/value table (default `raw_objects`), Git ids, no query methods. |
 | `SQLHistoryFactory`, `registerSqlHistoryFactory()` | Build a `HistoryWithOperations` directly, or register it as the `"sql"` backend for `createHistory("sql", { db })` from `@statewalker/vcs-core`. |
 | `SqlDeltaApi`, `SqlTreeDeltaApi` | `DeltaApi` for blobs (table `blob_delta`) and structural tree deltas (`tree_delta`, `tree_delta_entry`). |

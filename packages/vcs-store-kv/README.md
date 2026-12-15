@@ -31,7 +31,7 @@ adapter needs.
 | `createKvObjectStores({ kv, prefix? })` | `{ objects, blobs, trees, commits, tags }` with **Git-compatible SHA-1 ids**, stored through a `KvRawStore`. |
 | `KVRefStore` | `Refs` on a `KVStore`: direct and symbolic refs, atomic batches. All refs live in one root value, so every write is one `compareAndSwap`. Reflogs under `reflog:<name>`. |
 | `CorruptRefRootError` | Thrown when the refs root is not a JSON object of strings. |
-| `KVStaging` | `Staging` (the index) on a `KVStore`; an edit writes only the entries that change, and `writeTree` stores only the trees on paths edited since its last call. |
+| `KVStaging` | `Staging` (the index) on a `KVStore`; an edit writes only the entries that change, and `writeTree` stores only the trees on paths edited since its last call. `addWriteListener` tells each `write()` with the paths changed since the last one (`IndexWrite`), which a working copy's `index-changed` events use. |
 | `KvGcStrategy(kv, { prefix?, staging? })` | `GcStrategy` for objects stored by `createKvObjectStores` (same `prefix`, default `objects:`): `prune()` removes each unreachable object's keys, chunks included; `getStats()` counts objects and their sizes; `compact()`/`deltify()` do nothing. The entries of `staging` are gc roots, so a staged blob no commit holds yet survives gc. |
 | `KvRawStore`, `createKvRawStore(kv, prefix?)` | `RawStorage` (key to bytes) on a `KVStore`. |
 | `KvDeltaStore`, `createKvDeltaStore(kv, prefix?)` | `DeltaStore` on a `KVStore`. |
