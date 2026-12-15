@@ -842,6 +842,21 @@ export class CloneCommand extends TransportCommand<CloneResult> {
   private reopenedListener?: (workingCopy: WorkingCopy) => void;
 
   /**
+   * How a destination that cannot reopen itself with another object format (one without
+   * `LinkedWorktrees.reopenWithObjectFormat`: a submodule's repository opened as a gitlink)
+   * is made again in the remote's: `reopen(format)` gives the empty repository the clone then
+   * runs into, as git's clone initializes the repository with the remote's hash. Without it,
+   * such a destination refuses a remote of another hash.
+   */
+  setReopener(reopen: (format: ObjectFormat) => Promise<WorkingCopy>): this {
+    this.checkCallable();
+    this.reopener = reopen;
+    return this;
+  }
+
+  private reopener?: (format: ObjectFormat) => Promise<WorkingCopy>;
+
+  /**
    * git's clone initializes the new repository with the hash the remote names
    * (`initialize_repository_version` with `transport_get_hash_algo`): the destination, still
    * empty, is switched to `format` and reopened (`LinkedWorktrees.reopenWithObjectFormat`),
@@ -851,25 +866,30 @@ export class CloneCommand extends TransportCommand<CloneResult> {
    */
   private async cloneReopenedAs(format: ObjectFormat): Promise<CloneResult> {
     const worktrees = this._workingCopy.worktrees;
-    if (!worktrees?.reopenWithObjectFormat) {
+    let workingCopy: WorkingCopy;
+    if (worktrees?.reopenWithObjectFormat) {
+      const place = repositoryPlaceOf(this.workingCopy);
+      const files = place?.getFiles?.();
+      const gitDir = place?.getGitDir?.();
+      // checked first (no refs, no objects of its own): a refused destination keeps its
+      // alternates
+      const admin = await worktrees.reopenWithObjectFormat(format);
+      if (files && gitDir !== undefined) {
+        const file = `${gitDir}/objects/info/alternates`;
+        if ((await files.stats(file))?.kind === "file") {
+          await files.remove(file);
+          await admin.history.objects?.alternates?.refresh();
+        }
+      }
+      workingCopy = worktreeAdminWorkingCopy(admin);
+    } else if (this.reopener) {
+      // a repository made anew in the remote's hash: nothing of the first attempt is left
+      workingCopy = await this.reopener(format);
+    } else {
       throw new TransportError(
         `fatal: cannot clone a ${format.name} repository into this ${this.objectFormat.name} repository`,
       );
     }
-    const place = repositoryPlaceOf(this.workingCopy);
-    const files = place?.getFiles?.();
-    const gitDir = place?.getGitDir?.();
-    // checked first (no refs, no objects of its own): a refused destination keeps its
-    // alternates
-    const admin = await worktrees.reopenWithObjectFormat(format);
-    if (files && gitDir !== undefined) {
-      const file = `${gitDir}/objects/info/alternates`;
-      if ((await files.stats(file))?.kind === "file") {
-        await files.remove(file);
-        await admin.history.objects?.alternates?.refresh();
-      }
-    }
-    const workingCopy = worktreeAdminWorkingCopy(admin);
     const next = new CloneCommand(workingCopy);
     const self = this as unknown as Record<string, unknown>;
     const other = next as unknown as Record<string, unknown>;

@@ -23,6 +23,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -475,19 +476,25 @@ interface Outcome {
 
 /** Every path below `dir` outside `.git/` directories (links as `path -> target`). */
 function listFiles(dir: string): string[] {
-  const out = execFileSync("find", [".", "-path", "*/.git/*", "-prune", "-o", "-print"], {
-    cwd: dir,
-  })
-    .toString()
-    .split("\n")
-    .filter((p) => p && p !== ".")
-    .map((p) => {
-      try {
-        return `${p} -> ${readlinkSync(join(dir, p))}`;
-      } catch {
-        return p;
-      }
-    });
+  // `find . -path '*/.git/*' -prune -o -print`, walked here (statewalker/webrun-vcs#880: the
+  // file ran find thousands of times)
+  // (a `.git` is listed, nothing below it; links are not followed)
+  const found: string[] = [];
+  const walk = (rel: string) => {
+    for (const name of readdirSync(join(dir, rel))) {
+      const path = `${rel}/${name}`;
+      found.push(path);
+      if (name !== ".git" && lstatSync(join(dir, path)).isDirectory()) walk(path);
+    }
+  };
+  walk(".");
+  const out = found.map((p) => {
+    try {
+      return `${p} -> ${readlinkSync(join(dir, p))}`;
+    } catch {
+      return p;
+    }
+  });
   return out.sort();
 }
 
@@ -652,13 +659,17 @@ const GIT_BOOKKEEPING =
 function gitDirSnapshot(gitDir: string): Map<string, string> {
   const out = new Map<string, string>();
   if (!existsSync(gitDir)) return out;
-  const paths = execFileSync("find", [".", "-mindepth", "1"], { cwd: gitDir })
-    .toString()
-    .split("\n")
-    .filter(Boolean)
-    .map((p) => p.slice(2))
-    .filter((p) => !GIT_BOOKKEEPING.test(p))
-    .sort();
+  // `find . -mindepth 1`, walked here (links not followed)
+  const found: string[] = [];
+  const walk = (rel: string) => {
+    for (const name of readdirSync(rel ? join(gitDir, rel) : gitDir)) {
+      const path = rel ? `${rel}/${name}` : name;
+      found.push(path);
+      if (lstatSync(join(gitDir, path)).isDirectory()) walk(path);
+    }
+  };
+  walk("");
+  const paths = found.filter((p) => !GIT_BOOKKEEPING.test(p)).sort();
   for (const path of paths) {
     const abs = join(gitDir, path);
     const stat = lstatSync(abs);

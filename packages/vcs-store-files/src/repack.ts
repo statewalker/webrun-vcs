@@ -49,6 +49,7 @@ import type { GitHostEnvironment } from "@statewalker/vcs-working-tree";
 import { assertAlternatesReadable } from "./alternates/index.js";
 import { CompatObjectConversionError, LooseObjectMap } from "./compat/index.js";
 import { objectLinks, recentPackedObjects, writeCruftPacks } from "./cruft-pack.js";
+import { lstatCachedFiles } from "./lstat-cached-files.js";
 import { type MultiPackIndexWriteOptions, multiPackIndexWrite } from "./multi-pack-index.js";
 import { keepPackNames, objectIdPattern } from "./object-names.js";
 import { removeUnwrittenPackFiles } from "./pack/generated-pack-install.js";
@@ -582,7 +583,10 @@ export async function snapshotPacks(packs: PackSet): Promise<PackSnapshot> {
  * await repack({ ...backend, unpackUnreachable: true }); // git repack -A -d
  * ```
  */
-export async function repack(options: RepackOptions): Promise<RepackResult | null> {
+export async function repack(input: RepackOptions): Promise<RepackResult | null> {
+  // one lstat-cache view for the run (see gc): its reads and unlinks check the objects
+  // directory's components once
+  const options: RepackOptions = { ...input, files: lstatCachedFiles(input.files) };
   assertObjectsAtGitDir(options.gitDir ?? ".git", "repack", options.objects, options.packs);
   // 2.43 has no --write-midx=incremental (refused before anything is written)
   if (options.writeMidx === "incremental" && options.compatibility === "2.43")
@@ -1069,6 +1073,7 @@ export async function repackListed(
 
     let unpackedObjects = 0;
     if (options.unpackUnreachable && !options.cruft && removable.length) {
+      const loosenedNow = loosened ?? new Set<ObjectId>();
       unpackedObjects = await unpackUnreachable({
         files,
         gitDir,
@@ -1086,8 +1091,10 @@ export async function repackListed(
         reachable: new Set(reachable.map((o) => o.id)),
         cutoff:
           snapshot.walkStartedAt - (options.unpackUnreachableExpireMs ?? DEFAULT_PRUNE_EXPIRE_MS),
-        loosened: loosened ?? new Set(),
+        loosened: loosenedNow,
       });
+      // written beside the loose storage (its staging store): a cached listing lists them
+      for (const id of loosenedNow) options.looseStorage.noteStored(id);
     }
 
     // A write that found one of its objects in a pack about to go freshened that pack since

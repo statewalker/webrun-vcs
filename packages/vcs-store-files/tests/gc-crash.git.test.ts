@@ -117,23 +117,28 @@ const MUTATING = new Set([
 /** A FilesApi whose `crashAt`-th mutating call and every later one throw; counts them. */
 function crashing(base: FilesApi, crashAt: number) {
   const state = { calls: 0, crashed: false };
-  const files = new Proxy(base, {
-    get(target, prop, receiver) {
-      const value = Reflect.get(target, prop, receiver);
-      if (typeof value !== "function") return value;
-      if (typeof prop === "string" && MUTATING.has(prop))
-        return (...args: unknown[]) => {
-          state.calls++;
-          if (state.calls >= crashAt) {
-            state.crashed = true;
-            throw new Error(`killed at mutating call ${state.calls} (${prop} ${String(args[0])})`);
-          }
-          return value.apply(target, args);
-        };
-      return value.bind(target);
-    },
-  });
-  return { files, state };
+  const wrap = (inner: FilesApi): FilesApi =>
+    new Proxy(inner, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value !== "function") return value;
+        // gc and repack run over an lstat-cache view: it crashes with the same count
+        if (prop === "withLstatCache") return (...a: unknown[]) => wrap(value.apply(target, a));
+        if (typeof prop === "string" && MUTATING.has(prop))
+          return (...args: unknown[]) => {
+            state.calls++;
+            if (state.calls >= crashAt) {
+              state.crashed = true;
+              throw new Error(
+                `killed at mutating call ${state.calls} (${prop} ${String(args[0])})`,
+              );
+            }
+            return value.apply(target, args);
+          };
+        return value.bind(target);
+      },
+    });
+  return { files: wrap(base), state };
 }
 
 function fsck(dir: string) {

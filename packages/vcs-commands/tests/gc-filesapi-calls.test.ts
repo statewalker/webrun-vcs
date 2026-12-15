@@ -50,10 +50,14 @@ describe.skipIf(!nativeGitAvailable())("gc's FilesApi calls per loose object", (
     expect(counts.read ?? 0, message).toBeLessThan(1.2 * loose);
     // each loose object removed once, and the emptied fan-out directories (prune-packed)
     expect(counts.remove ?? 0, message).toBeLessThan(loose + FANOUT + 20);
-    // sizes and times come from the listings: no stat per object
-    expect(counts.stats ?? 0, message).toBeLessThan(0.1 * loose + FANOUT + 40);
-    expect(counts.list ?? 0, message).toBeLessThan(0.1 * loose + 5 * FANOUT);
-    expect(totalCalls(counts), message).toBeLessThan(2.5 * loose + 7 * FANOUT);
+    // sizes and times come from the listings: no stat per object, nor per fan-out directory
+    expect(counts.stats ?? 0, message).toBeLessThan(0.1 * loose + 60);
+    // the fan-out directories are listed once per run (statewalker/webrun-vcs#908), not once
+    // per step (the counts, the repack, the cruft pack, prune-packed, the prune)
+    expect(counts.list ?? 0, message).toBeLessThan(0.1 * loose + 1.3 * FANOUT);
+    // the emptied ones go through rmdir, unlisted
+    expect(counts.rmdir ?? 0, message).toBeLessThanOrEqual(FANOUT);
+    expect(totalCalls(counts), message).toBeLessThan(2.5 * loose + 3 * FANOUT);
     // what native git accepts
     expect(fsck(root, join(root, "repo")).status).toBe(0);
     const r = spawnSync("git", ["count-objects", "-v"], {
