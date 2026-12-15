@@ -937,7 +937,11 @@ export class ReftableRefStore implements Refs {
 
   /** A root ref's one update: the name itself, its old value checked, no reflog. */
   private async planRoot(c: RefCommand): Promise<Plan> {
-    if (c.new !== null && !isRefObjectId(c.new, this.objectFormat)) {
+    if (
+      (c.new !== null && !isRefObjectId(c.new, this.objectFormat)) ||
+      // update-ref's `invalid <old-oid>` (as planRefBatch)
+      (c.old != null && !isRefObjectId(c.old, this.objectFormat))
+    ) {
       return { ok: false, rejected: [{ name: c.name, reason: "invalid-object-id" }] };
     }
     if (c.new === null && c.old === null) {

@@ -1677,6 +1677,10 @@ export function createFilesRefOps(
       isRootRefName(only.name) &&
       isRefObjectId(only.new, options.objectFormat)
     ) {
+      // update-ref's `invalid <old-oid>`, before any hook call or lock (as planRefBatch)
+      if (only.old != null && !isRefObjectId(only.old, options.objectFormat)) {
+        return fail([{ name: only.name, reason: "invalid-object-id" }]);
+      }
       try {
         await writeRootRef(only.name, only.new, only.old);
         return { ok: true, rejected: [] };

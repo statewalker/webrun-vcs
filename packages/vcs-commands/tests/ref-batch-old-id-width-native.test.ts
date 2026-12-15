@@ -56,6 +56,12 @@ const CASES: Case[] = [
     line: "update refs/heads/side $B $A\nupdate refs/heads/master $B $S1",
     command: ({ B }) => ({ name: "refs/heads/master", old: SHA1_ID, new: B }),
   },
+  {
+    // a root ref alone takes the stores' own path, not planRefBatch's
+    title: "update of a root ref (ORIG_HEAD) with a SHA-1-wide old value",
+    line: "update ORIG_HEAD $B $S1",
+    command: ({ B }) => ({ name: "ORIG_HEAD", old: SHA1_ID, new: B }),
+  },
 ];
 
 for (const git of gits) {
@@ -76,6 +82,7 @@ for (const git of gits) {
             expect(A).toHaveLength(64);
             twins.g(twins.base, ["update-ref", "refs/heads/master", A]);
             twins.g(twins.base, ["update-ref", "refs/heads/side", A]);
+            twins.g(twins.base, ["update-ref", "ORIG_HEAD", A]);
             twins.split();
             twins.resetHookLogs();
 
@@ -115,6 +122,8 @@ for (const git of gits) {
             expect(twins.ourHookLog).toEqual(twins.theirHookLog());
             expect(twins.ourHookLog).toEqual([]);
             expect(twins.reflogs(twins.ours)).toEqual(twins.reflogs(twins.theirs));
+            const origHead = (dir: string) => twins.g(dir, ["rev-parse", "ORIG_HEAD"]);
+            expect(origHead(twins.ours)).toBe(origHead(twins.theirs));
           });
         }
       },
