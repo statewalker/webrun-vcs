@@ -25,7 +25,8 @@ import {
   type SignalingMessage,
 } from "@statewalker/webrun-streams-signaling";
 import { getActivityLogModel, getConnectionModel, getSharingFormModel } from "../models/index.js";
-import { createPeerMux, newAdapter, newRegistry, type PeerMux } from "../utils/index.js";
+import { createPeerMux, newAdapter, newRegistry, type PeerMux, servePeer } from "../utils/index.js";
+import { getHistory } from "./repository-controller.js";
 
 // Adapters for WebRTC state
 export const [getPeerManager, setPeerManager] = newAdapter<PeerConnection | null>(
@@ -56,6 +57,22 @@ export function createWebRtcController(ctx: Map<string, unknown>): () => void {
   });
 
   return cleanup;
+}
+
+/**
+ * Wrap the open data channel as the peer mux and serve this window's repository to the
+ * peer over it (upload-pack for its fetches, receive-pack for its pushes).
+ */
+export function openPeerMux(
+  ctx: Map<string, unknown>,
+  channel: RTCDataChannel,
+  side: "initiator" | "responder",
+): PeerMux {
+  void getMux(ctx)?.close();
+  const mux = createPeerMux(channel, side);
+  servePeer(mux, () => getHistory(ctx) ?? undefined);
+  setMux(ctx, mux);
+  return mux;
 }
 
 /**
@@ -102,7 +119,7 @@ export async function createOffer(ctx: Map<string, unknown>): Promise<string | n
       logModel.success("Data channel opened!");
       const channel = peer.getDataChannel();
       if (channel) {
-        setMux(ctx, createPeerMux(channel, "initiator"));
+        openPeerMux(ctx, channel, "initiator");
       }
     });
 
@@ -189,7 +206,7 @@ export async function acceptOffer(
       logModel.success("Data channel opened!");
       const channel = peer.getDataChannel();
       if (channel) {
-        setMux(ctx, createPeerMux(channel, "responder"));
+        openPeerMux(ctx, channel, "responder");
       }
     });
 
