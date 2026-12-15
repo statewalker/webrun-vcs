@@ -18,12 +18,14 @@
 //   - "all": an input of every test changed: the package's configuration (anything of it that is
 //     no TypeScript module: package.json, vitest/tsconfig, fixtures, helper scripts, setup files),
 //     a global input (`.tested/config.json`'s globalFiles, itself, the lockfile, pnpm settings,
-//     the root package.json, this script), a manifest of a workspace package it reaches, or
+//     the root package.json, this script, CI's workflow, .gitattributes), a build input of a
+//     workspace package it reaches (manifest, tsconfig, bundler config), a module under tests/
+//     that no test imports (a spawned helper), or
 //     --force-all (CI: the version pull request, scheduled and manual runs, a git version no full
 //     run has passed with);
 //   - "related": the test files reaching a changed source file (`tests`; `native` the native-git
 //     twins among them: `*-native.test.ts`, `*.git.test.ts`), relative to the package;
-//   - "none": nothing changed that a test of the package reads.
+//   - "none": nothing changed that a test of the package reads, or no test reaches the change.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -129,26 +131,59 @@ export function parseModule(text) {
     /\bexport\s+(?:declare\s+)?(?:default\s+)?(?:abstract\s+)?(?:async\s+)?(?:class|function\*?|const|let|var|interface|type|enum|namespace)\s+([\w$]+)/g,
   ))
     info.defs.add(m[1]);
+  for (const m of code.matchAll(/\bexport\s+(?:const|let|var)\s+([{[][^=]*?[}\]])\s*=/g))
+    for (const id of m[1].match(/[A-Za-z_$][\w$]*/g) ?? []) info.defs.add(id);
   if (/\bexport\s+default\b/.test(code)) info.defs.add("default");
   return info;
 }
 
-/** Methods of a facade class: name -> the identifiers its body uses. */
+/**
+ * Methods of a facade class: name -> the identifiers its body uses, with those of the methods it
+ * calls (`this.check()`, private ones too) and of the code outside any method (fields, the
+ * constructor), which every method may run.
+ */
 export function facadeMethods(text) {
-  const methods = new Map();
+  const own = new Map();
+  const shared = new Set();
   const lines = stripComments(text).split("\n");
   let current = null;
+  let inClass = false;
   for (const line of lines) {
-    const head = /^ {2}(?:public\s+|async\s+|static\s+|get\s+)*([\w$]+)\s*(?:<[^(]*>)?\(/.exec(
-      line,
-    );
-    if (head && !/^ {2}(if|for|while|switch|return|constructor)\b/.test(line)) {
-      current = head[1];
-      if (!methods.has(current)) methods.set(current, new Set());
+    if (/^(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\b/.test(line)) {
+      inClass = true;
+      continue;
     }
-    if (current)
-      for (const id of line.match(/[A-Za-z_$][\w$]*/g) ?? []) methods.get(current).add(id);
+    if (/^\}/.test(line)) inClass = false;
+    if (!inClass) continue;
+    const head =
+      /^ {2}(?:(?:public|private|protected|static|async|get|set|override|readonly)\s+)*(#?[\w$]+)\s*(?:<[^(]*>)?\(/.exec(
+        line,
+      );
+    if (head && !/^ {2}(if|for|while|switch|return)\b/.test(line)) {
+      current = head[1] === "constructor" ? null : head[1];
+      if (current && !own.has(current)) own.set(current, new Set());
+    }
+    const ids = line.match(/#?[A-Za-z_$][\w$]*/g) ?? [];
+    for (const id of ids) (current ? own.get(current) : shared).add(id.replace(/^#/, ""));
+    if (current) for (const id of ids) if (id.startsWith("#")) own.get(current).add(id);
     if (/^ {2}\}/.test(line)) current = null;
+  }
+  const methods = new Map();
+  for (const name of own.keys()) {
+    const out = new Set(shared);
+    const queue = [name];
+    const visited = new Set();
+    while (queue.length) {
+      const m = queue.pop();
+      if (visited.has(m)) continue;
+      visited.add(m);
+      for (const id of own.get(m) ?? []) {
+        out.add(id);
+        for (const callee of [id, `#${id}`])
+          if (own.has(callee) && !visited.has(callee)) queue.push(callee);
+      }
+    }
+    methods.set(name.replace(/^#/, ""), out);
   }
   return methods;
 }
@@ -417,15 +452,30 @@ export function classify({ changed, packageDir, reached, globalFiles, tests, rea
     if (!dep) continue;
     const rel = path.slice(dep.length + 1);
     if (rel.startsWith("src/") && MODULE.test(rel)) sources.push(path);
-    else if (rel === "package.json")
-      return everything(`${path} is the manifest of a package the tests reach`);
+    // its build input (manifest, tsconfig, bundler config, a non-module under src/): the tests
+    // may read its dist/; its own tests and docs are no input of ours
+    else if ((rel.startsWith("src/") || !rel.includes("/")) && !/\.md$/i.test(rel))
+      return everything(`${path} builds a package the tests reach`);
   }
   if (sources.length === 0) return result("none", "no source or test file the tests read changed");
   const hit = new Set(sources);
+  const reachedBy = new Set();
   const selected = tests.filter((t) => {
-    for (const f of reach(t)) if (hit.has(f)) return true;
-    return false;
+    let found = false;
+    for (const f of reach(t))
+      if (hit.has(f)) {
+        reachedBy.add(f);
+        found = true;
+      }
+    return found;
   });
+  // a module under tests/ that no test imports is run some other way (a spawned helper)
+  const helper = sources.find(
+    (s) => within(s, `${packageDir}/tests`) && !TEST_FILE.test(s) && !reachedBy.has(s),
+  );
+  if (helper) return everything(`${helper} is a test helper no test imports (spawned or loaded)`);
+  if (selected.length === 0)
+    return result("none", `no test file reaches the ${sources.length} changed source file(s)`);
   return result("related", `${sources.length} changed source file(s)`, selected);
 }
 
@@ -514,6 +564,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     "package.json",
     "scripts/affected-tests.mjs",
     "scripts/tested.mjs",
+    ".github/workflows/ci.yml",
+    ".gitattributes",
     ...(config.globalFiles ?? []),
   ];
   const result = classify({

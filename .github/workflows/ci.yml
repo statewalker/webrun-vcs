@@ -157,10 +157,14 @@ jobs:
         id: needs
         env:
           MODE: ${{ needs.commands-select.outputs.mode }}
+          FILES: ${{ needs.commands-select.outputs.files }}
           SHARDS_USED: ${{ needs.commands-select.outputs.shards }}
+        # a related selection without files would make vitest run every file in one shard
         run: |
           run=false
-          if [ "$MODE" != none ] && [ "${{ matrix.shard }}" -le "${SHARDS_USED:-4}" ]; then run=true; fi
+          if [ "$MODE" = all ] || { [ "$MODE" = related ] && [ -n "$FILES" ]; }; then
+            [ "${{ matrix.shard }}" -le "${SHARDS_USED:-4}" ] && run=true
+          fi
           echo "test=$run" >> "$GITHUB_OUTPUT"
           echo "mode $MODE, shard ${{ matrix.shard }} of ${SHARDS_USED:-4}: $run"
 

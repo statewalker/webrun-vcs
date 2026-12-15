@@ -215,3 +215,56 @@ test("affected: a fixture or the package's config of vcs-commands runs the whole
   }
   assert.equal(select("--changed=README.md").mode, "none");
 });
+
+test("affected: a facade's private methods, its fields and constructor are followed", () => {
+  const methods = facadeMethods(
+    [
+      'import { Unused } from "./unused.js";',
+      "export class G {",
+      "  readonly #store = makeStore();",
+      "  constructor() {",
+      "    init();",
+      "  }",
+      "  public a(): X {",
+      "    this.check();",
+      "    return y();",
+      "  }",
+      "  private check(): void {",
+      "    guard();",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const a = methods.get("a");
+  for (const id of ["y", "guard", "makeStore", "init"]) assert.ok(a.has(id), id);
+  assert.ok(!a.has("Unused"), "the module's imports are not the class's code");
+});
+
+test("affected: destructured exports define their names", () => {
+  const info = parseModule("export const [getT, setT] = pair();\nexport const { a, b: c } = o;\n");
+  for (const id of ["getT", "setT", "a", "c"]) assert.ok(info.defs.has(id), id);
+});
+
+test("affected: a changed source no test reaches runs nothing; an unimported helper, all", () => {
+  const { run } = workspace({ "p/src/lonely.ts": "export const lonely = 1;\n" });
+  const lonely = run(["p/src/lonely.ts"]);
+  assert.equal(lonely.mode, "none");
+  assert.deepEqual(lonely.tests, []);
+  const helper = run(["p/tests/spawn-helper.mjs"]);
+  assert.equal(helper.mode, "all");
+  assert.equal(helper.tests.length, 3);
+});
+
+test("affected: the build inputs of a reached package and CI's workflow run everything", () => {
+  const { run } = workspace();
+  for (const changed of ["dep/tsconfig.json", "dep/rolldown.config.js"])
+    assert.equal(run([changed]).mode, "all", changed);
+  assert.equal(run(["dep/tests/x.test.ts", "dep/docs/a.md"]).mode, "none");
+  for (const changed of [".github/workflows/ci.yml", ".gitattributes"])
+    assert.equal(select(`--changed=${changed}`).mode, "all", changed);
+  assert.ok(
+    select("--changed=packages/vcs-store-files/src/refs/retired-ref-store.ts").tests.length > 400,
+    "Git.checkClosed() reaches the retired-ref-store check from every facade call",
+  );
+});
