@@ -59,6 +59,12 @@ export async function pushToRemote(ctx: Map<string, unknown>): Promise<boolean> 
       logModel.success("Push completed successfully");
       return true;
     } else {
+      // git's "! [remote rejected] main -> main (<reason>)" for each refused ref
+      for (const [ref, status] of result.refStatus ?? []) {
+        if (!status.success) {
+          logModel.error(`Push of ${ref.replace(/^refs\/heads\//, "")} refused: ${status.error}`);
+        }
+      }
       logModel.error(`Push failed: ${result.error || "Unknown error"}`);
       return false;
     }
