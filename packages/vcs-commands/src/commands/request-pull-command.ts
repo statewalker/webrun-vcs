@@ -1,3 +1,4 @@
+// demo for #879: a one-file change selects only its related tests (not to merge)
 /**
  * `git request-pull` (git-request-pull.sh) as a library command: the text asking someone to
  * pull a branch or tag of a published repository, with the range's shortlog and diffstat.
