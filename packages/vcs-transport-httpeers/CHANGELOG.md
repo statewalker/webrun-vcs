@@ -1,5 +1,28 @@
 # @statewalker/vcs-transport-httpeers
 
+## 0.17.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: README.md
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-transport crosses a breaking line
+  - @statewalker/vcs-transport-lfs crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies [ee7d97d]
+- Updated dependencies [4fd6294]
+- Updated dependencies [7a506f2]
+- Updated dependencies [89fce3f]
+- Updated dependencies [f774ba0]
+  - @statewalker/vcs-transport@0.20.0
+  - @statewalker/vcs-core@0.18.0
+  - @statewalker/vcs-transport-lfs@0.14.0
+
 ## 0.16.0
 
 ### Minor Changes
