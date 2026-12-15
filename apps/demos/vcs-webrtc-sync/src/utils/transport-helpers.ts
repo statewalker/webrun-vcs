@@ -16,6 +16,7 @@
  * as `git://` does, so one handler serves both fetch (upload-pack) and push (receive-pack).
  */
 
+import { pushToDeployWorkingCopy } from "@statewalker/vcs-commands";
 import { DefaultSerializationApi, type History, isSymbolicRef } from "@statewalker/vcs-core";
 import {
   type Duplex,
@@ -25,12 +26,14 @@ import {
   type GitProtocolService,
   type PushResult,
   pushOverDuplex,
+  type ReceiveCommand,
   type RepositoryFacade,
   serveGitOverWebrun,
   type RefStore as TransportRefStore,
   webrunClientDuplex,
 } from "@statewalker/vcs-transport";
 import { createVcsRepositoryFacade } from "@statewalker/vcs-transport-adapters";
+import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import {
   byteChannelFromDataChannel,
   messageTargetOverByteChannel,
@@ -189,30 +192,72 @@ export async function openPeerSession(mux: PeerMux, service: GitProtocolService)
   return duplex;
 }
 
+/** What a window serves: its repository and, when it has one, its working copy. */
+export interface ServedPeerRepository {
+  history: History;
+  /**
+   * The working copy of `history`: receive-pack serves the repository as git's non-bare one
+   * under `receive.denyCurrentBranch=updateInstead`. Absent: served bare.
+   */
+  workingCopy?: WorkingCopy;
+}
+
+/** Options of {@link servePeer}. */
+export interface ServePeerOptions {
+  /**
+   * Called once a push the peer made has moved refs (git's post-receive): the commands that
+   * landed. The working tree is already updated when the current branch moved.
+   */
+  onPush?: (commands: readonly ReceiveCommand[]) => void;
+}
+
 /**
  * Register this side as a git server for incoming peer requests.
  *
  * Serves git-daemon's protocol over every call the peer opens: `git-upload-pack` answers
  * its fetches and `git-receive-pack` its pushes (git-daemon's `--enable=receive-pack`).
- * The repository is bare to receive-pack: a push moves the ref and leaves this side's
- * working tree alone. Returns the teardown that stops accepting new calls.
+ * Served with its working copy, the repository is a non-bare one under
+ * `receive.denyCurrentBranch=updateInstead`: a push of the checked-out branch updates the
+ * working tree and the index as well (`pushToDeployWorkingCopy`), and is refused with git's
+ * reason ("Working directory has unstaged changes") while the working tree has changes.
+ * Served as a bare History, a push moves the ref only. Returns the teardown that stops
+ * accepting new calls.
  *
  * @param mux - The peer multiplexer (see {@link createPeerMux})
- * @param history - The History to serve, or a function giving the current one for each
- *   request (undefined while no repository is open: the peer is told there is none)
+ * @param source - The History or repository to serve, or a function giving the current one
+ *   for each request (undefined while no repository is open: the peer is told there is none)
+ * @param options - {@link ServePeerOptions}
  * @returns Teardown that unregisters the server handler
  */
 export function servePeer(
   mux: PeerMux,
-  history: History | (() => History | undefined),
+  source: History | ServedPeerRepository | (() => History | ServedPeerRepository | undefined),
+  options: ServePeerOptions = {},
 ): () => Promise<void> {
-  const current = typeof history === "function" ? history : () => history;
+  const current = typeof source === "function" ? source : () => source;
   return mux.serve(
     serveGitOverWebrun({
       enableReceivePack: true,
       resolveRepository: async (path) => {
         const served = path === PEER_REPOSITORY_PATH ? current() : undefined;
-        return served ? createRepositoryContext(served) : undefined;
+        if (!served) return undefined;
+        const { history, workingCopy } =
+          "history" in served ? served : { history: served, workingCopy: undefined };
+        const onPush = options.onPush;
+        return {
+          ...createRepositoryContext(history),
+          settings: {
+            ...(workingCopy
+              ? {
+                  bare: false,
+                  denyCurrentBranch: "updateInstead" as const,
+                  updateWorktree: (_ref: string, newOid: string) =>
+                    pushToDeployWorkingCopy(workingCopy, newOid),
+                }
+              : {}),
+            ...(onPush ? { hooks: { postReceive: (commands) => onPush(commands) } } : {}),
+          },
+        };
       },
     }),
   );

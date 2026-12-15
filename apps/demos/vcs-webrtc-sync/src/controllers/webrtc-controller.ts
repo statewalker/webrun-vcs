@@ -26,7 +26,7 @@ import {
 } from "@statewalker/webrun-streams-signaling";
 import { getActivityLogModel, getConnectionModel, getSharingFormModel } from "../models/index.js";
 import { createPeerMux, newAdapter, newRegistry, type PeerMux, servePeer } from "../utils/index.js";
-import { getHistory } from "./repository-controller.js";
+import { getHistory, getWorkingCopy, handlePeerPush } from "./repository-controller.js";
 
 // Adapters for WebRTC state
 export const [getPeerManager, setPeerManager] = newAdapter<PeerConnection | null>(
@@ -61,7 +61,10 @@ export function createWebRtcController(ctx: Map<string, unknown>): () => void {
 
 /**
  * Wrap the open data channel as the peer mux and serve this window's repository to the
- * peer over it (upload-pack for its fetches, receive-pack for its pushes).
+ * peer over it (upload-pack for its fetches, receive-pack for its pushes). A push of the
+ * checked-out branch updates this window's working tree (git's
+ * `receive.denyCurrentBranch=updateInstead`), and the window then reloads its files and
+ * history and logs what arrived.
  */
 export function openPeerMux(
   ctx: Map<string, unknown>,
@@ -70,7 +73,16 @@ export function openPeerMux(
 ): PeerMux {
   void getMux(ctx)?.close();
   const mux = createPeerMux(channel, side);
-  servePeer(mux, () => getHistory(ctx) ?? undefined);
+  servePeer(
+    mux,
+    () => {
+      const history = getHistory(ctx);
+      if (!history) return undefined;
+      // non-bare: a push of the checked-out branch updates this window's working tree
+      return { history, workingCopy: getWorkingCopy(ctx) ?? undefined };
+    },
+    { onPush: (commands) => void handlePeerPush(ctx, commands) },
+  );
   setMux(ctx, mux);
   return mux;
 }
