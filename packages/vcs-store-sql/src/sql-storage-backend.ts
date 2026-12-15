@@ -20,7 +20,7 @@ import {
 } from "@statewalker/vcs-core";
 
 import type { DatabaseClient } from "./database-client.js";
-import { initializeSchema } from "./migrations/index.js";
+import { checkSchemaVersion, initializeSchema } from "./migrations/index.js";
 import { SqlNativeBlobStoreImpl } from "./native/sql-native-blob-store.js";
 import { SqlNativeCommitStoreImpl } from "./native/sql-native-commit-store.js";
 import { SqlNativeTagStoreImpl } from "./native/sql-native-tag-store.js";
@@ -109,6 +109,8 @@ export class SQLHistoryFactory implements HistoryBackendFactory<SQLStorageBacken
         if (initialized) return;
         if (autoMigrate) {
           await initializeSchema(db);
+        } else {
+          await checkSchemaVersion(db);
         }
         initialized = true;
       },
@@ -142,6 +144,8 @@ export class SQLHistoryFactory implements HistoryBackendFactory<SQLStorageBacken
         if (initialized) return;
         if (autoMigrate) {
           await initializeSchema(db);
+        } else {
+          await checkSchemaVersion(db);
         }
         initialized = true;
       },
