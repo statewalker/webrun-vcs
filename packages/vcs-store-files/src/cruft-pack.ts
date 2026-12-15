@@ -130,10 +130,14 @@ export async function writeCruftPacks(o: CruftPackInput): Promise<CruftPackResul
     }
   }
   const OBJECT_ID = objectIdPattern(objectFormatOf(o.objects));
-  for await (const id of o.looseStorage.keys()) {
+  for await (const entry of o.looseStorage.entries()) {
+    const id = entry.key;
     if (!OBJECT_ID.test(id) || (await excluded(id))) continue;
-    const path = joinPath(o.gitDir, "objects", id.slice(0, 2), id.slice(2));
-    const st = await files.stats(path);
+    // the listing's time and size; a stat only where the FilesApi's list gives none
+    const st =
+      entry.lastModified !== undefined && entry.size !== undefined
+        ? entry
+        : await files.stats(joinPath(o.gitDir, "objects", id.slice(0, 2), id.slice(2)));
     note(id, st?.lastModified === undefined ? o.now : Math.floor(st.lastModified / 1000));
     if (!stored.has(id) && st?.size !== undefined) stored.set(id, st.size);
   }
