@@ -6,8 +6,10 @@
 
 import { Git } from "@statewalker/vcs-commands";
 import type { History } from "@statewalker/vcs-core";
+import type { ReceiveCommand } from "@statewalker/vcs-transport";
+import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import { MemFilesApi } from "@statewalker/webrun-files-mem";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPeerMux, type PeerMux } from "../src/utils/peer-mux.js";
 import { fetchFromPeer, pushToPeer, servePeer } from "../src/utils/transport-helpers.js";
 
@@ -15,6 +17,7 @@ interface Peer {
   git: Git;
   history: History;
   files: MemFilesApi;
+  workingCopy: WorkingCopy;
 }
 
 async function createPeer(): Promise<Peer> {
@@ -25,7 +28,7 @@ async function createPeer(): Promise<Peer> {
     .setInitialBranch("main")
     .setWorktree(true)
     .call();
-  return { git: result.git, history: result.repository, files };
+  return { git: result.git, history: result.repository, files, workingCopy: result.workingCopy };
 }
 
 async function commitFile(peer: Peer, path: string, content: string, message: string) {
@@ -142,5 +145,91 @@ describe("syncing two peers over one pipe", () => {
       error: error.message,
     }));
     expect(fetch.success).toBe(false);
+  });
+});
+
+async function readFileText(files: MemFilesApi, path: string): Promise<string | undefined> {
+  if ((await files.stats(path))?.kind !== "file") return undefined;
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of files.read(path)) text += decoder.decode(chunk, { stream: true });
+  return text + decoder.decode();
+}
+
+/**
+ * A window serves its repository with its working copy: receive-pack treats it as git's
+ * non-bare repository under `receive.denyCurrentBranch=updateInstead`, so a push of its
+ * checked-out branch updates the working tree too, or is refused while it has changes
+ * (statewalker/webrun-vcs#921).
+ */
+describe("pushing into a peer's checked-out branch (updateInstead)", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  });
+
+  async function connect(): Promise<{
+    a: Peer;
+    b: Peer;
+    muxA: PeerMux;
+    pushes: ReceiveCommand[][];
+  }> {
+    const [a, b] = await Promise.all([createPeer(), createPeer()]);
+    const channel = new MessageChannel();
+    const muxA = createPeerMux(channel.port1, { side: "initiator" });
+    const muxB = createPeerMux(channel.port2, { side: "responder" });
+    const pushes: ReceiveCommand[][] = [];
+    const stopB = servePeer(muxB, () => ({ history: b.history, workingCopy: b.workingCopy }), {
+      onPush: (commands) => pushes.push([...commands]),
+    });
+    cleanups.push(async () => {
+      await stopB();
+      await muxA.close();
+      await muxB.close();
+      channel.port1.close();
+      channel.port2.close();
+    });
+    return { a, b, muxA, pushes };
+  }
+
+  it("checks the pushed commit out in the peer's working tree and tells it", async () => {
+    const { a, b, muxA, pushes } = await connect();
+    const first = await commitFile(a, "README.md", "hello from A\n", "first");
+
+    const push = await pushToPeer(muxA, a.history);
+    expect(push.success, push.error).toBe(true);
+    expect((await b.history.refs.resolve("HEAD"))?.objectId).toBe(first);
+    expect(await readFileText(b.files, "README.md")).toBe("hello from A\n");
+    expect((await b.git.status().call()).isClean()).toBe(true);
+
+    const second = await commitFile(a, "README.md", "second from A\n", "second");
+    const again = await pushToPeer(muxA, a.history);
+    expect(again.success, again.error).toBe(true);
+    expect(await readFileText(b.files, "README.md")).toBe("second from A\n");
+    expect((await b.git.status().call()).isClean()).toBe(true);
+
+    await vi.waitFor(() => expect(pushes).toHaveLength(2));
+    expect(pushes.map((p) => p.map((c) => [c.refName, c.newOid]))).toEqual([
+      [["refs/heads/main", first]],
+      [["refs/heads/main", second]],
+    ]);
+  });
+
+  it("refuses the push while the peer's working tree has changes, as git does", async () => {
+    const { a, b, muxA, pushes } = await connect();
+    const first = await commitFile(a, "README.md", "one\n", "first");
+    expect((await pushToPeer(muxA, a.history)).success).toBe(true);
+
+    await b.files.write("README.md", [new TextEncoder().encode("edited in B\n")]);
+    await commitFile(a, "README.md", "two\n", "second");
+    const push = await pushToPeer(muxA, a.history);
+    expect(push.success).toBe(false);
+    expect(push.refStatus?.get("refs/heads/main")?.error).toBe(
+      "Working directory has unstaged changes",
+    );
+    // B's branch and its edit are left as they were
+    expect((await b.history.refs.resolve("refs/heads/main"))?.objectId).toBe(first);
+    expect(await readFileText(b.files, "README.md")).toBe("edited in B\n");
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
   });
 });
