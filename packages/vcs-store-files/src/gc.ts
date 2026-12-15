@@ -672,7 +672,9 @@ async function collect(options: GcOptions): Promise<GcResult> {
       for (const o of await walkReachable()) kept.add(o.id);
     const expiredLoose: string[] = [];
     const recent: string[] = [];
+    const listed = new Set<string>();
     for await (const { key, lastModified } of looseStorage.entries()) {
+      listed.add(key);
       if (!OBJECT_ID.test(key) || kept.has(key)) continue;
       // written, renewed or found fresh by the unpack step: its pack was young
       if (loosened.has(key)) {
@@ -693,6 +695,13 @@ async function collect(options: GcOptions): Promise<GcResult> {
       }
       expiredLoose.push(key);
     }
+    // git's prune lists the loose objects when it runs: an object written while this gc ran
+    // (a commit over an old tree, its ref not moved yet) is in no run listing but must seed the
+    // recent walk, so the directories are listed again before anything expired goes
+    // (statewalker/webrun-vcs#908; only then: the earlier steps keep the one listing)
+    if (expiredLoose.length > 0 && pruneExpireMs > 0 && !dryRun)
+      for await (const { key } of new FileRawStorage(files, objectsDir).entries())
+        if (!listed.has(key) && OBJECT_ID.test(key) && !kept.has(key)) recent.push(key);
     const shallow = (await history.refs.getShallow?.().catch(() => [])) ?? [];
     if ((expiredLoose.length > 0 || shallow.length > 0) && pruneExpireMs > 0 && packs) {
       // add_unseen_recent_objects_to_traversal: recent packed objects seed the walk too

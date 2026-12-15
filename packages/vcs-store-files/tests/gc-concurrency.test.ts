@@ -311,6 +311,55 @@ describe("objects written while gc runs survive it (JGit ConcurrentRepackTest, t
     expect(statSync(join(dir, blobPath)).mtimeMs).toBeGreaterThan(Date.now() - DAY);
   });
 
+  for (const cruftPacks of [true, false])
+    it(`t5304-prune: a young object written while gc runs keeps the expired objects it reaches (cruftPacks: ${cruftPacks}, statewalker/webrun-vcs#908)`, async () => {
+      // git prune lists the loose objects when it runs, so a commit written meanwhile (over an
+      // old tree, no ref moved yet: `git commit-tree` before `update-ref`) seeds mark_recent;
+      // ours lists once per run, so the prune must still see what was written since
+      let fired = false;
+      let writer: (() => Promise<void>) | undefined;
+      const { dir, files, b } = await repository(function hooked(base: FilesApi): FilesApi {
+        return new Proxy(base, {
+          get(target, prop, receiver) {
+            const value = Reflect.get(target, prop, receiver);
+            if (prop === "withLstatCache" && typeof value === "function")
+              return (...a: unknown[]) => hooked(value.apply(target, a));
+            if (prop === "move")
+              return async (source: string, path: string) => {
+                const moved = await target.move(source, path);
+                // update-server-info: the repack is over, the prune comes next
+                if (path.endsWith("objects/info/packs") && !fired && writer) {
+                  fired = true;
+                  await writer();
+                }
+                return moved;
+              };
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      });
+      await commit(b, "main", "a.txt", "a\n");
+      const blob = await b.history.blobs.store([enc.encode("old, under an old tree\n")]);
+      const tree = await b.history.trees.store([{ name: "o.txt", mode: 0o100644, id: blob }]);
+      for (const id of [blob, tree]) age(dir, loosePath(id), 30 * DAY);
+      let young = "";
+      writer = async () => {
+        const other = await createGitFilesBackend({ files });
+        const who = { name: "T", email: "t@t", timestamp: clock++, tzOffset: "+0000" };
+        young = await other.history.commits.store({
+          tree,
+          parents: [],
+          author: who,
+          committer: who,
+          message: "over the old tree\n",
+        });
+      };
+      const result = await gc({ history: b.history, files, cruftPacks, expireReflogs: false });
+      expect(fired).toBe(true);
+      expect(result.removedObjects).toBe(0);
+      expect(await readable(files, [young, tree, blob])).toEqual(all([young, tree, blob]));
+    });
+
   it("t6501-freshen-objects: an old pack whose object is written again after the repack listed it is not removed", async () => {
     const { dir, files, b } = await repository();
     await commit(b, "main", "a.txt", "a\n");
