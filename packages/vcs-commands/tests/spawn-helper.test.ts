@@ -58,12 +58,7 @@ describeHelper("spawn helper", () => {
     ["a missing directory", "true", [], { cwd: join(dir, "missing") }],
     // Node kills a child once a stream reads past maxBuffer; a child that exits first races with
     // that kill (its status or SIGTERM), so these children keep running after their output
-    [
-      "output past maxBuffer",
-      "sh",
-      ["-c", "printf 0123456789abcdef; sleep 5"],
-      { maxBuffer: 10 },
-    ],
+    ["output past maxBuffer", "sh", ["-c", "printf 0123456789abcdef; sleep 5"], { maxBuffer: 10 }],
     [
       "stderr past maxBuffer, killSignal",
       "sh",
