@@ -35,6 +35,8 @@ const original = {
 interface Channel {
   requests: number;
   responses: number;
+  /** Which helper runs the calls */
+  kind: "python" | "node";
   /** Set once the helper is gone: every later call runs as before */
   dead?: boolean;
 }
@@ -101,7 +103,7 @@ async function startHelper(kind: "python" | "node"): Promise<Channel | null> {
     const responses = openSync(responsesPath, "r");
     // Both ends are open: the names are no longer needed.
     rmSync(dir, { recursive: true, force: true });
-    return { requests, responses };
+    return { requests, responses, kind };
   } catch {
     if (dir) rmSync(dir, { recursive: true, force: true });
     return null;
@@ -183,6 +185,9 @@ function install(channel: Channel): void {
     if (channel.dead) return undefined;
     const stdio = plainStdio(options.stdio);
     if (!stdio || stdio[0] === "inherit") return undefined;
+    // Node's spawnSync puts one maxBuffer on every piped stream, so the Node helper cannot leave an
+    // inherited one unlimited and still kill the child when another passes the limit
+    if (channel.kind === "node" && stdio.includes("inherit")) return undefined;
     if (UNSUPPORTED.some((k) => options[k] !== undefined)) return undefined;
     if (!plainCall(file, args, options)) return undefined;
     const input = options.input;
@@ -200,7 +205,9 @@ function install(channel: Channel): void {
     }
     forwarded.cwd = options.cwd ?? process.cwd();
     forwarded.env = options.env ?? process.env;
+    // an inherited stream is piped here and relayed by the caller; Node puts no maxBuffer on it
     forwarded.stdio = stdio.map((s) => (s === "inherit" ? "pipe" : s));
+    forwarded.inherited = stdio.map((s) => s === "inherit");
     const header = Buffer.from(
       JSON.stringify({
         file,

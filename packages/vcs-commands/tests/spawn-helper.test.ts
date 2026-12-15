@@ -56,7 +56,15 @@ describeHelper("spawn helper", () => {
     ["a child killed by a signal", "sh", ["-c", "kill -9 $$"], {}],
     ["a program that is no executable", "/etc/hostname", [], {}],
     ["a missing directory", "true", [], { cwd: join(dir, "missing") }],
-    ["output past maxBuffer", "sh", ["-c", "printf 0123456789abcdef"], { maxBuffer: 10 }],
+    // Node kills a child once a stream reads past maxBuffer; a child that exits first races with
+    // that kill (its status or SIGTERM), so these children keep running after their output
+    ["output past maxBuffer", "sh", ["-c", "printf 0123456789abcdef; sleep 5"], { maxBuffer: 10 }],
+    [
+      "stderr past maxBuffer, killSignal",
+      "sh",
+      ["-c", "printf 0123456789abcdef >&2; sleep 5"],
+      { maxBuffer: 10, killSignal: "SIGKILL" },
+    ],
     ["a shell given by name", "echo $0", [], { shell: "/bin/sh" }],
   ];
 
@@ -151,5 +159,62 @@ describeHelper("spawn helper, calls it cannot run as Node does", () => {
     expect(
       patched.spawnSync("pwd", null as unknown as string[], { cwd: dir }).stdout.toString(),
     ).toBe(`${dir}\n`);
+  });
+});
+
+// Review of #938: the cases Node's loop covers beyond its pipes (statewalker/webrun-vcs#928)
+describeHelper("spawn helper, as Node's loop", () => {
+  const original = (globalThis as unknown as Record<symbol, typeof childProcess>)[
+    Symbol.for("vcs-commands.spawn-helper.originals")
+  ];
+  const same = (options: childProcess.SpawnSyncOptions, file: string, args: string[]) =>
+    expect(plain(patched.spawnSync(file, args, options))).toEqual(
+      plain(original.spawnSync(file, args, options)),
+    );
+
+  it("times out a child with no pipes, or one that closed its own", () => {
+    const start = Date.now();
+    same({ stdio: "ignore", timeout: 300 }, "sleep", ["3"]);
+    same({ timeout: 300 }, "sh", ["-c", "exec >&- 2>&-; sleep 3"]);
+    // both children were killed at the timeout, neither ran its 3 s (two runs each)
+    expect(Date.now() - start).toBeLessThan(5000);
+  });
+
+  it("reports EPIPE when the child does not read all of its input", () => {
+    const input = Buffer.alloc(5 * 1024 * 1024, 97);
+    same({ input }, "head", ["-c", "1"]);
+    same({ input }, "sh", ["-c", "exit 0"]);
+  });
+
+  it("puts no maxBuffer on an inherited stream", () => {
+    same({ stdio: ["pipe", "inherit", "pipe"], maxBuffer: 100 }, "sh", [
+      "-c",
+      "printf '%2000s' ''; echo done >&2",
+    ]);
+    same({ stdio: ["pipe", "pipe", "inherit"], maxBuffer: 100 }, "sh", [
+      "-c",
+      "printf '%200s\\n' '' >&2; echo done",
+    ]);
+  });
+
+  it("kills the child once a piped stream passes maxBuffer beside an inherited one", () => {
+    const options: childProcess.SpawnSyncOptions = {
+      stdio: ["pipe", "pipe", "inherit"],
+      maxBuffer: 100,
+      timeout: 20000,
+    };
+    const args = ["-c", "yes | head -c 300000; sleep 5"];
+    const start = Date.now();
+    const outcome = (r: ReturnType<typeof childProcess.spawnSync>) => ({
+      status: r.status,
+      signal: r.signal,
+      error: (r.error as NodeJS.ErrnoException | undefined)?.code,
+      cut: (r.stdout?.length ?? 0) < 300000,
+    });
+    expect(outcome(patched.spawnSync("sh", args, options))).toEqual(
+      outcome(original.spawnSync("sh", args, options)),
+    );
+    // both children were killed at the overflow, neither slept its 5 s
+    expect(Date.now() - start).toBeLessThan(8000);
   });
 });

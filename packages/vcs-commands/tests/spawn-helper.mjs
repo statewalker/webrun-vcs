@@ -42,6 +42,8 @@ for (;;) {
   const header = JSON.parse(readExactly(size.readUInt32LE(0)).toString("utf8"));
   const options = { ...header.options };
   if (header.inputLength >= 0) options.input = readExactly(header.inputLength) ?? Buffer.alloc(0);
+  // the setup sends no call with an inherited stream here
+  delete options.inherited;
   let run;
   try {
     run = spawnSync(header.file, header.args, options);
