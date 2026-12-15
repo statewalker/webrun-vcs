@@ -98,18 +98,6 @@ jobs:
         if: steps.needs.outputs.test == 'true'
         run: pnpm --filter "@statewalker/vcs-commands..." run build
 
-      - name: "TEMP A/B: spawn helper on the same runner"
-        if: steps.needs.outputs.test == 'true' && matrix.shard == 1
-        run: |
-          F="tests/proc-receive-native.test.ts tests/checkout-recurse-submodules-native.test.ts tests/fast-import-t9300-native.test.ts tests/merge-dir-renames-native.test.ts tests/bisect-native.test.ts tests/checkout-malicious-paths-native.test.ts tests/attributes-eol-native.test.ts tests/checkout-paths-native.test.ts tests/apply-native.test.ts tests/hooks-ref-transaction-native.test.ts tests/rebase-interactive-native.test.ts tests/merge-command-jgit-native.test.ts tests/log-output-native.test.ts tests/git-duplex-adapters.test.ts tests/serve-filter-native.test.ts tests/notes-native.test.ts tests/cherry-pick-flags-native.test.ts tests/status-stash-native.test.ts tests/merge-dirty-fuzz-native.test.ts tests/packed-big-blob-native.test.ts tests/repack-native.test.ts tests/rebase-merges-native.test.ts tests/diff-output-native.test.ts tests/blame-moves-copies-native.test.ts tests/partial-clone-lazy-native.test.ts tests/archive-native.test.ts tests/receive-limits-native.test.ts tests/sparse-checkout-native.test.ts tests/status-gaps-native.test.ts tests/diff-selection-native.test.ts tests/push-signed-native.test.ts tests/merge-virtual-base-native.test.ts tests/merge-log-native.test.ts tests/revision-syntax-native.test.ts tests/rebase-onto-fork-point-native.test.ts tests/hooks-pick-edit-native.test.ts tests/push-flags-native.test.ts tests/verify-signatures-native.test.ts tests/attributes-checkout-native.test.ts tests/gc-native-twins.test.ts tests/rebase-command-jgit-native.test.ts tests/cherry-pick-revert-gpg-native.test.ts tests/submodule-update-native.test.ts tests/fetch-flags-native.test.ts tests/merge-fuzz-native.test.ts tests/dircache-checkout-jgit-native.test.ts tests/maintenance-native.test.ts tests/status-color-native.test.ts tests/config-write-native.test.ts"
-          for h in 0 python; do
-            (cd packages/vcs-commands && VCS_TEST_SPAWN_HELPER=$h pnpm exec vitest run $F --reporter=dot --reporter=json --outputFile.json="$RUNNER_TEMP/ab-$h.json" > /dev/null 2>&1 || true)
-            echo "### helper=$h" >> "$GITHUB_STEP_SUMMARY"
-            node scripts/test-durations.mjs "$RUNNER_TEMP/ab-$h.json" --root="$PWD/packages/vcs-commands" --top=60 >> "$GITHUB_STEP_SUMMARY"
-            node scripts/test-durations.mjs "$RUNNER_TEMP/ab-$h.json" --root="$PWD/packages/vcs-commands" --top=0
-          done
-          nproc; free -g; git --version; python3 --version
-
       # The JSON report gives each file's duration (statewalker/webrun-vcs#880): written into
       # this job's summary and uploaded; the test-durations job merges the four shards.
       - name: Test (shard ${{ matrix.shard }}/4)
