@@ -15,6 +15,8 @@ export * from "./index-extensions.js";
 export * from "./index-file.js";
 // Index format (DIRC parsing/serialization)
 export * from "./index-format.js";
+// Write listeners: the paths each write changed
+export * from "./index-write-listeners.js";
 // In-memory cache-tree of the database staging stores
 export * from "./read-tree-overlay.js";
 // Sparse index (sdir): expanded on read, collapsed on write

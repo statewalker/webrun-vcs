@@ -68,9 +68,13 @@ export interface FilesStagingStore extends StagingBlobStore {
    * Remove temporaries (`tmp_obj_*`, at the top level and in fan-out
    * directories) older than `olderThanMs`, left by a crash, as `git prune` does.
    * Files whose age the FilesApi does not report are kept. Returns how many
-   * were removed.
+   * were removed. `fanout` gives the fan-out directories' files from a listing already made
+   * (gc's run listing, keys `ab` + name): only the top level is listed then.
    */
-  sweepStaged(olderThanMs: number): Promise<number>;
+  sweepStaged(
+    olderThanMs: number,
+    fanout?: AsyncIterable<{ key: string; lastModified?: number }>,
+  ): Promise<number>;
   /**
    * Whether a write of the object can be skipped: the loose file exists and this call renewed
    * its mtime (`FilesApi.touch`, as git on every write), or, where it cannot be touched, it
@@ -296,25 +300,27 @@ export function filesStagingStore(
       for (const name of names.sort()) yield fanout + name;
     },
 
-    async sweepStaged(olderThanMs) {
+    async sweepStaged(olderThanMs, fanout) {
       if ((await files.stats(objectsDir))?.kind !== "directory") return 0;
       const cutoff = Date.now() - olderThanMs;
       const stale: string[] = [];
+      // An unknown age is never stale: the file may be a write in flight.
+      const isStale = (name: string, lastModified: number | undefined) =>
+        name.startsWith(TMP_PREFIX) && lastModified !== undefined && lastModified < cutoff;
       const scan = async (dir: string, descend: boolean) => {
         for await (const info of files.list(dir)) {
           if (info.kind === "directory") {
             if (descend && FANOUT.test(info.name)) await scan(info.path, false);
-          } else if (
-            info.name.startsWith(TMP_PREFIX) &&
-            // An unknown age is never stale: the file may be a write in flight.
-            info.lastModified !== undefined &&
-            info.lastModified < cutoff
-          ) {
+          } else if (isStale(info.name, info.lastModified)) {
             stale.push(info.path);
           }
         }
       };
-      await scan(objectsDir, true);
+      await scan(objectsDir, !fanout);
+      if (fanout)
+        for await (const { key, lastModified } of fanout)
+          if (FANOUT.test(key.slice(0, 2)) && isStale(key.slice(2), lastModified))
+            stale.push(joinPath(objectsDir, key.slice(0, 2), key.slice(2)));
       let removed = 0;
       for (const path of stale) if (await files.remove(path)) removed++;
       return removed;

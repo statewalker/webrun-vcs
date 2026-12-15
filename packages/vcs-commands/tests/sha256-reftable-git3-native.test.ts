@@ -374,7 +374,7 @@ describe.skipIf(!git3)("SHA-256 reftable repositories (git 3.0 oracle)", () => {
 
   it("a SHA-1 table in a SHA-256 stack is refused, as git's 'corrupt reftable file'", async () => {
     const sha1 = join(root, "sha1");
-    g(root, ["init", "-q", "-b", "main", "sha1"]);
+    g(root, ["init", "-q", "-b", "main", "--object-format=sha1", "sha1"]);
     const repo = join(root, "repo");
     nativeInit(repo);
     commit(repo, "one", 1);

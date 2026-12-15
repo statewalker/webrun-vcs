@@ -18,6 +18,9 @@ import {
   crlfToWorktree,
   DEFAULT_EOL_SETTINGS,
   eolStatsAscii,
+  type FilterDriver,
+  FilterDriverError,
+  FilterDriverRunError,
   GitContentFilter,
   identToGit,
   identToWorktree,
@@ -324,5 +327,102 @@ describe("attributes: a path ending in a slash", () => {
     expect((await r.get("src/", ["dir"])).get("dir")).toBe(true);
     expect((await r.get("src", ["dir"])).get("dir")).toBe(undefined);
     expect((await r.get("foo/src/", ["dir"])).get("dir")).toBe(true);
+  });
+});
+
+describe("GitContentFilter: a streamed smudge (FilterDriver.smudgeStream)", () => {
+  const stores = { blobs: {} as Blobs, trees: {} as Trees };
+  const collect = async (out: Uint8Array | { stream: AsyncIterable<Uint8Array> }) => {
+    if (out instanceof Uint8Array) return dec(out);
+    let text = "";
+    for await (const chunk of out.stream) text += dec(chunk);
+    return text;
+  };
+  async function conversion(
+    driver: FilterDriver,
+    config: Record<string, unknown> = {},
+    warnings: string[] = [],
+  ) {
+    const worktree = createMemoryWorktree(stores);
+    const filter = new GitContentFilter({
+      worktree,
+      config,
+      drivers: { up: driver },
+      onWarning: (m) => warnings.push(m),
+    });
+    await worktree.writeContent(".gitattributes", enc("*.txt filter=up\n"), { raw: true });
+    return filter.checkout("a.txt");
+  }
+  const upper = async function* (content: Uint8Array) {
+    for (const ch of dec(content)) yield enc(ch.toUpperCase());
+  };
+
+  it("hands the driver's stream on, after ident and eol, with its size", async () => {
+    const seen: string[] = [];
+    const conv = await conversion(
+      {
+        smudge: async () => enc("whole"),
+        smudgeStream: async (content, context) => {
+          seen.push(`${context.path} ${JSON.stringify(dec(content))}`);
+          return { size: content.length, stream: upper(content) };
+        },
+      },
+      { "core.autocrlf": "true" },
+    );
+    const out = await conv?.applyStream?.(enc("ab\n"));
+    expect(out).not.toBeInstanceOf(Uint8Array);
+    expect((out as { size?: number }).size).toBe(4);
+    expect(await collect(out as Uint8Array)).toBe("AB\r\n");
+    expect(seen).toEqual(['a.txt "ab\\r\\n"']);
+    // apply still runs the whole-buffer smudge
+    expect(dec((await conv?.apply(enc("ab\n"))) as Uint8Array)).toBe("whole");
+  });
+
+  it("a driver declining (undefined) is smudged whole; one without smudgeStream has no applyStream", async () => {
+    const declining = await conversion({
+      smudge: async (content) => enc(dec(content).toUpperCase()),
+      smudgeStream: async () => undefined,
+    });
+    expect(dec((await declining?.applyStream?.(enc("ab"))) as Uint8Array)).toBe("AB");
+    const plain = await conversion({ smudge: async (content) => content });
+    expect(plain?.applyStream).toBeUndefined();
+    // an empty smudge command turns the direction off
+    const off = await conversion(
+      { smudgeStream: async (c) => ({ stream: upper(c) }) },
+      { "filter.up.smudge": "" },
+    );
+    expect(dec((await off?.applyStream?.(enc("ab"))) as Uint8Array)).toBe("ab");
+  });
+
+  it("a throw before the stream: the content unfiltered, or a required driver's death", async () => {
+    const warnings: string[] = [];
+    const failing: FilterDriver = {
+      smudgeStream: async () => {
+        throw new FilterDriverRunError(["external filter 'up' failed 3"]);
+      },
+    };
+    const conv = await conversion(failing, { "filter.up.smudge": "up" }, warnings);
+    expect(dec((await conv?.applyStream?.(enc("ab"))) as Uint8Array)).toBe("ab");
+    expect(warnings).toEqual([
+      "error: external filter 'up' failed 3",
+      "error: external filter 'up' failed",
+    ]);
+    const required = await conversion({ ...failing, required: true });
+    await expect(required?.applyStream?.(enc("ab"))).rejects.toThrow(
+      new FilterDriverError("a.txt: smudge filter up failed"),
+    );
+  });
+
+  it("a throw while the stream is read is the driver's failure", async () => {
+    const conv = await conversion({
+      smudgeStream: async () => ({
+        stream: (async function* () {
+          yield enc("A");
+          throw new Error("gone");
+        })(),
+      }),
+    });
+    const out = await conv?.applyStream?.(enc("ab"));
+    await expect(collect(out as Uint8Array)).rejects.toThrow("a.txt: smudge filter up failed");
   });
 });

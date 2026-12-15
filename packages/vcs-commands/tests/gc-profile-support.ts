@@ -17,6 +17,9 @@ export function totalCalls(counts: CallCounts): number {
   return Object.values(counts).reduce((a, b) => a + b, 0);
 }
 
+/** With `GC_PROFILE_CALLERS=<method>`: that method's calls per calling site. */
+export const callSites = new Map<string, number>();
+
 const COUNTED = new Set([
   "read",
   "write",
@@ -27,6 +30,7 @@ const COUNTED = new Set([
   "exists",
   "move",
   "copy",
+  "rmdir",
 ]);
 
 /**
@@ -46,6 +50,22 @@ export function countedFiles(files: FilesApi, counts: CallCounts, delayMs = 0): 
       const name = String(key);
       const fn = value as (...a: unknown[]) => unknown;
       if (!COUNTED.has(name)) return fn.bind(target);
+      if (name === process.env.GC_PROFILE_CALLERS) {
+        // GC_PROFILE_CALLERS=<method>: count that method's calls per calling site too
+        const site = (new Error().stack ?? "")
+          .split("\n")
+          .slice(2)
+          .filter((l) => /packages\/vcs-[a-z-]+\/src\//.test(l) && !/files-api|shared-perm/.test(l))
+          .slice(0, 2)
+          .map((l) =>
+            l
+              .trim()
+              .replace(/^at /, "")
+              .replace(/\(?file:\/\/\S*packages\//, "("),
+          )
+          .join(" <- ");
+        callSites.set(site ?? "?", (callSites.get(site ?? "?") ?? 0) + 1);
+      }
       if (name === "read" || name === "list") {
         return (...args: unknown[]) => {
           counts[name] = (counts[name] ?? 0) + 1;

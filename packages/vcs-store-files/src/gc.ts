@@ -22,6 +22,7 @@ import { assertAlternatesReadable } from "./alternates/index.js";
 import { readCommitGraphSettings, writeCommitGraph } from "./commit-graph.js";
 import { objectLinks, recentPackedObjects } from "./cruft-pack.js";
 import { withLooseObjectCache } from "./gc-object-cache.js";
+import { lstatCachedFiles } from "./lstat-cached-files.js";
 import { looseFileNamePattern, objectIdPattern, packFilePattern } from "./object-names.js";
 import { configBool, parseConfigSize } from "./pack/delta-base-cache-limit.js";
 import { promisorExclusions } from "./promisor-objects.js";
@@ -355,7 +356,7 @@ export async function gc(options: GcOptions): Promise<GcResult> {
   // the walks read no absent object of a partial clone (git's fetch_if_missing = 0): they
   // read through the store's view without lazy fetch, not a store-wide switch
   const direct = objectsWithoutLazyFetch((options.objects ?? history.objects) as GitObjects);
-  if (dryRun) return collect({ ...options, objects: direct });
+  if (dryRun) return collect({ ...options, files: lstatCachedFiles(files), objects: direct });
   const lock = await acquireGcLock(files, gitDir, {
     ...(options.force ? { force: true } : {}),
     ...(options.environment ? { environment: options.environment } : {}),
@@ -377,7 +378,9 @@ export async function gc(options: GcOptions): Promise<GcResult> {
     };
   }
   try {
-    return await collect({ ...options, objects: direct });
+    // one lstat-cache view for the run: the objects directory's components are checked for
+    // links once, not on each of thousands of loose reads and unlinks (statewalker/webrun-vcs#908)
+    return await collect({ ...options, files: lstatCachedFiles(files), objects: direct });
   } finally {
     await lock.release();
   }
@@ -398,7 +401,10 @@ async function collect(options: GcOptions): Promise<GcResult> {
   const storeObjects = (options.objects ?? history.objects) as GitObjects;
   const packs = options.packs ?? history.packs;
   const objectsDir = joinPath(gitDir, "objects");
-  const looseStorage = new FileRawStorage(files, objectsDir);
+  // listed once for the run (statewalker/webrun-vcs#908): the counts before and after, the
+  // repack, the cruft pack, prune-packed and the prune read this listing, kept up to date with
+  // gc's own writes and removes
+  const looseStorage = new FileRawStorage(files, objectsDir).withCachedListing();
   const warnings: string[] = [];
 
   // preciousObjects: as git gc, refs are packed, but nothing is repacked or pruned. A partial
@@ -666,7 +672,9 @@ async function collect(options: GcOptions): Promise<GcResult> {
       for (const o of await walkReachable()) kept.add(o.id);
     const expiredLoose: string[] = [];
     const recent: string[] = [];
+    const listed = new Set<string>();
     for await (const { key, lastModified } of looseStorage.entries()) {
+      listed.add(key);
       if (!OBJECT_ID.test(key) || kept.has(key)) continue;
       // written, renewed or found fresh by the unpack step: its pack was young
       if (loosened.has(key)) {
@@ -687,6 +695,13 @@ async function collect(options: GcOptions): Promise<GcResult> {
       }
       expiredLoose.push(key);
     }
+    // git's prune lists the loose objects when it runs: an object written while this gc ran
+    // (a commit over an old tree, its ref not moved yet) is in no run listing but must seed the
+    // recent walk, so the directories are listed again before anything expired goes
+    // (statewalker/webrun-vcs#908; only then: the earlier steps keep the one listing)
+    if (expiredLoose.length > 0 && pruneExpireMs > 0 && !dryRun)
+      for await (const { key } of new FileRawStorage(files, objectsDir).entries())
+        if (!listed.has(key) && OBJECT_ID.test(key) && !kept.has(key)) recent.push(key);
     const shallow = (await history.refs.getShallow?.().catch(() => [])) ?? [];
     if ((expiredLoose.length > 0 || shallow.length > 0) && pruneExpireMs > 0 && packs) {
       // add_unseen_recent_objects_to_traversal: recent packed objects seed the walk too
@@ -749,7 +764,10 @@ async function collect(options: GcOptions): Promise<GcResult> {
     // temporaries and orphaned packs
     if (!dryRun) {
       const packDir = joinPath(objectsDir, "pack");
-      removedTemporaries += await filesStagingStore(files, objectsDir).sweepStaged(tmpExpiryMs);
+      removedTemporaries += await filesStagingStore(files, objectsDir).sweepStaged(
+        tmpExpiryMs,
+        looseStorage.entries(),
+      );
       // prune's remove_temporary_files: the objects directory's `tmp_*` files, then the pack's
       removedTemporaries += (await sweepPackTemporaries(files, objectsDir, tmpExpiryMs)).length;
       removedTemporaries += (await sweepPackTemporaries(files, packDir, tmpExpiryMs)).length;
@@ -772,10 +790,9 @@ async function collect(options: GcOptions): Promise<GcResult> {
   // --auto: git's warning when the prune left too many loose objects
   if (options.auto && !dryRun && gcSettings.gcAuto > 0) {
     let inSeventeen = 0;
-    const fan = joinPath(objectsDir, "17");
-    if ((await files.stats(fan))?.kind === "directory")
-      for await (const e of files.list(fan))
-        if (looseFileNamePattern(format.objectFormat).test(e.name)) inSeventeen++;
+    // objects/17 as the run's listing has it after the prune
+    for await (const key of looseStorage.keysWithPrefix("17"))
+      if (looseFileNamePattern(format.objectFormat).test(key.slice(2))) inSeventeen++;
     if (inSeventeen > Math.ceil(gcSettings.gcAuto / 256))
       warnings.push(
         "warning: There are too many unreachable loose objects; run 'git prune' to remove them.",
@@ -894,7 +911,7 @@ async function storageCount(
   const packDir = joinPath(objectsDir, "pack");
   if ((await files.stats(packDir))?.kind === "directory")
     for await (const e of files.list(packDir))
-      if (e.kind === "file") bytes += (await files.stats(e.path))?.size ?? 0;
+      if (e.kind === "file") bytes += e.size ?? (await files.stats(e.path))?.size ?? 0;
   return { objects: ids.size, bytes };
 }
 
