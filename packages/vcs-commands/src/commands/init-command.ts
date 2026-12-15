@@ -12,6 +12,7 @@ import {
   createGitFilesHistoryFromFiles,
   createWorkingCopyConfig,
   FileStagingStore,
+  type GitWorkingCopyConfig,
   HostPaths,
   hostPathOf,
   hostRootOf,
@@ -453,6 +454,9 @@ export class InitCommand {
     // one it stays in memory.
     let history: History;
     let staging: Staging;
+    // the repository's configuration on files (`<gitDir>/config`), read and written as the
+    // files backend's working copy does it; none in memory
+    let repositoryConfig: GitWorkingCopyConfig | undefined;
     let resultGitDir = gitDir;
     // re-init from a linked worktree: its administrative directory (the common one gets
     // the templates, config, objects and refs)
@@ -629,6 +633,16 @@ export class InitCommand {
         });
       history = await open(fresh);
       await history.initialize();
+      // what commands configure (a clone's remote, `git remote add`, `git config`) goes to
+      // the file, so a reopened repository and native git see it (statewalker/webrun-vcs#866)
+      repositoryConfig = await createWorkingCopyConfig(
+        configFilesApiOf(sharedFiles),
+        dir,
+        undefined,
+        {
+          ...(this.environment ? { environment: this.environment } : {}),
+        },
+      );
       // files_ref_store_create_on_disk: refs (adjusted even when it exists), refs/heads and
       // refs/tags made where missing
       if (!fresh && (await readRepositoryFormat(repoFiles, dir)).refStorage === "files") {
@@ -731,9 +745,10 @@ export class InitCommand {
       staging: staging as unknown as Staging,
       worktree: worktree as unknown as Worktree,
       stash: {} as never, // Stash not available for newly init'd repos
-      // Config not set for newly init'd repos; the host's environment, when given, is read
-      // from it by the commands (identities, dates)
-      config: (this.environment ? { environment: this.environment } : {}) as never,
+      // The repository's file over a FilesApi; in memory a plain bag, the host's environment,
+      // when given, read from it by the commands (identities, dates)
+      config: (repositoryConfig ??
+        (this.environment ? { environment: this.environment } : {})) as never,
       checkout,
       async getHead() {
         const ref = await history.refs.resolve("HEAD");
