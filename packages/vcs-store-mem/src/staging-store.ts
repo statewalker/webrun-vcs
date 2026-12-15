@@ -14,6 +14,8 @@ import type {
 import {
   dropFileReplacedByDirectory,
   EntriesAsRead,
+  type IndexWriteListener,
+  IndexWriteListeners,
   keepMatchingEntries,
   keepMatchingMode,
   MergeStage,
@@ -291,6 +293,7 @@ export class MemoryStagingStore implements Staging {
   async read(): Promise<void> {
     // nothing to load; the entries are now as read
     this.asRead.remember(this._entries);
+    this.writeListeners.remember(this._entries);
   }
 
   async write(): Promise<void> {
@@ -300,6 +303,14 @@ export class MemoryStagingStore implements Staging {
     );
     this.asRead.remember(this._entries);
     this.updateTime = Date.now();
+    await this.writeListeners.tell(this._entries);
+  }
+
+  /** Told after each `write()` (see `Staging.addWriteListener`). */
+  private readonly writeListeners = new IndexWriteListeners();
+
+  addWriteListener(listener: IndexWriteListener): () => void {
+    return this.writeListeners.add(listener, () => this._entries);
   }
 
   /**

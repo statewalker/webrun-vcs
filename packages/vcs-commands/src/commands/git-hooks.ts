@@ -33,6 +33,7 @@ import {
   withReadOnlyObjectFiles,
   withSharedPerm,
 } from "@statewalker/vcs-utils/files";
+import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import {
   expandUserPath,
   type GitHostEnvironment,
@@ -1762,15 +1763,20 @@ export async function sequencerPostCommit(hooks: HookSession): Promise<void> {
  */
 export function refTransactionHookOf(
   hooks: HookSession,
-  /** How the hook runs beyond its state and stdin (the receive side: GIT_DIR, no prefix) */
-  runOptions: Pick<HookCallOptions, "env" | "prefix"> = {},
+  /**
+   * How the hook runs beyond its state and stdin (the receive side: GIT_DIR, no prefix), and
+   * the repository's object format, whose null id stands for a missing side (64 zeros in a
+   * SHA-256 repository, even for an update with no id at all: a deletion of a missing ref)
+   */
+  runOptions: Pick<HookCallOptions, "env" | "prefix"> & { objectFormat?: ObjectFormat } = {},
 ): RefTransactionHook {
+  const { objectFormat, ...callOptions } = runOptions;
   return async (state, updates, context) => {
     const legacy = hooks.compatibility === "2.43";
     if (context?.only && context.only !== hooks.compatibility) return true;
     if (state === "preparing" && legacy) return true;
     const lineOf = (u: RefTransactionUpdate, name: string) => {
-      const zero = nullIdLike(u.new ?? u.old ?? undefined);
+      const zero = objectFormat?.nullId ?? nullIdLike(u.new ?? u.old ?? undefined);
       const next = u.newTarget !== undefined ? `ref:${u.newTarget}` : (u.new ?? zero);
       return `${u.old ?? zero} ${next} ${name}\n`;
     };
@@ -1792,7 +1798,7 @@ export function refTransactionHookOf(
       lines = updates.map((u) => lineOf(u, u.name));
     }
     const result = await hooks.run("reference-transaction", {
-      ...runOptions,
+      ...callOptions,
       args: [state],
       stdin: lines.join(""),
     });

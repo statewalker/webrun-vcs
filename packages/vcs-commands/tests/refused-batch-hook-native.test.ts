@@ -304,38 +304,42 @@ for (const git of gits) {
     });
     afterEach(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
-    for (const [label, steps] of Object.entries(CASES)) {
-      it(`update-ref --stdin: ${label}`, async () => {
-        const twins = new RefTwins(root, git, "files");
-        const ids = twins.objects();
-        setup(twins, ids);
-        twins.split();
-        const command = (s: Step) =>
-          s.kind === "delete"
-            ? `delete ${s.name}${s.old ? ` ${ids[s.old]}` : ""}`
-            : s.kind === "create"
-              ? `create ${s.name} ${ids[s.value as keyof Ids]}`
-              : `update ${s.name} ${ids[s.value as keyof Ids]}${s.old ? ` ${ids[s.old]}` : ""}`;
-        const line = (s: Step) => `${s.noDeref ? "option no-deref\n" : ""}${command(s)}`;
-        const input = `start\n${steps.map(line).join("\n")}\nprepare\ncommit\n`;
-        const theirs = twins.run(twins.theirs, ["update-ref", "--stdin"], input);
-        const refs = await twins.oursRefs();
-        const ours = await refs.batch(
-          steps.map((s) => ({
-            name: s.name,
-            new: s.kind === "delete" ? null : ids[s.value as keyof Ids],
-            ...(s.old ? { old: ids[s.old] } : {}),
-            ...(s.noDeref ? { noDeref: true } : {}),
-          })),
-        );
-        expect(theirs.status, theirs.stderr).toBe(128);
-        expect(ours.ok).toBe(false);
-        expect(twins.ourHookLog).toEqual(twins.theirHookLog());
-        expect(twins.packedRefs(twins.ours)).toBe(twins.packedRefs(twins.theirs));
-        // (git leaves the directory of a refused lock behind, `refs/heads/p/`: refs compared)
-        expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
-      });
-    }
+    // the git on PATH defaults to SHA-1 (git 3.0 to SHA-256): its twins run in a SHA-256
+    // repository too, where a missing side is 64 zeros (statewalker/webrun-vcs#906)
+    const hashes = git === PATH_GIT ? ([undefined, "sha256"] as const) : ([undefined] as const);
+    for (const [label, steps] of Object.entries(CASES))
+      for (const hash of hashes) {
+        it(`update-ref --stdin: ${label}${hash ? ` (${hash})` : ""}`, async () => {
+          const twins = new RefTwins(root, git, "files", hash ? { objectFormat: hash } : {});
+          const ids = twins.objects();
+          setup(twins, ids);
+          twins.split();
+          const command = (s: Step) =>
+            s.kind === "delete"
+              ? `delete ${s.name}${s.old ? ` ${ids[s.old]}` : ""}`
+              : s.kind === "create"
+                ? `create ${s.name} ${ids[s.value as keyof Ids]}`
+                : `update ${s.name} ${ids[s.value as keyof Ids]}${s.old ? ` ${ids[s.old]}` : ""}`;
+          const line = (s: Step) => `${s.noDeref ? "option no-deref\n" : ""}${command(s)}`;
+          const input = `start\n${steps.map(line).join("\n")}\nprepare\ncommit\n`;
+          const theirs = twins.run(twins.theirs, ["update-ref", "--stdin"], input);
+          const refs = await twins.oursRefs();
+          const ours = await refs.batch(
+            steps.map((s) => ({
+              name: s.name,
+              new: s.kind === "delete" ? null : ids[s.value as keyof Ids],
+              ...(s.old ? { old: ids[s.old] } : {}),
+              ...(s.noDeref ? { noDeref: true } : {}),
+            })),
+          );
+          expect(theirs.status, theirs.stderr).toBe(128);
+          expect(ours.ok).toBe(false);
+          expect(twins.ourHookLog).toEqual(twins.theirHookLog());
+          expect(twins.packedRefs(twins.ours)).toBe(twins.packedRefs(twins.theirs));
+          // (git leaves the directory of a refused lock behind, `refs/heads/p/`: refs compared)
+          expect(twins.listing(twins.ours)).toBe(twins.listing(twins.theirs));
+        });
+      }
 
     for (const [label, { lock, steps }] of Object.entries(LOCK_CASES)) {
       it(`update-ref --stdin: ${label}`, async () => {

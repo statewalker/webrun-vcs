@@ -12,16 +12,46 @@
  *
  * Listeners run synchronously after the write has completed; one that throws does not keep
  * the others from hearing the event, and never fails the write.
+ *
+ * Nothing is observed while no listener is registered: the registry connects to the stores
+ * (`connectRepositoryListeners`) when its first listener is added and disconnects when the
+ * last is removed, so a working copy nobody listens to reads no ref around its writes and
+ * keeps no snapshot of its index.
  */
 
-/** The refs changed: one committed ref transaction (or a ref store write) */
-export interface RefsChangedEvent {
-  readonly type: "refs-changed";
+import type { TreeChange } from "@statewalker/vcs-core";
+import type { RefValueChange } from "./observe-ref-writes.js";
+
+/**
+ * One ref a write changed (see `RefValueChange`): its old and new values, and the paths
+ * between the trees they peel to.
+ */
+export interface RefChange extends RefValueChange {
+  /**
+   * The paths that differ between the trees the old and the new value peel to (through
+   * annotated tags and commits; a value that peels to no tree, or none, counts as the empty
+   * tree), as vcs-core's `diffTrees` gives them: nothing is read until it is iterated.
+   */
+  diff(): AsyncGenerator<TreeChange>;
 }
 
-/** The index file was written */
+/**
+ * The refs changed: one committed ref transaction (or a ref store write), with each ref whose
+ * value changed in name order (a write through a symbolic ref names both: `HEAD` and its
+ * branch).
+ */
+export interface RefsChangedEvent {
+  readonly type: "refs-changed";
+  readonly updates: readonly RefChange[];
+}
+
+/**
+ * The index was written, with the paths whose entries changed (see `IndexWrite`: stat data
+ * alone changes no path, so a refresh may tell none).
+ */
 export interface IndexChangedEvent {
   readonly type: "index-changed";
+  readonly paths: readonly string[];
 }
 
 /** The configuration was written (a save, or `git config`) */
@@ -56,15 +86,45 @@ export type RemoveListener = () => void;
 /** A working copy's listener registry (see the module's documentation). */
 export class RepositoryListeners {
   private readonly listeners = new Set<RepositoryListener>();
+  /** Connects to the stores; set by `connectRepositoryListeners` */
+  private connector?: () => () => void;
+  /** Disconnects from the stores while connected */
+  private disconnect?: () => void;
 
   /** Hears every event. */
   addListener(listener: RepositoryListener): RemoveListener {
     // a function added twice is told twice, removed one by one
     const entry: RepositoryListener = (event) => listener(event);
     this.listeners.add(entry);
+    if (this.listeners.size === 1 && this.connector && !this.disconnect) {
+      this.disconnect = this.connector();
+    }
     return () => {
-      this.listeners.delete(entry);
+      if (!this.listeners.delete(entry)) return;
+      if (this.listeners.size === 0) this.disconnectStores();
     };
+  }
+
+  /**
+   * Sets what connects this registry to its stores (returning what disconnects it): run now
+   * when listeners are registered, else when the first is added. Returns what removes the
+   * connector and disconnects.
+   */
+  setConnector(connector: () => () => void): () => void {
+    this.disconnectStores();
+    this.connector = connector;
+    if (this.listeners.size > 0) this.disconnect = connector();
+    return () => {
+      if (this.connector !== connector) return;
+      this.connector = undefined;
+      this.disconnectStores();
+    };
+  }
+
+  private disconnectStores(): void {
+    const disconnect = this.disconnect;
+    this.disconnect = undefined;
+    disconnect?.();
   }
 
   addRefsChangedListener(listener: RepositoryListener<RefsChangedEvent>): RemoveListener {

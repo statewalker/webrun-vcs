@@ -48,12 +48,11 @@ export function git3Binary(): string | undefined {
 
 /**
  * The environment for the git 3.0 binary: {@link nativeGitEnv} without `GIT_EXEC_PATH`
- * (the build finds its own helpers under its prefix; another version's would be wrong), and
- * with `GIT_DEFAULT_HASH=sha1`: the twins' fixtures stay SHA-1, as they were written, and
- * ours reads the same variable (`GitHostEnvironment.defaultHash`). The SHA-256 default itself
- * has its own twins (`breaking-changes-defaults-git3-native.test.ts`), which drop the variable.
+ * (the build finds its own helpers under its prefix; another version's would be wrong). Its
+ * repositories are git 3.0's own default, SHA-256 (statewalker/webrun-vcs#906): a twin
+ * whose ours side should match gives ours `breakingChanges` (or the twin's object format).
  */
 export function nativeGit3Env(home: string): Record<string, string> {
   const { GIT_EXEC_PATH: _, ...env } = nativeGitEnv(home);
-  return { ...env, GIT_DEFAULT_HASH: "sha1" };
+  return env;
 }

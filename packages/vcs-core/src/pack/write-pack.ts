@@ -19,7 +19,7 @@
  *  - a base is always written before its deltas, whatever the order of `ids`.
  */
 import { type ProgressMonitor, startProgress } from "@statewalker/vcs-utils";
-import { deflate, deflatePako } from "@statewalker/vcs-utils/compression";
+import { deflate, deflatePako, deflateSync } from "@statewalker/vcs-utils/compression";
 import {
   createDenseDeltaIndex,
   createGitDeltaIndex,
@@ -243,11 +243,8 @@ export async function* writePack(
   ids: readonly PackObjectRef[],
   options: WritePackOptions = {},
 ): AsyncGenerator<Uint8Array> {
-  const { format, ofsDelta, compress, search, onEntry, order, writeOrder } = await planPack(
-    objects,
-    ids,
-    options,
-  );
+  const { format, ofsDelta, compressBytes, compressObject, search, onEntry, order, writeOrder } =
+    await planPack(objects, ids, options);
 
   // Output goes through one buffer, hashed and yielded when full (or at a streamed object):
   // entries are mostly small, and a chunk (and a hash update) per header costs more than they do.
@@ -319,13 +316,13 @@ export async function* writePack(
       baseId = p.deltaBase.id;
       kind = deltaKind(p.deltaBase.have ? undefined : p.deltaBase, ofsDelta);
       emit(deltaHeader(kind, d.length, start, p.deltaBase.have ? undefined : p.deltaBase, baseId));
-      for await (const c of compress(once(d))) emit(c);
+      for await (const c of compressBytes(d)) emit(c);
     } else {
       const o = await objects.get(p.id);
       if (!o) throw new MissingObjectError(`object ${p.id} is missing`);
       kind = TYPE_CODE[o.type];
       emit(entryHeader(kind, o.size));
-      for await (const c of compress(sized(o, p.id))) {
+      for await (const c of compressObject(o, p.id)) {
         emit(c);
         while (full.length) yield full.shift() as Uint8Array;
       }
@@ -352,7 +349,10 @@ export async function* writePack(
 interface PackPlan {
   format: ObjectFormat;
   ofsDelta: boolean;
-  compress: (s: AsyncIterable<Uint8Array>) => AsyncIterable<Uint8Array>;
+  /** deflates a delta or other bytes held whole */
+  compressBytes: (d: Uint8Array) => AsyncIterable<Uint8Array>;
+  /** deflates an object's content (checked against its size) */
+  compressObject: (o: GitObject, id: ObjectId) => AsyncIterable<Uint8Array>;
   search: DeltaSearchOptions | undefined;
   onEntry: WritePackOptions["onEntry"];
   order: Planned[];
@@ -372,10 +372,19 @@ async function planPack(
   const level = options.compression;
   if (level !== undefined && (!Number.isInteger(level) || level < -1 || level > 9))
     throw new RangeError(`bad pack compression level ${level}`);
-  const compress =
+  const streamed =
     level === undefined
       ? (s: AsyncIterable<Uint8Array>) => deflate(s)
       : (s: AsyncIterable<Uint8Array>) => deflatePako(s, { level });
+  // an entry of at most SYNC_DEFLATE_LIMIT bytes is deflated in one synchronous call (pako on
+  // a pooled state); a larger one is streamed (statewalker/webrun-vcs#908): a CompressionStream
+  // per small object costs far more than compressing it. zlib's default level either way.
+  const compressBytes = (d: Uint8Array): AsyncIterable<Uint8Array> =>
+    d.length <= SYNC_DEFLATE_LIMIT
+      ? once(deflateSync([d], { level: level ?? -1 }))
+      : streamed(once(d));
+  const compressObject = (o: GitObject, id: ObjectId): AsyncIterable<Uint8Array> =>
+    o.size <= SYNC_DEFLATE_LIMIT ? syncDeflated(o, id, level ?? -1) : streamed(sized(o, id));
   const bigFileThreshold = options.bigFileThreshold ?? DEFAULT_BIG_FILE_THRESHOLD;
   const search =
     options.deltaSearch === true ? {} : options.deltaSearch ? options.deltaSearch : undefined;
@@ -485,7 +494,7 @@ async function planPack(
     }
     while (chain.length) writeOrder.push(chain.pop() as Planned);
   }
-  return { format, ofsDelta, compress, search, onEntry, order, writeOrder };
+  return { format, ofsDelta, compressBytes, compressObject, search, onEntry, order, writeOrder };
 }
 
 /** One pack of a split (`writePackSplit`): its bytes and what it holds. */
@@ -542,11 +551,8 @@ export async function* writePackSplit(
   options: WritePackOptions & { maxPackSize: number; spool?: PackSplitSpool },
 ): AsyncGenerator<WrittenPackPart> {
   const limit = options.maxPackSize;
-  const { format, ofsDelta, compress, search, order, writeOrder } = await planPack(
-    objects,
-    ids,
-    options,
-  );
+  const { format, ofsDelta, compressBytes, compressObject, search, order, writeOrder } =
+    await planPack(objects, ids, options);
   const bigFileThreshold = options.bigFileThreshold ?? DEFAULT_BIG_FILE_THRESHOLD;
   const hashSize = format.rawLength;
   const spool = options.spool;
@@ -600,7 +606,7 @@ export async function* writePackSplit(
           baseId = p.deltaBase.id;
           kind = deltaKind(p.deltaBase, ofsDelta);
           held.push(deltaHeader(kind, d.length, offset, p.deltaBase, baseId).slice());
-          for await (const c of compress(once(d))) held.push(c.slice());
+          for await (const c of compressBytes(d)) held.push(c.slice());
         } else {
           const o = await objects.get(p.id);
           if (!o) throw new MissingObjectError(`object ${p.id} is missing`);
@@ -614,10 +620,10 @@ export async function* writePackSplit(
               await o.content[Symbol.asyncIterator]().return?.();
               break;
             }
-            if (spool) stream = compress(sized(o, p.id));
-            else for await (const c of compress(sized(o, p.id))) held.push(c.slice());
+            if (spool) stream = compressObject(o, p.id);
+            else for await (const c of compressObject(o, p.id)) held.push(c.slice());
             streamLength = -1; // fits whatever its length
-          } else for await (const c of compress(sized(o, p.id))) held.push(c.slice());
+          } else for await (const c of compressObject(o, p.id)) held.push(c.slice());
         }
         let len = 0;
         for (const c of held) len += c.length;
@@ -1131,6 +1137,41 @@ async function searchDeltas(
 
 async function* once(d: Uint8Array): AsyncGenerator<Uint8Array> {
   yield d;
+}
+
+/** Entries up to this size are deflated synchronously, larger ones streamed. */
+const SYNC_DEFLATE_LIMIT = 64 * 1024;
+
+/** A small object's content (checked against its size), deflated in one synchronous call. */
+async function* syncDeflated(
+  o: GitObject,
+  id: ObjectId,
+  level: number,
+): AsyncGenerator<Uint8Array> {
+  let bytes: Uint8Array;
+  if (o.bytes) {
+    bytes = o.bytes;
+    await o.content[Symbol.asyncIterator]().return?.();
+    if (bytes.length > o.size) throw new Error(`object ${id} is longer than its size ${o.size}`);
+    if (bytes.length < o.size) throw new Error(`object ${id} is shorter than its size ${o.size}`);
+  } else {
+    const chunks: Uint8Array[] = [];
+    for await (const c of sized(o, id)) chunks.push(c);
+    bytes = chunks.length === 1 ? (chunks[0] as Uint8Array) : concatBytes(chunks);
+  }
+  yield deflateSync([bytes], { level });
+}
+
+function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  let n = 0;
+  for (const c of chunks) n += c.length;
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
 }
 
 /** An object's content, checked against its declared size. */
