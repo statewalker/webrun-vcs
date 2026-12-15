@@ -3,6 +3,7 @@ import { defineConfig } from "rolldown";
 export default defineConfig({
   input: {
     index: "src/index.ts",
+    "commands/index": "src/commands/index.ts",
   },
   output: {
     dir: "dist",
@@ -10,6 +11,10 @@ export default defineConfig({
     entryFileNames: "[name].js",
     chunkFileNames: "[name]-[hash].js",
   },
-  external: [/^@statewalker\/vcs-core(\/.*)?$/, /^@statewalker\/vcs-utils(\/.*)?$/],
+  external: [
+    /^@statewalker\/vcs-commands(\/.*)?$/,
+    /^@statewalker\/vcs-core(\/.*)?$/,
+    /^@statewalker\/vcs-utils(\/.*)?$/,
+  ],
   treeshake: true,
 });
