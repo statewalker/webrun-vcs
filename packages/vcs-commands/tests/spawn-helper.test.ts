@@ -56,7 +56,20 @@ describeHelper("spawn helper", () => {
     ["a child killed by a signal", "sh", ["-c", "kill -9 $$"], {}],
     ["a program that is no executable", "/etc/hostname", [], {}],
     ["a missing directory", "true", [], { cwd: join(dir, "missing") }],
-    ["output past maxBuffer", "sh", ["-c", "printf 0123456789abcdef"], { maxBuffer: 10 }],
+    // Node kills a child once a stream reads past maxBuffer; a child that exits first races with
+    // that kill (its status or SIGTERM), so these children keep running after their output
+    [
+      "output past maxBuffer",
+      "sh",
+      ["-c", "printf 0123456789abcdef; sleep 5"],
+      { maxBuffer: 10 },
+    ],
+    [
+      "stderr past maxBuffer, killSignal",
+      "sh",
+      ["-c", "printf 0123456789abcdef >&2; sleep 5"],
+      { maxBuffer: 10, killSignal: "SIGKILL" },
+    ],
     ["a shell given by name", "echo $0", [], { shell: "/bin/sh" }],
   ];
 

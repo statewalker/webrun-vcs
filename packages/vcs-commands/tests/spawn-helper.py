@@ -6,16 +6,18 @@
 # What it reproduces of spawnSync: the program looked up on the PATH of the environment given,
 # cwd, env, input, stdio "pipe"/"ignore", `shell` (`/bin/sh -c <command and arguments>`, or the
 # shell named), `timeout` and `killSignal` (the child killed, error ETIMEDOUT), `maxBuffer`
-# (the error ENOBUFS; Node also kills the child once it has read past the limit, which races with
-# the child's exit, while here the child always runs to its end and its output is kept), spawn
+# (the error ENOBUFS; the child killed with `killSignal` once a stream has read past the limit, as
+# Node does, so a child that exits first keeps its status), spawn
 # errors (ENOENT, EACCES, ...) with Node's fields, and a status or a signal name.
 import errno
 import json
 import os
+import selectors
 import signal
 import struct
 import subprocess
 import sys
+import time
 
 requests_path, responses_path = sys.argv[1], sys.argv[2]
 requests = os.open(requests_path, os.O_RDONLY)
@@ -46,6 +48,73 @@ def signal_number(value):
     if isinstance(value, int):
         return value
     return int(getattr(signal, value or "SIGTERM"))
+
+
+def collect(child, input_bytes, timeout, max_buffer, kill_signal):
+    """Node's spawnSync loop: feed the input, read both pipes, and kill the child with
+    `kill_signal` once a stream has read past `max_buffer` (ENOBUFS; the chunk that went past it
+    kept, the pipes closed, the rest of the output lost) or the timeout ran out (ETIMEDOUT)."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    limit = None if max_buffer is None or max_buffer == float("inf") else max_buffer
+    chunks = {child.stdout: [], child.stderr: []}
+    sizes = {child.stdout: 0, child.stderr: 0}
+    selector = selectors.DefaultSelector()
+    for pipe in (child.stdout, child.stderr):
+        if pipe is not None:
+            os.set_blocking(pipe.fileno(), False)
+            selector.register(pipe, selectors.EVENT_READ)
+    pending = memoryview(input_bytes or b"")
+    if child.stdin is not None:
+        if pending:
+            os.set_blocking(child.stdin.fileno(), False)
+            selector.register(child.stdin, selectors.EVENT_WRITE)
+        else:
+            child.stdin.close()
+    timed_out = overflowed = False
+    while selector.get_map():
+        wait = None if deadline is None else deadline - time.monotonic()
+        if wait is not None and wait <= 0:
+            timed_out = True
+            break
+        for key, _ in selector.select(wait):
+            pipe = key.fileobj
+            if pipe is child.stdin:
+                try:
+                    pending = pending[os.write(pipe.fileno(), pending[:65536]):]
+                except BrokenPipeError:
+                    pending = pending[:0]
+                if not pending:
+                    selector.unregister(pipe)
+                    pipe.close()
+                continue
+            data = os.read(pipe.fileno(), 65536)
+            if not data:
+                selector.unregister(pipe)
+                continue
+            chunks[pipe].append(data)
+            sizes[pipe] += len(data)
+            if limit is not None and sizes[pipe] > limit:
+                overflowed = True
+        if overflowed:
+            break
+    if timed_out or overflowed:
+        try:
+            child.send_signal(kill_signal)
+        except ProcessLookupError:
+            pass
+    for key in list(selector.get_map().values()):
+        selector.unregister(key.fileobj)
+        key.fileobj.close()
+    selector.close()
+    for pipe in (child.stdin, child.stdout, child.stderr):
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+    child.wait()
+
+    def joined(pipe):
+        return None if pipe is None else b"".join(chunks[pipe])
+
+    return timed_out, overflowed, joined(child.stdout), joined(child.stderr)
 
 
 def run(header, input_bytes):
@@ -96,18 +165,8 @@ def run(header, input_bytes):
     header["started"] = True
     reply["pid"] = child.pid
     reply["output"] = True
-    timed_out = False
-    try:
-        out, err = child.communicate(input_bytes, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        child.send_signal(kill_signal)
-        out, err = child.communicate()
-    code = None
-    if max_buffer is not None and max_buffer != float("inf"):
-        for name, data in (("stdout", out), ("stderr", err)):
-            if data is not None and len(data) > max_buffer:
-                code = "ENOBUFS"
+    timed_out, overflowed, out, err = collect(child, input_bytes, timeout, max_buffer, kill_signal)
+    code = "ENOBUFS" if overflowed else None
     if timed_out:
         code = "ETIMEDOUT"
     if code:
