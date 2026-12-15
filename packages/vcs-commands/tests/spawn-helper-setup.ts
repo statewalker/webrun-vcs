@@ -200,7 +200,9 @@ function install(channel: Channel): void {
     }
     forwarded.cwd = options.cwd ?? process.cwd();
     forwarded.env = options.env ?? process.env;
+    // an inherited stream is piped here and relayed by the caller; Node puts no maxBuffer on it
     forwarded.stdio = stdio.map((s) => (s === "inherit" ? "pipe" : s));
+    forwarded.inherited = stdio.map((s) => s === "inherit");
     const header = Buffer.from(
       JSON.stringify({
         file,

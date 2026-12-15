@@ -50,10 +50,12 @@ def signal_number(value):
     return int(getattr(signal, value or "SIGTERM"))
 
 
-def collect(child, input_bytes, timeout, max_buffer, kill_signal):
+def collect(child, input_bytes, timeout, max_buffer, kill_signal, unlimited=()):
     """Node's spawnSync loop: feed the input, read both pipes, and kill the child with
     `kill_signal` once a stream has read past `max_buffer` (ENOBUFS; the chunk that went past it
-    kept, the pipes closed, the rest of the output lost) or the timeout ran out (ETIMEDOUT)."""
+    kept, the pipes closed, the rest of the output lost) or the timeout ran out (ETIMEDOUT), the
+    pipes closed or not. Streams in `unlimited` (the caller's "inherit") have no limit; a write the
+    child's closed stdin refuses is Node's EPIPE, the output still read."""
     deadline = None if timeout is None else time.monotonic() + timeout
     limit = None if max_buffer is None or max_buffer == float("inf") else max_buffer
     chunks = {child.stdout: [], child.stderr: []}
@@ -70,7 +72,7 @@ def collect(child, input_bytes, timeout, max_buffer, kill_signal):
             selector.register(child.stdin, selectors.EVENT_WRITE)
         else:
             child.stdin.close()
-    timed_out = overflowed = False
+    timed_out = overflowed = broken_pipe = False
     while selector.get_map():
         wait = None if deadline is None else deadline - time.monotonic()
         if wait is not None and wait <= 0:
@@ -82,6 +84,7 @@ def collect(child, input_bytes, timeout, max_buffer, kill_signal):
                 try:
                     pending = pending[os.write(pipe.fileno(), pending[:65536]):]
                 except BrokenPipeError:
+                    broken_pipe = True
                     pending = pending[:0]
                 if not pending:
                     selector.unregister(pipe)
@@ -93,8 +96,9 @@ def collect(child, input_bytes, timeout, max_buffer, kill_signal):
                 continue
             chunks[pipe].append(data)
             sizes[pipe] += len(data)
-            if limit is not None and sizes[pipe] > limit:
+            if limit is not None and sizes[pipe] > limit and pipe not in unlimited:
                 overflowed = True
+                break
         if overflowed:
             break
     if timed_out or overflowed:
@@ -109,12 +113,21 @@ def collect(child, input_bytes, timeout, max_buffer, kill_signal):
     for pipe in (child.stdin, child.stdout, child.stderr):
         if pipe is not None and not pipe.closed:
             pipe.close()
+    if not (timed_out or overflowed) and deadline is not None:
+        try:
+            child.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                child.send_signal(kill_signal)
+            except ProcessLookupError:
+                pass
     child.wait()
 
     def joined(pipe):
         return None if pipe is None else b"".join(chunks[pipe])
 
-    return timed_out, overflowed, joined(child.stdout), joined(child.stderr)
+    return timed_out, overflowed, broken_pipe, joined(child.stdout), joined(child.stderr)
 
 
 def run(header, input_bytes):
@@ -165,8 +178,28 @@ def run(header, input_bytes):
     header["started"] = True
     reply["pid"] = child.pid
     reply["output"] = True
-    timed_out, overflowed, out, err = collect(child, input_bytes, timeout, max_buffer, kill_signal)
-    code = "ENOBUFS" if overflowed else None
+    inherited = options.get("inherited") or [False, False, False]
+    unlimited = tuple(
+        pipe for pipe, i in ((child.stdout, 1), (child.stderr, 2)) if pipe is not None and inherited[i]
+    )
+    try:
+        timed_out, overflowed, broken_pipe, out, err = collect(
+            child, input_bytes, timeout, max_buffer, kill_signal, unlimited
+        )
+    except BaseException:
+        # never leave a child running behind a failed call
+        try:
+            child.kill()
+        except ProcessLookupError:
+            pass
+        for pipe in (child.stdin, child.stdout, child.stderr):
+            if pipe is not None and not pipe.closed:
+                pipe.close()
+        child.wait()
+        raise
+    code = "EPIPE" if broken_pipe else None
+    if overflowed:
+        code = "ENOBUFS"
     if timed_out:
         code = "ETIMEDOUT"
     if code:

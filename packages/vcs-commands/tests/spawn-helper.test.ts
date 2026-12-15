@@ -161,3 +161,39 @@ describeHelper("spawn helper, calls it cannot run as Node does", () => {
     ).toBe(`${dir}\n`);
   });
 });
+
+// Review of #938: the cases Node's loop covers beyond its pipes (statewalker/webrun-vcs#928)
+describeHelper("spawn helper, as Node's loop", () => {
+  const original = (globalThis as unknown as Record<symbol, typeof childProcess>)[
+    Symbol.for("vcs-commands.spawn-helper.originals")
+  ];
+  const same = (options: childProcess.SpawnSyncOptions, file: string, args: string[]) =>
+    expect(plain(patched.spawnSync(file, args, options))).toEqual(
+      plain(original.spawnSync(file, args, options)),
+    );
+
+  it("times out a child with no pipes, or one that closed its own", () => {
+    const start = Date.now();
+    same({ stdio: "ignore", timeout: 300 }, "sleep", ["3"]);
+    same({ timeout: 300 }, "sh", ["-c", "exec >&- 2>&-; sleep 3"]);
+    // both children were killed at the timeout, neither ran its 3 s (two runs each)
+    expect(Date.now() - start).toBeLessThan(5000);
+  });
+
+  it("reports EPIPE when the child does not read all of its input", () => {
+    const input = Buffer.alloc(5 * 1024 * 1024, 97);
+    same({ input }, "head", ["-c", "1"]);
+    same({ input }, "sh", ["-c", "exit 0"]);
+  });
+
+  it("puts no maxBuffer on an inherited stream", () => {
+    same({ stdio: ["pipe", "inherit", "pipe"], maxBuffer: 100 }, "sh", [
+      "-c",
+      "printf '%2000s' ''; echo done >&2",
+    ]);
+    same({ stdio: ["pipe", "pipe", "inherit"], maxBuffer: 100 }, "sh", [
+      "-c",
+      "printf '%200s\\n' '' >&2; echo done",
+    ]);
+  });
+});
