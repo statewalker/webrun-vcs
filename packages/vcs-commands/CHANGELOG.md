@@ -1,5 +1,32 @@
 # @statewalker/vcs-commands
 
+## 0.21.0
+
+### Minor Changes
+
+- 2f455c8: Filter drivers can stream their smudge (statewalker/webrun-vcs#914). `FilterDriver.smudgeStream(content, context)` returns `{ size?, stream }` (a `FilterDriverStream`), or undefined to let `smudge` run; `GitContentFilter.checkout()` conversions offer `applyStream` when the driver has it. `git archive` (`ArchiveCommand.call()`/`callStream()`) writes a converted regular file of known size as it streams, so a large Git LFS object is never held whole: always in tar formats (git's bytes either way), in zip only above `core.bigFileThreshold` (a streamed entry with a data descriptor; below it the bytes stay git's). A stream failing midway dies as git's failed smudge (`fatal: <path>: smudge filter <name> failed`). `createLfsFilterDriver` streams a pointer's object from its store (`LfsFilterDriver.smudgeStream`).
+- 8659165: `pushToDeployWorkingCopy(workingCopy, newOid)`: receive-pack.c's `push_to_deploy` for one working copy, the `receive.denyCurrentBranch=updateInstead` worktree update (refused with git's "Working directory has unstaged changes" / "staged changes" while the working tree has changes, else `read-tree -u -m` of the pushed commit). A server holding a working copy without linked worktrees (a browser window serving its repository to a peer, `Git.init()` over a FilesApi) hands it to `ReceivePackConfig.updateWorktree` (`ServedRepository.settings.updateWorktree`); `pushToDeploy` over linked worktrees runs it too (statewalker/webrun-vcs#921).
+
+### Patch Changes
+
+- 8738b0e: README: document the batch-11 features (repository events with ref updates and index paths, streaming smudge and archives, `pushToDeployWorkingCopy`/`updateWorktree`, `Git.init()`'s config on a FilesApi, ref batch id width, gc speed-ups, the vcs-meta API and commands) (statewalker/webrun-vcs#915).
+- 4b69216: README: document the 0.18/0.20 features (`diffTrees`, `editTree`, `Blobs.read` ranges, `createOverlayTreeFilesApi`, bulk check-in, `needsAutoGc`/`maybeAutoGc`, SQL small-blob compression and `compact()`, `KvGcStrategy`, incremental staging, LFS `put` without an oid, `git init`'s SHA-256 default under `breakingChanges`) and fix examples that no longer matched the code (statewalker/webrun-vcs#915).
+- 02d2352: `Git.init()` over a FilesApi gives its working copy the repository's `<gitDir>/config` (a `GitWorkingCopyConfig`), so what commands configure through it (a clone's remote and upstream, `git remote add`, `git config`) is written to the file, survives a reopen and reads the same in native git (statewalker/webrun-vcs#866).
+- 78f62c8: SHA-256 gaps found by running the git 3.0 twins on git 3.0's own default hash (statewalker/webrun-vcs#906). The reference-transaction hook writes the repository's null id for a side with no id (64 zeros in a SHA-256 repository: a deletion of a missing ref, a new symbolic ref), as git does: `refTransactionHookOf` takes the repository's `objectFormat`, which commands and the local receive side pass. A submodule whose repository is of another hash than the host's default is cloned in the remote's hash, as git's clone initializes it (`CloneCommand.setReopener`, which submodule clones pass), instead of failing with `cannot clone a sha256 repository into this sha1 repository`.
+- Updated dependencies [2f455c8]
+- Updated dependencies [8738b0e]
+- Updated dependencies [4b69216]
+- Updated dependencies [3637657]
+- Updated dependencies [83b2718]
+- Updated dependencies [1c97470]
+- Updated dependencies [9d80c7d]
+  - @statewalker/vcs-working-tree@0.19.0
+  - @statewalker/vcs-core@0.18.1
+  - @statewalker/vcs-store-files@0.19.0
+  - @statewalker/vcs-store-mem@0.19.0
+  - @statewalker/vcs-transport@0.20.1
+  - @statewalker/vcs-utils@0.14.1
+
 ## 0.20.0
 
 ### Minor Changes

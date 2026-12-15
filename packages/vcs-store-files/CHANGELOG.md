@@ -1,5 +1,28 @@
 # @statewalker/vcs-store-files
 
+## 0.19.0
+
+### Minor Changes
+
+- 3637657: gc is faster (statewalker/webrun-vcs#908): the loose objects directory is listed once per run instead of five times (`FileRawStorage.withCachedListing()`, kept up to date by the run's own writes and removes, `noteStored` for objects written beside it; emptied fan-out directories go through `rmdir` where the FilesApi has it, never listed or stat'ed first), `sweepStaged` takes that listing, pack entries of at most 64 KiB are deflated in one synchronous call (pako, web-only) instead of a `CompressionStream` each, and gc and repack run over `files.withLstatCache?.()` (Node: each path component is checked for links once per run). The Node FilesApi's lstat-cache view keeps what it verified when it removes a file (only a directory's removal forgets it). On a repository of 7850 loose objects gc went from 17.8k to 16.5k FilesApi calls (1353 `list` to 324, 363 `stats` to 100) and from 3.4 s to 1.8 s locally (native git: 0.75 s).
+- 1c97470: Repository events say what changed (statewalker/webrun-vcs#895). `refs-changed` carries `updates`: each ref whose value a write changed (`name`, `oldId`/`newId`, `oldTarget`/`newTarget` for symbolic refs, `HEAD` always checked) with a lazy `diff()` of the trees the two values peel to (vcs-core `diffTrees`). `index-changed` carries `paths`: the paths whose entries changed (object id, mode, stages, flags; stat data alone is no change). `Staging.addWriteListener` now passes the paths (`IndexWrite`) and is implemented by every staging store (git, files, memory, KV, SQL), told at `write()`. `observeRefWrites(refs, listener, { values: true })` reads the refs a write names around it. A working copy's `RepositoryListeners` connects to its stores only while a listener is registered (`setConnector`), so nobody listening costs no reads or snapshots.
+
+### Patch Changes
+
+- 8738b0e: README: document the batch-11 features (repository events with ref updates and index paths, streaming smudge and archives, `pushToDeployWorkingCopy`/`updateWorktree`, `Git.init()`'s config on a FilesApi, ref batch id width, gc speed-ups, the vcs-meta API and commands) (statewalker/webrun-vcs#915).
+- 4b69216: README: document the 0.18/0.20 features (`diffTrees`, `editTree`, `Blobs.read` ranges, `createOverlayTreeFilesApi`, bulk check-in, `needsAutoGc`/`maybeAutoGc`, SQL small-blob compression and `compact()`, `KvGcStrategy`, incremental staging, LFS `put` without an oid, `git init`'s SHA-256 default under `breakingChanges`) and fix examples that no longer matched the code (statewalker/webrun-vcs#915).
+- 83b2718: Ref batches refuse an `old` value that is no full hex id of the repository's object format (a 40-hex id in a SHA-256 repository, for one) as `invalid-object-id`, as `git update-ref --stdin` dies `invalid <old-oid>`, instead of comparing it and reporting a `mismatch` (statewalker/webrun-vcs#923). This covers `planRefBatch` and the files and reftable stores' own path for a root ref (`ORIG_HEAD`, ...) written alone.
+- 9d80c7d: `FileStagingStore.readTree` honours `prefix` and `stage` (statewalker/webrun-vcs#911), as the mem, SQL, KV and Git stagings already did: a tree read with `prefix: "p"` is staged under `p/`, and one read with `stage: 2` is staged at stage 2 beside the stage-0 entries. It always read at the top level and at stage 0 before. The Staging contract suite has a case for each, run against all five stores.
+- Updated dependencies [2f455c8]
+- Updated dependencies [8738b0e]
+- Updated dependencies [4b69216]
+- Updated dependencies [3637657]
+- Updated dependencies [83b2718]
+- Updated dependencies [1c97470]
+  - @statewalker/vcs-working-tree@0.19.0
+  - @statewalker/vcs-core@0.18.1
+  - @statewalker/vcs-utils@0.14.1
+
 ## 0.18.0
 
 ### Minor Changes
