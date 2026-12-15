@@ -20,7 +20,11 @@ import {
   removeObject,
   storeObject,
 } from "../objects/typed-object-access.js";
-import type { BlobRead, Blobs } from "./blobs.js";
+import type { BlobContent, BlobRange, BlobRead, Blobs } from "./blobs.js";
+import { checkBlobRange, sliceContent } from "./read-blob-range.js";
+
+/** Bytes of in-memory blobs (resolved deltas) `read` keeps for the next range read. */
+const RANGE_CACHE_BYTES = 32 * 1024 * 1024;
 
 /**
  * Git blob store implementation
@@ -51,7 +55,7 @@ class GitBlobStore implements Blobs {
    * Returns undefined if blob doesn't exist.
    */
   async load(id: ObjectId): Promise<AsyncIterable<Uint8Array> | undefined> {
-    const blob = await this.read(id);
+    const blob = await this.readObject(id);
     if (!blob) return undefined;
     if (blob.bytes) return single(blob.bytes);
     return blob.content;
@@ -63,11 +67,11 @@ class GitBlobStore implements Blobs {
    * whose header cannot be read throws `CorruptObjectError`, as `has` reports it.
    */
   open(id: ObjectId): Promise<BlobRead | undefined> {
-    return this.read(id);
+    return this.readObject(id);
   }
 
   /** `open`, which `load` and `size` read through (a view overriding `open` keeps them) */
-  private async read(id: ObjectId): Promise<BlobRead | undefined> {
+  private async readObject(id: ObjectId): Promise<BlobRead | undefined> {
     let obj: GitObject | undefined;
     try {
       obj = await (this.objects.getNow ? this.objects.getNow(id) : this.objects.get(id));
@@ -90,6 +94,31 @@ class GitBlobStore implements Blobs {
   }
 
   /**
+   * In-memory blobs `read` read (see `RANGE_CACHE_BYTES`): one object holding the map and its
+   * byte count, so views made with `Object.create` (git-command's promisor runs) share both.
+   */
+  private readonly rangeCache = new RangeCache(RANGE_CACHE_BYTES);
+
+  /**
+   * A range of the blob (see `Blobs.read`): cut from the blob in memory (kept for the next range
+   * read), or from its stream, inflated only up to the range's end.
+   */
+  async read(id: ObjectId, range?: BlobRange): Promise<BlobContent | undefined> {
+    const { start, length } = checkBlobRange(range);
+    let bytes = this.rangeCache.get(id);
+    if (!bytes) {
+      const blob = await this.readObject(id);
+      if (!blob) return undefined;
+      if (!blob.bytes) return sliceContent(blob.content, start, length);
+      bytes = blob.bytes;
+      this.rangeCache.set(id, bytes);
+    }
+    return single(
+      bytes.subarray(Math.min(start, bytes.length), Math.min(start + length, bytes.length)),
+    );
+  }
+
+  /**
    * Fetches the blobs a partial clone lacks in one batch (git's prefetch before a checkout or
    * a diff); nothing in a complete repository.
    */
@@ -106,6 +135,7 @@ class GitBlobStore implements Blobs {
    * Remove blob (new interface)
    */
   async remove(id: ObjectId): Promise<boolean> {
+    this.rangeCache.delete(id);
     return removeObject(this.objects, id);
   }
 
@@ -142,10 +172,47 @@ class GitBlobStore implements Blobs {
     // from a packed copy's headers when the store has them (no delta chain applied)
     const h = this.objects.header ? await this.objects.header(id) : undefined;
     if (h) return h.type === "blob" ? h.size : -1;
-    const blob = await this.read(id);
+    const blob = await this.readObject(id);
     if (!blob) return -1;
     if (!blob.bytes) await blob.content[Symbol.asyncIterator]().return?.();
     return blob.size;
+  }
+}
+
+/** Buffers by id, least recently used first, evicted past `maxBytes` in all. */
+class RangeCache {
+  private readonly entries = new Map<ObjectId, Uint8Array>();
+  private bytes = 0;
+  constructor(private readonly maxBytes: number) {}
+
+  get(id: ObjectId): Uint8Array | undefined {
+    const b = this.entries.get(id);
+    if (b) {
+      // most recently used last
+      this.entries.delete(id);
+      this.entries.set(id, b);
+    }
+    return b;
+  }
+
+  /** Keeps `bytes` (replacing what `id` held: two reads at once count it once). */
+  set(id: ObjectId, bytes: Uint8Array): void {
+    if (bytes.length > this.maxBytes / 4) return;
+    this.delete(id);
+    this.entries.set(id, bytes);
+    this.bytes += bytes.length;
+    for (const [old, b] of this.entries) {
+      if (this.bytes <= this.maxBytes) break;
+      this.entries.delete(old);
+      this.bytes -= b.length;
+    }
+  }
+
+  delete(id: ObjectId): void {
+    const b = this.entries.get(id);
+    if (!b) return;
+    this.entries.delete(id);
+    this.bytes -= b.length;
   }
 }
 
