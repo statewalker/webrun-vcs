@@ -27,7 +27,7 @@ No peer dependencies. Runs anywhere modern JavaScript runs (browser, Node, worke
 | Export | What it is |
 | --- | --- |
 | `createMemoryObjectStores(options?)` | `{ objects, blobs, trees, commits, tags }` with **Git-compatible SHA-1 ids**, backed by a `MemoryRawStorage`. Pass `{ storage }` to reuse an existing one. |
-| `MemoryStagingStore` | In-memory `Staging` (the index): entries, conflict stages, builder/editor, `readTree`/`writeTree`. |
+| `MemoryStagingStore` | In-memory `Staging` (the index): entries, conflict stages, builder/editor, `readTree`/`writeTree`; `addWriteListener` tells each `write()` with the paths it changed (`IndexWrite`), which a working copy's `index-changed` events use. |
 | `MemoryRefs` | In-memory `Refs` (re-exported from `@statewalker/vcs-core`). |
 | `MemoryRawStorage` | In-memory `RawStorage` key/bytes map (re-exported from `@statewalker/vcs-core`). |
 | `MemBinStore`, `createMemBinStore()` | `BinStore` combining a `MemoryRawStorage` and a `MemDeltaStore`. |

@@ -30,9 +30,9 @@ Main exports of the root entry:
 - **Checkout**: `Checkout` interface, `createMemoryCheckout(options)`.
 - **Worktree**: `Worktree` interface, `createMemoryWorktree(options)`.
 - **Working copy**: `WorkingCopy` interface, `createMemoryWorkingCopy(options)`, `createMemoryStashStore()`, `RepositoryState` / `getStateCapabilities()`, checkout conflict detection (`detectCheckoutConflicts`, `createCheckoutConflictDetector`), three-way tree helpers (`compareThreeWayTrees`, `mergeTreesThreeWay`, ...) and sparse-checkout patterns.
-- **Attributes and conversion**: `AttributesResolver` and attribute rules (`.gitattributes`, `info/attributes`, `core.attributesFile`, an attribute source), `GitContentFilter` / `createGitContentFilter` / `installContentFilter` (git's convert.c: `text`/`eol`/`core.autocrlf`, `ident`, `working-tree-encoding`, `filter.<driver>.clean`/`smudge`/`process`/`required`), `FilterDriver` and `FilterDriverRegistry` (filter drivers are host callbacks).
+- **Attributes and conversion**: `AttributesResolver` and attribute rules (`.gitattributes`, `info/attributes`, `core.attributesFile`, an attribute source), `GitContentFilter` / `createGitContentFilter` / `installContentFilter` (git's convert.c: `text`/`eol`/`core.autocrlf`, `ident`, `working-tree-encoding`, `filter.<driver>.clean`/`smudge`/`process`/`required`), `FilterDriver`, `FilterDriverStream` and `FilterDriverRegistry` (filter drivers are host callbacks).
 - **Host environment**: `GitHostEnvironment`, `HookRunner`, `Signer`, `Verifier`, `FsmonitorProvider`, `MaintenanceScheduler`, `IpcPortRequest` (types; the Node implementations are in `@statewalker/vcs-utils-node`).
-- **Events**: `RepositoryListeners` (`refs-changed`, `index-changed`, `config-changed`, `working-tree-modified`), `connectRepositoryListeners`, `observeRefWrites`.
+- **Events**: `RepositoryListeners` (`refs-changed` with `updates`, `index-changed` with `paths`, `config-changed`, `working-tree-modified`), `connectRepositoryListeners`, `observeRefWrites`, and the staging's `IndexWrite` / `IndexWriteListener`.
 - **Linked worktrees**: the `LinkedWorktrees` and `WorktreeAdmin` interfaces (`git worktree`'s administrative files); the file-backed implementation is in `@statewalker/vcs-store-files`.
 
 File-backed `Worktree`, `Checkout` and `WorkingCopy` implementations (`createFileWorktree`, `GitWorkingCopy`) are in `@statewalker/vcs-store-files`.
@@ -268,6 +268,38 @@ in a `FilterDriverRegistry`) given the configured command; with no host driver f
 host's hook runner starts (`HookRunner.start`). `filter.<driver>.required` makes a missing or
 failing driver fatal, as in git. Delayed checkout (`can-delay`) is not implemented.
 
+A driver may also stream its smudge, for consumers that write a file as it comes instead of
+holding it (`git archive` of a large Git LFS object). `smudgeStream` returns the same bytes
+`smudge` gives, as a `FilterDriverStream` (`{ size?, stream }`), or `undefined` to let `smudge`
+run:
+
+```typescript
+import type { FilterDriver } from "@statewalker/vcs-working-tree";
+
+declare const store: {
+  size(oid: string): Promise<number | undefined>;
+  read(oid: string): AsyncIterable<Uint8Array>;
+};
+const oidOf = (pointer: Uint8Array) => new TextDecoder().decode(pointer).trim();
+
+const driver: FilterDriver = {
+  // checkouts and export-subst files still need the whole content
+  smudge: async (content) => content,
+  smudgeStream: async (content) => {
+    const oid = oidOf(content);
+    const size = await store.size(oid);
+    return size === undefined ? undefined : { size, stream: store.read(oid) };
+  },
+};
+```
+
+A conversion from `GitContentFilter.checkout()` then offers `applyStream(content, options?)`
+beside `apply`: ident, eol and encoding run first, on the repository content, as git's
+`convert_to_working_tree` does, and the driver's stream comes back as it is (content the driver
+does not stream comes back whole). A throw before the stream is returned fails like a throwing
+`smudge` (unfiltered content, or a required driver's death); a throw while the stream is read
+fails the consumer's write. Checkouts keep calling `smudge`, so a driver implements both.
+
 ### Match `.gitignore` rules
 
 ```typescript
@@ -320,13 +352,32 @@ Status is a three-way diff: HEAD tree vs index (`indexStatus`) and index vs work
 ```typescript
 declare const workingCopy: import("@statewalker/vcs-working-tree").WorkingCopy;
 
-const stop = workingCopy.listeners?.addRefsChangedListener((event) => {
-  console.log("refs changed", event.type);
+const stop = workingCopy.listeners?.addRefsChangedListener(async (event) => {
+  for (const update of event.updates) {
+    // { name, oldId?, newId?, oldTarget?, newTarget? }
+    console.log(update.name, update.oldId, "->", update.newId);
+    for await (const change of update.diff()) console.log(change.path, change.old?.id, change.new?.id);
+  }
 });
+workingCopy.listeners?.addIndexChangedListener((event) => console.log(event.paths));
 stop?.();
 ```
 
-`WorkingCopy.listeners` is JGit's listener list: `refs-changed`, `index-changed`, `config-changed` and `working-tree-modified` (with the `modified` and `deleted` paths). `connectRepositoryListeners` wires it when a `GitWorkingCopy` or `MemoryWorkingCopy` is made, through observers beside the stores' hooks: `observeRefWrites` around the ref store's write methods (nested writes told once, failed batches never), the staging's write listener (after the index file is in place), the config's change listener (after a save), and the worktree's modified listener (a batch's writes told when the outermost batch ends, before the index or refs event of the same operation, as git writes files first). `close()` on the working copy disconnects them.
+`WorkingCopy.listeners` is JGit's listener list: `refs-changed`, `index-changed`, `config-changed` and `working-tree-modified` (with the `modified` and `deleted` paths). The events say what changed:
+
+- `refs-changed` carries `updates`, one `RefChange` per ref whose value the write changed, in name order: `name`, `oldId`/`newId` (absent where the ref did not exist or did not resolve), and `oldTarget`/`newTarget` for a symbolic ref. `HEAD` is always checked, so a commit on the current branch names both `HEAD` and the branch. `diff()` peels both values (annotated tags, commits) to trees and yields vcs-core's `diffTrees` changes between them; nothing is read until it is iterated.
+- `index-changed` carries `paths`: the paths whose entries differ from the index as last read or written (an entry added or removed at any stage, or a change of object id, mode, stage or flags), sorted as git sorts paths. Stat data alone is no change, so a refresh may tell no path.
+
+`connectRepositoryListeners` wires the list when a `GitWorkingCopy` or `MemoryWorkingCopy` is made, through observers beside the stores' hooks: `observeRefWrites(refs, listener, { values: true })` around the ref store's write methods (it reads the refs a write names, a symbolic ref's chain end and `HEAD`, before and after; nested writes are told once, failed batches never), the staging's `addWriteListener` (after the index file is in place: `write()`, or a lock's `commit()`), the config's change listener (after a save), and the worktree's modified listener (a batch's writes told when the outermost batch ends, before the index or refs event of the same operation, as git writes files first). Nothing is observed while no listener is registered: `RepositoryListeners.setConnector` connects to the stores when the first listener is added and disconnects when the last is removed, so a working copy nobody listens to reads no ref around its writes and keeps no snapshot of its index. `close()` on the working copy disconnects them for good.
+
+Both observers work on their own too. `observeRefWrites` without `{ values: true }` reads no ref and tells an empty list; every staging store (`GitStaging`, and the files, memory, KV and SQL stores) implements `addWriteListener`, keeping the snapshot it compares with only while it has a listener:
+
+```typescript
+import { observeRefWrites } from "@statewalker/vcs-working-tree";
+
+const stopRefs = observeRefWrites(history.refs, (changes) => console.log(changes), { values: true });
+const stopIndex = staging.addWriteListener?.((write) => console.log(write.paths));
+```
 
 ### Why `/transformation` is a separate entry point
 

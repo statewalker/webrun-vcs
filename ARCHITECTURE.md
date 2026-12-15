@@ -97,6 +97,7 @@ from git, the difference is documented (see [Deliberate differences](#deliberate
 
 ```
  vcs-workspace          file sync + versioning (publish, update, checkpoint, restore)
+ vcs-meta               git-meta: metadata on commits, branches, paths, exchanged over refs/meta/*
       │
  vcs-commands           the Git facade: porcelain and plumbing commands, served repositories
       │
@@ -291,6 +292,17 @@ File synchronisation (`@statewalker/webrun-files-sync`, an rclone-style engine) 
 git, and the git packages know nothing of sync. `vcs-workspace` is the only place they meet:
 `publish`, `update`, `checkpoint` and `restore` sequence a sync and a commit under an explicit
 policy, so either side can be used alone.
+
+## Metadata (git-meta)
+
+`vcs-meta` keeps [git-meta](https://git-meta.com/) metadata (values on commits, change ids,
+branches, paths and the project) beside a repository's history rather than in it: each value is
+a blob in a tree committed on `refs/meta/local/main`, and a metadata remote holds the shared copy
+at `refs/meta/main`. The format and the serialize/materialize workflow work over any `History`;
+`gitMeta(git)` (`@statewalker/vcs-meta/commands`) adds the reference `git meta` CLI's commands on
+the `Git` facade, exchanging the meta ref through the ordinary fetch and push, so every transport
+carries it. It follows the reference CLI where the spec disagrees, and keeps no local index: the
+tree on the local meta ref is the local state.
 
 ## Deliberate differences
 

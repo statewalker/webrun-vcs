@@ -10,7 +10,8 @@ and published to npm from CI. Nobody needs to version or publish by hand.
    package that differs and has no changeset yet, it writes one: a patch bump, or a minor bump on
    a `0.x` package when one of its dependencies moved past a breaking version.
 3. The job opens (or updates) a pull request titled `chore: version packages` with the version
-   bumps and `CHANGELOG.md` entries.
+   bumps and `CHANGELOG.md` entries. CI runs `@statewalker/vcs-commands`' whole test suite on that
+   pull request, where other pull requests run only the test files their change reaches.
 4. Merging that pull request publishes the changed packages to npm with provenance. CI
    authenticates to npm through trusted publishing (OIDC), so no npm token is stored in GitHub.
    A trusted publisher can only be added to a package that already exists, so a new package's

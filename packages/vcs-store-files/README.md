@@ -39,7 +39,7 @@ Main exports:
 | --- | --- |
 | `createGitFilesBackend({ files, gitDir?, create?, defaultBranch?, objectFormat?, refFormat?, environment?, configIncludes?, alternates?, ... })` | `{ history, objects, packs, looseStorage, files, gitDir }` over a `.git` directory: `objects` reads packs first, then loose objects, then alternates; `packs` is the `PackSet` it reads from. The repository's format is checked first (`core.repositoryformatversion`, `extensions.*`: `objectFormat`, `refStorage`, `compatObjectFormat`, `partialClone`, ...), and the ref store is a `FileRefStore` or, under `extensions.refStorage = reftable`, a `ReftableRefStore`. `create: true` writes `HEAD`, `config`, `objects/`, `refs/heads`, `refs/tags` (SHA-256 with `objectFormat`, a reftable with `refFormat: "reftable"`). With `environment` (a `GitHostEnvironment`) its own settings are read through the whole config chain, `git -c` last. The result is what `repack()` and `FileGcStrategy` take. |
 | `createGitFilesHistoryFromFiles(options)` | Same options, returns a `HistoryWithOperations` (adds `serialization`, and `delta`: a read-only view of which packed objects are deltas). |
-| `FileStagingStore(files, indexPath)` | `Staging` stored in Git's binary index format (`.git/index`). |
+| `FileStagingStore(files, indexPath)` | `Staging` stored in Git's binary index format (`.git/index`). `readTree(trees, treeId, { prefix, stage, keepExisting })` reads a tree under a directory or at a merge stage, as the other stagings do; `addWriteListener` tells each index write once it is in place, with the paths it changed (`IndexWrite`). |
 | `createFileWorktree({ files, rootPath, blobs, trees, gitDir?, newHasher? })` / `FileWorktree` | `Worktree` over the working directory, with `.gitignore` support and `checkoutTree`. `computeHash` streams the file through `newHasher` (SHA-1 by default) with its size from stat; `checkoutTree` streams each blob into `FilesApi.write`. Neither holds a whole file in memory. |
 | `gc({ history, files, gitDir?, dryRun?, pruneExpireMs?, cruftPacks?, expireReflogs?, packRefs?, repack?, writeCommitGraph?, aggressive?, auto?, environment?, ... })` | `git gc`: under `gc.pid` (taken as git's `lock_repo_for_gc`), packs refs, expires reflogs (`gc.reflogExpire*`), repacks everything reachable into one pack (`repack -d -l`; unreachable objects into a cruft pack, `gc.cruftPacks` default true, or loosened with `cruftPacks: false`), runs `update-server-info`, prunes unreachable loose objects older than `gc.pruneExpire` (two weeks), sweeps stale temporaries and orphaned `.pack` files, then writes the commit-graph (`gc.writeCommitGraph`, default true; a failure is reported in `commitGraphError`, as git's gc goes on). `auto: true` is `gc --auto`. |
 | `needsAutoGc(backend)` / `maybeAutoGc(backend)` | git's `need_to_gc` and `gc --auto`: `needsAutoGc` says whether there are more packs than `gc.autoPackLimit` (50) or more loose objects than `gc.auto` (6700, estimated from `objects/17`); `maybeAutoGc` takes `gc()`'s options and runs `gc({ ...options, auto: true })` when it says so (undefined otherwise). For code that writes through `history` alone and never runs a git command that would trigger it. |
@@ -434,7 +434,20 @@ their own.
 gc reads each loose object at most once per run (the reachability walk, the repack's delta
 search and pack writes, the cruft pack and the prune share one cache) and takes loose objects'
 sizes and times from the directory listings rather than one `stats` call each, which matters on a
-FilesApi where every call is slow (OPFS).
+FilesApi where every call is slow (OPFS). The loose objects directory is listed once per run, too:
+gc works over `FileRawStorage.withCachedListing()`, whose 256 fan-out directories are read on first
+use and kept for the run, updated by the run's own stores and removes (`noteStored` records the
+objects `--unpack-unreachable` writes beside it). The counts before and after, the repack, the
+cruft pack, prune-packed, the prune and `--auto`'s `objects/17` estimate all read that one listing.
+An object another process writes during the run is not listed, so the run never removes it, as a
+gc that started before the write would not. Emptied fan-out directories are removed through the
+FilesApi's `rmdir` where it has one (never recursive, so a file written meanwhile keeps its
+directory), without listing or stat'ing them first; without `rmdir` each is listed again before
+it is removed. Pack entries of at most 64 KiB are deflated in one synchronous call rather than
+through a `CompressionStream` each. On Node, `gc()` and `repack()` run over the FilesApi's
+`withLstatCache()` view (an optional method, so other FilesApis are unaffected), which checks each
+path component for links once per run instead of on every call. On 7850 loose objects this took gc
+from about 17.8k FilesApi calls and 3.4 s to 16.5k calls and 1.8 s locally (native git: 0.75 s).
 
 Temporaries left by a crashed write (`objects/**/tmp_obj_*`, `objects/pack/tmp_*` and receive-pack
 quarantines) are removed once older than `tmpExpiryMs` (two weeks). `.pack` files whose `.idx` is

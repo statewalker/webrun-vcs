@@ -30,7 +30,9 @@ if (!r.ok) console.log(r.rejected); // [{ name, reason: "mismatch" | "invalid-na
 ```
 
 Names are checked as git checks them: `isValidRefName` gives the verdict of `git check-ref-format`,
-and every store refuses a direct value that is not a full lowercase hex id. A symbolic ref is
+and every store refuses a direct value that is not a full lowercase hex id. A batch checks the
+`old` values the same way: an id of the wrong width (a 40-hex `old` in a SHA-256 repository) is
+refused as `invalid-object-id`, not compared and reported as a `mismatch`. A symbolic ref is
 written with `setSymbolic`, never as a value.
 
 ## Ref updates are atomic, and logged

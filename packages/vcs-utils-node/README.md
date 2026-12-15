@@ -86,7 +86,8 @@ Backpressure is the stream tier's per-chunk confirmation plus the socket's own: 
 - File names are bytes on Linux: a path holding `decodeGitPath` escapes (a git path that is not UTF-8, such as latin-1 `caf\xe9.txt`) goes to the operating system as its bytes (a `Buffer`), and `list` reads names as bytes, so such a name round-trips. A plain UTF-8 path goes as a string.
 - `move` is a `rename(2)`, atomic on one filesystem; it reports failure by returning `false`, never by throwing, so callers must check it. A `FilesApi` rooted at `/` accepts absolute paths.
 - `list` and `listKinds` throw for a directory they cannot read (`EACCES`); a missing directory lists nothing. Listings come sorted by name unless `listKinds(path, { readdirOrder: true })` asks for the operating system's order.
-- `withLstatCache()` gives a `PosixNodeFilesApi` of the same root that caches `lstat` results for the length of an operation (`Worktree.batch` uses it).
+- `withLstatCache({ maxAgeMs? })` gives a `PosixNodeFilesApi` of the same root that remembers which leading directories it found to be real directories, not links, so each path component is checked once per operation rather than on every call (`Worktree.batch` uses it, and so do `gc()` and `repack()` of `@statewalker/vcs-store-files`, with a 1 s `maxAgeMs`). Removing a file keeps what it verified (gc unlinks thousands of loose objects in one run); removing or moving a directory, or any `ENOENT`/`ENOTDIR`/`ELOOP`, forgets it, so a link that replaces a removed directory is still refused. With `maxAgeMs` the cache is dropped once older than that.
+- `rmdir(path)` removes an empty directory only, never recursively, and returns `false` when the directory is not empty or not there (gc removes emptied `objects/xx` directories with it, so a file written meanwhile keeps its directory).
 
 ### Dependencies
 

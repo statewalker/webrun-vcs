@@ -27,7 +27,7 @@ No peer dependencies. One entry point, `@statewalker/vcs-transport-lfs` (ESM, wi
 | `basicUserIdentity(request)` | The Basic user name, for `locks.identify`. It does not check the password: only safe behind an `authorize` that verifies Basic passwords |
 | `normalizeLockPath(path)` | The path a lock is kept under (`./a//b` is `a/b`); `undefined` for an empty path, `..` or control characters |
 | `LfsLock`, `LfsLockStore`, `LfsStoredLock`, `LfsLockQuery`, `LfsLockPage`, `LfsLocksOptions`, `LfsLockOperation`, `LfsLocksClient`, `LfsLockClientOptions`, `LfsListLocksQuery`, `LfsVerifyLocksPage`, and the wire shapes `LfsCreateLockRequest`, `LfsListLocksResponse`, `LfsVerifyLocksRequest`, `LfsVerifyLocksResponse`, `LfsUnlockRequest`, `LfsLockRef`, `LfsLockOwner` | Locking types |
-| `createLfsFilterDriver(store, opts?)` | The `filter=lfs` clean/smudge driver over an `LfsObjectStore`, which a working copy registers as `filterDrivers: { lfs }`. `opts`: `LfsFilterDriverOptions` (`fetchMissing(pointer, context)`, `required`, default true). Types `LfsFilterDriver`, `LfsFilterContext` |
+| `createLfsFilterDriver(store, opts?)` | The `filter=lfs` clean/smudge driver over an `LfsObjectStore`, which a working copy registers as `filterDrivers: { lfs }`. `opts`: `LfsFilterDriverOptions` (`fetchMissing(pointer, context)`, `required`, default true). Its `smudgeStream` streams a held object from the store, with its size, so `git archive` never holds it whole. Types `LfsFilterDriver`, `LfsFilterContext` |
 | `contentStoreLfsObjects(store, resolver)` | The `LfsObjectStore` view of a content-store and its resolver (what the `(store, resolver, ...)` overloads use) |
 | `sha256Hex(content)` | `Promise<string>`: SHA-256 as bare hex (the LFS oid) of a buffer or a stream of chunks |
 | `createLfsPointer(content)` | `Promise<LfsPointer>`: oid and size of a buffer or stream, in one streaming pass (what a clean filter needs) |
@@ -209,6 +209,16 @@ await store.gc([...mapping.values()]); // every store id some LFS oid maps to
 ### Streaming
 
 Downloads and server uploads always stream. `lfsUpload` sends a `ReadableStream` body with `duplex: "half"`, using `fetchWithRequestBody` from `@statewalker/vcs-utils/streams`, and a `content-length` (S3-style presigned URLs reject chunked uploads). The length is the size of the local object, read from its manifest, never a size the server sent: a wrong length would make the runtime's `fetch` reject the request (undici's `UND_ERR_REQ_CONTENT_LENGTH_MISMATCH`). When the local size disagrees with the requested pointer or with the batch response, that object gets a `size mismatch` error event and is not sent; any other failure, a rejected `fetch` included, also becomes that object's error event, and the other objects are still uploaded.
+
+The `filter=lfs` driver streams too. Besides `smudge`, which a checkout runs and which returns the whole object, `createLfsFilterDriver` has `smudgeStream` (vcs-working-tree's `FilterDriver.smudgeStream`): for a pointer whose object the store holds it returns `{ size, stream }` over `store.read(oid)`, so `git archive` (vcs-commands' `ArchiveCommand`) writes a multi-gigabyte LFS file into the archive chunk by chunk. Anything else (content that is no pointer, an empty object, an object the store lacks) returns `undefined` and is left to `smudge`, which may download it through `fetchMissing`:
+
+```typescript
+import { createLfsFilterDriver } from "@statewalker/vcs-transport-lfs";
+
+const lfs = createLfsFilterDriver(store);
+const streamed = await lfs.smudgeStream(pointerBytes, { path: "big.bin" });
+if (streamed) for await (const chunk of streamed.stream) sink.write(chunk); // streamed.size bytes
+```
 
 Node, Deno and Bun stream such bodies. Browsers collect the body first by default, because Firefox and Safari cannot stream request bodies and Chromium only can over HTTP/2; pass `{ streamRequestBody: true }` to stream there anyway, and a body that Chromium refuses before reading it is sent once more, collected. A streamed browser upload has no length, though: `content-length` is a forbidden header in browsers, which drop it, so the body goes out chunked and a presigned S3-style URL may reject it. A collected body gets its length from the browser, which is one more reason collecting is the browser default. The server answers a `GET` with the store's stream and the object's `content-length`.
 

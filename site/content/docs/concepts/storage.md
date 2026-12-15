@@ -54,7 +54,10 @@ const { history } = await createGitFilesBackend({ files, gitDir: ".git", create:
 
 Every backend applies [ref batches](/docs/concepts/branches-and-merging/#ref-updates-are-atomic-and-logged) atomically,
 and every one computes git's ids, so objects move between them, and over [the
-transport](/docs/concepts/transport/), without changing ids. SHA-1 is the default; `vcs-store-files`
+transport](/docs/concepts/transport/), without changing ids. Every staging store (the index) tells
+its writes with the paths they changed (`Staging.addWriteListener`), so a working copy's
+`index-changed` events, like its `refs-changed` events with each ref's old and new id, work over
+any backend (see the [vcs-working-tree reference](/docs/packages/vcs-working-tree/)). SHA-1 is the default; `vcs-store-files`
 and the memory history also hold SHA-256 repositories, the SQL and KV stores SHA-1 only.
 
 ## Files go through a FilesApi
