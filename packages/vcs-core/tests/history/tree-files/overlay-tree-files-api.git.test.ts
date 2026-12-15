@@ -235,6 +235,24 @@ describe("createOverlayTreeFilesApi", () => {
     expect(await snapshot(files)).toEqual({ "/d": "now a file", "/f/inner": "i" });
   });
 
+  it("mkdir keeps a gitlink, refuses a file at the path or on the way", async () => {
+    const history = createMemoryHistory();
+    await history.initialize();
+    const blob = await history.blobs.store([enc("f")]);
+    const commit = "1".repeat(40);
+    const tree = await history.trees.store([
+      { name: "keep", mode: 0o100644, id: blob },
+      { name: "sub", mode: 0o160000, id: commit },
+    ]);
+    const files = await createOverlayTreeFilesApi(history, { tree });
+    // a gitlink reads as a directory: mkdir on it changes nothing, as `mkdir -p` on a submodule
+    await files.mkdir("/sub");
+    await expect(files.mkdir("/keep")).rejects.toThrow(/EEXIST/);
+    await expect(files.mkdir("/keep/inner")).rejects.toThrow(/ENOTDIR/);
+    await expect(files.mkdir("/sub/inner")).rejects.toThrow(/ENOTDIR/);
+    expect(await files.commit()).toBe(tree);
+  });
+
   it("keeps a base file's mode when it is overwritten", async () => {
     const history = createMemoryHistory();
     await history.initialize();

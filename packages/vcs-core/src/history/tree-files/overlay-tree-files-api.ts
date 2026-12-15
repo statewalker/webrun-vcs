@@ -223,8 +223,22 @@ class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
     return true;
   }
 
+  /**
+   * A directory at `path`, its parents made; nothing for a directory or a gitlink already
+   * there (as `mkdir -p`). A file at the path is refused (EEXIST), one on the way too (ENOTDIR).
+   */
   async mkdir(path: string): Promise<void> {
-    await this.openDir(namesOf(path, "mkdir", true));
+    const names = namesOf(path, "mkdir", true);
+    for (let i = 1; i <= names.length; i++) {
+      const found = await this.find(`/${names.slice(0, i).join("/")}`);
+      if (!found) break;
+      if (found.kind === "dir") continue;
+      if (i === names.length && isGitlink(found.mode)) return;
+      throw i === names.length
+        ? errnoError("EEXIST", `file already exists, mkdir '${path}'`)
+        : errnoError("ENOTDIR", `not a directory, mkdir '${path}'`);
+    }
+    await this.openDir(names);
   }
 
   async remove(path: string): Promise<boolean> {
