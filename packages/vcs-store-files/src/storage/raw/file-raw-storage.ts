@@ -93,14 +93,15 @@ export class FileRawStorage implements RawStorage {
 
   async remove(key: string): Promise<boolean> {
     const path = this.getPath(key);
-    const stats = await this.files.stats(path);
-    if (!stats) return false;
-
+    // FilesApi.remove reports an absent file: no stats first (gc removes every packed loose
+    // object through here, one call each on a slow FilesApi)
+    let removed: boolean;
     try {
-      await this.files.remove(path);
+      removed = await this.files.remove(path);
     } catch {
       return false;
     }
+    if (!removed) return false;
     noteObjectRemoved(key);
     return true;
   }

@@ -10,6 +10,8 @@
 
 // Alternate object directories (objects/info/alternates)
 export * from "./alternates/index.js";
+// git gc --auto's decision and run, for History users
+export * from "./auto-gc/index.js";
 // A batch of new objects written as one pack
 export * from "./bulk-check-in/index.js";
 // The commit-graph: settings, provider, writeCommitGraph
