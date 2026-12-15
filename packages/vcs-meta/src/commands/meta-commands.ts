@@ -32,10 +32,13 @@ import {
 } from "../format/index.js";
 import { MetaConfig } from "./meta-config.js";
 
-/** A metadata command refused (no metadata remote, nothing to push, a failed push). */
+/**
+ * A metadata command refused (no metadata remote, nothing to push, a failed push, a pull from
+ * a remote without `refs/<ns>/main`).
+ */
 export class MetaCommandError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "MetaCommandError";
   }
 }
@@ -361,12 +364,27 @@ export class MetaCommands {
     return remote;
   }
 
+  /**
+   * Fetches `refs/<ns>/main` into the tracking ref. A remote without that ref is refused as the
+   * reference CLI's pull refuses it: its `git fetch` dies (`couldn't find remote ref`) and the
+   * CLI reports `git command failed: git fetch failed: <git's line>` (exit 1).
+   */
   private async fetchHead(remote: string, names: MetaRefNames): Promise<ObjectId | undefined> {
-    await this.git
-      .fetch()
-      .setRemote(remote)
-      .setRefSpecs(`+${names.remote}:${names.tracking}`)
-      .call();
+    try {
+      await this.git
+        .fetch()
+        .setRemote(remote)
+        .setRefSpecs(`+${names.remote}:${names.tracking}`)
+        .call();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (message.startsWith("fatal: couldn't find remote ref ")) {
+        throw new MetaCommandError(`git command failed: git fetch failed: ${message}`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
     return resolveMetaRef(this.history, names.tracking);
   }
 
@@ -381,7 +399,9 @@ export class MetaCommands {
 
   /**
    * `git meta pull [<remote>]`: fetches `refs/<ns>/main` into `refs/<ns>/remotes/main` and
-   * materializes it into the local ref (fast-forward or merge).
+   * materializes it into the local ref (fast-forward or merge). Refused with a
+   * {@link MetaCommandError} while the remote has no `refs/<ns>/main`, as the reference CLI
+   * refuses it: the first exchange with an empty metadata remote is a {@link push}.
    */
   async pull(remote?: string): Promise<MetaPullResult> {
     const name = await this.resolveRemote(remote);
