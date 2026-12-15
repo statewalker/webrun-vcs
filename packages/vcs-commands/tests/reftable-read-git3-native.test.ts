@@ -87,7 +87,7 @@ describe.skipIf(!git3)("reading reftable repositories (git 3.0 oracle)", () => {
     // `reflog show` walks the entries' new ids: an entry to the null id (a rename's deletion
     // half) is passed over, though it is stored and counted (`ref@{n}`)
     return entries
-      .filter((e) => e.newId !== "0000000000000000000000000000000000000000")
+      .filter((e) => !/^0+$/.test(e.newId))
       .map(
         (e) =>
           `${e.newId} ${e.who.name} <${e.who.email}> ${ref}@{${e.who.timestamp} ${e.who.tzOffset}} ${e.comment}\n`,
@@ -256,7 +256,7 @@ describe.skipIf(!git3)("reading reftable repositories (git 3.0 oracle)", () => {
     // a reftable rename logs a deletion and a creation: git counts both (`ref@{n}`)
     const renamed =
       (await (await refs.getReflog?.("refs/heads/renamed"))?.getReverseEntries()) ?? [];
-    expect(renamed[1]?.newId).toBe("0000000000000000000000000000000000000000");
+    expect(renamed[1]?.newId).toMatch(/^(0{40}|0{64})$/);
     const last = renamed.length - 1;
     expect(renamed[last]?.newId).toBe(
       g(repo, ["rev-parse", `refs/heads/renamed@{${last}}`]).trim(),

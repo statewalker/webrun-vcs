@@ -5,7 +5,11 @@
  * is decided in `remote-transport.ts` (`resolveRemote`).
  */
 
-import { historyWithoutLazyFetch, type RefTransactionHook } from "@statewalker/vcs-core";
+import {
+  historyWithoutLazyFetch,
+  objectFormatOf,
+  type RefTransactionHook,
+} from "@statewalker/vcs-core";
 import { configFilesApiOf, readConfinedFile, updateServerInfo } from "@statewalker/vcs-store-files";
 import {
   createRepositoryFacade,
@@ -615,7 +619,11 @@ export async function withReceiveTransactionHook<T>(
     getTransactionHook?(): RefTransactionHook | undefined;
   };
   if (!hooks?.enabled || store.setTransactionHook === undefined) return body();
-  const transactionHook = refTransactionHookOf(hooks, { env: { GIT_DIR: "." }, prefix: false });
+  const transactionHook = refTransactionHookOf(hooks, {
+    env: { GIT_DIR: "." },
+    prefix: false,
+    objectFormat: objectFormatOf(remote.history),
+  });
   let installed = receiveTransactionHooks.get(store);
   if (!installed) {
     installed = { active: [], previous: store.getTransactionHook?.() };
