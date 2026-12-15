@@ -7,11 +7,11 @@
  * All entries are kept sorted by (path, stage) for binary search.
  */
 
-import type { ObjectId, TreeEntry, Trees } from "@statewalker/vcs-core";
+import type { ObjectId, Trees } from "@statewalker/vcs-core";
 import { createInMemoryFilesApi, FileMode, type FilesApi } from "@statewalker/vcs-core";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
 import type { UntrackedCache } from "../status/untracked-cache.js";
-import type { CacheTree } from "./cache-tree.js";
+import { type CacheTree, writeTreeOfEntries } from "./cache-tree.js";
 import { verifyTreePaths } from "./conflict-utils.js";
 import type { FsmonitorState } from "./fsmonitor.js";
 import type { ResolveUndoRecord } from "./index-extensions.js";
@@ -238,68 +238,7 @@ export class GitStaging implements Staging {
     verifyTreePaths(stage0);
     // the directories the cache-tree has valid keep their trees, as git's write-tree
     // (`cache_tree_update`): a tree primed by a reset keeps its stored modes (100664)
-    return this.buildTreeRecursive(trees, stage0, "", this.getCacheTree());
-  }
-
-  private async buildTreeRecursive(
-    trees: Trees,
-    entries: IndexEntry[],
-    prefix: string,
-    cached?: CacheTree,
-  ): Promise<ObjectId> {
-    // a valid node stands for these entries only when it counts them and its tree is stored
-    // (git's update_one: `it->entry_count >= 0 && has_object(it->oid)`); else computed
-    if (
-      cached &&
-      cached.entryCount >= 0 &&
-      cached.id &&
-      cached.entryCount === entries.length &&
-      (await trees.has(cached.id))
-    ) {
-      return cached.id;
-    }
-    const treeEntries: TreeEntry[] = [];
-    const subdirs = new Map<string, IndexEntry[]>();
-
-    for (const entry of entries) {
-      // Get path relative to current prefix
-      const relativePath = prefix ? entry.path.slice(prefix.length + 1) : entry.path;
-      const slashIndex = relativePath.indexOf("/");
-
-      if (slashIndex < 0) {
-        // Direct child - add to tree
-        treeEntries.push({
-          name: relativePath,
-          mode: entry.mode,
-          id: entry.objectId,
-        });
-      } else {
-        // In subdirectory - collect for recursive processing
-        const dirName = relativePath.slice(0, slashIndex);
-        if (!subdirs.has(dirName)) {
-          subdirs.set(dirName, []);
-        }
-        subdirs.get(dirName)?.push(entry);
-      }
-    }
-
-    // Recursively build subdirectories
-    for (const [dirName, dirEntries] of subdirs) {
-      const subPrefix = prefix ? `${prefix}/${dirName}` : dirName;
-      const subtreeId = await this.buildTreeRecursive(
-        trees,
-        dirEntries,
-        subPrefix,
-        cached?.subtrees.find((s) => s.name === dirName)?.tree,
-      );
-      treeEntries.push({
-        name: dirName,
-        mode: FileMode.TREE,
-        id: subtreeId,
-      });
-    }
-
-    return storeTreeEntries(trees, treeEntries);
+    return (await writeTreeOfEntries(trees, stage0, this.getCacheTree())).id;
   }
 
   async readTree(trees: Trees, treeId: ObjectId, options?: ReadTreeOptions): Promise<void> {
@@ -1108,13 +1047,6 @@ export function keepMatchingEntries<T extends StagingEntry>(
     }
     return o.skipWorktree ? { ...e, skipWorktree: true } : e;
   });
-}
-
-/**
- * Store tree entries using Trees interface.
- */
-function storeTreeEntries(trees: Trees, entries: Iterable<TreeEntry>): Promise<ObjectId> {
-  return trees.store(entries);
 }
 
 /** Options for `GitStaging` / `createGitStaging`. */
