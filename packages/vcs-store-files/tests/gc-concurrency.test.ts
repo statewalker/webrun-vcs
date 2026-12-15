@@ -257,8 +257,8 @@ describe("objects written while gc runs survive it (JGit ConcurrentRepackTest, t
   });
 
   it("t5304-prune: an expired loose object written again between prune's check and its unlink stays", async () => {
-    // the prune stats each loose object, walks, then unlinks: a write in between freshens
-    // the file (odb_freshen_object), and the unlink must see it
+    // the prune reads each loose object's mtime (from the listing), walks, then unlinks: a
+    // write in between freshens the file (odb_freshen_object), and the unlink must see it
     let armed = false;
     let fired = false;
     let blobPath = "";
@@ -274,15 +274,20 @@ describe("objects written while gc runs survive it (JGit ConcurrentRepackTest, t
               if (path.endsWith("objects/info/packs")) armed = true;
               return moved;
             };
-          if (prop === "stats")
-            return async (path: string) => {
-              const st = await target.stats(path);
-              if (armed && !fired && path.replace(/^\//, "") === blobPath && writer) {
-                fired = true;
-                await writer();
-              }
-              return st;
-            };
+          // the prune's check is the listing of the blob's fan-out directory (its mtime): the
+          // write comes once the listing has been read
+          if (prop === "list")
+            return (path: string, ...rest: unknown[]) =>
+              (async function* () {
+                const entries = [];
+                for await (const e of target.list(path, ...(rest as []))) entries.push(e);
+                const dir = blobPath.slice(0, blobPath.lastIndexOf("/"));
+                if (armed && !fired && path.replace(/^\//, "") === dir && writer) {
+                  fired = true;
+                  await writer();
+                }
+                yield* entries;
+              })();
           return typeof value === "function" ? value.bind(target) : value;
         },
       });

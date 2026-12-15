@@ -21,6 +21,7 @@ import type { GitHostEnvironment } from "@statewalker/vcs-working-tree";
 import { assertAlternatesReadable } from "./alternates/index.js";
 import { readCommitGraphSettings, writeCommitGraph } from "./commit-graph.js";
 import { objectLinks, recentPackedObjects } from "./cruft-pack.js";
+import { withLooseObjectCache } from "./gc-object-cache.js";
 import { looseFileNamePattern, objectIdPattern, packFilePattern } from "./object-names.js";
 import { configBool, parseConfigSize } from "./pack/delta-base-cache-limit.js";
 import { promisorExclusions } from "./promisor-objects.js";
@@ -394,7 +395,7 @@ async function collect(options: GcOptions): Promise<GcResult> {
     : Number.POSITIVE_INFINITY;
   // git prune removes `tmp_*` with the prune expiry (prune_tmp_file)
   const tmpExpiryMs = options.tmpExpiryMs ?? pruneExpireMs;
-  const objects = (options.objects ?? history.objects) as GitObjects;
+  const storeObjects = (options.objects ?? history.objects) as GitObjects;
   const packs = options.packs ?? history.packs;
   const objectsDir = joinPath(gitDir, "objects");
   const looseStorage = new FileRawStorage(files, objectsDir);
@@ -403,13 +404,13 @@ async function collect(options: GcOptions): Promise<GcResult> {
   // preciousObjects: as git gc, refs are packed, but nothing is repacked or pruned. A partial
   // clone's promisor objects stay out of the walk, its promisor packs are repacked apart
   const format = await readRepositoryFormat(files, gitDir);
-  const exclusions = dryRun ? undefined : await promisorExclusions(objects, files, gitDir);
+  const exclusions = dryRun ? undefined : await promisorExclusions(storeObjects, files, gitDir);
   // git's errors reading the alternates (a directory gone, ...) are printed and gc goes on: the
   // walk below fails on a root or a local commit's object that only they held. Alternates git
   // reads and we cannot (alternates: false, outside the storage) are refused.
   const alternatesErrors = dryRun
-    ? (objects.alternates?.errors ?? [])
-    : await assertAlternatesReadable({ files, gitDir, objects }, "gc");
+    ? (storeObjects.alternates?.errors ?? [])
+    : await assertAlternatesReadable({ files, gitDir, objects: storeObjects }, "gc");
   const storageBefore =
     dryRun || !packs
       ? undefined
@@ -441,7 +442,7 @@ async function collect(options: GcOptions): Promise<GcResult> {
       // checked above (assertAlternatesReadable)
       alternatesChecked: true,
       refs: history.refs,
-      objects,
+      objects: storeObjects,
       ...(options.environment ? { environment: options.environment } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
@@ -472,7 +473,7 @@ async function collect(options: GcOptions): Promise<GcResult> {
     if (compatibility === "2.43") await otherTasks();
     // clean_pack_garbage: a lone .idx and the files beside it
     const removedPackGarbage = dryRun ? 0 : await cleanPackGarbage(files, objectsDir);
-    const commitGraph = await gcCommitGraph(options, objects);
+    const commitGraph = await gcCommitGraph(options, storeObjects);
     const after =
       storageBefore && packs
         ? await storageCount(files, objectsDir, looseStorage, packs, format.objectFormat)
@@ -511,6 +512,8 @@ async function collect(options: GcOptions): Promise<GcResult> {
     // Only object files: native git writes objects/ab/tmp_obj_* while it works.
     if (OBJECT_ID.test(key)) looseBefore.push(key);
   }
+  // from here on each loose object is read once: the walk, the repack and the prune share it
+  const objects = withLooseObjectCache(storeObjects, new Set(looseBefore));
 
   // The packs a repack may replace, then what is reachable (a pack installed during the walk
   // is not in the snapshot, so it is never removed). A ref that cannot be read throws here,
@@ -663,7 +666,7 @@ async function collect(options: GcOptions): Promise<GcResult> {
       for (const o of await walkReachable()) kept.add(o.id);
     const expiredLoose: string[] = [];
     const recent: string[] = [];
-    for await (const key of looseStorage.keys()) {
+    for await (const { key, lastModified } of looseStorage.entries()) {
       if (!OBJECT_ID.test(key) || kept.has(key)) continue;
       // written, renewed or found fresh by the unpack step: its pack was young
       if (loosened.has(key)) {
@@ -671,8 +674,10 @@ async function collect(options: GcOptions): Promise<GcResult> {
         recent.push(key);
         continue;
       }
-      const path = joinPath(objectsDir, key.slice(0, 2), key.slice(2));
-      const modified = (await files.stats(path))?.lastModified;
+      // the listing's time; a stat only where the FilesApi's list gives none
+      const modified =
+        lastModified ??
+        (await files.stats(joinPath(objectsDir, key.slice(0, 2), key.slice(2))))?.lastModified;
       // An unknown age is never expired, unless every unreachable object goes (--prune=now)
       const expired = pruneExpireMs <= 0 || (modified !== undefined && modified < cutoff);
       if (!expired) {
@@ -877,10 +882,12 @@ async function storageCount(
   const OBJECT_ID = objectIdPattern(objectFormat);
   const ids = new Set<string>();
   let bytes = 0;
-  for await (const key of looseStorage.keys()) {
+  for await (const { key, size } of looseStorage.entries()) {
     if (!OBJECT_ID.test(key)) continue;
     ids.add(key);
-    bytes += (await files.stats(joinPath(objectsDir, key.slice(0, 2), key.slice(2))))?.size ?? 0;
+    // the listing's size; a stat only where the FilesApi's list gives none
+    bytes +=
+      size ?? (await files.stats(joinPath(objectsDir, key.slice(0, 2), key.slice(2))))?.size ?? 0;
   }
   await packs.refresh();
   for (const p of await packs.packs()) for (const id of p.ids()) ids.add(id);
