@@ -903,6 +903,19 @@ interface GcSettings {
   gcAuto: number;
 }
 
+/**
+ * `gc.auto` and `gc.autoPackLimit` from the repository's configuration (defaults 6700 and 50;
+ * 0 or less turns that check off): what `needsAutoGc` weighs.
+ */
+export async function readAutoGcLimits(
+  files: FilesApi,
+  gitDir = ".git",
+  environment?: GitHostEnvironment,
+): Promise<{ gcAuto: number; autoPackLimit: number }> {
+  const { gcAuto, autoPackLimit } = await readGcSettings(files, gitDir, environment);
+  return { gcAuto, autoPackLimit };
+}
+
 /** git gc's settings of the object step: `gc.pruneExpire`, `gc.cruftPacks`, `gc.maxCruftSize`, ... */
 async function readGcSettings(
   files: FilesApi,
