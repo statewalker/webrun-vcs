@@ -80,8 +80,9 @@ export interface FilterDriver {
    * come, with their number when the driver knows it up front (an LFS pointer gives it).
    * Undefined lets the consumer run {@link smudge} instead; a throw before the stream is
    * returned fails as a throwing {@link smudge}, one while it is read fails the consumer's
-   * write (no unfiltered content can stand in for bytes already written). Consumers that
-   * need the whole content use {@link smudge}, else collect the stream.
+   * write (no unfiltered content can stand in for bytes already written). It is an
+   * addition to {@link smudge}, never a replacement: consumers that need the whole content
+   * (checkouts, export-subst files) run {@link smudge} alone, so a driver implements both.
    */
   smudgeStream?(
     content: Uint8Array,
