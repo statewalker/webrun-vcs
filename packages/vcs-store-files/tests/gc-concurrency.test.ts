@@ -257,37 +257,30 @@ describe("objects written while gc runs survive it (JGit ConcurrentRepackTest, t
   });
 
   it("t5304-prune: an expired loose object written again between prune's check and its unlink stays", async () => {
-    // the prune reads each loose object's mtime (from the listing), walks, then unlinks: a
-    // write in between freshens the file (odb_freshen_object), and the unlink must see it
-    let armed = false;
+    // the prune reads each loose object's mtime (from the run's listing, made before the
+    // repack: statewalker/webrun-vcs#908), walks, then unlinks: a write in between freshens
+    // the file (odb_freshen_object), and the unlink must see it
     let fired = false;
     let blobPath = "";
     let writer: (() => Promise<void>) | undefined;
-    const { dir, files, b } = await repository((base) => {
+    const { dir, files, b } = await repository(function hooked(base: FilesApi): FilesApi {
       return new Proxy(base, {
         get(target, prop, receiver) {
           const value = Reflect.get(target, prop, receiver);
+          // gc runs over an lstat-cache view: the hooks see its calls too
+          if (prop === "withLstatCache" && typeof value === "function")
+            return (...a: unknown[]) => hooked(value.apply(target, a));
           if (prop === "move")
             return async (source: string, path: string) => {
               const moved = await target.move(source, path);
-              // update-server-info: the repack is over, the prune comes next
-              if (path.endsWith("objects/info/packs")) armed = true;
+              // update-server-info: the repack is over (the listing was read before it), the
+              // prune comes next
+              if (path.endsWith("objects/info/packs") && !fired && writer) {
+                fired = true;
+                await writer();
+              }
               return moved;
             };
-          // the prune's check is the listing of the blob's fan-out directory (its mtime): the
-          // write comes once the listing has been read
-          if (prop === "list")
-            return (path: string, ...rest: unknown[]) =>
-              (async function* () {
-                const entries = [];
-                for await (const e of target.list(path, ...(rest as []))) entries.push(e);
-                const dir = blobPath.slice(0, blobPath.lastIndexOf("/"));
-                if (armed && !fired && path.replace(/^\//, "") === dir && writer) {
-                  fired = true;
-                  await writer();
-                }
-                yield* entries;
-              })();
           return typeof value === "function" ? value.bind(target) : value;
         },
       });
@@ -317,6 +310,55 @@ describe("objects written while gc runs survive it (JGit ConcurrentRepackTest, t
     expect(await readable(files, [old])).toEqual(all([old]));
     expect(statSync(join(dir, blobPath)).mtimeMs).toBeGreaterThan(Date.now() - DAY);
   });
+
+  for (const cruftPacks of [true, false])
+    it(`t5304-prune: a young object written while gc runs keeps the expired objects it reaches (cruftPacks: ${cruftPacks}, statewalker/webrun-vcs#908)`, async () => {
+      // git prune lists the loose objects when it runs, so a commit written meanwhile (over an
+      // old tree, no ref moved yet: `git commit-tree` before `update-ref`) seeds mark_recent;
+      // ours lists once per run, so the prune must still see what was written since
+      let fired = false;
+      let writer: (() => Promise<void>) | undefined;
+      const { dir, files, b } = await repository(function hooked(base: FilesApi): FilesApi {
+        return new Proxy(base, {
+          get(target, prop, receiver) {
+            const value = Reflect.get(target, prop, receiver);
+            if (prop === "withLstatCache" && typeof value === "function")
+              return (...a: unknown[]) => hooked(value.apply(target, a));
+            if (prop === "move")
+              return async (source: string, path: string) => {
+                const moved = await target.move(source, path);
+                // update-server-info: the repack is over, the prune comes next
+                if (path.endsWith("objects/info/packs") && !fired && writer) {
+                  fired = true;
+                  await writer();
+                }
+                return moved;
+              };
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      });
+      await commit(b, "main", "a.txt", "a\n");
+      const blob = await b.history.blobs.store([enc.encode("old, under an old tree\n")]);
+      const tree = await b.history.trees.store([{ name: "o.txt", mode: 0o100644, id: blob }]);
+      for (const id of [blob, tree]) age(dir, loosePath(id), 30 * DAY);
+      let young = "";
+      writer = async () => {
+        const other = await createGitFilesBackend({ files });
+        const who = { name: "T", email: "t@t", timestamp: clock++, tzOffset: "+0000" };
+        young = await other.history.commits.store({
+          tree,
+          parents: [],
+          author: who,
+          committer: who,
+          message: "over the old tree\n",
+        });
+      };
+      const result = await gc({ history: b.history, files, cruftPacks, expireReflogs: false });
+      expect(fired).toBe(true);
+      expect(result.removedObjects).toBe(0);
+      expect(await readable(files, [young, tree, blob])).toEqual(all([young, tree, blob]));
+    });
 
   it("t6501-freshen-objects: an old pack whose object is written again after the repack listed it is not removed", async () => {
     const { dir, files, b } = await repository();
@@ -357,10 +399,13 @@ describe("objects written while gc runs survive it (JGit ConcurrentRepackTest, t
   it("t5304-prune: a pack installed during gc (a fetch) keeps the old loose objects it names", async () => {
     let armed = false;
     let fetch: (() => Promise<void>) | undefined;
-    const { dir, files, b } = await repository((base) => {
+    const { dir, files, b } = await repository(function hooked(base: FilesApi): FilesApi {
       return new Proxy(base, {
         get(target, prop, receiver) {
           const value = Reflect.get(target, prop, receiver);
+          // gc runs over an lstat-cache view: the hooks see its calls too
+          if (prop === "withLstatCache" && typeof value === "function")
+            return (...a: unknown[]) => hooked(value.apply(target, a));
           if (prop === "move")
             return async (source: string, path: string) => {
               const moved = await target.move(source, path);
@@ -411,10 +456,13 @@ describe("objects written while gc runs survive it (JGit ConcurrentRepackTest, t
     // git's prune runs after the repack as a process of its own, walking the refs again
     let armed = false;
     let recover: (() => Promise<void>) | undefined;
-    const { dir, files, b } = await repository((base) => {
+    const { dir, files, b } = await repository(function hooked(base: FilesApi): FilesApi {
       return new Proxy(base, {
         get(target, prop, receiver) {
           const value = Reflect.get(target, prop, receiver);
+          // gc runs over an lstat-cache view: the hooks see its calls too
+          if (prop === "withLstatCache" && typeof value === "function")
+            return (...a: unknown[]) => hooked(value.apply(target, a));
           if (prop === "move")
             return async (source: string, path: string) => {
               const moved = await target.move(source, path);
