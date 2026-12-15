@@ -17,7 +17,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { GitObjects, Refs, RefTransactionHook } from "@statewalker/vcs-core";
+import {
+  type GitObjects,
+  objectFormatOf,
+  type Refs,
+  type RefTransactionHook,
+} from "@statewalker/vcs-core";
 import { createGitFilesBackend } from "@statewalker/vcs-store-files";
 import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 import { type HookSession, refTransactionHookOf } from "../src/index.js";
@@ -84,13 +89,19 @@ export class RefTwins {
     readonly root: string,
     readonly git: NativeGit,
     readonly format: RefFormat,
-    options: { bare?: boolean; config?: Record<string, string> } = {},
+    options: {
+      bare?: boolean;
+      config?: Record<string, string>;
+      /** The base's hash (`init --object-format`), else the native git's default */
+      objectFormat?: "sha1" | "sha256";
+    } = {},
   ) {
     this.env = { ...git.env(root), GIT_EDITOR: "true" };
     this.base = join(root, "base");
     this.theirs = join(root, "theirs");
     this.ours = join(root, "ours");
     const init = ["init", "-q", "-b", "master"];
+    if (options.objectFormat) init.push(`--object-format=${options.objectFormat}`);
     if (format === "reftable") init.push("--ref-format=reftable");
     else if (supportsFormat(git, "reftable")) init.push("--ref-format=files");
     this.g(root, [...init, "base"]);
@@ -198,7 +209,9 @@ export class RefTwins {
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     } as unknown as HookSession;
-    const hook: RefTransactionHook = refTransactionHookOf(session);
+    const hook: RefTransactionHook = refTransactionHookOf(session, {
+      objectFormat: objectFormatOf(history),
+    });
     (refs as Refs & { setTransactionHook?(h: RefTransactionHook): void }).setTransactionHook?.(
       hook,
     );

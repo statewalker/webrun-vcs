@@ -754,7 +754,9 @@ export function historySquashTwins(h: HistoryHarness, enabled: boolean, signing:
           config: { "gpg.program": h.fakeGpg(), "commit.gpgsign": conf },
         });
         for (const rev of ["HEAD~", "HEAD"]) {
-          expect(h.ok(t.ours, "cat-file", "commit", rev).includes("gpgsig ")).toBe(signs);
+          expect(
+            h.ok(t.ours, "cat-file", "commit", rev).match(/^gpgsig(-sha256)? /m) !== null,
+          ).toBe(signs);
         }
       },
     );
