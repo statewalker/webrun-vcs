@@ -7,7 +7,7 @@
  * are the bad and good commits, the first bad commit and the commits that cannot be tested.
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -252,11 +252,7 @@ function twins(seed: number, shape: HistoryShape): { a: string; b: string } {
   const a = join(root, `t${++counter}-a`);
   const b = join(root, `t${counter}-b`);
   buildHistory(a, seed, shape);
-  // The same seed builds the same commits: a copy is the second twin (statewalker/webrun-vcs#880:
-  // building it again spawned git hundreds of times), its index refreshed (a copy has other
-  // inodes and ctimes).
-  execFileSync("cp", ["-a", a, b]);
-  ok(b, ["update-index", "-q", "--refresh"]);
+  buildHistory(b, seed, shape);
   expect(ok(b, ["rev-parse", "HEAD"])).toBe(ok(a, ["rev-parse", "HEAD"]));
   return { a, b };
 }
