@@ -128,6 +128,14 @@ export class FileRawStorage implements RawStorage {
   }
 
   async *keys(): AsyncIterable<string> {
+    for await (const entry of this.entries()) yield entry.key;
+  }
+
+  /**
+   * The keys with the size and modification time the listing reports (when the FilesApi's
+   * `list` gives them): no `stats` per key.
+   */
+  async *entries(): AsyncIterable<{ key: string; size?: number; lastModified?: number }> {
     try {
       const seenPrefixes = new Set<string>();
       for await (const prefixEntry of this.files.list(this.basePath)) {
@@ -140,7 +148,13 @@ export class FileRawStorage implements RawStorage {
         try {
           for await (const suffixEntry of this.files.list(prefixPath)) {
             if (suffixEntry.kind !== "file") continue;
-            yield prefixEntry.name + suffixEntry.name;
+            yield {
+              key: prefixEntry.name + suffixEntry.name,
+              ...(suffixEntry.size !== undefined ? { size: suffixEntry.size } : {}),
+              ...(suffixEntry.lastModified !== undefined
+                ? { lastModified: suffixEntry.lastModified }
+                : {}),
+            };
           }
         } catch {
           // Skip inaccessible directories
