@@ -25,6 +25,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -179,7 +180,25 @@ function twins(from: string, target: string | undefined, setup: string): Twins {
     if (setup) sh(join(dir, "submodule_update"), setup);
     return join(dir, "submodule_update");
   };
-  return { base, native: make("native"), ours: make("ours") };
+  const native = make("native");
+  // The same scripts build the same twin: ours is a copy of native's (statewalker/webrun-vcs#880:
+  // building it again was a third of the file's time), with the absolute paths the build wrote
+  // into the repositories' configs (remote URLs) moved to ours, as building it there writes them.
+  execFileSync("cp", ["-a", join(base, "native"), join(base, "ours")]);
+  const moveConfigs = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      const st = lstatSync(p);
+      if (st.isDirectory()) moveConfigs(p);
+      else if (name === "config" && st.isFile() && p.includes("/.git/")) {
+        const text = readFileSync(p, "latin1");
+        const moved = text.split(join(base, "native")).join(join(base, "ours"));
+        if (moved !== text) writeFileSync(p, moved, "latin1");
+      }
+    }
+  };
+  moveConfigs(join(base, "ours", "submodule_update"));
+  return { base, native, ours: join(base, "ours", "submodule_update") };
 }
 
 /** Native git's stdout in `cwd` (read-only questions about a twin), or its failure. */

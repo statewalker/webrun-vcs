@@ -78,9 +78,9 @@ jobs:
           pending=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pending' "$RUNNER_TEMP/status.json")
           echo "test=$([ "$pending" = 1 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      - name: Tests of scripts/tested.mjs
+      - name: Tests of scripts/tested.mjs and scripts/test-durations.mjs
         if: matrix.shard == 1
-        run: node --test scripts/tested.test.mjs
+        run: node --test scripts/tested.test.mjs scripts/test-durations.test.mjs
 
       - name: pnpm cache
         if: steps.needs.outputs.test == 'true'
@@ -98,13 +98,67 @@ jobs:
         if: steps.needs.outputs.test == 'true'
         run: pnpm --filter "@statewalker/vcs-commands..." run build
 
+      # The JSON report gives each file's duration (statewalker/webrun-vcs#880): written into
+      # this job's summary and uploaded; the test-durations job merges the four shards.
       - name: Test (shard ${{ matrix.shard }}/4)
         if: steps.needs.outputs.test == 'true'
-        run: pnpm --filter @statewalker/vcs-commands exec vitest run --shard=${{ matrix.shard }}/$SHARDS
+        run: >-
+          pnpm --filter @statewalker/vcs-commands exec vitest run --shard=${{ matrix.shard }}/$SHARDS
+          --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/durations/shard-${{ matrix.shard }}.json"
+
+      - name: Durations
+        if: ${{ !cancelled() && steps.needs.outputs.test == 'true' }}
+        run: |
+          [ -f "$RUNNER_TEMP/durations/shard-${{ matrix.shard }}.json" ] || exit 0
+          { echo "### vcs-commands shard ${{ matrix.shard }}/$SHARDS: slowest test files"; echo
+            node scripts/test-durations.mjs "$RUNNER_TEMP/durations/shard-${{ matrix.shard }}.json" \
+              --root="$PWD/packages/vcs-commands" --top=25; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload durations
+        if: ${{ !cancelled() && steps.needs.outputs.test == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: durations-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/durations/shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Skipped
         if: steps.needs.outputs.test != 'true'
         run: echo "packages/vcs-commands is recorded as tested at this hash; nothing to run"
+
+  # Every file's duration over the four shards of a run that tested vcs-commands, slowest first,
+  # in this job's summary (statewalker/webrun-vcs#880); the merged list stays as an artifact.
+  test-durations:
+    needs: commands-tests
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: durations-shard-*
+          path: ${{ runner.temp }}/durations
+          merge-multiple: true
+      - name: Durations
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/durations/*.json)
+          if [ ${#reports[@]} -eq 0 ]; then echo "vcs-commands was not tested in this run"; exit 0; fi
+          root="$GITHUB_WORKSPACE/packages/vcs-commands"
+          { echo "### vcs-commands: test files by duration (${#reports[@]} of 4 shards)"; echo
+            node scripts/test-durations.mjs "${reports[@]}" --root="$root"; } >> "$GITHUB_STEP_SUMMARY"
+          node scripts/test-durations.mjs "${reports[@]}" --root="$root" --json > "$RUNNER_TEMP/durations.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: durations
+          path: ${{ runner.temp }}/durations.json
+          if-no-files-found: ignore
+          retention-days: 90
 
   # The lockfile-only pull request that .github/workflows/statewalker-update.yml opens: merged
   # once every other check on it passes, after checking it changes pnpm-lock.yaml alone
