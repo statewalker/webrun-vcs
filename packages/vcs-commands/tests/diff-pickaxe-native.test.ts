@@ -11,9 +11,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { gunzipSync } from "node:zlib";
 import { createNodeGitHostEnvironment } from "@statewalker/vcs-utils-node/files";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import {
   type DiffCommand,
@@ -26,7 +25,6 @@ import {
   type ShowCommand,
   type TextconvRunner,
 } from "../src/index.js";
-import { type LoopbackServer, serveOnLoopback } from "./http-loopback-support.js";
 import { openOurs } from "./merge-native-helpers.js";
 import { gitAsync } from "./native-connect-support.js";
 import {
@@ -34,6 +32,7 @@ import {
   nativeGitEnv,
   nativeGitHttpBackend,
 } from "./native-git-http-backend.js";
+import { type Counts, type ScopedServer, serveCounting } from "./scoped-server-support.js";
 import { testEnv } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
@@ -763,9 +762,11 @@ const describeHttp = nativeHasCurl && process.platform === "linux" ? describe : 
 
 describeHttp("pickaxe in a partial clone", () => {
   let home: string;
-  let server: LoopbackServer;
+  // the shared server, and this test's scope of it (`beforeEach`): its base URL and counts
+  let server: ScopedServer<Counts> | undefined;
   let closeBackend: () => void;
-  const counts = { fetch: 0 };
+  let baseUrl: string;
+  let counts: Counts;
 
   beforeAll(async () => {
     home = mkdtempSync(join(tmpdir(), "pickaxe-partial-"));
@@ -805,15 +806,12 @@ describeHttp("pickaxe in a partial clone", () => {
     run(join(home, "srv", "repo.git"), ["config", "uploadpack.allowAnySHA1InWant", "true"]);
     const backend = nativeGitHttpBackend(join(home, "srv"), home);
     closeBackend = () => backend.close();
-    server = await serveOnLoopback(async (request) => {
-      const url = new URL(request.url);
-      if (request.method === "POST" && url.pathname.endsWith("/git-upload-pack")) {
-        const raw = Buffer.from(await request.clone().arrayBuffer());
-        const body = request.headers.get("content-encoding") === "gzip" ? gunzipSync(raw) : raw;
-        if (!body.toString("latin1").includes("command=ls-refs")) counts.fetch++;
-      }
-      return backend.fetch(request);
-    });
+    server = await serveCounting((request) => backend.fetch(request));
+  });
+
+  beforeEach(() => {
+    if (!server) return;
+    ({ baseUrl, bucket: counts } = server.scope());
   });
 
   afterAll(async () => {
@@ -825,7 +823,7 @@ describeHttp("pickaxe in a partial clone", () => {
   let n = 0;
   /** A native partial clone and ours, each made with native git (no checkout) */
   async function clones(): Promise<{ theirs: string; mine: Git }> {
-    const url = `${server.baseUrl}/repo.git`;
+    const url = `${baseUrl}/repo.git`;
     const make = async (name: string) => {
       const dir = join(home, `${name}-${++n}`);
       const r = await gitAsync(home, home, [
