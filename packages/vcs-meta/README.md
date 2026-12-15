@@ -81,7 +81,7 @@ console.log(await meta.get("commit:HEAD")); // [{ key: "agent:model", value: "cl
 | `set`, `get`, `rm` | `set`, `get`, `rm` |
 | `listPush`, `listPop`, `listRemove` | `list:push`, `list:pop`, removal by index |
 | `setAdd`, `setRm` | `set:add`, `set:rm` |
-| `remoteAdd`, `remoteRemove`, `remotes` | `remote add`, `remote remove`, `remote list` |
+| `remoteAdd`, `remoteRemove`, `remotes` | `remote add`, `remote remove`, `remote list` (`remoteRemove` keeps `refs/<ns>/local/*`, which the CLI deletes: here that ref is the local metadata) |
 | `pull`, `push`, `sync` | `pull`, `push`, `sync` |
 | `batch(async (m) => ...)` | the changes one `git meta serialize` commits together |
 

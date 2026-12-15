@@ -145,6 +145,16 @@ export async function serializeMeta(
   options: SerializeMetaOptions,
 ): Promise<ObjectId | undefined> {
   const { ref, state, expected } = options;
+  // nothing to write and nothing written yet (serialize.rs returns before building a tree)
+  if (
+    !expected &&
+    state.values.size === 0 &&
+    state.tombstones.size === 0 &&
+    state.setTombstones.size === 0 &&
+    state.listTombstones.size === 0
+  ) {
+    return undefined;
+  }
   const parentTree = expected ? await history.commits.getTree(expected) : undefined;
   const tree =
     options.dirtyBasePaths && parentTree

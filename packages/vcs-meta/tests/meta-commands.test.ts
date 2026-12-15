@@ -157,4 +157,40 @@ describe("MetaCommands", () => {
     ).rejects.toThrow("abandoned");
     expect(await resolveMetaRef(history, metaRefNames().local)).toBe(tip);
   });
+
+  it("removes only a metadata remote's keys and its tracking refs, keeping local metadata", async () => {
+    const { a, b } = await setup();
+    await a.meta.set("project", "owner", "alice");
+    await a.meta.push();
+    await b.meta.pull();
+    const config = b.git.workingCopy.config as Record<string, unknown>;
+    config["remote.origin.url"] = "../elsewhere.git";
+    config["remote.meta.custom"] = "kept";
+    await expect(b.meta.remoteRemove("origin")).rejects.toThrow(
+      "'origin' is not a metadata remote (no meta = true)",
+    );
+    expect(config["remote.origin.url"]).toBe("../elsewhere.git");
+    expect(await b.meta.remoteRemove("meta")).toEqual([metaRefNames().tracking]);
+    expect(config["remote.meta.url"]).toBeUndefined();
+    expect(config["remote.meta.custom"]).toBe("kept");
+    const history = b.git.history;
+    if (!history) throw new Error("no history");
+    expect(await resolveMetaRef(history, metaRefNames().tracking)).toBeUndefined();
+    expect(await b.meta.get("project")).toEqual([{ key: "owner", value: "alice" }]);
+  });
+
+  it("records nothing for a removal of a key that is not set", async () => {
+    const { a } = await setup();
+    const history = a.git.history;
+    if (!history) throw new Error("no history");
+    expect(await a.meta.rm("project", "missing")).toBe(false);
+    expect(await resolveMetaRef(history, metaRefNames().local)).toBeUndefined();
+    const tip = await a.meta.batch(async (m) => {
+      await m.rm("project", "missing");
+      await m.set("project", "owner", "alice");
+    });
+    expect((await history.commits.load(tip as string))?.message).toBe(
+      "git-meta: serialize (1 changes)\n\nA\tproject\towner",
+    );
+  });
 });

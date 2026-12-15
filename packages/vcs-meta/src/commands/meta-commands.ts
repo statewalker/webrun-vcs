@@ -172,14 +172,18 @@ export class MetaCommands {
     target: string | MetaTarget,
     key: string,
     op: MetaChange["op"],
-    apply: (state: MetaState, target: MetaTarget, ctx: MetaEditContext) => void,
+    apply: (state: MetaState, target: MetaTarget, ctx: MetaEditContext) => unknown,
   ): Promise<ObjectId | undefined> {
     const resolved = await this.resolveTarget(target);
     const who = await this.who();
     const now = this.now();
     const own = this.pending === undefined;
     const pending = this.pending ?? (await this.startPending());
-    apply(pending.state, resolved, { email: who.email, now });
+    // an edit that changed nothing (`rm` of a key not set) is no change, as the reference
+    // CLI's store logs none
+    if (apply(pending.state, resolved, { email: who.email, now }) === false) {
+      return own ? this.commitPending(pending) : undefined;
+    }
     pending.changes.push({
       op: op === "M" && !pending.commit ? "A" : op,
       target: formatMetaTarget(resolved),
@@ -245,6 +249,7 @@ export class MetaCommands {
     let removed = false;
     await this.edit(target, key, "D", (s, t, ctx) => {
       removed = removeMetaKey(s, t, key, ctx);
+      return removed;
     });
     return removed;
   }
@@ -321,9 +326,29 @@ export class MetaCommands {
     return { name, url };
   }
 
-  /** `git meta remote remove <name>` */
-  async remoteRemove(name: string): Promise<void> {
-    await this.config.removeSection(`remote.${name}`);
+  /**
+   * `git meta remote remove <name>`: refuses a remote that is not a metadata remote, unsets
+   * only the keys `remoteAdd` (or the reference CLI) writes and deletes the tracking refs under
+   * `refs/<ns>/remotes/`. Unlike the reference CLI it keeps `refs/<ns>/local/*`: without a
+   * local index that ref is the local metadata itself.
+   *
+   * @returns the tracking refs deleted
+   */
+  async remoteRemove(name: string): Promise<string[]> {
+    const config = this.config;
+    if (!config.bool(`remote.${name}.meta`)) {
+      throw new MetaCommandError(`'${name}' is not a metadata remote (no meta = true)`);
+    }
+    await config.unset(
+      ["url", "fetch", "meta", "metaside", "promisor", "partialclonefilter", "metanamespace"].map(
+        (k) => `remote.${name}.${k}`,
+      ),
+    );
+    const prefix = `refs/${await this.namespace()}/remotes/`;
+    const deleted: string[] = [];
+    for await (const ref of this.history.refs.list(prefix)) deleted.push(ref.name);
+    for (const ref of deleted) await this.history.refs.remove(ref);
+    return deleted;
   }
 
   private async resolveRemote(remote?: string): Promise<string> {

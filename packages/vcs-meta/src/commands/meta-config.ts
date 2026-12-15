@@ -3,7 +3,7 @@ import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 interface GitConfigLike {
   get(key: string): unknown;
   set(key: string, value: unknown): void;
-  unsetSection(section: string): void;
+  unset(key: string): void;
   subsections(section: string): string[];
   save?(): Promise<void>;
 }
@@ -11,7 +11,7 @@ interface GitConfigLike {
 function isGitConfigLike(config: unknown): config is GitConfigLike {
   if (typeof config !== "object" || config === null) return false;
   const c = config as Record<string, unknown>;
-  return ["get", "set", "unsetSection", "subsections"].every((m) => typeof c[m] === "function");
+  return ["get", "set", "unset", "subsections"].every((m) => typeof c[m] === "function");
 }
 
 /**
@@ -67,20 +67,14 @@ export class MetaConfig {
     }
   }
 
-  async removeSection(section: string): Promise<void> {
+  /** Unsets every value of each key (`git config --unset-all`), then saves once. */
+  async unset(keys: readonly string[]): Promise<void> {
     const config = this.workingCopy.config;
     if (isGitConfigLike(config)) {
-      config.unsetSection(section);
+      for (const key of keys) config.unset(key);
       await config.save?.();
       return;
     }
-    const [name, ...rest] = section.split(".");
-    const sub = rest.join(".");
-    for (const key of Object.keys(this.bag)) {
-      const parts = key.split(".");
-      if (parts[0].toLowerCase() === name && parts.slice(1, -1).join(".") === sub) {
-        delete this.bag[key];
-      }
-    }
+    for (const key of keys) delete this.bag[key];
   }
 }
