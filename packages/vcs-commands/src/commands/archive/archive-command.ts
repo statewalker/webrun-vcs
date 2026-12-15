@@ -34,6 +34,7 @@ import {
   FilterDriverError,
   type FilterDriverRegistry,
   FilterDriverRunError,
+  type FilterDriverStream,
   identToWorktree,
   readConversionSettings,
   reencode,
@@ -1299,17 +1300,72 @@ class ArchiveRun {
     } else {
       let content = await this.cmd.archiveBlob(id);
       if (!content) throw new GitApiError(`error: cannot read '${id}'`, { exitCode: 255 });
+      let streamed: FilterDriverStream | undefined;
       if (isRegMode(mode)) {
-        content = await this.smudge(convertPath, id, content, mode);
-        if (convert && this.target.commitId) content = await this.substitute(content);
+        // export-subst needs the whole content; anything else may take a streamed smudge
+        const substitute = convert && this.target.commitId !== undefined;
+        const smudged = await this.smudge(convertPath, id, content, mode, !substitute);
+        if (smudged instanceof Uint8Array) content = smudged;
+        else if (smudged.size !== undefined && this.streamsSmudged(smudged.size)) {
+          streamed = smudged;
+        } else {
+          try {
+            content = await collectBytes(smudged.stream);
+          } catch (error) {
+            throw new GitApiError(`fatal: ${(error as Error).message}`);
+          }
+        }
+        if (substitute) content = await this.substitute(content);
       }
-      entry = { path: archivePath, mode, id, content };
+      entry = streamed
+        ? {
+            path: archivePath,
+            mode,
+            id,
+            content: new Uint8Array(0),
+            streamed: true,
+            stream: this.watchSmudge(streamed.stream),
+            size: streamed.size as number,
+          }
+        : { path: archivePath, mode, id, content };
     }
     if (this.writer instanceof ZipArchiveWriter && (isRegMode(mode) || isLinkMode(mode))) {
       const binary = await this.binaryOf(convertPath);
       if (binary !== undefined) entry.binary = binary;
     }
-    await this.emit(entry);
+    this.smudgeFailure = undefined;
+    const error = await this.writer.entry(entry);
+    // a driver failing while its stream is written: git's death for a failed smudge
+    const failure = this.smudgeFailure as Error | undefined;
+    if (failure) throw new GitApiError(`fatal: ${failure.message}`);
+    if (error) throw new GitApiError(`error: ${error}`, { exitCode: 255 });
+  }
+
+  /**
+   * Whether a smudged file of `size` bytes is written as it streams. git holds a converted
+   * file whole (`convert_to_working_tree`), so only writers whose bytes stay git's do so
+   * always: tar's entry is the same streamed or not. zip writes a streamed entry with a
+   * data descriptor (archive-zip.c's streamed blobs), so a smudged file streams there only
+   * above `core.bigFileThreshold`, git's own rule for streaming a blob (a deliberate
+   * divergence: git would hold it whole, and write no descriptor).
+   */
+  private streamsSmudged(size: number): boolean {
+    if (!(this.writer instanceof ZipArchiveWriter)) return true;
+    return size > this.cmd.archiveBigFileThreshold();
+  }
+
+  /** The error a smudge stream failed with while the current entry was written. */
+  private smudgeFailure: Error | undefined;
+
+  /** `stream`, its failure kept for {@link writeEntry} (the writers report only theirs). */
+  private async *watchSmudge(stream: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+    try {
+      yield* stream;
+    } catch (error) {
+      this.smudgeFailure =
+        error instanceof Error ? error : new Error(String(error ?? "smudge failed"));
+      throw error;
+    }
   }
 
   /** archive.c's `init_checkout_metadata`: the ref, the commit (else the tree), the blob. */
@@ -1330,13 +1386,17 @@ class ArchiveRun {
     return setting === undefined ? undefined : parseGitBool(setting);
   }
 
-  /** `convert_to_working_tree` with the archive's attributes. */
+  /**
+   * `convert_to_working_tree` with the archive's attributes; with `stream`, a driver that
+   * streams its smudge (`FilterDriver.smudgeStream`) gives its stream.
+   */
   private async smudge(
     path: string,
     id: ObjectId,
     content: Uint8Array,
     mode: number,
-  ): Promise<Uint8Array> {
+    stream: boolean,
+  ): Promise<Uint8Array | FilterDriverStream> {
     if (this.bareResolver) {
       // no worktree: convert.c's convert_to_working_tree with the archive's attributes and
       // the host's filter drivers (`setFilterDrivers`)
@@ -1361,17 +1421,33 @@ class ArchiveRun {
           );
         }
       }
-      const smudge = ca.driver?.host?.smudge;
+      const host = ca.driver?.host;
+      const smudge = host?.smudge;
+      const smudgeStream = stream ? host?.smudgeStream : undefined;
       const command = ca.driver?.smudge;
-      let filtered: Uint8Array | undefined;
+      let filtered: Uint8Array | FilterDriverStream | undefined;
       // an empty command turns the direction off (git's `-c filter.<driver>.smudge=`)
-      if (smudge && command !== "") {
+      if ((smudge || smudgeStream) && command !== "") {
+        const context = {
+          path,
+          ...(command !== undefined ? { command } : {}),
+          metadata: this.metadata(id),
+        };
         try {
-          filtered = await smudge.call(ca.driver?.host, out, {
-            path,
-            ...(command !== undefined ? { command } : {}),
-            metadata: this.metadata(id),
-          });
+          if (smudgeStream) {
+            const streamed = await smudgeStream.call(host, out, context);
+            if (streamed) {
+              const name = ca.driver?.name;
+              filtered = {
+                ...(streamed.size !== undefined ? { size: streamed.size } : {}),
+                stream: failingAs(
+                  streamed.stream,
+                  () => new Error(`${path}: smudge filter ${name} failed`),
+                ),
+              };
+            }
+          }
+          if (!filtered && smudge) filtered = await smudge.call(host, out, context);
         } catch (error) {
           // apply_single_file_filter: the command's own lines, then its failure
           if (command !== undefined && !ca.driver?.required) {
@@ -1392,10 +1468,12 @@ class ArchiveRun {
     try {
       const conversion = await filter.checkout(path, this.filterContext);
       if (!conversion) return content;
-      return await conversion.apply(content, {
-        onWarning: (message) => this.settings.messages.push(message),
+      const options = {
+        onWarning: (message: string) => this.settings.messages.push(message),
         metadata: this.metadata(id),
-      });
+      };
+      if (stream && conversion.applyStream) return await conversion.applyStream(content, options);
+      return await conversion.apply(content, options);
     } catch (error) {
       if (error instanceof FilterDriverError || isEncodingAttributeError(error)) {
         throw new GitApiError(`fatal: ${(error as Error).message}`);
@@ -1452,6 +1530,35 @@ class ArchiveRun {
       out += format[i];
     }
     return { format: out, describe };
+  }
+}
+
+/** All of `stream`'s bytes in one array. */
+async function collectBytes(stream: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+    size += chunk.length;
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
+}
+
+/** `stream`, an error while it is read turned into `failure()`. */
+async function* failingAs(
+  stream: AsyncIterable<Uint8Array>,
+  failure: () => Error,
+): AsyncGenerator<Uint8Array> {
+  try {
+    yield* stream;
+  } catch (error) {
+    throw Object.assign(failure(), { cause: error });
   }
 }
 

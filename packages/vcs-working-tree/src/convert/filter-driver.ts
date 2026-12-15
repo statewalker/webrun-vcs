@@ -75,10 +75,39 @@ export interface FilterDriver {
   /** Repository content to worktree content (`filter.<driver>.smudge`) */
   smudge?(content: Uint8Array, context: FilterDriverContext): Promise<Uint8Array>;
   /**
+   * The smudge as a stream, for consumers that can write a file without holding it
+   * (`git archive` of a large LFS object): the same bytes {@link smudge} gives, read as they
+   * come, with their number when the driver knows it up front (an LFS pointer gives it).
+   * Undefined lets the consumer run {@link smudge} instead; a throw before the stream is
+   * returned fails as a throwing {@link smudge}, one while it is read fails the consumer's
+   * write (no unfiltered content can stand in for bytes already written). Consumers that
+   * need the whole content use {@link smudge}, else collect the stream.
+   */
+  smudgeStream?(
+    content: Uint8Array,
+    context: FilterDriverContext,
+  ): Promise<FilterDriverStream | undefined>;
+  /**
    * The driver must succeed (`filter.<driver>.required`); the configuration's value wins
    * when it has one
    */
   required?: boolean;
+}
+
+/**
+ * A streamed smudge ({@link FilterDriver.smudgeStream}): the worktree content as it is
+ * produced.
+ *
+ * @example
+ * ```typescript
+ * const out: FilterDriverStream = { size: object.size, stream: store.read(object.oid) };
+ * ```
+ */
+export interface FilterDriverStream {
+  /** The number of bytes {@link stream} yields, when known before reading it */
+  size?: number;
+  /** The content, chunk by chunk; consumers read it once */
+  stream: AsyncIterable<Uint8Array>;
 }
 
 /** The filter drivers of a host, by name. */

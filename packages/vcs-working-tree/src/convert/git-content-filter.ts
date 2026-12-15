@@ -61,6 +61,7 @@ import {
   FilterDriverError,
   type FilterDriverRegistry,
   FilterDriverRunError,
+  type FilterDriverStream,
   lookupFilterDriver,
 } from "./filter-driver.js";
 import { FilterProcessPool, type FilterProcessStarter } from "./filter-process.js";
@@ -959,6 +960,25 @@ export class GitContentFilter implements WorktreeContentFilter {
         path,
         options.context ?? { direction: "checkin" },
       ));
+    const out = await this.beforeSmudgeDriver(path, src, ca, settings, options);
+    const filtered = await this.applyDriver(ca.driver, "smudge", path, out, {
+      ...(options.onWarning ? { onWarning: options.onWarning } : {}),
+      ...(options.metadata ? { metadata: options.metadata } : {}),
+    });
+    if (filtered === undefined && ca.driver?.required) {
+      throw new FilterDriverError(`${path}: smudge filter ${ca.driver.name} failed`);
+    }
+    return filtered ?? out;
+  }
+
+  /** convert_to_working_tree's steps before the filter driver: ident, eol, encoding. */
+  private async beforeSmudgeDriver(
+    path: string,
+    src: Uint8Array,
+    ca: ConvAttrs,
+    settings: ConversionSettings,
+    options: { normalizing?: boolean; onWarning?: (m: string) => void },
+  ): Promise<Uint8Array> {
     let out = src;
     if (ca.ident) out = identToWorktree(out, await this.blobId(out));
     const smudger = ca.driver && (ca.driver.smudge || ca.driver.process || ca.driver.host?.smudge);
@@ -972,14 +992,62 @@ export class GitContentFilter implements WorktreeContentFilter {
         );
       } else out = converted;
     }
-    const filtered = await this.applyDriver(ca.driver, "smudge", path, out, {
-      ...(options.onWarning ? { onWarning: options.onWarning } : {}),
-      ...(options.metadata ? { metadata: options.metadata } : {}),
-    });
-    if (filtered === undefined && ca.driver?.required) {
-      throw new FilterDriverError(`${path}: smudge filter ${ca.driver.name} failed`);
+    return out;
+  }
+
+  /**
+   * {@link convertToWorktree} with the host driver's smudge streamed
+   * (`FilterDriver.smudgeStream`) when it has one; otherwise, or when the driver declines
+   * (undefined), the whole content as {@link convertToWorktree} gives it.
+   *
+   * @throws FilterDriverError when a required filter driver is missing or fails before its
+   *   stream starts
+   */
+  async convertToWorktreeStream(
+    path: string,
+    src: Uint8Array,
+    options: {
+      attrs: ConvAttrs;
+      settings: ConversionSettings;
+      onWarning?: (m: string) => void;
+      metadata?: CheckoutMetadata;
+    },
+  ): Promise<Uint8Array | FilterDriverStream> {
+    const { attrs: ca, settings } = options;
+    const driver = ca.driver;
+    const host = driver?.host;
+    const command = driver?.smudge;
+    // the host's driver wins over a long-running process; an empty command turns it off
+    if (!driver || !host?.smudgeStream || command === "") {
+      return this.convertToWorktree(path, src, options);
     }
-    return filtered ?? out;
+    const out = await this.beforeSmudgeDriver(path, src, ca, settings, options);
+    let streamed: FilterDriverStream | undefined;
+    try {
+      streamed = await host.smudgeStream(out, {
+        path,
+        ...(command !== undefined ? { command } : {}),
+        ...(options.metadata ? { metadata: options.metadata } : {}),
+      });
+    } catch (error) {
+      // as a failing smudge: the command's lines, then the content unfiltered (or death)
+      if (command !== undefined) {
+        const warn = options.onWarning ?? this.options.onWarning;
+        for (const line of filterFailureLines(error, command)) warn?.(`error: ${line}`);
+      }
+      if (driver.required) {
+        throw new FilterDriverError(`${path}: smudge filter ${driver.name} failed`);
+      }
+      return out;
+    }
+    if (!streamed) return this.convertToWorktree(path, src, options);
+    return {
+      ...(streamed.size !== undefined ? { size: streamed.size } : {}),
+      stream: smudgeFailingAs(
+        streamed.stream,
+        () => new FilterDriverError(`${path}: smudge filter ${driver.name} failed`),
+      ),
+    };
   }
 
   /** git's `renormalize_buffer`: content as a checkout and check-in would leave it. */
@@ -1026,11 +1094,38 @@ export class GitContentFilter implements WorktreeContentFilter {
           ...(options?.onWarning ? { onWarning: options.onWarning } : {}),
           ...(options?.metadata ? { metadata: options.metadata } : {}),
         }),
+      ...(ca.driver?.host?.smudgeStream
+        ? {
+            applyStream: (content: Uint8Array, options?: ContentConversionOptions) =>
+              this.convertToWorktreeStream(path, content, {
+                attrs: ca,
+                settings,
+                ...(options?.onWarning ? { onWarning: options.onWarning } : {}),
+                ...(options?.metadata ? { metadata: options.metadata } : {}),
+              }),
+          }
+        : {}),
     };
   }
+
   /** Whether `encoding` is one the conversion can handle (others fail as in git). */
   static supportsEncoding(encoding: string): boolean {
     return isSupportedEncoding(encoding);
+  }
+}
+
+/**
+ * `stream`, an error while it is read turned into `failure()` (the bytes before it are
+ * written already: nothing can stand in for them).
+ */
+async function* smudgeFailingAs(
+  stream: AsyncIterable<Uint8Array>,
+  failure: () => Error,
+): AsyncGenerator<Uint8Array> {
+  try {
+    yield* stream;
+  } catch (error) {
+    throw Object.assign(failure(), { cause: error });
   }
 }
 
