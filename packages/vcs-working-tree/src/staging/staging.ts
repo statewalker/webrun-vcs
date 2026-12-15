@@ -13,6 +13,7 @@ import type { CacheTree } from "./cache-tree.js";
 import type { FsmonitorState } from "./fsmonitor.js";
 import type { ResolveUndoRecord } from "./index-extensions.js";
 import type { IndexHost, IndexReadSettings } from "./index-file.js";
+import type { IndexWriteListener } from "./index-write-listeners.js";
 import type { IndexStatUpdate, RacyCheck } from "./stat-refresh.js";
 import type { MergeStageValue, StagingEntry, StagingEntryOptions } from "./types.js";
 
@@ -389,12 +390,21 @@ export interface Staging {
   getWriteHook?(): (() => Promise<void>) | undefined;
 
   /**
-   * Tells `listener` after each write of the index file is in place: `write()`, a lock's
-   * `commit()` after its `write()`, a `refreshStats` that stored something (unlike
-   * {@link setWriteHook}, a lock is told once committed). Any number of listeners, beside
-   * the hook; returns what removes this one. Absent: a staging with no index file.
+   * Tells `listener` after each write of the index is in place, with the paths whose entries
+   * it changed ({@link IndexWrite}): `write()`, a lock's `commit()` after its `write()`, a
+   * `refreshStats` that stored something (unlike {@link setWriteHook}, a lock is told once
+   * committed). Stores keeping entries as they are edited (KV, SQL) tell at `write()` too, the
+   * point a command commits its index. Changes are counted against the entries as last read
+   * or written, or as held when the first listener was added (edits made before that and not
+   * written count as unchanged). Any number of listeners, beside the hook; returns what
+   * removes this one. A store keeps the snapshot it compares with only while it has a
+   * listener. Absent: a store that cannot tell its writes.
+   *
+   * ```typescript
+   * const stop = staging.addWriteListener?.((write) => console.log(write.paths));
+   * ```
    */
-  addWriteListener?(listener: () => void): () => void;
+  addWriteListener?(listener: IndexWriteListener): () => void;
 
   /**
    * Gives an index file what git reads from the repository around it: the configuration a
