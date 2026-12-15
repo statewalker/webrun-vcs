@@ -93,6 +93,20 @@ export interface Blobs extends ObjectStorage<BlobContent> {
    */
   open?(id: ObjectId): Promise<BlobRead | undefined>;
   /**
+   * The bytes `[start, start + length)` of the blob: what `git cat-file blob <id> | dd
+   * iflag=skip_bytes,count_bytes skip=<start> count=<length>` gives (a range past the end is cut
+   * at the end; `start` defaults to 0, `length` to the rest). Undefined if absent or not a blob;
+   * a negative bound throws `RangeError`. A blob held in memory (a resolved delta) is kept for
+   * the next range read; a streamed one is inflated only up to the range's end. Optional:
+   * `readBlobRange` falls back to `load` without it.
+   *
+   * @example
+   * ```typescript
+   * const tail = await blobs.read?.(id, { start: size - 512 });
+   * ```
+   */
+  read?(id: ObjectId, range?: BlobRange): Promise<BlobContent | undefined>;
+  /**
    * Fetches, in one batch, those of `ids` a partial clone lacks from its promisor remote
    * (git's `promisor_remote_get_direct` before a checkout writes files, a diff prints
    * patches, a merge merges contents); nothing where every blob is here. Optional: stores
@@ -106,6 +120,14 @@ export interface Blobs extends ObjectStorage<BlobContent> {
    * which its writes fetch. Optional: absent means no.
    */
   mayFetch?(): boolean;
+}
+
+/** A byte range of a blob (see `Blobs.read`). */
+export interface BlobRange {
+  /** First byte, from 0. Default 0. */
+  start?: number;
+  /** Bytes to read at most. Default: to the end. */
+  length?: number;
 }
 
 /** A blob read once (see `Blobs.open`). */
