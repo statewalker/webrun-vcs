@@ -1,3 +1,4 @@
+import { SHA256_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import { memKvStore } from "@statewalker/webrun-storage";
 import { describe, expect, it } from "vitest";
 import {
@@ -131,6 +132,74 @@ describe("planRefBatch", () => {
       const u = plan.ok ? plan.updates[0] : undefined;
       expect(u).toMatchObject({ reflogAlso: ["HEAD"], headSplit: 0 });
       expect(u?.headLogOld).toBeUndefined();
+    });
+  });
+});
+
+describe("planRefBatch: object ids of the repository's format (#923)", () => {
+  // git's update-ref --stdin: `fatal: update <ref>: invalid <old-oid>: <value>` (2.43:
+  // `<oldvalue>`) for an old value that is no id of the repository's hash, before any lock
+  const sha1 = oid(1);
+  const sha256 = "b".repeat(64);
+  const view = {
+    read: (name: string) =>
+      name === "refs/heads/main"
+        ? { name, objectId: sha256, storage: "loose" as never, peeled: false }
+        : undefined,
+    hasChildren: () => false,
+    objectFormat: SHA256_OBJECT_FORMAT,
+  };
+
+  it("refuses a SHA-1-wide old value in a SHA-256 repository as invalid, not mismatch", async () => {
+    for (const command of [
+      { name: "refs/heads/main", old: sha1, new: sha256 }, // update
+      { name: "refs/heads/main", old: sha1, new: null }, // delete
+      { name: "refs/heads/main", old: sha1, new: sha256.replace(/b$/, "c") },
+    ]) {
+      expect(await planRefBatch([command], view)).toEqual({
+        ok: false,
+        rejected: [{ name: "refs/heads/main", reason: "invalid-object-id" }],
+      });
+    }
+  });
+
+  it("refuses an old value that is no lowercase hex id of the format", async () => {
+    for (const old of ["", "main", sha256.toUpperCase(), `${sha256}0`, "0".repeat(40)]) {
+      const plan = await planRefBatch([{ name: "refs/heads/main", old, new: sha256 }], view);
+      expect(plan, old).toEqual({
+        ok: false,
+        rejected: [{ name: "refs/heads/main", reason: "invalid-object-id" }],
+      });
+    }
+  });
+
+  it("still takes null, undefined and the format's null id as old", async () => {
+    const created = await planRefBatch([{ name: "refs/heads/new", old: null, new: sha256 }], view);
+    expect(created.ok).toBe(true);
+    const unchecked = await planRefBatch([{ name: "refs/heads/main", new: sha256 }], view);
+    expect(unchecked.ok).toBe(true);
+    const matching = await planRefBatch(
+      [{ name: "refs/heads/main", old: sha256, new: null }],
+      view,
+    );
+    expect(matching.ok).toBe(true);
+    // the null id of the right width is an id: compared, so a mismatch against main's value
+    const zero = await planRefBatch(
+      [{ name: "refs/heads/main", old: "0".repeat(64), new: sha256 }],
+      view,
+    );
+    expect(zero).toEqual({
+      ok: false,
+      rejected: [{ name: "refs/heads/main", reason: "mismatch" }],
+    });
+  });
+
+  it("refuses a SHA-256-wide old value in a SHA-1 repository (the default format)", async () => {
+    const sha1View = { read: () => undefined, hasChildren: () => false };
+    const plan = await planRefBatch([{ name: "refs/heads/x", old: sha256, new: sha1 }], sha1View);
+    expect(plan).toEqual({
+      ok: false,
+      rejected: [{ name: "refs/heads/x", reason: "invalid-object-id" }],
     });
   });
 });
