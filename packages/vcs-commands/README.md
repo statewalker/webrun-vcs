@@ -11,7 +11,7 @@ Commands talk only to the `WorkingCopy` interfaces (history, checkout/staging, w
 - hooks, credential helpers, the editor and other programs: `hookRunner` on the `GitHostEnvironment`;
 - signing and signature checks: `signer` and `verifier`;
 - an fsmonitor hook or daemon: `fsmonitor` and `openIpcPort`;
-- clean/smudge filters, textconv and merge drivers: registered on the working copy (`filterDrivers`/`installContentFilter`, `installTextconvRunner`, `installMergeDrivers`). A long-running `filter.<d>.process` filter goes through `hookRunner`; without a textconv runner no textconv applies, where git would fail to run the command.
+- clean/smudge filters, textconv and merge drivers: registered on the working copy (`filterDrivers`/`installContentFilter` from `@statewalker/vcs-working-tree`, `installTextconvRunner`, `installMergeDrivers`). A long-running `filter.<d>.process` filter goes through `hookRunner`; without a textconv runner no textconv applies, where git would fail to run the command.
 
 `@statewalker/vcs-utils-node` provides the Node versions (`createNodeGitHostEnvironment`, `createNodeHookRunner`, `createNodeSigner`, `createNodeVerifier`); without a callback the command behaves as git does when the program cannot run. [The architecture page](https://vcs.statewalker.com/docs/architecture/#the-host-supplies-what-a-browser-does-not-have) lists them all.
 
@@ -578,8 +578,17 @@ Received packs are imported into `workingCopy.history`. Remotes are stored as `[
 - `stashCreate()` on a working copy with an index and a worktree uses a built-in provider; `setWorkingTreeProvider(provider)` replaces it.
 - `merge()` with several heads (`include("a").include("b")`) is an octopus, as git's octopus strategy; with several merge bases it builds git's virtual merge base. Merge drivers named by the `merge` attribute are host callbacks registered with `installMergeDrivers(workingCopy, { name: createMergeDriver(fn) })`; each gets git's configured `merge.<driver>.driver` as `command`. A configured `merge.<driver>.driver` with no registered driver runs through the host's `hookRunner`, as git's `ll_ext_merge` runs it (temporary `.merge_file_XXXXXX` files, `%O %A %B %L %P %S %X %Y`, `%A` read back); without a hook runner the path is a conflict keeping ours, with a warning. Filter and textconv drivers work the same way (`installContentFilter`, `installTextconvRunner`), and a `filter.<driver>.process` long-running filter is spoken to through the hook runner's `start`.
 - `FetchResult.remoteStderr` and `PushResult.remoteStderr` hold the server's side-band messages as git writes them to stderr (`remote: <line>` plus eight spaces, each line's own CR or LF, control characters masked as git 2.55+ masks them under `sideband.allowControlCharacters`, raw under 2.43 compatibility). A fetch or push that throws (a band-3 error) carries the same text, read with `remoteStderrOf(error)` (vcs-transport). `PushResult.messages` keeps the raw payloads, and `fetchOutputText`/`pushOutputText` leave the remote lines out.
-- `Git.init()` (an `InitCommand`) creates an in-memory repository, or with `setFilesApi()` one on disk laid out as `git init` lays it out (`setBare`, `setInitialBranch`, `setObjectFormat("sha256")`, `setRefFormat("reftable")`, `setShared`, `setTemplate`, `setSeparateGitDir`). Its `InitResult` has `git`, `workingCopy`, `repository`, `initialBranch`, `bare`, `gitDir`, and git's `hints`, `warnings`, `reinitialized` and `shared`.
+- `Git.init()` (an `InitCommand`) creates an in-memory repository, or with `setFilesApi()` one on disk laid out as `git init` lays it out (`setBare`, `setInitialBranch`, `setObjectFormat("sha256")`, `setRefFormat("reftable")`, `setShared`, `setTemplate`, `setSeparateGitDir`). Its `InitResult` has `git`, `workingCopy`, `repository`, `initialBranch`, `bare`, `gitDir`, and git's `hints`, `warnings`, `reinitialized` and `shared`. Without `setObjectFormat`, the format is `$GIT_DEFAULT_HASH`, else `init.defaultObjectFormat`, else SHA-1; with a host environment asking for git 3.0 (`setEnvironment(env)` where `env.breakingChanges` is true, `createNodeGitHostEnvironment({ breakingChanges: true })` on Node) it is SHA-256, as git master's `git init` chooses, and the default branch (`main`) and ref format (`reftable`) follow git 3.0 too:
+
+  ```typescript
+  const { git } = await Git.init()
+    .setFilesApi(files)
+    .setWorktree(true)
+    .setEnvironment(createNodeGitHostEnvironment({ breakingChanges: true }))
+    .call(); // a SHA-256 repository on `main` with reftable refs
+  ```
 - `stashDrop().setStashRef(n)` takes an index; without reflog support only index 0 is valid.
+- Bundlers: a few rarely used parts (the fsck of fetched objects, `receive.autogc`'s maintenance, the promisor fetcher's credential helper and transports) are loaded with `await import()`. Since 0.20 these imports survive a Vite 5 or 6 build of a page; earlier versions failed there with `TypeError: Cannot destructure property ...` (an `after-push task failed` on every push, a lazy fetch or fetch fsck that never ran).
 
 ### Dependencies and why
 

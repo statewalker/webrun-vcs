@@ -42,6 +42,8 @@ Main exports:
 | `FileStagingStore(files, indexPath)` | `Staging` stored in Git's binary index format (`.git/index`). |
 | `createFileWorktree({ files, rootPath, blobs, trees, gitDir?, newHasher? })` / `FileWorktree` | `Worktree` over the working directory, with `.gitignore` support and `checkoutTree`. `computeHash` streams the file through `newHasher` (SHA-1 by default) with its size from stat; `checkoutTree` streams each blob into `FilesApi.write`. Neither holds a whole file in memory. |
 | `gc({ history, files, gitDir?, dryRun?, pruneExpireMs?, cruftPacks?, expireReflogs?, packRefs?, repack?, writeCommitGraph?, aggressive?, auto?, environment?, ... })` | `git gc`: under `gc.pid` (taken as git's `lock_repo_for_gc`), packs refs, expires reflogs (`gc.reflogExpire*`), repacks everything reachable into one pack (`repack -d -l`; unreachable objects into a cruft pack, `gc.cruftPacks` default true, or loosened with `cruftPacks: false`), runs `update-server-info`, prunes unreachable loose objects older than `gc.pruneExpire` (two weeks), sweeps stale temporaries and orphaned `.pack` files, then writes the commit-graph (`gc.writeCommitGraph`, default true; a failure is reported in `commitGraphError`, as git's gc goes on). `auto: true` is `gc --auto`. |
+| `needsAutoGc(backend)` / `maybeAutoGc(backend)` | git's `need_to_gc` and `gc --auto`: `needsAutoGc` says whether there are more packs than `gc.autoPackLimit` (50) or more loose objects than `gc.auto` (6700, estimated from `objects/17`); `maybeAutoGc` takes `gc()`'s options and runs `gc({ ...options, auto: true })` when it says so (undefined otherwise). For code that writes through `history` alone and never runs a git command that would trigger it. |
+| `beginBulkCheckIn(backend, { geometric? })` | A batch of new objects written as one pack: objects stored through the batch's `history` or `objects` stay in memory (reads see them) until `commit()` writes them as one pack with its `.idx` and `.rev`, instead of one loose file each; `geometric` then runs `geometricRepack` (`git repack --geometric=<factor> -d`) so the pack count stays logarithmic. `discard()` drops the batch. Refused in an `extensions.compatObjectFormat` repository. |
 | `writeCommitGraph({ files, objects, refs, commitGraph?, reachable?, commits?, append?, split?, ... })` | `git commit-graph write --reachable` (or from given commits; `--append`, `--split[=no-merge\|replace]`, `--changed-paths`): files byte-identical to git's. The backend's `history.commitGraph` reads the graph on first use (settings from the global and system config too with the backend's `environment`), and again after this process changes the `shallow` file or a replace ref; walks take parents, trees, dates and generations from it. |
 | `repack({ ...backend, all?, deleteRedundant?, unpackUnreachable?, cruft?, keepUnreachable?, filter?, local?, maxPackSize?, writeBitmaps?, writeMidx?, deltaIslands?, deltaSearch?, dryRun?, ... })` | `git repack` and its options: `-a -d` (default), `-A -d` (`unpackUnreachable`), `--cruft`, `-k`, `--filter`, `-l`, `--max-pack-size`, `-b`, `--write-midx[=incremental]`, `-i`; with `all: false`, `git repack -d`. One streamed pack (or several, split), `.keep` packs honoured, replaced packs and loose copies removed after the install; only packs present before the walk are replaced. `geometricRepack` is `--geometric`, `writeIncrementalMidx` the incremental multi-pack-index steps. |
 | `prune({ ... })` | `git prune` without the rest of gc (`--expire`, `-n`, prune-packed, shallow commits nothing reaches). |
@@ -155,6 +157,25 @@ await gc({ history, files, pruneExpireMs: 0 }); // git gc --prune=now
 await new FileGcStrategy(backend).getStats();
 // { looseObjectCount: 0, packedObjectCount: 42, totalSize: 0, packCount: 1 }
 ```
+
+### Write many small objects as one pack
+
+```ts
+import { beginBulkCheckIn, createGitFilesBackend, maybeAutoGc } from "@statewalker/vcs-store-files";
+
+const backend = await createGitFilesBackend({ files });
+const bulk = beginBulkCheckIn(backend, { geometric: 2 });
+const blobId = await bulk.history.blobs.store([new TextEncoder().encode("hello\n")]);
+const treeId = await bulk.history.trees.store([{ name: "a.txt", mode: 0o100644, id: blobId }]);
+const commitId = await bulk.history.commits.store({ tree: treeId, parents: [], author: who, committer: who, message: "add a.txt\n" });
+await bulk.commit(); // { count: 3, pack }: one pack, then git repack --geometric=2 -d
+await backend.history.refs.set("refs/heads/main", commitId); // move refs only after commit()
+
+await maybeAutoGc(backend); // git gc --auto: undefined unless gc.auto or gc.autoPackLimit is passed
+```
+
+A batch is meant for what one step adds (a few blobs, their trees, a commit): it is held in
+memory, so a large blob belongs in `backend.history.blobs`, which streams it into a loose object.
 
 After a commit and two abandoned blobs, one three weeks old and one an hour old, `gc` reports
 `removedObjects: 1, keptRecentObjects: 1`: the old blob is pruned, the young one stays because it
@@ -342,7 +363,8 @@ files in `objects/` that are not objects (such as git's `objects/ab/tmp_obj_*` w
 
 Objects written one by one (commits, `git add`, fast-import) are always written loose. Packs come
 from received data (fetch, clone and push install a pack of 100 objects or more as git's
-`transfer.unpackLimit` decides, with its `.idx` and `.rev`) and from `repack()`/`gc()`. This keeps
+`transfer.unpackLimit` decides, with its `.idx` and `.rev`), from a bulk check-in
+(`beginBulkCheckIn`, git's `odb transaction`) and from `repack()`/`gc()`. This keeps
 writes simple (one file per object, no pack index to rewrite) and matches how `git` itself behaves
 between `git gc` runs.
 
@@ -408,6 +430,11 @@ unreachable object reaches. Younger ones are kept, because another process may b
 that will reference them; an object whose age is unknown is kept too unless `pruneExpireMs` is 0.
 In a partial clone the promisor objects are left out of the walk and kept in a promisor pack of
 their own.
+
+gc reads each loose object at most once per run (the reachability walk, the repack's delta
+search and pack writes, the cruft pack and the prune share one cache) and takes loose objects'
+sizes and times from the directory listings rather than one `stats` call each, which matters on a
+FilesApi where every call is slow (OPFS).
 
 Temporaries left by a crashed write (`objects/**/tmp_obj_*`, `objects/pack/tmp_*` and receive-pack
 quarantines) are removed once older than `tmpExpiryMs` (two weeks). `.pack` files whose `.idx` is
