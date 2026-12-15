@@ -270,7 +270,7 @@ jobs:
           key: ${{ needs.commands-select.outputs.marker }}
 
   # After vcs-commands failed whole: the entry commands-full-pass saved for this git and node is
-  # deleted for this run's ref, so later runs (every pull request, for main's entry) test
+  # deleted (on main for every ref, else for this run's ref), so later runs test
   # everything again until a full run passes and saves it anew (statewalker/webrun-vcs#930).
   # Without it a red nightly left pull requests selecting related tests on a broken main. A
   # cancelled run deletes nothing; a fork's pull request has no write access (its own entry stays).
@@ -287,11 +287,17 @@ jobs:
           KEY: ${{ needs.commands-select.outputs.marker }}
           REF: ${{ github.ref }}
         run: |
-          # 404: no entry under this ref (none was saved, or it is main's and this is a pull request)
-          if gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$KEY&ref=$REF" --silent; then
-            echo "deleted $KEY for $REF: later runs test vcs-commands whole until one passes" >> "$GITHUB_STEP_SUMMARY"
+          # On main: every ref's entry of the key, so a pull request whose own full run passed
+          # (entry under refs/pull/N/merge, which it looks up before main's) runs whole too.
+          # Elsewhere: the run's own ref only, so a pull request never deletes main's entry.
+          # 404: no entry to delete.
+          query="key=$KEY"
+          scope="every ref"
+          if [ "$REF" != refs/heads/main ]; then query="$query&ref=$REF"; scope="$REF"; fi
+          if gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?$query" --silent; then
+            echo "deleted $KEY for $scope: later runs test vcs-commands whole until one passes" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "no $KEY entry deleted for $REF" >> "$GITHUB_STEP_SUMMARY"
+            echo "no $KEY entry deleted for $scope" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   # The lockfile-only pull request that .github/workflows/statewalker-update.yml opens: merged
