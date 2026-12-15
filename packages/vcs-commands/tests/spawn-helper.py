@@ -93,6 +93,7 @@ def run(header, input_bytes):
             "spawnargs": spawnargs,
         }
         return reply, None, None
+    header["started"] = True
     reply["pid"] = child.pid
     reply["output"] = True
     timed_out = False
@@ -133,7 +134,16 @@ while True:
     input_bytes = None
     if header["inputLength"] >= 0:
         input_bytes = read_exactly(header["inputLength"]) or b""
-    reply, out, err = run(header, input_bytes)
+    try:
+        reply, out, err = run(header, input_bytes)
+    except Exception as e:  # noqa: BLE001
+        if header.get("started"):
+            # the child ran: the call fails, as a spawnSync whose reading failed
+            error = {"message": "spawnSync %s EIO (%r)" % (header["file"], e), "code": "EIO", "errno": -5}
+            reply, out, err = {"pid": 0, "status": None, "signal": None, "error": error, "output": False}, None, None
+        else:
+            # nothing was started (Node would have refused the arguments): the worker runs it
+            reply, out, err = {"refused": repr(e), "output": False}, None, None
     reply["stdoutLength"] = len(out) if out is not None else -1
     reply["stderrLength"] = len(err) if err is not None else -1
     data = json.dumps(reply).encode("utf8")

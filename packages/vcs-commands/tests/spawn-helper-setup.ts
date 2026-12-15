@@ -11,14 +11,16 @@
  * returns it; `execFileSync`/`execSync` are rebuilt on it as Node builds them (stderr inherited
  * when no `stdio` is given, the same errors). A call the helper cannot reproduce exactly (an
  * inherited stdin, file descriptors or streams in `stdio`, `uid`/`gid`, `detached`, `argv0`, a
- * non-string `cwd`) runs as before, and so does everything when the helper is unavailable
+ * non-string `cwd`, a NUL or lone surrogate in a string, an environment name holding `=`, an
+ * unknown `killSignal`) runs as before, as does a call the helper refuses before starting it, and
+ * so does everything once the helper has gone or when it is unavailable
  * (Windows, no `mkfifo`) or `VCS_TEST_SPAWN_HELPER=0`. Asynchronous `spawn`/`execFile` are left
  * alone. Inherited stdout/stderr are piped and written to the worker's own after the call.
  */
 import childProcess, { type SpawnSyncOptions, type SpawnSyncReturns } from "node:child_process";
-import { mkdtempSync, openSync, readSync, rmSync, writeSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readSync, rmSync, writeSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
 
 type Options = SpawnSyncOptions & Record<string, unknown>;
@@ -33,6 +35,8 @@ const original = {
 interface Channel {
   requests: number;
   responses: number;
+  /** Set once the helper is gone: every later call runs as before */
+  dead?: boolean;
 }
 
 const KEY = Symbol.for("vcs-commands.spawn-helper");
@@ -141,6 +145,34 @@ function plainStdio(stdio: unknown): StdioEntry[] | null {
 
 const UNSUPPORTED = ["uid", "gid", "detached", "argv0", "serialization"];
 
+/**
+ * Strings the helper passes on byte for byte as Node does: no NUL (Node refuses it, Python
+ * raises), no lone surrogate (Node encodes it as U+FFFD, Python's surrogateescape as a raw byte).
+ */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const plainString = (value: unknown): boolean =>
+  typeof value === "string" && !value.includes("\0") && !LONE_SURROGATE.test(value);
+
+function plainCall(file: string, args: readonly string[], options: Options): boolean {
+  if (!plainString(file) || !args.every(plainString)) return false;
+  if (options.cwd !== undefined && !plainString(options.cwd)) return false;
+  if (options.env !== undefined) {
+    if (options.env === null || typeof options.env !== "object") return false;
+    for (const [key, value] of Object.entries(options.env)) {
+      if (!plainString(key) || key.includes("=") || key === "") return false;
+      if (value !== undefined && typeof value !== "number" && !plainString(value)) return false;
+    }
+  }
+  const signal = options.killSignal;
+  if (
+    signal !== undefined &&
+    typeof signal !== "number" &&
+    !(String(signal) in osConstants.signals)
+  )
+    return false;
+  return true;
+}
+
 function install(channel: Channel): void {
   /** Node's spawnSync, through the helper; undefined when the helper cannot run it as is. */
   function remoteSpawnSync(
@@ -148,10 +180,11 @@ function install(channel: Channel): void {
     args: readonly string[],
     options: Options,
   ): Result | undefined {
+    if (channel.dead) return undefined;
     const stdio = plainStdio(options.stdio);
     if (!stdio || stdio[0] === "inherit") return undefined;
     if (UNSUPPORTED.some((k) => options[k] !== undefined)) return undefined;
-    if (options.cwd !== undefined && typeof options.cwd !== "string") return undefined;
+    if (!plainCall(file, args, options)) return undefined;
     const input = options.input;
     let inputBytes: Buffer | null = null;
     if (input !== undefined && input !== null) {
@@ -178,15 +211,7 @@ function install(channel: Channel): void {
     );
     const size = Buffer.alloc(4);
     size.writeUInt32LE(header.length, 0);
-    writeAll(channel.requests, size);
-    writeAll(channel.requests, header);
-    if (inputBytes) writeAll(channel.requests, inputBytes);
-
-    const reply = JSON.parse(
-      readExactly(channel.responses, readExactly(channel.responses, 4).readUInt32LE(0)).toString(
-        "utf8",
-      ),
-    ) as {
+    let reply: {
       pid: number;
       status: number | null;
       signal: NodeJS.Signals | null;
@@ -194,7 +219,31 @@ function install(channel: Channel): void {
       output: boolean;
       stdoutLength: number;
       stderrLength: number;
+      /** The helper could not even start the call (nothing ran): run it as before */
+      refused?: string;
     };
+    try {
+      writeAll(channel.requests, size);
+      writeAll(channel.requests, header);
+      if (inputBytes) writeAll(channel.requests, inputBytes);
+      reply = JSON.parse(
+        readExactly(channel.responses, readExactly(channel.responses, 4).readUInt32LE(0)).toString(
+          "utf8",
+        ),
+      );
+    } catch (error) {
+      // The helper is gone: nothing more is sent to it (a full request FIFO would block), and
+      // every later call runs as before. Whether this one ran is unknown, so it fails.
+      channel.dead = true;
+      for (const fd of [channel.requests, channel.responses])
+        try {
+          closeSync(fd);
+        } catch {
+          // already closed
+        }
+      throw error;
+    }
+    if (reply.refused !== undefined) return undefined;
     let stdout: Buffer | null =
       reply.stdoutLength >= 0 ? readExactly(channel.responses, reply.stdoutLength) : null;
     let stderr: Buffer | null =
@@ -232,7 +281,9 @@ function install(channel: Channel): void {
   const split = (args: unknown, options: unknown): [string[], Options] =>
     Array.isArray(args)
       ? [args.map(String), { ...((options as Options) ?? {}) }]
-      : [[], { ...((args as Options) ?? {}) }];
+      : args === undefined || args === null
+        ? [[], { ...((options as Options) ?? {}) }]
+        : [[], { ...(args as Options) }];
 
   // Node's checkExecSyncError.
   function checkExecSyncError(ret: Result & { error?: Error }, command: string): Error | undefined {

@@ -100,3 +100,56 @@ describeHelper("spawn helper", () => {
     );
   });
 });
+
+describeHelper("spawn helper, calls it cannot run as Node does", () => {
+  const original = (globalThis as unknown as Record<symbol, typeof childProcess>)[
+    Symbol.for("vcs-commands.spawn-helper.originals")
+  ];
+  const outcome = (f: () => unknown) => {
+    try {
+      const r = f() as { status?: number; stdout?: unknown };
+      return {
+        ok: true,
+        value: r && typeof r === "object" && "status" in r ? r.status : String(r),
+      };
+    } catch (e) {
+      return { ok: false, value: (e as NodeJS.ErrnoException).code ?? String(e) };
+    }
+  };
+
+  it("runs them as Node does, and keeps working after them", () => {
+    const calls: [string, () => unknown, () => unknown][] = [
+      [
+        "a NUL in an argument",
+        () => patched.spawnSync("echo", ["a\0b"]),
+        () => original.spawnSync("echo", ["a\0b"]),
+      ],
+      [
+        "an unknown kill signal",
+        () => patched.spawnSync("true", [], { killSignal: "SIGNOPE" as NodeJS.Signals }),
+        () => original.spawnSync("true", [], { killSignal: "SIGNOPE" as NodeJS.Signals }),
+      ],
+      [
+        "a name with = in the environment",
+        () => patched.spawnSync("true", [], { env: { "A=B": "c", PATH: process.env.PATH } }),
+        () => original.spawnSync("true", [], { env: { "A=B": "c", PATH: process.env.PATH } }),
+      ],
+    ];
+    for (const [label, ours, node] of calls) expect(outcome(ours), label).toEqual(outcome(node));
+    // a lone surrogate reaches the child as Node encodes it
+    expect(patched.execFileSync("printf", ["%s", "\udc80"]).toString("hex")).toBe(
+      original.execFileSync("printf", ["%s", "\udc80"]).toString("hex"),
+    );
+    for (let i = 0; i < 50; i++) expect(patched.spawnSync("true").status).toBe(0);
+  });
+
+  it("takes (file, undefined, options) as Node does", () => {
+    const dir = mkdtempSync(join(tmpdir(), "spawn-helper-args-"));
+    expect(patched.execFileSync("pwd", undefined, { cwd: dir, encoding: "utf8" })).toBe(
+      original.execFileSync("pwd", undefined, { cwd: dir, encoding: "utf8" }),
+    );
+    expect(
+      patched.spawnSync("pwd", null as unknown as string[], { cwd: dir }).stdout.toString(),
+    ).toBe(`${dir}\n`);
+  });
+});

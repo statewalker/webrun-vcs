@@ -42,7 +42,20 @@ for (;;) {
   const header = JSON.parse(readExactly(size.readUInt32LE(0)).toString("utf8"));
   const options = { ...header.options };
   if (header.inputLength >= 0) options.input = readExactly(header.inputLength) ?? Buffer.alloc(0);
-  const run = spawnSync(header.file, header.args, options);
+  let run;
+  try {
+    run = spawnSync(header.file, header.args, options);
+  } catch (e) {
+    // Node refused the arguments before starting anything: the worker runs the call itself
+    const reply = Buffer.from(
+      JSON.stringify({ refused: String(e), output: false, stdoutLength: -1, stderrLength: -1 }),
+    );
+    const length = Buffer.alloc(4);
+    length.writeUInt32LE(reply.length, 0);
+    writeAll(length);
+    writeAll(reply);
+    continue;
+  }
   const stdout = run.stdout ?? null;
   const stderr = run.stderr ?? null;
   const error = run.error
