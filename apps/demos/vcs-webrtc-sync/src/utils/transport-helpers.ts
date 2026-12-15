@@ -10,17 +10,23 @@
  * `ByteChannel` (`byteChannelFromDataChannel`), turns it into a pipe for
  * `webrun-rpc`'s port stack (`messageTargetOverByteChannel`), multiplexes
  * logical calls over it (`createPeerMux`: one port per call), and bridges each
- * call to the git transport with `webrunClientDuplex` / `serveRepoOverWebrun`.
+ * call to the git transport with `webrunClientDuplex` / `serveGitOverWebrun`.
+ *
+ * Each call starts with git-daemon's request line (`git-upload-pack /repo.git\0host=peer\0`),
+ * as `git://` does, so one handler serves both fetch (upload-pack) and push (receive-pack).
  */
 
 import { DefaultSerializationApi, type History, isSymbolicRef } from "@statewalker/vcs-core";
 import {
+  type Duplex,
+  encodeGitProtocolRequest,
   type FetchResult,
   fetchOverDuplex,
+  type GitProtocolService,
   type PushResult,
   pushOverDuplex,
   type RepositoryFacade,
-  serveRepoOverWebrun,
+  serveGitOverWebrun,
   type RefStore as TransportRefStore,
   webrunClientDuplex,
 } from "@statewalker/vcs-transport";
@@ -135,7 +141,7 @@ export async function fetchFromPeer(
   const { repository, refStore } = createRepositoryContext(history);
 
   return fetchOverDuplex({
-    duplex: webrunClientDuplex(mux.call),
+    duplex: await openPeerSession(mux, "git-upload-pack"),
     repository,
     refStore,
     refspecs: refspecs ?? ["+refs/heads/*:refs/remotes/peer/*"],
@@ -158,25 +164,56 @@ export async function pushToPeer(
   const { repository, refStore } = createRepositoryContext(history);
 
   return pushOverDuplex({
-    duplex: webrunClientDuplex(mux.call),
+    duplex: await openPeerSession(mux, "git-receive-pack"),
     repository,
     refStore,
     refspecs: refspecs ?? ["refs/heads/main:refs/heads/main"],
   });
 }
 
+/** The path both peers name their repository by in the request line. */
+export const PEER_REPOSITORY_PATH = "/repo.git";
+
+/** The virtual host of the request line (git-daemon's `host=`). */
+const PEER_HOST = "peer";
+
+/**
+ * Open one git session to the peer: a fresh call whose first pkt-line is git-daemon's
+ * request line naming `service`, as git's `git://` transport sends it.
+ */
+export async function openPeerSession(mux: PeerMux, service: GitProtocolService): Promise<Duplex> {
+  const duplex = webrunClientDuplex(mux.call);
+  await duplex.write(
+    encodeGitProtocolRequest({ service, path: PEER_REPOSITORY_PATH, host: PEER_HOST }),
+  );
+  return duplex;
+}
+
 /**
  * Register this side as a git server for incoming peer requests.
  *
- * Faithful to the old `servePeer`, which delegated to `serveOverDuplex` with no
- * explicit service — i.e. it served `git-upload-pack` (fetch). `serveRepoOverWebrun`
- * keeps that default. Returns the mux teardown that stops accepting new calls.
+ * Serves git-daemon's protocol over every call the peer opens: `git-upload-pack` answers
+ * its fetches and `git-receive-pack` its pushes (git-daemon's `--enable=receive-pack`).
+ * The repository is bare to receive-pack: a push moves the ref and leaves this side's
+ * working tree alone. Returns the teardown that stops accepting new calls.
  *
  * @param mux - The peer multiplexer (see {@link createPeerMux})
- * @param history - Local History instance to serve
+ * @param history - The History to serve, or a function giving the current one for each
+ *   request (undefined while no repository is open: the peer is told there is none)
  * @returns Teardown that unregisters the server handler
  */
-export function servePeer(mux: PeerMux, history: History): () => Promise<void> {
-  const { repository, refStore } = createRepositoryContext(history);
-  return mux.serve(serveRepoOverWebrun({ repository, refStore }));
+export function servePeer(
+  mux: PeerMux,
+  history: History | (() => History | undefined),
+): () => Promise<void> {
+  const current = typeof history === "function" ? history : () => history;
+  return mux.serve(
+    serveGitOverWebrun({
+      enableReceivePack: true,
+      resolveRepository: async (path) => {
+        const served = path === PEER_REPOSITORY_PATH ? current() : undefined;
+        return served ? createRepositoryContext(served) : undefined;
+      },
+    }),
+  );
 }

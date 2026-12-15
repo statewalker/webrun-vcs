@@ -805,5 +805,78 @@ export function createStagingStoreTests(name: string, factory: StagingStoreFacto
         expect(await ctx.stagingStore.hasEntry("file.multiple.dots.txt")).toBe(true);
       });
     });
+
+    describe("write listeners (statewalker/webrun-vcs#895)", () => {
+      it("tells each write the paths whose entries changed", async () => {
+        const staging = ctx.stagingStore;
+        await staging.read();
+        const seed = staging.createBuilder();
+        seed.add(createEntry("a.txt"));
+        seed.add(createEntry("d/b.txt"));
+        seed.add(createEntry("d/c.txt"));
+        await seed.finish();
+        await staging.write();
+
+        const writes: string[][] = [];
+        const stop = staging.addWriteListener?.((write) => writes.push([...write.paths]));
+        expect(stop).toBeTypeOf("function");
+
+        // changed id, removed, added, a conflict's stages; an untouched entry is not told
+        const editor = staging.createBuilder();
+        editor.add(createEntry("a.txt", { objectId: fakeObjectId("a2") }));
+        editor.add(createEntry("d/c.txt"));
+        editor.add(createEntry("e.txt"));
+        editor.add(createEntry("m.txt", { stage: MergeStage.BASE }));
+        editor.add(createEntry("m.txt", { stage: MergeStage.OURS }));
+        await editor.finish();
+        await staging.write();
+        expect(writes).toEqual([["a.txt", "d/b.txt", "e.txt", "m.txt"]]);
+
+        // a write changing nothing tells no path; stat data alone is no change
+        await staging.write();
+        const restat = staging.createBuilder();
+        for await (const e of staging.entries()) {
+          restat.add({ ...e, size: e.size + 1, mtime: e.mtime + 5000 });
+        }
+        await restat.finish();
+        await staging.write();
+        expect(writes.slice(1)).toEqual([[], []]);
+
+        // a mode or a flag is a change
+        await staging.setEntry(createEntry("e.txt", { mode: FileMode.EXECUTABLE_FILE }));
+        const flagged = await staging.getEntry("d/c.txt");
+        if (!flagged) throw new Error("d/c.txt missing");
+        await staging.setEntry({ ...flagged, skipWorktree: true });
+        await staging.write();
+        expect(writes[3]).toEqual(["d/c.txt", "e.txt"]);
+
+        stop?.();
+        await staging.setEntry(createEntry("z.txt"));
+        await staging.write();
+        expect(writes).toHaveLength(4);
+      });
+
+      it("compares with the index as read, and tells every listener", async () => {
+        const staging = ctx.stagingStore;
+        await staging.read();
+        await staging.setEntry(createEntry("a.txt"));
+        await staging.write();
+        const first: string[][] = [];
+        const second: string[][] = [];
+        const stopFirst = staging.addWriteListener?.((w) => first.push([...w.paths]));
+        staging.addWriteListener?.(() => {
+          throw new Error("a failing listener");
+        });
+        const stopSecond = staging.addWriteListener?.((w) => second.push([...w.paths]));
+        await staging.read();
+        await staging.removeEntry("a.txt");
+        await staging.setEntry(createEntry("b.txt"));
+        await staging.write();
+        expect(first).toEqual([["a.txt", "b.txt"]]);
+        expect(second).toEqual(first);
+        stopFirst?.();
+        stopSecond?.();
+      });
+    });
   });
 }

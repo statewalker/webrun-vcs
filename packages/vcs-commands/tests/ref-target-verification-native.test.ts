@@ -39,6 +39,8 @@ const written = (refs: Refs) => async (name: string) => {
   return current;
 };
 const BAD = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+/** {@link BAD} in the width of the repository's ids (`like`: 64 digits under SHA-256) */
+const badLike = (like: string) => "deadbeef".repeat(like.length / 8);
 
 let root = "";
 beforeEach(() => {
@@ -49,9 +51,9 @@ afterEach(() => removeTempDir(root), CLEANUP_TIMEOUT);
 for (const git of gits) {
   describe(`update-ref --stdin refuses what ref_transaction_update refuses (${git.label})`, () => {
     const cases: [string, (ids: { A: string; B: string; tree: string }) => string, string][] = [
-      ["a missing object", () => BAD, "refs/heads/master"],
+      ["a missing object", (ids) => badLike(ids.A), "refs/heads/master"],
       ["a tree to a branch", (ids) => ids.tree, "refs/heads/master"],
-      ["a missing object outside refs/heads", () => BAD, "refs/tags/t"],
+      ["a missing object outside refs/heads", (ids) => badLike(ids.A), "refs/tags/t"],
     ];
     for (const [label, value, name] of cases) {
       it(label, async () => {

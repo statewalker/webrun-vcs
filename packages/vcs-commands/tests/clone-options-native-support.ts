@@ -76,10 +76,24 @@ export async function ourClone(
   home: string,
   dir: string,
   configure: (c: Clone) => Clone,
-  options: { bare?: boolean; extraEnv?: Record<string, string> } = {},
+  options: {
+    bare?: boolean;
+    extraEnv?: Record<string, string>;
+    /** The destination's hash (`init --object-format`): a remote's of another hash */
+    objectFormat?: "sha1" | "sha256";
+  } = {},
 ) {
   const env = testEnv(home, options.extraEnv ?? {});
-  gitOut(home, home, ["init", "-q", "-b", "main", ...(options.bare ? ["--bare"] : []), dir]);
+  const format = options.objectFormat ? [`--object-format=${options.objectFormat}`] : [];
+  gitOut(home, home, [
+    "init",
+    "-q",
+    "-b",
+    "main",
+    ...format,
+    ...(options.bare ? ["--bare"] : []),
+    dir,
+  ]);
   const environment = createNodeGitHostEnvironment({ env });
   const rel = dir.slice(home.length + 1);
   let git: Git;
