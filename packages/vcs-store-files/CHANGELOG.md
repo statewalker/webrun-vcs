@@ -1,5 +1,25 @@
 # @statewalker/vcs-store-files
 
+## 0.18.0
+
+### Minor Changes
+
+- ca70b6e: Auto maintenance for code that writes through `History` alone (statewalker/webrun-vcs#889): `needsAutoGc(backend)` is git's `need_to_gc` (more packs than `gc.autoPackLimit`, or more loose objects than `gc.auto` estimated from `objects/17`), and `maybeAutoGc(backend)` runs `gc({ auto: true })` when it says so (the default `git maintenance run --auto` runs only this task). `GcCommand`'s `--auto` check now uses the same `autoGcWork`. `FileRawStorage.remove` no longer stats a loose object before removing it (one FilesApi call fewer per object gc removes).
+- 2c2e79d: `beginBulkCheckIn(backend, { geometric })` writes a batch of new objects as one pack (statewalker/webrun-vcs#884). Objects stored through the batch's `history` or `objects` stay in memory until `commit()`, which writes them as one pack with its `.idx` and `.rev` (no loose file per object) and, with `geometric`, runs `git repack --geometric=<factor> -d` so the pack count stays logarithmic. Native git reads the result (`fsck --strict`, `cat-file --batch-all-objects`).
+
+### Patch Changes
+
+- 5408b2c: `gc` makes 2.6x fewer FilesApi calls (statewalker/webrun-vcs#900): each loose object is read once per run (`withLooseObjectCache`, shared by the reachability walk, the repack's delta search and pack writes, the cruft pack and the prune), and loose objects' sizes and times come from the directory listings (`FileRawStorage.entries()`) instead of one `stats` each. On a 7850-object repository with 2 ms per call (a slow OPFS), `gc` takes 42 s instead of 108 s.
+- 5e8f50c: `readTree(trees, tree, { keepExisting: true })` lays the tree over the staged entries in every store, as native `git read-tree T1 T2` (no `-m`) does: an entry of the tree replaces a staged entry with the same path and stage, and the others stay (statewalker/webrun-vcs#904). The SQL staging failed with a UNIQUE constraint error partway through. The mem and Git stagings kept both entries. `FileStagingStore` ignored the option. The KV staging already overwrote. The rule lives in `overlayTreeEntries` (vcs-working-tree), and the Staging contract suite has a case for it.
+- Updated dependencies [ee7d97d]
+- Updated dependencies [4fd6294]
+- Updated dependencies [7a506f2]
+- Updated dependencies [89fce3f]
+- Updated dependencies [f268a23]
+- Updated dependencies [5e8f50c]
+  - @statewalker/vcs-core@0.18.0
+  - @statewalker/vcs-working-tree@0.18.0
+
 ## 0.17.0
 
 ### Minor Changes
