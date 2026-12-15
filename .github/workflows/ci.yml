@@ -98,6 +98,18 @@ jobs:
         if: steps.needs.outputs.test == 'true'
         run: pnpm --filter "@statewalker/vcs-commands..." run build
 
+      - name: "TEMP A/B: spawn helper on the same runner"
+        if: steps.needs.outputs.test == 'true' && matrix.shard == 1
+        run: |
+          F="tests/proc-receive-native.test.ts tests/hooks-ref-transaction-native.test.ts tests/checkout-recurse-submodules-native.test.ts tests/fast-import-t9300-native.test.ts tests/merge-dir-renames-native.test.ts tests/bisect-native.test.ts tests/archive-native.test.ts tests/submodule-update-native.test.ts"
+          for h in 0 python node 0 python; do
+            (cd packages/vcs-commands && VCS_TEST_SPAWN_HELPER=$h pnpm exec vitest run $F --reporter=dot --reporter=json --outputFile.json="$RUNNER_TEMP/ab-$h.json" > /dev/null 2>&1 || true)
+            echo "### helper=$h" >> "$GITHUB_STEP_SUMMARY"
+            node scripts/test-durations.mjs "$RUNNER_TEMP/ab-$h.json" --root="$PWD/packages/vcs-commands" --top=8 >> "$GITHUB_STEP_SUMMARY"
+            node scripts/test-durations.mjs "$RUNNER_TEMP/ab-$h.json" --root="$PWD/packages/vcs-commands" --top=8
+          done
+          nproc; free -g; git --version; python3 --version
+
       # The JSON report gives each file's duration (statewalker/webrun-vcs#880): written into
       # this job's summary and uploaded; the test-durations job merges the four shards.
       - name: Test (shard ${{ matrix.shard }}/4)
