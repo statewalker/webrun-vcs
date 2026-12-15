@@ -134,6 +134,28 @@ describe("MetaCommands", () => {
     await expect(a.meta.remoteAdd("../y.git", "x")).rejects.toThrow("already exists");
   });
 
+  it("refuses pull and sync while the metadata remote has no refs/meta/main, as the reference CLI", async () => {
+    // pull.rs runs `git fetch <remote> refs/<ns>/main:<tracking>`, which dies on an empty
+    // remote; the CLI reports `git command failed: git fetch failed: fatal: couldn't find ...`
+    const { a, b } = await setup();
+    await a.meta.set("project", "owner", "alice");
+    const message =
+      "git command failed: git fetch failed: fatal: couldn't find remote ref refs/meta/main";
+    const pull = a.meta.pull();
+    await expect(pull).rejects.toBeInstanceOf(MetaCommandError);
+    await expect(pull).rejects.toThrow(message);
+    const sync = a.meta.sync();
+    await expect(sync).rejects.toBeInstanceOf(MetaCommandError);
+    await expect(sync).rejects.toThrow(message);
+    // nothing was fetched or pushed: the first exchange is a push
+    const history = a.git.history;
+    if (!history) throw new Error("no history");
+    expect(await resolveMetaRef(history, metaRefNames().tracking)).toBeUndefined();
+    expect((await a.meta.push()).upToDate).toBe(false);
+    expect((await b.meta.sync()).pull.remoteHead).toBeDefined();
+    expect(await getAll(b.meta, "project")).toEqual({ owner: "alice" });
+  });
+
   it("commits a batch of edits as one serialize commit", async () => {
     const { a } = await setup();
     const history = a.git.history;
