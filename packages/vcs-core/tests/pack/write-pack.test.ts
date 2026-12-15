@@ -5,7 +5,7 @@
  */
 import { createSha1 } from "@statewalker/vcs-utils/hash/hasher";
 import { bytesToHex } from "@statewalker/vcs-utils/hash/utils";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createInMemoryFilesApi } from "../../src/common/files/index.js";
 import type { GitObject, GitObjects } from "../../src/history/objects/git-objects.js";
 import {
@@ -802,5 +802,58 @@ describe("writePackSplit (pack-objects --max-pack-size)", () => {
     const parts = await split(objects, [small, big], {}, 1000);
     await checkParts(objects, [small, big], parts, 1000);
     expect(parts.map((p) => p.count)).toEqual([1, 1]);
+  });
+});
+
+describe("writePack: small entries deflated synchronously (statewalker/webrun-vcs#908)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  /** Counts the CompressionStreams made while `fn` runs. */
+  async function countingStreams<T>(fn: () => Promise<T>): Promise<{ result: T; streams: number }> {
+    let streams = 0;
+    const Base = globalThis.CompressionStream;
+    vi.stubGlobal(
+      "CompressionStream",
+      class extends Base {
+        constructor(format: CompressionFormat) {
+          super(format);
+          streams++;
+        }
+      },
+    );
+    const result = await fn();
+    vi.unstubAllGlobals();
+    return { result, streams };
+  }
+
+  it("makes no CompressionStream for objects and deltas up to 64 KiB, one per larger entry", async () => {
+    const objects = memObjects();
+    const ids: PackObjectRef[] = [];
+    for (let i = 0; i < 20; i++) ids.push({ id: await blob(objects, `small object ${i}\n`) });
+    // a delta of B against A (both small)
+    ids.push({ id: await blob(objects, A) }, { id: await blob(objects, B) });
+    const big = new Uint8Array(200 * 1024);
+    for (let i = 0; i < big.length; i++) big[i] = (i * 7919) % 251;
+    const bigId = await blob(objects, big);
+
+    const small = await countingStreams(() => write(objects, ids, { deltaSearch: true }));
+    expect(small.streams).toBe(0);
+    expect(small.result.entries.some((e) => e.baseId)).toBe(true);
+    await checkUnpacks(small.result.bytes, objects);
+
+    const large = await countingStreams(() => write(objects, [...ids, { id: bigId }]));
+    expect(large.streams).toBe(1);
+    await checkUnpacks(large.result.bytes, objects);
+  });
+
+  it("checks a small object's content against its declared size", async () => {
+    const objects = memObjects();
+    const id = await blob(objects, "twelve bytes");
+    const lying: Pick<GitObjects, "get"> = {
+      get: async (x) => {
+        const o = await objects.get(x);
+        return o && { type: o.type, size: o.size + 1, content: o.content };
+      },
+    };
+    await expect(write(lying, [{ id }])).rejects.toThrow(/shorter than its size/);
   });
 });

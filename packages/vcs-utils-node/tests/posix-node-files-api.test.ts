@@ -311,6 +311,29 @@ describe("PosixNodeFilesApi caches nothing across calls; a batch view only withi
     expect(readdirSync(join(base, "outside"))).toEqual([]);
   });
 
+  it("a batch view keeps what it verified across file removals, not a directory's (statewalker/webrun-vcs#908)", async () => {
+    // gc unlinks thousands of loose objects in one batch: a file's unlink leaves every
+    // directory verified, so the next call checks no leading component again
+    const view = new PosixNodeFilesApi({ rootDir: root }).withLstatCache();
+    await view.write("/a/b/x", [enc.encode("x")]);
+    await view.write("/a/b/y", [enc.encode("y")]);
+    expect(await view.remove("/a/b/x")).toBe(true);
+    // swapped behind the batch: the batch trusts what it verified (git's lstat cache)
+    renameSync(join(root, "a/b"), join(base, "outside/b"));
+    symlinkSync(join(base, "outside/b"), join(root, "a/b"));
+    expect(await view.remove("/a/b/y")).toBe(true);
+    // a directory removed through the view forgets everything verified: the link found again
+    rmSync(join(root, "a/b"));
+    mkdirSync(join(root, "a/b"));
+    writeFileSync(join(root, "a/b/z"), "z");
+    expect(await view.remove("/a/b")).toBe(true);
+    symlinkSync(join(base, "outside/b"), join(root, "a/b"));
+    await expect(view.write("/a/b/w", [enc.encode("w")])).rejects.toBeInstanceOf(
+      BeyondSymlinkError,
+    );
+    expect(readdirSync(join(base, "outside/b"))).toEqual([]);
+  });
+
   it("a batch view recovers from a directory removed behind it", async () => {
     const view = new PosixNodeFilesApi({ rootDir: root }).withLstatCache();
     await view.write("/a/b/x", [enc.encode("x")]);

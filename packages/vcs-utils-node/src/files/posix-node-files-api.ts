@@ -578,11 +578,14 @@ export class PosixNodeFilesApi extends NodeFilesApi implements PosixFilesApi {
 
   private async removeImpl(path: string): Promise<boolean> {
     const real = await this.realNoLinks(path);
-    this.verified?.clear();
     const stat = await lstatOrUndefined(real);
     if (!stat) return false;
-    if (stat.isDirectory()) await fs.rm(fsPath(real), { recursive: true, force: true });
-    else await fs.unlink(fsPath(real));
+    if (stat.isDirectory()) {
+      // the directories below it go with it; a file or link was never one of them, so the
+      // batch keeps what it verified (gc unlinks thousands of loose objects in one batch)
+      this.verified?.clear();
+      await fs.rm(fsPath(real), { recursive: true, force: true });
+    } else await fs.unlink(fsPath(real));
     return true;
   }
 

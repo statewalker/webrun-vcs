@@ -3,7 +3,7 @@
  * tests/gc-profile.test.ts` (`GC_PROFILE_DELAY_MS=2` waits 2 ms per FilesApi call, as a slow
  * OPFS would). The repository: 400 commits over 50 files in 10 directories, plus 3000
  * unreachable blobs, all loose. It prints native git's wall time, ours, and our FilesApi calls
- * per method. CI's bound on the calls per object is `gc-filesapi-calls.test.ts`.
+ * per method (`GC_PROFILE_CALLERS=list` also counts that method's calls per calling site). CI's bound on the calls per object is `gc-filesapi-calls.test.ts`.
  */
 
 import { spawnSync } from "node:child_process";
@@ -15,6 +15,7 @@ import { gcEnv, openOursGc } from "./gc-native-twins-support.js";
 import {
   buildLooseRepository,
   type CallCounts,
+  callSites,
   countedFiles,
   type LooseRepository,
   totalCalls,
@@ -71,6 +72,7 @@ describe.skipIf(!process.env.GC_PROFILE)("gc profile (#900)", () => {
         countedFiles(f, counts, delayMs),
       );
       for (const k of Object.keys(counts)) delete counts[k];
+      callSites.clear();
       const t1 = performance.now();
       const gc = git.gc().setQuiet(true);
       if (args.includes("--auto")) gc.setAuto(true);
@@ -82,6 +84,11 @@ describe.skipIf(!process.env.GC_PROFILE)("gc profile (#900)", () => {
           `${delayMs ? ` (${delayMs} ms per call)` : ""}, FilesApi calls ${total}` +
           ` (${(total / repo.loose).toFixed(2)} per loose object): ${JSON.stringify(counts)}`,
       );
+      if (callSites.size > 0) {
+        const sites = [...callSites].sort((a, b) => b[1] - a[1]);
+        console.log(sites.map(([site, count]) => `  ${count}\t${site}`).join("\n"));
+        callSites.clear();
+      }
     }, 1_800_000);
   }
 });
