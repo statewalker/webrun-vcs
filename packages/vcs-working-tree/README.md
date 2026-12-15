@@ -24,7 +24,7 @@ No peer dependencies. Works in browsers, Node and workers.
 
 Main exports of the root entry:
 
-- **Staging**: `createMemoryGitStaging()`, `createGitStaging(files, indexPath, { lockTimeoutMs })`, `Staging` (`setEntry`, `getEntry`, `entries`, `createEditor`, `createBuilder`, `writeTree`, `readTree`, `hasConflicts`, `resolveConflict`, `read`, `write`, ...), conflict helpers (`getAllConflicts`, `generateConflictMarkers`, `parseConflictMarkers`, ...).
+- **Staging**: `createMemoryGitStaging()`, `createGitStaging(files, indexPath, { lockTimeoutMs })`, `Staging` (`setEntry`, `getEntry`, `entries`, `createEditor`, `createBuilder`, `writeTree`, `readTree`, `hasConflicts`, `resolveConflict`, `read`, `write`, ...), conflict helpers (`getAllConflicts`, `generateConflictMarkers`, `parseConflictMarkers`, ...), the building blocks of database-backed stagings (`StagingTreeCache`, `writeTreeOfEntries`, `overlayTreeEntries`).
 - **Status**: `createStatusCalculator(options)`, `FileStatus`, `RepositoryStatus`, `createIndexDiffCalculator(...)`.
 - **Ignore**: `createIgnoreManager(options?)`, `createIgnoreNode()`, `createIgnoreRule(pattern)`.
 - **Checkout**: `Checkout` interface, `createMemoryCheckout(options)`.
@@ -82,6 +82,30 @@ await staging.setEntry({
 console.log(await staging.getEntryCount(), await staging.hasConflicts()); // 1 false
 
 const treeId = await staging.writeTree(history.trees);
+```
+
+`readTree` replaces the staged entries with a tree's; with `keepExisting: true` it lays the tree
+over them instead, as `git read-tree T1 T2` (no `-m`) does: an entry of the tree replaces the
+staged entry of the same path and stage, and the others stay. Every staging store applies that
+rule through `overlayTreeEntries`:
+
+```typescript
+await staging.readTree(history.trees, baseTreeId);
+await staging.readTree(history.trees, overlayTreeId, { keepExisting: true });
+```
+
+A staging store that keeps its entries in a database (the SQL, KV and memory stores) has no
+`TREE` extension to remember trees in. `StagingTreeCache` is that cache-tree held in memory: the
+store reports each changed entry (`changed(before, after)`), and its `writeTree` stores only the
+trees on paths edited since the last call, reusing the other directories. `writeTreeOfEntries(trees,
+entries, cached?)` is the function underneath, usable on its own:
+
+```typescript
+import { invalidateCacheTreePath, writeTreeOfEntries } from "@statewalker/vcs-working-tree";
+
+let cached = await writeTreeOfEntries(history.trees, entries); // cached.id is the root tree
+invalidateCacheTreePath(cached, "src/index.ts"); // after an edit of src/index.ts
+cached = await writeTreeOfEntries(history.trees, edited, cached); // stores src/ and the root only
 ```
 
 ### Read and write a Git index file
