@@ -166,6 +166,34 @@ describeCli("git-meta reference CLI compatibility", () => {
     }
   });
 
+  it("pull and sync refuse a metadata remote without refs/meta/main", async () => {
+    const w = await setup();
+    // the CLI's remote, configured as `git meta remote add` would without its initial fetch
+    // (an empty remote makes `remote add` offer `--init`, which pushes a README commit)
+    run("git", ["config", "remote.meta.url", w.bare], w.native, w.env);
+    run(
+      "git",
+      ["config", "remote.meta.fetch", "+refs/meta/main:refs/meta/remotes/main"],
+      w.native,
+      w.env,
+    );
+    run("git", ["config", "remote.meta.meta", "true"], w.native, w.env);
+    cli(w, "set", "project", "owner", "alice");
+    await w.ours.set("project", "owner", "bob");
+    await w.ours.remoteAdd("../remote.git");
+    for (const command of ["pull", "sync"] as const) {
+      const r = spawnSync(GIT_META as string, [command], {
+        cwd: w.native,
+        env: w.env,
+        encoding: "utf8",
+      });
+      expect(r.status, command).toBe(1);
+      const line = r.stderr.split("\n").find((l) => l.startsWith("Error: "));
+      expect(line, command).toMatch(/couldn't find remote ref refs\/meta\/main$/);
+      await expect(w.ours[command](), command).rejects.toThrow(line?.slice("Error: ".length));
+    }
+  });
+
   it("the reference CLI's writes, read by ours", async () => {
     const w = await setup();
     cli(w, "remote", "add", w.bare, "--init");
