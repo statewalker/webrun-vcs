@@ -39,7 +39,7 @@ describe.each([
     const bytes = prng(70_000, 1);
     const oid = await sha256Hex(bytes);
     const res = await store.put(chunked(bytes, 4096), { oid, size: bytes.length });
-    expect(res).toEqual({ ok: true, size: bytes.length });
+    expect(res).toEqual({ ok: true, oid, size: bytes.length });
     expect(
       (await files.stats(`.git/lfs/objects/${oid.slice(0, 2)}/${oid.slice(2, 4)}/${oid}`))?.kind,
     ).toBe("file");
@@ -97,7 +97,7 @@ describe.each([
     await expect(partial.append(ptr.oid, failing())).rejects.toThrow("connection reset");
     expect(await partial.size(ptr.oid)).toBe(5000);
     expect(await partial.append(ptr.oid, [bytes.subarray(5000)])).toBe(9000);
-    expect(await partial.complete(ptr)).toEqual({ ok: true, size: ptr.size });
+    expect(await partial.complete(ptr)).toEqual({ ok: true, oid: ptr.oid, size: ptr.size });
     expect(await partial.size(ptr.oid)).toBe(0);
     expect(await collect(store.read(ptr.oid))).toEqual(bytes);
   });

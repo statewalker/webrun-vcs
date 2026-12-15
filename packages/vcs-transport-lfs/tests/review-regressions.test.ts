@@ -211,7 +211,7 @@ describe("files store moves", () => {
     const store = createFilesLfsStore(files);
     const bytes = prng(100, 3);
     const oid = await sha256Hex(bytes);
-    expect(await store.put(bytes, { oid, size: 100 })).toEqual({ ok: true, size: 100 });
+    expect(await store.put(bytes, { oid, size: 100 })).toEqual({ ok: true, oid, size: 100 });
     expect(await store.size(oid)).toBe(100);
     expect(await listFiles(files, "lfs/tmp")).toEqual([]);
   });
