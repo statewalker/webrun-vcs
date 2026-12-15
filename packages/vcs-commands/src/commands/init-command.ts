@@ -645,6 +645,8 @@ export class InitCommand {
         dir,
         undefined,
         {
+          // `includeIf "gitdir:"` matches the host path, as the files backend's config does
+          gitDirPath: await this.hostPath(repoFiles, dir),
           ...(this.environment ? { environment: this.environment } : {}),
         },
       );

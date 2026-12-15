@@ -6,7 +6,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInMemoryFilesApi, type FilesApi } from "@statewalker/vcs-core";
@@ -132,5 +132,18 @@ describeGit("Git.init() config read by native git (#866)", () => {
     const values = again.workingCopy.config as { get?: (key: string) => unknown };
     expect(String(values.get?.("core.abbrev"))).toBe("12");
     expect(readFileSync(join(cloneDir, ".git/config"), "utf8")).toContain("abbrev = 12");
+  });
+
+  it("includeIf gitdir: matches the repository's host path", async () => {
+    const files = createNodeFilesApi({ rootDir: root });
+    const environment = env(root);
+    await openAt(files, "/inc", environment);
+    const incDir = join(root, "inc");
+    writeFileSync(join(root, "inc.conf"), "[user]\n\tname = Included\n");
+    native(incDir, ["config", `includeIf.gitdir:${incDir}/.path`, join(root, "inc.conf")]);
+    expect(native(incDir, ["config", "user.name"]).trim()).toBe("Included");
+
+    const again = await openAt(files, "/inc", environment);
+    expect(await again.git.config().get("user.name").callValues()).toEqual(["Included"]);
   });
 });
