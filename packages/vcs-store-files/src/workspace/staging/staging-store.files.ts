@@ -31,6 +31,7 @@ import {
   keepMatchingMode,
   MergeStage,
   type MergeStageValue,
+  overlayTreeEntries,
   type RacyCheck,
   RemoveStagingStages,
   readIndexChecksum,
@@ -484,14 +485,19 @@ export class FileStagingStore implements Staging {
   async readTree(
     trees: Trees,
     treeId: ObjectId,
-    options?: { keepResolveUndo?: boolean; keepMatching?: boolean | "flags" },
+    options?: {
+      keepResolveUndo?: boolean;
+      keepMatching?: boolean | "flags";
+      keepExisting?: boolean;
+    },
   ): Promise<void> {
     this.unwritten = true;
     const before = this._entries;
     this._entries = [];
     // a whole tree replaces the index: git's read-tree and unpack-trees drop resolve-undo
-    if (!options?.keepResolveUndo) this.indexFile.clearResolveUndo();
+    if (!options?.keepExisting && !options?.keepResolveUndo) this.indexFile.clearResolveUndo();
     await this.addTreeRecursive(trees, treeId, "", MergeStage.MERGED);
+    if (options?.keepExisting) this._entries = overlayTreeEntries(before, this._entries);
     this.sortEntries();
     if (options?.keepMatching) {
       this._entries = keepMatchingEntries(before, this._entries, keepMatchingMode(options));

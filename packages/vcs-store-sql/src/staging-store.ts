@@ -444,7 +444,8 @@ export class SQLStaging implements Staging {
         added = true;
         files.add(entry.name);
         await this.db.execute(
-          `INSERT INTO staging_entry (path, stage, mode, object_id, size, mtime)
+          // OR REPLACE: over a staged entry of the path (`keepExisting`) the tree's replaces it
+          `INSERT OR REPLACE INTO staging_entry (path, stage, mode, object_id, size, mtime)
            VALUES (?, ?, ?, ?, 0, 0)`,
           [toSqlPath(path), stage, entry.mode, entry.id],
         );

@@ -1,5 +1,38 @@
 # @statewalker/vcs-commands
 
+## 0.20.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-store-files crosses a breaking line
+  - @statewalker/vcs-working-tree crosses a breaking line
+
+### Patch Changes
+
+- ca70b6e: Auto maintenance for code that writes through `History` alone (statewalker/webrun-vcs#889): `needsAutoGc(backend)` is git's `need_to_gc` (more packs than `gc.autoPackLimit`, or more loose objects than `gc.auto` estimated from `objects/17`), and `maybeAutoGc(backend)` runs `gc({ auto: true })` when it says so (the default `git maintenance run --auto` runs only this task). `GcCommand`'s `--auto` check now uses the same `autoGcWork`. `FileRawStorage.remove` no longer stats a loose object before removing it (one FilesApi call fewer per object gc removes).
+- 7a506f2: `editTree(trees, base, edits)` (vcs-core, statewalker/webrun-vcs#885): a stored tree with entries set or removed under paths, only the trees on the edited paths read and stored again. Its trees are native git's for the same edits through an index (`read-tree`, `update-index --replace --index-info`, `write-tree`): later edits win, a removal takes only a non-tree entry, empty directories go, modes are canonical. `commit <paths>` builds its partial commit's tree with it instead of a private copy.
+- fd827c8: `git init` with `GitHostEnvironment.breakingChanges` (git 3.0) creates SHA-256 repositories when neither `--object-format`, `$GIT_DEFAULT_HASH` nor `init.defaultObjectFormat` chooses, as git master does since 02a08d785a ("setup: fix hash algorithm detection"). Without `breakingChanges` the default stays SHA-1.
+- 69133be: Lazy imports survive a Vite 5 or 6 build (statewalker/webrun-vcs#863). Seven internal `await import()` sites (the fsck of fetched objects, `receive.autogc`'s maintenance, the promisor fetcher's credential helper and transports) no longer destructure the awaited module. Rolldown chains such an import (`import("./chunk.js").then((n) => n.r)`), and Vite 5/6's dynamic-import tree-shaking then read the names off the wrong object: in a page bundled by Vite 6, every push logged `after-push task failed TypeError: Cannot destructure property 'MaintenanceRunCommand'`, and the lazy fetch, credential helper and fetch fsck paths failed the same way. `tests/dynamic-import-shape.test.ts` builds the package with its rolldown config and fails on that shape.
+- Updated dependencies [ca70b6e]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [ee7d97d]
+- Updated dependencies [2c2e79d]
+- Updated dependencies [4fd6294]
+- Updated dependencies [7a506f2]
+- Updated dependencies [89fce3f]
+- Updated dependencies [5408b2c]
+- Updated dependencies [f268a23]
+- Updated dependencies [5e8f50c]
+  - @statewalker/vcs-store-files@0.18.0
+  - @statewalker/vcs-store-mem@0.18.0
+  - @statewalker/vcs-transport@0.20.0
+  - @statewalker/vcs-core@0.18.0
+  - @statewalker/vcs-working-tree@0.18.0
+
 ## 0.19.0
 
 ### Minor Changes

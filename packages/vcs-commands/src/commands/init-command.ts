@@ -32,6 +32,7 @@ import {
   type ObjectFormat,
   objectFormatByName,
   SHA1_OBJECT_FORMAT,
+  SHA256_OBJECT_FORMAT,
 } from "@statewalker/vcs-utils";
 import {
   adjustSharedPerm,
@@ -111,7 +112,10 @@ export class InitCommand {
   private worktreeEnabled = false;
   private worktreeStore?: Worktree;
   private environment?: GitHostEnvironment;
-  /** `--object-format`; undefined: `$GIT_DEFAULT_HASH`, `init.defaultObjectFormat`, else sha1 */
+  /**
+   * `--object-format`; undefined: `$GIT_DEFAULT_HASH`, `init.defaultObjectFormat`, else sha1
+   * (sha256 with `breakingChanges`)
+   */
   private objectFormatName?: string;
   /** `--ref-format`; undefined: git's default (see {@link defaultRefFormat}) */
   private refFormat?: string;
@@ -216,7 +220,8 @@ export class InitCommand {
    * Set the object format of the new repository (`git init --object-format=<format>`):
    * `sha1` (git's default) or `sha256`. Without it, `$GIT_DEFAULT_HASH`
    * (`GitHostEnvironment.defaultHash`), then `init.defaultObjectFormat` from the system or
-   * global configuration (or `git -c`), else SHA-1. A name git does not know fails the call
+   * global configuration (or `git -c`), else SHA-1 (SHA-256 with
+   * `GitHostEnvironment.breakingChanges`, git 3.0). A name git does not know fails the call
    * (`UnknownHashAlgorithmError`), and so does re-initialising an existing repository with
    * another format (`ReinitializeHashError`); an existing repository keeps its own otherwise.
    *
@@ -1045,7 +1050,9 @@ export class InitCommand {
   /**
    * The format of a new repository without `--object-format` (validate_hash_algorithm):
    * `$GIT_DEFAULT_HASH` (an unknown name dies), else `init.defaultObjectFormat` (git 2.45+;
-   * an unknown name warns and is ignored), else SHA-1.
+   * an unknown name warns and is ignored), else git's `GIT_HASH_DEFAULT`: SHA-1, or SHA-256
+   * with `GitHostEnvironment.breakingChanges` (git master 02a08d785a, "setup: fix hash
+   * algorithm detection").
    */
   private async defaultObjectFormat(warnings: string[]): Promise<ObjectFormat> {
     const env = this.environment?.defaultHash;
@@ -1059,7 +1066,7 @@ export class InitCommand {
       if (found) return found;
       warnings.push(`warning: unknown hash algorithm '${configured.value}'`);
     }
-    return SHA1_OBJECT_FORMAT;
+    return this.environment?.breakingChanges ? SHA256_OBJECT_FORMAT : SHA1_OBJECT_FORMAT;
   }
 
   /**
