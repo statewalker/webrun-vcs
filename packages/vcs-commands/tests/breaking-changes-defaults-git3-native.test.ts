@@ -207,6 +207,39 @@ describe.skipIf(!git3)("git 3.0 defaults and removals ($GIT3)", () => {
     expect(await oursInit(fresh("o"), e, true)).toEqual(nativeInit(git3 as string, fresh("n"), e));
   });
 
+  // git master 02a08d785a ("setup: fix hash algorithm detection"): a new repository gets
+  // GIT_HASH_DEFAULT, SHA-256 in a WITH_BREAKING_CHANGES build
+  describe("the object format of a new repository", () => {
+    const format = (dir: string, e: Record<string, string>) => ({
+      format: execFileSync(git3 as string, ["rev-parse", "--show-object-format"], {
+        cwd: dir,
+        env: e,
+        encoding: "utf8",
+      }).trim(),
+      config: readFileSync(join(dir, ".git/config"), "utf8"),
+    });
+    const cases: Array<[string, Record<string, string>, string]> = [
+      ['t0001-init.sh: "git init uses default object format"', {}, "sha256"],
+      ["$GIT_DEFAULT_HASH still decides", { GIT_DEFAULT_HASH: "sha1" }, "sha1"],
+      ["init.defaultObjectFormat still decides", { CONFIG: "sha1" }, "sha1"],
+    ];
+    for (const [name, extra, expected] of cases) {
+      it(name, async () => {
+        const { CONFIG, ...vars } = extra;
+        // nativeGit3Env pins the twins' fixtures to SHA-1: git's own default here
+        const { GIT_DEFAULT_HASH: _, ...unpinned } = env();
+        const base = { ...unpinned, ...vars };
+        const e = CONFIG ? withConfig(base, [["init.defaultObjectFormat", CONFIG]]) : base;
+        const theirs = fresh("n");
+        const ours = fresh("o");
+        nativeInit(git3 as string, theirs, e);
+        await oursInit(ours, e, true);
+        expect(format(theirs, e).format).toBe(expected);
+        expect(format(ours, e)).toEqual(format(theirs, e));
+      });
+    }
+  });
+
   describe("safe.bareRepository defaults to explicit", () => {
     let bare = "";
     let repo = "";

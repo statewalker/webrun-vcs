@@ -16,8 +16,8 @@
  * export GIT3=$HOME/git3/bin/git
  * ```
  *
- * Such a build creates reftable repositories on `main` but, as of git `master` 2026-11, still
- * SHA-1 objects: `read_repository_format` gives a new repository `GIT_HASH_SHA1_LEGACY`.
+ * Such a build creates reftable repositories on `main` with SHA-256 objects (SHA-1 until git
+ * master 02a08d785a, "setup: fix hash algorithm detection", 2026-12-07).
  */
 import { execFileSync } from "node:child_process";
 import { nativeGitEnv } from "./native-git-http-backend.js";
@@ -48,9 +48,12 @@ export function git3Binary(): string | undefined {
 
 /**
  * The environment for the git 3.0 binary: {@link nativeGitEnv} without `GIT_EXEC_PATH`
- * (the build finds its own helpers under its prefix; another version's would be wrong).
+ * (the build finds its own helpers under its prefix; another version's would be wrong), and
+ * with `GIT_DEFAULT_HASH=sha1`: the twins' fixtures stay SHA-1, as they were written, and
+ * ours reads the same variable (`GitHostEnvironment.defaultHash`). The SHA-256 default itself
+ * has its own twins (`breaking-changes-defaults-git3-native.test.ts`), which drop the variable.
  */
 export function nativeGit3Env(home: string): Record<string, string> {
   const { GIT_EXEC_PATH: _, ...env } = nativeGitEnv(home);
-  return env;
+  return { ...env, GIT_DEFAULT_HASH: "sha1" };
 }

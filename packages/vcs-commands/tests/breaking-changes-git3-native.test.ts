@@ -35,17 +35,20 @@ describe.skipIf(!git3)("the git 3.0 oracle ($GIT3)", () => {
   });
   afterEach(() => removeTempDir(root), CLEANUP_TIMEOUT);
 
-  it("creates reftable repositories on main (objects still SHA-1)", () => {
+  // SHA-256 since git master 02a08d785a ("setup: fix hash algorithm detection", 2026-12-07)
+  it("creates reftable repositories on main with SHA-256 objects", () => {
+    // git's own default object format: without nativeGit3Env's SHA-1 pin
+    const { GIT_DEFAULT_HASH: _, ...unpinned } = nativeGit3Env(root);
     const run = (cwd: string, args: string[]) =>
       execFileSync(git3 as string, args, {
         cwd,
-        env: nativeGit3Env(root),
+        env: unpinned,
         encoding: "utf8",
       }).trim();
     run(root, ["init", "-q", "repo"]);
     const repo = join(root, "repo");
     expect(run(repo, ["rev-parse", "--show-ref-format"])).toBe("reftable");
     expect(run(repo, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
-    expect(run(repo, ["rev-parse", "--show-object-format"])).toBe("sha1");
+    expect(run(repo, ["rev-parse", "--show-object-format"])).toBe("sha256");
   });
 });
