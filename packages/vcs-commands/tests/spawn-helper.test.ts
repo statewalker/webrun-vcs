@@ -196,4 +196,25 @@ describeHelper("spawn helper, as Node's loop", () => {
       "printf '%200s\\n' '' >&2; echo done",
     ]);
   });
+
+  it("kills the child once a piped stream passes maxBuffer beside an inherited one", () => {
+    const options: childProcess.SpawnSyncOptions = {
+      stdio: ["pipe", "pipe", "inherit"],
+      maxBuffer: 100,
+      timeout: 20000,
+    };
+    const args = ["-c", "yes | head -c 300000; sleep 5"];
+    const start = Date.now();
+    const outcome = (r: ReturnType<typeof childProcess.spawnSync>) => ({
+      status: r.status,
+      signal: r.signal,
+      error: (r.error as NodeJS.ErrnoException | undefined)?.code,
+      cut: (r.stdout?.length ?? 0) < 300000,
+    });
+    expect(outcome(patched.spawnSync("sh", args, options))).toEqual(
+      outcome(original.spawnSync("sh", args, options)),
+    );
+    // both children were killed at the overflow, neither slept its 5 s
+    expect(Date.now() - start).toBeLessThan(8000);
+  });
 });

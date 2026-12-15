@@ -14,7 +14,6 @@
 //           stderrLength } (-1: no such stream), stdout bytes, stderr bytes.
 import { spawnSync } from "node:child_process";
 import { openSync, readSync, writeSync } from "node:fs";
-import { constants as osConstants } from "node:os";
 
 const [requests, responses] = process.argv.slice(2);
 const input = openSync(requests, "r");
@@ -43,35 +42,11 @@ for (;;) {
   const header = JSON.parse(readExactly(size.readUInt32LE(0)).toString("utf8"));
   const options = { ...header.options };
   if (header.inputLength >= 0) options.input = readExactly(header.inputLength) ?? Buffer.alloc(0);
-  // inherited streams (piped for the caller to relay) have no maxBuffer in Node: run without the
-  // limit and apply it to the other streams afterwards (no kill there, unlike Node)
-  const inherited = options.inherited ?? [];
+  // the setup sends no call with an inherited stream here
   delete options.inherited;
-  const limit = options.maxBuffer === undefined ? 1024 * 1024 : (options.maxBuffer ?? Infinity);
-  const relaxed = inherited.some(Boolean);
-  if (relaxed) options.maxBuffer = Infinity;
   let run;
   try {
     run = spawnSync(header.file, header.args, options);
-    if (relaxed && !run.error) {
-      const over = [run.stdout, run.stderr].some(
-        (s, i) => s && !inherited[i + 1] && s.length > limit,
-      );
-      if (over) {
-        const path = options.shell
-          ? typeof options.shell === "string"
-            ? options.shell
-            : "/bin/sh"
-          : header.file;
-        run.error = Object.assign(new Error(`spawnSync ${path} ENOBUFS`), {
-          code: "ENOBUFS",
-          errno: -osConstants.errno.ENOBUFS,
-          syscall: `spawnSync ${path}`,
-          path,
-          spawnargs: run.error?.spawnargs ?? header.args,
-        });
-      }
-    }
   } catch (e) {
     // Node refused the arguments before starting anything: the worker runs the call itself
     const reply = Buffer.from(
