@@ -42,14 +42,18 @@ const state = globalThis as unknown as Record<symbol, unknown>;
 
 if (!state[KEY] && process.env.VCS_TEST_SPAWN_HELPER !== "0" && process.platform !== "win32") {
   state[KEY] = true;
-  const channel = await startHelper();
+  // Python's helper first (it spawns with vfork), Node's when python3 does not run.
+  const choice = process.env.VCS_TEST_SPAWN_HELPER;
+  const channel =
+    (choice !== "node" ? await startHelper("python") : null) ??
+    (choice !== "python" ? await startHelper("node") : null);
   if (channel) {
     install(channel);
     state[SPAWN_HELPER_ORIGINALS] = original;
   }
 }
 
-async function startHelper(): Promise<Channel | null> {
+async function startHelper(kind: "python" | "node"): Promise<Channel | null> {
   let dir: string | undefined;
   try {
     dir = mkdtempSync(join(tmpdir(), "spawn-helper-"));
@@ -59,9 +63,13 @@ async function startHelper(): Promise<Channel | null> {
     // Read and write: opening never blocks, and the helper sees the end of its input only when
     // this process is gone.
     const requests = openSync(requestsPath, "r+");
+    const [program, script] =
+      kind === "python"
+        ? ["python3", ["-S", join(import.meta.dirname, "spawn-helper.py")]]
+        : [process.execPath, [join(import.meta.dirname, "spawn-helper.mjs")]];
     const helper = childProcess.spawn(
-      process.execPath,
-      [join(import.meta.dirname, "spawn-helper.mjs"), requestsPath, responsesPath],
+      program as string,
+      [...(script as string[]), requestsPath, responsesPath],
       { stdio: ["ignore", "pipe", "inherit"] },
     );
     helper.unref();
@@ -70,6 +78,10 @@ async function startHelper(): Promise<Channel | null> {
       helper.stdout?.once("data", () => {
         clearTimeout(timer);
         resolve(true);
+      });
+      helper.once("error", () => {
+        clearTimeout(timer);
+        resolve(false);
       });
       helper.once("exit", () => {
         clearTimeout(timer);
