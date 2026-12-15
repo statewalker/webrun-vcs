@@ -299,6 +299,10 @@ export class RefTwins {
 export function refusalOf(stderr: string): { name: string; reason: string } | undefined {
   const line = stderr.split("\n").find((l) => l.startsWith("fatal: ") || l.startsWith("error: "));
   if (!line) return undefined;
+  // update-ref --stdin's parse errors name the ref unquoted: `fatal: update <ref>: invalid
+  // <old-oid>: <value>` (2.43: `<oldvalue>`, `<newvalue>`)
+  const malformed = /^fatal: \w+ (\S+): invalid <(?:old|new)(?:-oid|value)>/.exec(line);
+  if (malformed) return { name: malformed[1] as string, reason: "invalid-object-id" };
   const named = /'([^']+)'/.exec(line)?.[1] ?? "";
   if (/with nonexistent object/.test(line)) return { name: named, reason: "missing-object" };
   if (/trying to write non-commit object/.test(line)) return { name: named, reason: "non-commit" };
