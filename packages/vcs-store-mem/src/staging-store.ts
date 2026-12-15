@@ -1,4 +1,4 @@
-import type { ObjectId, TreeEntry, Trees } from "@statewalker/vcs-core";
+import type { ObjectId, Trees } from "@statewalker/vcs-core";
 import { FileMode } from "@statewalker/vcs-core";
 import { compareGitPaths } from "@statewalker/vcs-utils/encoding";
 import type {
@@ -19,6 +19,7 @@ import {
   MergeStage,
   type RacyCheck,
   RemoveStagingStages,
+  StagingTreeCache,
   smudgeRacilyClean,
   verifyTreePaths,
 } from "@statewalker/vcs-working-tree";
@@ -37,6 +38,8 @@ export class MemoryStagingStore implements Staging {
   private racyCheck?: RacyCheck;
   /** The entries as last read or written: only these are checked for smudging */
   private readonly asRead = new EntriesAsRead();
+  /** The trees of the last writeTree (webrun-vcs#891); every edit goes through this instance */
+  private readonly treeCache = new StagingTreeCache();
 
   // ============ Reading Operations ============
 
@@ -216,6 +219,7 @@ export class MemoryStagingStore implements Staging {
 
   async clear(): Promise<void> {
     this._entries = [];
+    this.treeCache.clear();
     this.updateTime = Date.now();
   }
 
@@ -230,51 +234,13 @@ export class MemoryStagingStore implements Staging {
     const stage0 = this._entries.filter((e) => e.stage === MergeStage.MERGED && !e.intentToAdd);
     // never a tree with two entries of one name (git's verify_cache)
     verifyTreePaths(stage0);
-    return this.buildTreeRecursive(trees, stage0, "");
-  }
-
-  private async buildTreeRecursive(
-    trees: Trees,
-    entries: StagingEntry[],
-    prefix: string,
-  ): Promise<ObjectId> {
-    const treeEntries: TreeEntry[] = [];
-    const subdirs = new Map<string, StagingEntry[]>();
-
-    for (const entry of entries) {
-      const relativePath = prefix ? entry.path.slice(prefix.length + 1) : entry.path;
-      const slashIndex = relativePath.indexOf("/");
-
-      if (slashIndex < 0) {
-        treeEntries.push({
-          name: relativePath,
-          mode: entry.mode,
-          id: entry.objectId,
-        });
-      } else {
-        const dirName = relativePath.slice(0, slashIndex);
-        if (!subdirs.has(dirName)) {
-          subdirs.set(dirName, []);
-        }
-        subdirs.get(dirName)?.push(entry);
-      }
-    }
-
-    for (const [dirName, dirEntries] of subdirs) {
-      const subPrefix = prefix ? `${prefix}/${dirName}` : dirName;
-      const subtreeId = await this.buildTreeRecursive(trees, dirEntries, subPrefix);
-      treeEntries.push({
-        name: dirName,
-        mode: FileMode.TREE,
-        id: subtreeId,
-      });
-    }
-
-    return trees.store(treeEntries);
+    // the directories no edit touched since the last writeTree keep their trees
+    return this.treeCache.writeTree(trees, stage0);
   }
 
   async readTree(trees: Trees, treeId: ObjectId, options?: ReadTreeOptions): Promise<void> {
     const before = options?.keepMatching ? this._entries : undefined;
+    this.treeCache.clear();
     if (!options?.keepExisting) {
       this._entries = [];
     }
@@ -398,6 +364,14 @@ export class MemoryStagingStore implements Staging {
    * when racily clean and changed (against the time of the previous write), as git does.
    */
   async _replaceEntries(newEntries: StagingEntry[]): Promise<void> {
+    // the paths whose entries changed are no longer in the tree cache's trees
+    const old = new Map(this._entries.map((e) => [`${e.stage}:${e.path}`, e]));
+    for (const entry of newEntries) {
+      const key = `${entry.stage}:${entry.path}`;
+      this.treeCache.changed(old.get(key), entry);
+      old.delete(key);
+    }
+    for (const entry of old.values()) this.treeCache.changed(entry, undefined);
     this._entries = await smudgeRacilyClean(newEntries, this.updateTime, this.racyCheck, (e) =>
       this.asRead.has(e),
     );
