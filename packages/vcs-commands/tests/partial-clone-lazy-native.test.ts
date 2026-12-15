@@ -19,7 +19,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
 import { GcOrchestrator, PromisorFetchError } from "@statewalker/vcs-core";
 import { createGitFilesBackend, FileGcStrategy, gc, repack } from "@statewalker/vcs-store-files";
 import { createBasePathResolver, createServedFetchHandler } from "@statewalker/vcs-transport";
@@ -27,10 +26,10 @@ import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
 } from "@statewalker/vcs-utils-node/files";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { openLocalRemote } from "../src/commands/local-transport.js";
 import { type Git, installPromisorFetcher, servedRepositoryOf } from "../src/index.js";
-import { type LoopbackServer, serveOnLoopback } from "./http-loopback-support.js";
+import { serveOnLoopback } from "./http-loopback-support.js";
 import { openOurs } from "./merge-native-helpers.js";
 import { gitAsync } from "./native-connect-support.js";
 import {
@@ -38,6 +37,12 @@ import {
   nativeGitHttpBackend,
   noMaintenance,
 } from "./native-git-http-backend.js";
+import {
+  type Counts,
+  type ScopedServer,
+  serveCounting,
+  serveScoped,
+} from "./scoped-server-support.js";
 import { gitOut, gitRun, putFile, testEnv } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
@@ -58,29 +63,16 @@ const commitEnv = (n: number) => ({
   GIT_COMMITTER_DATE: `170000000${n} +0000`,
 });
 
-/** The upload-pack requests a server answered: `fetch` commands (v2) and v0 POSTs, ls-refs. */
-interface Counts {
-  fetch: number;
-  lsRefs: number;
+/** One test's view of a counting server: its scope's base URL (as `server.baseUrl`) and counts. */
+interface CountingScope {
+  server: { baseUrl: string };
+  counts: Counts;
 }
 
-/** Wraps a handler, counting upload-pack requests into `counts`. */
-function counting(
-  handler: (request: Request) => Promise<Response>,
-  counts: Counts,
-): (request: Request) => Promise<Response> {
-  return async (request) => {
-    const url = new URL(request.url);
-    if (request.method === "POST" && url.pathname.endsWith("/git-upload-pack")) {
-      const raw = Buffer.from(await request.clone().arrayBuffer());
-      const body = request.headers.get("content-encoding") === "gzip" ? gunzipSync(raw) : raw;
-      const text = body.toString("latin1");
-      if (text.includes("command=ls-refs")) counts.lsRefs++;
-      else counts.fetch++;
-    }
-    return handler(request);
-  };
-}
+const scopeOf = (shared: ScopedServer<Counts>): CountingScope => {
+  const { baseUrl, bucket } = shared.scope();
+  return { server: { baseUrl }, counts: bucket };
+};
 
 /** The files of a worktree (not `.git`), path to content, sorted. */
 function worktreeFiles(dir: string, sub = ""): Record<string, string> {
@@ -147,8 +139,12 @@ function promisorFiles(dir: string): string[] {
 }
 
 describeGit("partial clones with lazy fetch, as native git", () => {
-  let native: { server: LoopbackServer; counts: Counts; close(): Promise<void> };
-  let mine: { server: LoopbackServer; counts: Counts };
+  // the shared servers, and this test's scope of each (`beforeEach`)
+  let nativeShared: ScopedServer<Counts> | undefined;
+  let closeBackend: (() => void) | undefined;
+  let mineShared: ScopedServer<Counts> | undefined;
+  let native: CountingScope;
+  let mine: CountingScope;
   let host: Git;
   const ids: Record<string, string> = {};
 
@@ -196,16 +192,8 @@ describeGit("partial clones with lazy fetch, as native git", () => {
     git(join(srv, "repo.git"), "config", "uploadpack.allowAnySHA1InWant", "true");
 
     const backend = nativeGitHttpBackend(srv, root);
-    const nativeCounts: Counts = { fetch: 0, lsRefs: 0 };
-    const server = await serveOnLoopback(counting((r) => backend.fetch(r), nativeCounts));
-    native = {
-      server,
-      counts: nativeCounts,
-      close: async () => {
-        await server.close();
-        backend.close();
-      },
-    };
+    closeBackend = () => backend.close();
+    nativeShared = await serveCounting((r) => backend.fetch(r));
     host = await openOurs(
       root,
       createNodeGitHostEnvironment({ env: testEnv(root) }),
@@ -222,18 +210,19 @@ describeGit("partial clones with lazy fetch, as native git", () => {
         return opened ? servedRepositoryOf(opened) : undefined;
       },
     });
-    const myCounts: Counts = { fetch: 0, lsRefs: 0 };
-    mine = {
-      server: await serveOnLoopback(
-        counting(createServedFetchHandler({ resolveRepository }), myCounts),
-      ),
-      counts: myCounts,
-    };
+    mineShared = await serveCounting(createServedFetchHandler({ resolveRepository }));
+  });
+
+  beforeEach(() => {
+    if (!nativeShared || !mineShared) return;
+    native = scopeOf(nativeShared);
+    mine = scopeOf(mineShared);
   });
 
   afterAll(async () => {
-    await native?.close();
-    await mine?.server.close();
+    await nativeShared?.close();
+    closeBackend?.();
+    await mineShared?.close();
     await removeTempDir(root);
   }, CLEANUP_TIMEOUT);
 
@@ -262,7 +251,7 @@ describeGit("partial clones with lazy fetch, as native git", () => {
   }
 
   /** A native partial clone and ours of the native server's repository, checked out. */
-  async function twins(name: string, server: { server: LoopbackServer; counts: Counts } = native) {
+  async function twins(name: string, server: CountingScope = native) {
     const url = `${server.server.baseUrl}/repo.git`;
     const theirs = join(root, `n-${name}-${counter++}`);
     const nativeFetches = await fetchesOf(server.counts, async () => {
@@ -284,6 +273,20 @@ describeGit("partial clones with lazy fetch, as native git", () => {
     expect(objectsOf(t.dir)).toEqual(objectsOf(t.theirs));
     expect(promisorFiles(t.dir)).toEqual(promisorFiles(t.theirs));
     expect(git(t.dir, "status", "--porcelain")).toBe("");
+  });
+
+  it("a clone of an earlier test still fetching counts in that test's scope, not the next one's", async () => {
+    // statewalker/webrun-vcs#937: a test overrunning its timeout keeps running into the next
+    const t = await twins("scope");
+    const earlier = native;
+    const next = scopeOf(nativeShared as ScopedServer<Counts>);
+    const late = await fetchesOf(earlier.counts, async () => {
+      const r = await gitAsync(root, t.theirs, ["switch", "-q", "side"]);
+      expect(r.status, r.stderr).toBe(0);
+      await t.ours.switch().setName("side").call();
+    });
+    expect(late).toBe(2);
+    expect(next.counts).toEqual({ fetch: 0, lsRefs: 0 });
   });
 
   it("clone from our server: native git and ours fetch alike", async () => {
@@ -987,7 +990,10 @@ describeGit("partial clones with lazy fetch, as native git", () => {
   });
 
   describe.skipIf(nativeVersion === "2.43")("backfill, as git backfill", () => {
-    let server: { server: LoopbackServer; requests: string[][]; close(): Promise<void> };
+    // the shared recording server; this test's scope of it: its requests and URL (`beforeEach`)
+    let shared: ScopedServer<string[][]>;
+    let closeBackfillBackend: (() => void) | undefined;
+    let server: { requests: string[][] };
     let url: string;
 
     beforeAll(async () => {
@@ -1012,36 +1018,32 @@ describeGit("partial clones with lazy fetch, as native git", () => {
       git(bare, "config", "uploadpack.allowFilter", "true");
       git(bare, "config", "uploadpack.allowAnySHA1InWant", "true");
       noMaintenance(bare);
-      // a server recording the ids each fetch request wants
+      // a server recording, per scope, the ids each fetch request wants
       const backend = nativeGitHttpBackend(srv, root);
-      const requests: string[][] = [];
-      const loopback = await serveOnLoopback(async (request) => {
-        const u = new URL(request.url);
-        if (request.method === "POST" && u.pathname.endsWith("/git-upload-pack")) {
-          const raw = Buffer.from(await request.clone().arrayBuffer());
-          const body = request.headers.get("content-encoding") === "gzip" ? gunzipSync(raw) : raw;
-          const text = body.toString("latin1");
+      closeBackfillBackend = () => backend.close();
+      shared = await serveScoped<string[][]>(
+        (r) => backend.fetch(r),
+        () => [],
+        (text, requests) => {
           if (!text.includes("command=ls-refs")) {
             requests.push(
               [...text.matchAll(/want ([0-9a-f]{40})/g)].map((m) => m[1] as string).sort(),
             );
           }
-        }
-        return backend.fetch(request);
-      });
-      server = {
-        server: loopback,
-        requests,
-        close: async () => {
-          await loopback.close();
-          backend.close();
         },
-      };
-      url = `${loopback.baseUrl}/backfill.git`;
+      );
+    });
+
+    beforeEach(() => {
+      if (!shared) return;
+      const { baseUrl, bucket } = shared.scope();
+      server = { requests: bucket };
+      url = `${baseUrl}/backfill.git`;
     });
 
     afterAll(async () => {
-      await server?.close();
+      await shared?.close();
+      closeBackfillBackend?.();
     });
 
     /** A native partial clone and ours, checked out, with `prepare` run natively in both. */
