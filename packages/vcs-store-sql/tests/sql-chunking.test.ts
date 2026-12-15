@@ -227,10 +227,15 @@ describe("T4.6: SQL Chunking Integration", () => {
 
   describe("chunk boundary edge cases", () => {
     it("handles content exactly at chunk size boundary", async () => {
-      // Exactly one chunk
+      // Exactly one chunk, of bytes deflate cannot shrink: a small blob that compresses well
+      // is stored as one compressed chunk row instead (webrun-vcs#890)
       const exactChunk = new Uint8Array(SQL_CHUNK_SIZE);
+      let x = 2_463_534_242;
       for (let i = 0; i < SQL_CHUNK_SIZE; i++) {
-        exactChunk[i] = i % 256;
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        exactChunk[i] = x & 0xff;
       }
 
       const id = await store.store(toStream(exactChunk));

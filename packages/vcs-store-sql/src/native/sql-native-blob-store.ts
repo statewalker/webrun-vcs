@@ -11,15 +11,23 @@ import {
   type ObjectId,
   SizeMismatchError,
 } from "@statewalker/vcs-core";
-import {
-  bytesToHex,
-  compressBlock,
-  createSha1,
-  decompressBlock,
-  randomHexId,
-} from "@statewalker/vcs-utils";
+import { bytesToHex, createSha1, randomHexId } from "@statewalker/vcs-utils";
 import type { DatabaseClient } from "../database-client.js";
+import { compressChunk, decompressChunk, encodeSmallBlob } from "./small-blob-codec.js";
 import type { SqlNativeBlobStore } from "./types.js";
+
+/** Insert the one chunk row of a small blob of `length` bytes, `chunk` compressed. */
+async function insertOneChunk(
+  db: DatabaseClient,
+  blobFk: number,
+  length: number,
+  chunk: Uint8Array,
+): Promise<void> {
+  await db.execute(
+    `INSERT INTO ${CHUNK_TABLE} (blob_fk, position, chunk_offset, chunk_length, compressed_length, content) VALUES (?, 0, 0, ?, ?, ?)`,
+    [blobFk, length, chunk.length, chunk],
+  );
+}
 
 /**
  * Table name for blob storage
@@ -142,14 +150,62 @@ export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
   }
 
   /**
-   * Store blob inline (single row, no compression)
+   * Store a small blob (at most 256 KB) in its row shape (`encodeSmallBlob`): one compressed
+   * chunk row when that saves enough, else inline as it is. `size` is the blob's own size.
    */
   private async storeInline(blobId: ObjectId, data: Uint8Array, size: number): Promise<void> {
     const now = Date.now();
-    await this.db.execute(
-      `INSERT INTO ${BLOB_TABLE} (blob_id, content, size, storage_type, created_at) VALUES (?, ?, ?, 'inline', ?)`,
-      [blobId, data, size, now],
-    );
+    const row = await encodeSmallBlob(data);
+    if (row.storageType === "inline") {
+      await this.db.execute(
+        `INSERT INTO ${BLOB_TABLE} (blob_id, content, size, storage_type, created_at) VALUES (?, ?, ?, 'inline', ?)`,
+        [blobId, row.content, size, now],
+      );
+      return;
+    }
+    await this.db.transaction(async (tx) => {
+      const inserted = await tx.execute(
+        `INSERT INTO ${BLOB_TABLE} (blob_id, content, size, storage_type, created_at) VALUES (?, NULL, ?, 'chunked', ?)`,
+        [blobId, size, now],
+      );
+      await insertOneChunk(tx, inserted.lastInsertRowId, data.length, row.chunk);
+    });
+  }
+
+  /**
+   * Rewrite the inline rows that compress well as one compressed chunk row each
+   * (`encodeSmallBlob`), in batches; rows that do not compress stay inline.
+   * `SqlGcStrategy.compact` calls it. Returns the number of rows rewritten.
+   */
+  async compactInline(batchSize = 200): Promise<number> {
+    await this.ensureTable();
+    let rewritten = 0;
+    let after = 0;
+    for (;;) {
+      const rows = await this.db.query<{ id: number; content: Uint8Array | null }>(
+        `SELECT id, content FROM ${BLOB_TABLE}
+         WHERE id > ? AND (storage_type = 'inline' OR storage_type IS NULL)
+           AND content IS NOT NULL AND blob_id NOT LIKE '${TMP_PREFIX}%'
+         ORDER BY id LIMIT ?`,
+        [after, batchSize],
+      );
+      if (rows.length === 0) return rewritten;
+      for (const { id, content } of rows) {
+        after = id;
+        if (!content) continue;
+        const row = await encodeSmallBlob(content);
+        if (row.storageType !== "chunked") continue;
+        await this.db.transaction(async (tx) => {
+          await tx.execute(`DELETE FROM ${CHUNK_TABLE} WHERE blob_fk = ?`, [id]);
+          await insertOneChunk(tx, id, content.length, row.chunk);
+          await tx.execute(
+            `UPDATE ${BLOB_TABLE} SET content = NULL, storage_type = 'chunked' WHERE id = ?`,
+            [id],
+          );
+        });
+        rewritten++;
+      }
+    }
   }
 
   /**
@@ -181,7 +237,7 @@ export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
     try {
       for await (const chunk of fixedSizeChunks(content, CHUNK_SIZE)) {
         onBytes?.(chunk);
-        const compressed = await compressBlock(chunk);
+        const compressed = await compressChunk(chunk);
         await this.db.execute(
           `INSERT INTO ${CHUNK_TABLE} (blob_fk, position, chunk_offset, chunk_length, compressed_length, content) VALUES (?, ?, ?, ?, ?, ?)`,
           [blobFk, position++, totalSize, chunk.length, compressed.length, compressed],
@@ -362,7 +418,7 @@ export class SqlNativeBlobStoreImpl implements SqlNativeBlobStore {
       );
       const row = rows[0];
       if (!row) return;
-      yield await decompressBlock(row.content);
+      yield await decompressChunk(row.content);
     }
   }
 
