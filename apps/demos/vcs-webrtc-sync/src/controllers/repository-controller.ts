@@ -8,6 +8,7 @@
 import { Git } from "@statewalker/vcs-commands";
 import { FileMode, type History } from "@statewalker/vcs-core";
 import { FileStagingStore } from "@statewalker/vcs-store-files";
+import type { ReceiveCommand } from "@statewalker/vcs-transport";
 import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import {
   type CommitEntry,
@@ -455,6 +456,40 @@ export async function loadHistory(ctx: Map<string, unknown>): Promise<void> {
   } finally {
     historyModel.setLoading(false);
   }
+}
+
+/**
+ * A push the peer made into this window's repository has landed: log each ref it moved,
+ * then reload the head, the file list and the history. A push of the checked-out branch
+ * has already updated the working tree (receive.denyCurrentBranch=updateInstead).
+ */
+export async function handlePeerPush(
+  ctx: Map<string, unknown>,
+  commands: readonly ReceiveCommand[],
+): Promise<void> {
+  const history = getHistory(ctx);
+  const repoModel = getRepositoryModel(ctx);
+  const logModel = getActivityLogModel(ctx);
+  if (!history) return;
+
+  const head = await history.refs.get("HEAD");
+  const currentBranch = head && "target" in head ? head.target : undefined;
+  for (const command of commands) {
+    const name = command.refName.replace(/^refs\/heads\//, "");
+    const range =
+      command.type === "CREATE"
+        ? `new ${command.newOid.slice(0, 7)}`
+        : command.type === "DELETE"
+          ? "deleted"
+          : `${command.oldOid.slice(0, 7)}..${command.newOid.slice(0, 7)}`;
+    const note = command.refName === currentBranch ? ", working tree updated" : "";
+    logModel.success(`Peer pushed ${name}: ${range}${note}`);
+  }
+
+  const headRef = await history.refs.resolve("HEAD");
+  repoModel.updateHead(headRef?.objectId ?? "");
+  await refreshFiles(ctx);
+  await loadHistory(ctx);
 }
 
 /**

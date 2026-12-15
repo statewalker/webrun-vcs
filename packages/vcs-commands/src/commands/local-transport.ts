@@ -508,6 +508,39 @@ export async function pushToDeploy(
   } catch {
     return "Up-to-date check failed";
   }
+  return pushToDeployWorkingCopy(workingCopy, newOid);
+}
+
+/**
+ * receive-pack.c's `push_to_deploy` in one working copy, the one whose branch a push updates
+ * under `receive.denyCurrentBranch=updateInstead`: refused while it has unstaged or staged
+ * changes (`diff-files --quiet`, `diff-index --quiet --cached HEAD`; untracked files and
+ * submodules aside), else brought to `newOid` by `read-tree -u -m`. receive-pack moves the
+ * ref afterwards. A server holding the working copy itself (a browser window serving its
+ * repository to a peer) hands it to `ReceivePackConfig.updateWorktree`.
+ *
+ * @example
+ * ```ts
+ * serveGitOverWebrun({
+ *   enableReceivePack: true,
+ *   resolveRepository: async () => ({
+ *     repository,
+ *     refStore,
+ *     settings: {
+ *       bare: false,
+ *       denyCurrentBranch: "updateInstead",
+ *       updateWorktree: (_ref, newOid) => pushToDeployWorkingCopy(workingCopy, newOid),
+ *     },
+ *   }),
+ * });
+ * ```
+ *
+ * @returns the refusal reason, as git reports it; undefined when the worktree was updated
+ */
+export async function pushToDeployWorkingCopy(
+  workingCopy: WorkingCopy,
+  newOid: string,
+): Promise<string | undefined> {
   // the served repository's configuration is someone else's (#725): a lazy fetch of the
   // checkout asks no `credential.helper` it names, and no fetcher outlives the update
   return withServedPromisorFetcher(workingCopy, async () => {
