@@ -38,6 +38,37 @@ history below it: change one byte of an old file and every id above it changes. 
 for an id of another type (asking `commits` for a blob's id, say;
 [vcs-core reference](/docs/packages/vcs-core/)).
 
+## Trees can be changed and compared without a checkout
+
+Because a tree names its subtrees by id, a change to one file stores new trees only along that
+file's path, and two trees with the same id are equal without being read. vcs-core builds on that
+for code that works on stored trees directly, with no index and no worktree:
+
+```ts title="edit a tree, then list what changed"
+import { diffTrees, editTree, FileMode } from "@statewalker/vcs-core";
+
+const readme = await history.blobs.store([new TextEncoder().encode("# Hello\n")]);
+const next = await editTree(history.trees, tree, [
+  { path: "docs/README.md", mode: FileMode.REGULAR_FILE, id: readme },
+  { path: "hello.txt", remove: true },
+]);
+
+for await (const change of diffTrees(history.trees, tree, next)) {
+  console.log(change.old ? (change.new ? "M" : "D") : "A", change.path); // A docs/README.md, D hello.txt
+}
+```
+
+- `editTree(trees, base, edits)` gives the tree native git writes after the same edits through an
+  index (`read-tree`, `update-index --index-info`, `write-tree`): later edits win, a directory left
+  empty goes, and a removal with `recursive: true` takes a whole directory (`git rm -r --cached`).
+- `diffTrees(trees, a, b)` yields the pairs `git diff-tree -r a b` prints, in its order, lazily: it
+  skips equal subtrees by id, and stopping the loop stops the reads.
+- `createOverlayTreeFilesApi(history, { tree })` is a `FilesApi` over a tree whose writes, moves and
+  removals stay in memory until `commit()` stores them with `editTree` and returns the new tree id
+  (the tree `git add -A && git write-tree` gives after the same changes in a checkout).
+- `history.blobs.read(id, { start, length })` reads a byte range of a blob, packed or loose, without
+  inflating the rest (`readBlobRange` falls back to a whole read for a store without `read`).
+
 ## An object is "type size\0content", compressed with zlib
 
 Every object is stored as one byte string: the type, a space, the content's length in decimal, a NUL
