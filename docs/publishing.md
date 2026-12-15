@@ -92,3 +92,4 @@ It writes `importmap.json` with every package `@statewalker/vcs-core` needs. Put
 | `@statewalker/vcs-store-kv` | Key-value storage backend | npm, CDN |
 | `@statewalker/vcs-store-sql` | SQL storage backend (peer: `sql.js`) | npm, CDN |
 | `@statewalker/vcs-workspace` | File sync and versioning orchestration | npm, CDN |
+| `@statewalker/vcs-meta` | git-meta: metadata on commits, branches, paths, exchanged over meta refs | npm, CDN |

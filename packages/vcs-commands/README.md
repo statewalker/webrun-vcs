@@ -83,7 +83,7 @@ const git = Git.fromWorkingCopy(await worktrees.openCurrent());
 console.log((await git.status().call()).isClean());
 ```
 
-`Git.init().setFilesApi(files).setWorktree(true).call()` creates a new on-disk repository the same way `git init` lays it out; without `setFilesApi` it creates an in-memory one.
+`Git.init().setFilesApi(files).setWorktree(true).call()` creates a new on-disk repository the same way `git init` lays it out, or reopens the one already there; without `setFilesApi` it creates an in-memory one. Over a FilesApi its working copy's `config` is the repository's `<gitDir>/config` (a `GitWorkingCopyConfig`), so a clone's remote and upstream, `remote add` and `git config` land in that file and native git reads them.
 
 `Git` methods (each returns a new command object):
 
@@ -382,6 +382,21 @@ Diff, merge and blame read sizes from object headers first and never load a file
 - `merge()` never content-merges a big or binary file. With `ContentMergeStrategy.OURS` or `THEIRS` it takes that side's file whole, as `git merge -X ours` does; with `UNION`, or without a content strategy, the path is a conflict.
 - `blame()` rejects for a file above the threshold. A parent version above it is not compared, so the lines stay with the child commit, and it is never a rename candidate.
 
+### Archives
+
+```typescript
+import { createLfsFilterDriver } from "@statewalker/vcs-transport-lfs";
+
+const archive = git
+  .archive()
+  .setTree("HEAD")
+  .setFormat("tgz")
+  .setFilterDrivers({ lfs: createLfsFilterDriver(lfsStore) }); // a bare repository's drivers
+for await (const chunk of archive.callStream()) await writer.write(chunk);
+```
+
+`archive()` is `git archive`: tar, zip and git's tar filters (`tgz`, `tar.gz`, `tar.<format>.command`), with the `export-ignore`/`export-subst` attributes and the content conversion a checkout applies. `call()` returns the archive, `callStream()` yields the same bytes in chunks of about 64 KiB, and a blob above `core.bigFileThreshold` is read as a stream, never held. A file a filter driver smudges is streamed too when the driver has `smudgeStream` (as `createLfsFilterDriver` has), so a large Git LFS object goes into the archive chunk by chunk: always in tar formats, in zip only above `core.bigFileThreshold` (a streamed entry with a data descriptor, where git holds the file and writes none; below it the entry is git's). A repository with a worktree uses the drivers of its content filter; `setFilterDrivers` gives them to a bare one. A stream failing midway dies as git's failed smudge, `fatal: <path>: smudge filter <name> failed`. `archiveRemote()` is `git archive --remote`.
+
 ### Remotes
 
 ```typescript
@@ -554,13 +569,31 @@ Every command resolves names through one revision resolver, git's `get_oid`: dwi
 
 ### How remote commands reach a remote
 
-`fetch`, `push`, `pull`, `clone`, `lsRemote` and the other remote commands pick a transport by the URL (after `url.<base>.insteadOf` and `protocol.<name>.allow`): paths and `file://` URLs use git's local transport, served in process; a regular file holding a bundle is a bundle remote; anything else goes through the `GitTransportRegistry` of `setTransports()` or `Git.fromWorkingCopy(wc, { transports })`. `createDefaultTransports()` from `@statewalker/vcs-transport` registers smart and dumb HTTP over the global `fetch`; give it `openSocket` for `git://`, `exec` for SSH and `extExec` for `ext::`, each a host callback returning a `MessagePort` or duplex (on Node, `connectSocketPort` from `@statewalker/vcs-utils-node/files`). The client speaks protocol v0, v1 and v2 (`protocol.version`), reads `http.*` settings per URL, and handles shallow and partial clones (`setFilter`, with lazy fetches of promised objects through `installPromisorFetcher`), bundle URIs, packfile URIs, push certificates (`setSigned`) and SHA-256 repositories.
+`fetch`, `push`, `pull`, `clone`, `lsRemote` and the other remote commands pick a transport by the URL (after `url.<base>.insteadOf` and `protocol.<name>.allow`): paths and `file://` URLs use git's local transport, served in process; a regular file holding a bundle is a bundle remote; anything else goes through the `GitTransportRegistry` of `setTransports()` or `Git.fromWorkingCopy(wc, { transports })`. `createDefaultTransports()` from `@statewalker/vcs-transport` registers smart and dumb HTTP over the global `fetch`; give it `openSocket` for `git://`, `exec` for SSH and `extExec` for `ext::`, each a host callback returning a `MessagePort` or duplex (on Node, `connectSocketPort` from `@statewalker/vcs-utils-node/files`). The client speaks protocol v0, v1 and v2 (`protocol.version`), reads `http.*` settings per URL, and handles shallow and partial clones (`setFilter`, with lazy fetches of promised objects through `installPromisorFetcher`), bundle URIs, packfile URIs, push certificates (`setSigned`) and SHA-256 repositories. A clone takes the remote's hash, as git's does: an empty destination of the other format is made again in it (`CloneResult.workingCopy`), and one that cannot reopen itself gets `CloneCommand.setReopener(format => ...)`, which submodule clones pass, so a submodule of the other hash clones too. The reference-transaction hook writes the repository's null id (64 zeros under SHA-256) for a side without an id.
 
 Received packs are imported into `workingCopy.history`. Remotes are stored as `[remote "<name>"]` entries in `WorkingCopy.config` (`.git/config` for a file-backed working copy), so `remoteAdd()` must run on the same `WorkingCopy` before `setRemote("origin")` can resolve. A name that is not configured is taken as a URL, as git takes it, so a typo shows up as a transport error.
 
 ### Serving a repository
 
 `servedRepositoryOf(opened, options?)` turns a repository opened with `Worktree.openRepository` into the `ServedRepository` that `@statewalker/vcs-transport`'s servers take (`serveGitConnection`, `createGitDaemon`, `createServedFetchHandler` for smart and dumb HTTP): its config's `receive.*`, `uploadpack.*` and hidden refs, the branches its worktrees have checked out, its receive hooks (`options.hooks`), and `git upload-archive`. A served upload-pack never fetches promised objects lazily unless `options.lazyFetch` allows it.
+
+A push of a served non-bare repository's checked-out branch follows `receive.denyCurrentBranch`; under `updateInstead` `servedRepositoryOf` runs the push-to-checkout hook, else brings the worktree that has the branch checked out to the pushed commit. A server holding a working copy without linked worktrees (`Git.init()` over a browser FilesApi, a window serving its repository to a peer) does it with `pushToDeployWorkingCopy(workingCopy, newOid)`, git's `push_to_deploy`, handed to the transport as `updateWorktree`:
+
+```typescript
+import { pushToDeployWorkingCopy } from "@statewalker/vcs-commands";
+
+const served = {
+  repository,
+  refStore,
+  settings: {
+    bare: false,
+    denyCurrentBranch: "updateInstead" as const,
+    // "Working directory has unstaged changes" / "staged changes" refuses the ref;
+    // undefined: the worktree and index now match newOid, and receive-pack moves the ref
+    updateWorktree: (_ref: string, newOid: string) => pushToDeployWorkingCopy(workingCopy, newOid),
+  },
+};
+```
 
 ### What breaks, and how it looks
 
@@ -578,7 +611,7 @@ Received packs are imported into `workingCopy.history`. Remotes are stored as `[
 - `stashCreate()` on a working copy with an index and a worktree uses a built-in provider; `setWorkingTreeProvider(provider)` replaces it.
 - `merge()` with several heads (`include("a").include("b")`) is an octopus, as git's octopus strategy; with several merge bases it builds git's virtual merge base. Merge drivers named by the `merge` attribute are host callbacks registered with `installMergeDrivers(workingCopy, { name: createMergeDriver(fn) })`; each gets git's configured `merge.<driver>.driver` as `command`. A configured `merge.<driver>.driver` with no registered driver runs through the host's `hookRunner`, as git's `ll_ext_merge` runs it (temporary `.merge_file_XXXXXX` files, `%O %A %B %L %P %S %X %Y`, `%A` read back); without a hook runner the path is a conflict keeping ours, with a warning. Filter and textconv drivers work the same way (`installContentFilter`, `installTextconvRunner`), and a `filter.<driver>.process` long-running filter is spoken to through the hook runner's `start`.
 - `FetchResult.remoteStderr` and `PushResult.remoteStderr` hold the server's side-band messages as git writes them to stderr (`remote: <line>` plus eight spaces, each line's own CR or LF, control characters masked as git 2.55+ masks them under `sideband.allowControlCharacters`, raw under 2.43 compatibility). A fetch or push that throws (a band-3 error) carries the same text, read with `remoteStderrOf(error)` (vcs-transport). `PushResult.messages` keeps the raw payloads, and `fetchOutputText`/`pushOutputText` leave the remote lines out.
-- `Git.init()` (an `InitCommand`) creates an in-memory repository, or with `setFilesApi()` one on disk laid out as `git init` lays it out (`setBare`, `setInitialBranch`, `setObjectFormat("sha256")`, `setRefFormat("reftable")`, `setShared`, `setTemplate`, `setSeparateGitDir`). Its `InitResult` has `git`, `workingCopy`, `repository`, `initialBranch`, `bare`, `gitDir`, and git's `hints`, `warnings`, `reinitialized` and `shared`. Without `setObjectFormat`, the format is `$GIT_DEFAULT_HASH`, else `init.defaultObjectFormat`, else SHA-1; with a host environment asking for git 3.0 (`setEnvironment(env)` where `env.breakingChanges` is true, `createNodeGitHostEnvironment({ breakingChanges: true })` on Node) it is SHA-256, as git master's `git init` chooses, and the default branch (`main`) and ref format (`reftable`) follow git 3.0 too:
+- `Git.init()` (an `InitCommand`) creates an in-memory repository, or with `setFilesApi()` one on disk laid out as `git init` lays it out (`setBare`, `setInitialBranch`, `setObjectFormat("sha256")`, `setRefFormat("reftable")`, `setShared`, `setTemplate`, `setSeparateGitDir`). Its `InitResult` has `git`, `workingCopy`, `repository`, `initialBranch`, `bare`, `gitDir`, and git's `hints`, `warnings`, `reinitialized` and `shared`. Over a FilesApi the working copy's configuration is `<gitDir>/config` itself, so what commands configure (a clone's `[remote "origin"]`, `remote add`, `git.config()`) is in the file after a reopen. Without `setObjectFormat`, the format is `$GIT_DEFAULT_HASH`, else `init.defaultObjectFormat`, else SHA-1; with a host environment asking for git 3.0 (`setEnvironment(env)` where `env.breakingChanges` is true, `createNodeGitHostEnvironment({ breakingChanges: true })` on Node) it is SHA-256, as git master's `git init` chooses, and the default branch (`main`) and ref format (`reftable`) follow git 3.0 too:
 
   ```typescript
   const { git } = await Git.init()

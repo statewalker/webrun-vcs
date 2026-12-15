@@ -308,7 +308,7 @@ console.log(result.updatedRefs, result.objectsImported);
 
 Over a `MessagePort`, the client's end is `messagePortDuplex(port)` and the server runs on the other end through `serveOverPort(port, handler)` (see [One session over a MessagePort](#one-session-over-a-messageport)); call `fetchOverDuplex` or `pushOverDuplex` on one side and `serveOverDuplex` on the other. The deprecated `createMessagePortDuplex`, `messagePortFetch` and `messagePortServe` still work.
 
-`serveOverDuplex` options include `duplex`, `repository`, `refStore`, `service` (`"git-upload-pack"` by default, or `"git-receive-pack"`), `allowDeletes`, `allowNonFastForward`, `denyCurrentBranch`, `currentBranch`, `capabilities`, `protocolVersion` (`"1"` or `"2"`; v2 applies to upload-pack only), and for receive-pack `hooks`, `maxCommands`, `keepAliveMs`, `idleTimeoutMs`, `bare`, `denyDeleteCurrent`, `shallowUpdate`, `strictAtomic`, `procReceiveRefs`, `logger` (the rest, from hidden refs and namespaces to push certificates and `fsckObjects`, are git's server settings, described on `ServeOverDuplexOptions`).
+`serveOverDuplex` options include `duplex`, `repository`, `refStore`, `service` (`"git-upload-pack"` by default, or `"git-receive-pack"`), `allowDeletes`, `allowNonFastForward`, `denyCurrentBranch`, `updateWorktree`, `currentBranch`, `capabilities`, `protocolVersion` (`"1"` or `"2"`; v2 applies to upload-pack only), and for receive-pack `hooks`, `maxCommands`, `keepAliveMs`, `idleTimeoutMs`, `bare`, `denyDeleteCurrent`, `shallowUpdate`, `strictAtomic`, `procReceiveRefs`, `logger` (the rest, from hidden refs and namespaces to push certificates and `fsckObjects`, are git's server settings, described on `ServeOverDuplexOptions`).
 
 ### Receiving pushes
 
@@ -349,6 +349,22 @@ The connectivity check (`checkConnectivity`, git's `check_connected`) walks from
 As rev-list reads it, an object the trees of the edge commits (the existing parents of the new commits) name counts as present even when absent (`mark_edges_uninteresting`), so do the trees of the commits the walk collected as new and then found reachable from the refs, and in a repository with a promisor remote an absent promisor object is not followed (`--exclude-promisor-objects`, the facade's `isPromisorObject`, which `createRepositoryFacade` answers from the store's promisor and its `hasPromisorRemote` option) while an object a promisor pack holds is never walked (the facade's `isInPromisorPack`; a push whose every tip a promisor pack holds needs no walk, as `check_connected_promisor`), so a push into a partial clone is accepted without a lazy fetch. It needs the facade's `getObjectType`, `getTreeEntries`, `getTagInfo` and `CommitGraphInfo.tree` (`createRepositoryFacade` has them); without them only each tip's presence is checked.
 
 The report texts are git's: `funny refname`, `failed to update ref` (a stale old value, the same ref twice), `invalid new value provided` (a branch pointing at a non-commit, as git 2.55+; 2.43 said `failed to update ref`), `deletion of the current branch prohibited`, `branch is currently checked out` (a non-bare repository: `bare: false`), `non-fast-forward`, `shallow update not allowed` (unless `shallowUpdate` and the facade's `updateShallow`), `pre-receive hook declined`, `hook declined`, `unpacker error`; deleting a ref that does not exist is `ok`.
+
+A non-bare repository can take a push of its checked-out branch as git's `receive.denyCurrentBranch=updateInstead` does: receive-pack hands the pushed commit to `updateWorktree(ref, newOid, context)` (`ReceivePackConfig.updateWorktree`; a resolver sets it in `ServedRepository.settings`), after the update hook and before the ref moves. The reason it resolves to refuses the ref (`! [remote rejected] main -> main (<reason>)`); without `updateWorktree` the ref is refused with `denyCurrentBranch = updateInstead needs a worktree`. A server holding the working copy itself, such as a browser window serving its repository to a peer, passes vcs-commands' `pushToDeployWorkingCopy`, git's `push_to_deploy`:
+
+```ts
+import { pushToDeployWorkingCopy } from "@statewalker/vcs-commands";
+import { serveOverDuplex } from "@statewalker/vcs-transport";
+
+await serveOverDuplex({
+  duplex, repository, refStore, service: "git-receive-pack",
+  bare: false,
+  denyCurrentBranch: "updateInstead",
+  // refused with "Working directory has unstaged changes" (or "staged changes") while the
+  // working tree has changes, else the worktree and index are brought to newOid first
+  updateWorktree: (_ref, newOid) => pushToDeployWorkingCopy(workingCopy, newOid),
+});
+```
 
 With side-band, git's `error:` explanations and hook messages go to channel 2, `Checking connectivity: N, done.` too unless the client asked `quiet`, and keep-alive packets follow every `keepAliveMs` (5 s) while a received push is checked. Over smart HTTP the response head goes out as soon as the commands are authorized, so a relay that bounds a call by its first byte does not time out a long push; before that a malformed request or too many commands is a 400, an oversized body a 413, a refused push a 403; after it every failure is reported in band (an over-limit or idle body is `unpack request body larger than … bytes` / `unpack request idle for … ms`). report-status-v2 is advertised, as git does, and used when the client asks for it.
 

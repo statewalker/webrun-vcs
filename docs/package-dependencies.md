@@ -10,6 +10,7 @@ not shown.
 graph TD
     subgraph "Orchestration"
         workspace["@statewalker/vcs-workspace<br/>Sync + versioning orchestration"]
+        meta["@statewalker/vcs-meta<br/>git-meta: metadata trees and meta refs"]
     end
 
     subgraph "Command Layer"
@@ -52,6 +53,11 @@ graph TD
     workspace --> core
     workspace --> transport
     workspace --> utils
+
+    meta --> commands
+    meta --> core
+    meta --> working-tree
+    meta --> utils
 
     commands --> core
     commands --> working-tree
@@ -100,6 +106,7 @@ graph TD
 | Package | Runtime dependencies in this repository | Other runtime dependencies |
 |---------|------------------------------------------|----------------------------|
 | `@statewalker/vcs-workspace` | core, working-tree, transport, utils | `@statewalker/webrun-files-sync`, `@statewalker/webrun-content-store`, `@statewalker/webrun-files` |
+| `@statewalker/vcs-meta` | commands, core, working-tree, utils | |
 | `@statewalker/vcs-commands` | core, working-tree, transport, store-files, store-mem, utils | `@statewalker/webrun-rpc` |
 | `@statewalker/vcs-transport` | core, utils | `@statewalker/webrun-streams`, `@statewalker/webrun-http-streams`, `@statewalker/webrun-rpc` |
 | `@statewalker/vcs-transport-adapters` | core, transport, utils | `@statewalker/webrun-storage` |
@@ -199,6 +206,10 @@ fast-import, archive and maintenance), and `servedRepositoryOf` for serving repo
 **@statewalker/vcs-workspace** - Combines file synchronisation (`@statewalker/webrun-files-sync`)
 with Git versioning: publish, update, checkpoint and restore.
 
+**@statewalker/vcs-meta** - git-meta: structured metadata on commits, change ids, branches, paths
+and the project, stored as Git trees on `refs/meta/*` and exchanged with a metadata remote; the
+format over any `History`, and `gitMeta(git)` commands on the `Git` facade (`./commands`).
+
 ## Plain-text view
 
 For environments that don't render Mermaid, the same graph as a list, from the top layer down
@@ -206,6 +217,7 @@ For environments that don't render Mermaid, the same graph as a list, from the t
 
 ```
 workspace            → working-tree, core, transport, utils
+meta                 → commands, working-tree, core, utils
 commands             → store-files, store-mem, working-tree, transport, core, utils
 store-files          → working-tree, core, utils
 store-mem            → working-tree, core, utils

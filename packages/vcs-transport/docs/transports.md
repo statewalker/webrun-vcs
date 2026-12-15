@@ -240,6 +240,29 @@ Settings are layered as `serveGitService` layers them: git's defaults, the opera
 what the repository's config sets (`receive.*`, `uploadpack.hideRefs`, `receive.hideRefs`,
 `transfer.hideRefs`), then the resolver's `ServedRepository.settings`.
 
+A resolver serving a working copy it holds itself, one without linked worktrees on disk
+(`Git.init()` over a browser FilesApi, a window serving its repository to a peer), takes a push
+of its checked-out branch through `settings.updateWorktree`, which receive-pack calls before
+the ref moves (`ReceivePackConfig.updateWorktree`):
+
+```typescript
+import { pushToDeployWorkingCopy } from "@statewalker/vcs-commands";
+
+const served: ServedRepository = {
+  repository,
+  refStore,
+  settings: {
+    bare: false,
+    denyCurrentBranch: "updateInstead",
+    // git's push_to_deploy: refused while the working tree has changes
+    updateWorktree: (_ref, newOid) => pushToDeployWorkingCopy(workingCopy, newOid),
+  },
+};
+```
+
+`servedRepositoryOf` does this for a repository on disk (the push-to-checkout hook, else
+`pushToDeploy` over its linked worktrees), so its resolvers need nothing more.
+
 The services follow http-backend's rules, the repository's config over the handler's options,
 with two differences that matter to a server of many tenants' repositories:
 

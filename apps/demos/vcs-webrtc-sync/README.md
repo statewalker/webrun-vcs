@@ -121,7 +121,7 @@ The two sides take opposite `side` values so their port ids do not collide. Each
 
 | Package | Used for |
 |---|---|
-| `@statewalker/vcs-commands` | `Git.init()`, add, commit |
+| `@statewalker/vcs-commands` | `Git.init()`, add, commit; `pushToDeployWorkingCopy` for a pushed checked-out branch |
 | `@statewalker/vcs-core` | History types, `DefaultSerializationApi` |
 | `@statewalker/vcs-store-files` | `FileStagingStore` for `.git/index` in a real folder |
 | `@statewalker/vcs-working-tree` | `WorkingCopy` type |

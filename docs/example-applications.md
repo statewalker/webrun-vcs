@@ -225,7 +225,7 @@ pnpm --filter @statewalker/vcs-demo-offline-pwa dev
 
 **Location:** [apps/demos/vcs-webrtc-sync](../apps/demos/vcs-webrtc-sync) — **browser**
 
-A repository over a picked folder or memory, synced between two windows over a WebRTC data channel with copy-paste signaling and a `webrun-rpc` port stack. Known gap: no side registers a Git server for the peer (`servePeer()` is never called), so push and fetch currently fail; see the app's README.
+A repository over a picked folder or memory, synced between two windows over a WebRTC data channel with copy-paste signaling and a `webrun-rpc` port stack. Each window serves the other (`servePeer()`: upload-pack and receive-pack over the data channel), so **Fetch** brings the peer's branches into `refs/remotes/peer/*` and **Push** moves the peer's `main` and, as git's `receive.denyCurrentBranch=updateInstead`, its working tree (`pushToDeployWorkingCopy`), refused while that window has uncommitted changes; see the app's README.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-webrtc-sync dev
