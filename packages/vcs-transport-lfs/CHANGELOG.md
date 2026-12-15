@@ -1,5 +1,18 @@
 # @statewalker/vcs-transport-lfs
 
+## 0.15.0
+
+### Minor Changes
+
+- 2f455c8: Filter drivers can stream their smudge (statewalker/webrun-vcs#914). `FilterDriver.smudgeStream(content, context)` returns `{ size?, stream }` (a `FilterDriverStream`), or undefined to let `smudge` run; `GitContentFilter.checkout()` conversions offer `applyStream` when the driver has it. `git archive` (`ArchiveCommand.call()`/`callStream()`) writes a converted regular file of known size as it streams, so a large Git LFS object is never held whole: always in tar formats (git's bytes either way), in zip only above `core.bigFileThreshold` (a streamed entry with a data descriptor; below it the bytes stay git's). A stream failing midway dies as git's failed smudge (`fatal: <path>: smudge filter <name> failed`). `createLfsFilterDriver` streams a pointer's object from its store (`LfsFilterDriver.smudgeStream`).
+
+### Patch Changes
+
+- 8738b0e: README: document the batch-11 features (repository events with ref updates and index paths, streaming smudge and archives, `pushToDeployWorkingCopy`/`updateWorktree`, `Git.init()`'s config on a FilesApi, ref batch id width, gc speed-ups, the vcs-meta API and commands) (statewalker/webrun-vcs#915).
+- 4b69216: README: document the 0.18/0.20 features (`diffTrees`, `editTree`, `Blobs.read` ranges, `createOverlayTreeFilesApi`, bulk check-in, `needsAutoGc`/`maybeAutoGc`, SQL small-blob compression and `compact()`, `KvGcStrategy`, incremental staging, LFS `put` without an oid, `git init`'s SHA-256 default under `breakingChanges`) and fix examples that no longer matched the code (statewalker/webrun-vcs#915).
+- Updated dependencies [4b69216]
+  - @statewalker/vcs-utils@0.14.1
+
 ## 0.14.0
 
 ### Minor Changes

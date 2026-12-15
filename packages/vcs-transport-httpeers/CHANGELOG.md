@@ -1,5 +1,26 @@
 # @statewalker/vcs-transport-httpeers
 
+## 0.18.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-transport-lfs crosses a breaking line
+
+### Patch Changes
+
+- 4b69216: README: document the 0.18/0.20 features (`diffTrees`, `editTree`, `Blobs.read` ranges, `createOverlayTreeFilesApi`, bulk check-in, `needsAutoGc`/`maybeAutoGc`, SQL small-blob compression and `compact()`, `KvGcStrategy`, incremental staging, LFS `put` without an oid, `git init`'s SHA-256 default under `breakingChanges`) and fix examples that no longer matched the code (statewalker/webrun-vcs#915).
+- Updated dependencies [2f455c8]
+- Updated dependencies [8738b0e]
+- Updated dependencies [4b69216]
+- Updated dependencies [3637657]
+- Updated dependencies [83b2718]
+  - @statewalker/vcs-transport-lfs@0.15.0
+  - @statewalker/vcs-core@0.18.1
+  - @statewalker/vcs-transport@0.20.1
+  - @statewalker/vcs-utils@0.14.1
+
 ## 0.17.0
 
 ### Minor Changes
