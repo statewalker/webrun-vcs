@@ -42,7 +42,7 @@ export function hashing(
 
 /** What {@link storeVerified} did: stored and recorded, or refused with a reason. */
 export type LfsStoreResult =
-  | { ok: true; descriptor: ObjectDescriptor }
+  | { ok: true; oid: string; descriptor: ObjectDescriptor }
   | { ok: false; reason: "sha256 mismatch" | "size mismatch" };
 
 /**
@@ -71,7 +71,7 @@ export async function storeVerified(
   store: ContentStore,
   resolver: LfsResolver,
   content: ByteSource,
-  expected: { oid: string; size?: number },
+  expected: { oid?: string; size?: number },
 ): Promise<LfsStoreResult> {
   const h = hashing(content, expected.size);
   let descriptor: ObjectDescriptor;
@@ -85,11 +85,11 @@ export async function storeVerified(
   const reason =
     expected.size !== undefined && actual.size !== expected.size
       ? "size mismatch"
-      : actual.oid !== expected.oid
+      : expected.oid !== undefined && actual.oid !== expected.oid
         ? "sha256 mismatch"
         : undefined;
   // Never removed on a mismatch (see above): the store's gc reclaims it.
   if (reason) return { ok: false, reason };
-  await resolver.record(expected.oid, descriptor.id);
-  return { ok: true, descriptor };
+  await resolver.record(actual.oid, descriptor.id);
+  return { ok: true, oid: actual.oid, descriptor };
 }
