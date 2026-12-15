@@ -10,6 +10,7 @@ import type {
   IndexBuilderFinishOptions,
   IndexEditor,
   IndexFilePending,
+  ReadTreeOptions,
   ResolveUndoRecord,
   Staging,
   StagingIndexLock,
@@ -482,21 +483,18 @@ export class FileStagingStore implements Staging {
     return trees.store(treeEntries);
   }
 
-  async readTree(
-    trees: Trees,
-    treeId: ObjectId,
-    options?: {
-      keepResolveUndo?: boolean;
-      keepMatching?: boolean | "flags";
-      keepExisting?: boolean;
-    },
-  ): Promise<void> {
+  async readTree(trees: Trees, treeId: ObjectId, options?: ReadTreeOptions): Promise<void> {
     this.unwritten = true;
     const before = this._entries;
     this._entries = [];
     // a whole tree replaces the index: git's read-tree and unpack-trees drop resolve-undo
     if (!options?.keepExisting && !options?.keepResolveUndo) this.indexFile.clearResolveUndo();
-    await this.addTreeRecursive(trees, treeId, "", MergeStage.MERGED);
+    await this.addTreeRecursive(
+      trees,
+      treeId,
+      options?.prefix ?? "",
+      options?.stage ?? MergeStage.MERGED,
+    );
     if (options?.keepExisting) this._entries = overlayTreeEntries(before, this._entries);
     this.sortEntries();
     if (options?.keepMatching) {
