@@ -4,9 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Weekly, and on demand: every package, whatever the records say (`run --all`).
+  # Sundays: every package, whatever the records say (`run --all`). Other nights: vcs-commands'
+  # whole suite (its pull requests run only the tests their change reaches).
   schedule:
     - cron: "17 3 * * 0"
+    - cron: "17 3 * * 1-6"
   workflow_dispatch:
 
 jobs:
@@ -31,16 +33,106 @@ jobs:
       # four `commands-tests` shard jobs below instead.
       test-command: >-
         node scripts/tested.mjs run --no-bail --exclude=packages/vcs-commands
-        ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--all' || '' }}
+        ${{ ((github.event_name == 'schedule' && github.event.schedule == '17 3 * * 0') || github.event_name == 'workflow_dispatch') && '--all' || '' }}
         ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && format('--records-unchanged-from={0}', github.event.pull_request.base.sha) || '' }}
+
+  # Which of packages/vcs-commands' tests this run needs (statewalker/webrun-vcs#879), in tiers:
+  # - none: the package is recorded as tested at this hash (scripts/tested.mjs), or the change
+  #   reaches no file its tests read (docs, other packages);
+  # - related (pull requests, pushes to main): the test files reaching a changed source or test
+  #   file, followed symbol by symbol through the barrels (scripts/affected-tests.mjs); an input
+  #   of every test (configuration, fixtures, the lockfile, .tested/config.json) runs them all;
+  # - all: the version pull request, the nightly and manual runs, and any run on a git or node
+  #   version no full run has passed with yet (the `vcs-commands-full-pass-*` cache entry that
+  #   commands-full-pass saves).
+  # Only a full run records the package as tested (tested-record).
+  commands-select:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      files: ${{ steps.select.outputs.files }}
+      shards: ${{ steps.select.outputs.shards }}
+      marker: ${{ steps.versions.outputs.marker }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Versions
+        id: versions
+        run: |
+          git --version
+          git_version=$(git --version | grep -oE '[0-9]+\.[0-9]+' | head -1)
+          echo "marker=vcs-commands-full-pass-git${git_version}-node$(node -p 'process.versions.node.split(".")[0]')" >> "$GITHUB_OUTPUT"
+
+      # A full run's entry: present once vcs-commands passed whole with this git and node.
+      - name: Full pass with these versions
+        id: marker
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/full-pass
+          key: ${{ steps.versions.outputs.marker }}
+          lookup-only: true
+
+      - name: Select
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+          MARKER: ${{ steps.versions.outputs.marker }}
+          MARKER_HIT: ${{ steps.marker.outputs.cache-hit }}
+          RECORDS_GUARD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && format('--records-unchanged-from={0}', github.event.pull_request.base.sha) || '' }}
+        run: |
+          force=""
+          case "$EVENT" in
+            schedule | workflow_dispatch) force="a nightly or manual run" ;;
+          esac
+          case "$HEAD_REF" in changeset-release/*) force="the version pull request" ;; esac
+          base="$PR_BASE"
+          [ "$EVENT" = push ] && base="$BEFORE"
+          if [ -z "$force" ] && [ "$MARKER_HIT" != true ]; then force="no full run has passed yet with $MARKER"; fi
+          if [ -z "$force" ] && { [ -z "$base" ] || [ -z "${base//0/}" ]; }; then force="no base commit to compare with"; fi
+
+          node scripts/tested.mjs status --package=packages/vcs-commands --json $RECORDS_GUARD \
+            > "$RUNNER_TEMP/status.json"
+          pending=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pending' "$RUNNER_TEMP/status.json")
+          if [ "$pending" != 1 ] && [ -z "$force" ]; then
+            echo '{"mode":"none","reason":"recorded as tested at this hash","tests":[]}' > "$RUNNER_TEMP/selection.json"
+          elif [ -n "$force" ]; then
+            node scripts/affected-tests.mjs --package=packages/vcs-commands --force-all="$force" --json \
+              > "$RUNNER_TEMP/selection.json"
+          else
+            node scripts/affected-tests.mjs --package=packages/vcs-commands --base="$base" --json \
+              > "$RUNNER_TEMP/selection.json"
+          fi
+          node scripts/affected-tests.mjs --summary="$RUNNER_TEMP/selection.json" >> "$GITHUB_STEP_SUMMARY"
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            const out = [
+              `mode=${r.mode}`,
+              `files=${r.mode === "related" ? r.tests.join(" ") : ""}`,
+              // a few files: one shard; its setup costs more than the tests
+              `shards=${r.mode === "related" && r.tests.length <= 24 ? 1 : 4}`,
+            ];
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, out.join("\n") + "\n");
+          ' "$RUNNER_TEMP/selection.json"
+
+      - name: Tests of the selection scripts
+        run: node --test scripts/tested.test.mjs scripts/test-durations.test.mjs
 
   # packages/vcs-commands's tests, split in four (`vitest run --shard`), each shard on a runner of
   # its own: one vitest process took 24 minutes for them. The same runner image as the ci job, so
-  # the native-git twins see the same git (the shared workflow installs none). Each shard asks
-  # scripts/tested.mjs whether the package needs testing (its hash not recorded in .tested/, or
-  # --all on the weekly and manual runs) and skips itself otherwise; tested-record and the release
-  # jobs wait for all four.
+  # the native-git twins see the same git (the shared workflow installs none). commands-select
+  # says what to run: everything, the related test files (one shard when they are few), or
+  # nothing; tested-record and the release jobs wait for all four.
   commands-tests:
+    needs: commands-select
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -48,8 +140,6 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    env:
-      SHARDS: 4
     steps:
       - uses: actions/checkout@v7
 
@@ -63,24 +153,20 @@ jobs:
         with:
           node-version: "24"
 
-      # git and node versions are part of the hash, as in the ci job; a fork's pull request may not
-      # change the records (--records-unchanged-from), as there.
       - name: Needs testing
         id: needs
         env:
-          ALL: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--all' || '' }}
-          RECORDS_GUARD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && format('--records-unchanged-from={0}', github.event.pull_request.base.sha) || '' }}
+          MODE: ${{ needs.commands-select.outputs.mode }}
+          FILES: ${{ needs.commands-select.outputs.files }}
+          SHARDS_USED: ${{ needs.commands-select.outputs.shards }}
+        # a related selection without files would make vitest run every file in one shard
         run: |
-          git --version
-          node scripts/tested.mjs status --package=packages/vcs-commands --json $ALL $RECORDS_GUARD \
-            > "$RUNNER_TEMP/status.json"
-          cat "$RUNNER_TEMP/status.json"
-          pending=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pending' "$RUNNER_TEMP/status.json")
-          echo "test=$([ "$pending" = 1 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
-      - name: Tests of scripts/tested.mjs and scripts/test-durations.mjs
-        if: matrix.shard == 1
-        run: node --test scripts/tested.test.mjs scripts/test-durations.test.mjs
+          run=false
+          if [ "$MODE" = all ] || { [ "$MODE" = related ] && [ -n "$FILES" ]; }; then
+            [ "${{ matrix.shard }}" -le "${SHARDS_USED:-4}" ] && run=true
+          fi
+          echo "test=$run" >> "$GITHUB_OUTPUT"
+          echo "mode $MODE, shard ${{ matrix.shard }} of ${SHARDS_USED:-4}: $run"
 
       - name: pnpm cache
         if: steps.needs.outputs.test == 'true'
@@ -100,17 +186,21 @@ jobs:
 
       # The JSON report gives each file's duration (statewalker/webrun-vcs#880): written into
       # this job's summary and uploaded; the test-durations job merges the four shards.
-      - name: Test (shard ${{ matrix.shard }}/4)
+      - name: Test (shard ${{ matrix.shard }})
         if: steps.needs.outputs.test == 'true'
+        env:
+          FILES: ${{ needs.commands-select.outputs.files }}
+          SHARDS_USED: ${{ needs.commands-select.outputs.shards }}
         run: >-
-          pnpm --filter @statewalker/vcs-commands exec vitest run --shard=${{ matrix.shard }}/$SHARDS
+          pnpm --filter @statewalker/vcs-commands exec vitest run $FILES --passWithNoTests
+          --shard=${{ matrix.shard }}/${SHARDS_USED}
           --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/durations/shard-${{ matrix.shard }}.json"
 
       - name: Durations
         if: ${{ !cancelled() && steps.needs.outputs.test == 'true' }}
         run: |
           [ -f "$RUNNER_TEMP/durations/shard-${{ matrix.shard }}.json" ] || exit 0
-          { echo "### vcs-commands shard ${{ matrix.shard }}/$SHARDS: slowest test files"; echo
+          { echo "### vcs-commands shard ${{ matrix.shard }}: slowest test files"; echo
             node scripts/test-durations.mjs "$RUNNER_TEMP/durations/shard-${{ matrix.shard }}.json" \
               --root="$PWD/packages/vcs-commands" --top=25; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -125,7 +215,7 @@ jobs:
 
       - name: Skipped
         if: steps.needs.outputs.test != 'true'
-        run: echo "packages/vcs-commands is recorded as tested at this hash; nothing to run"
+        run: echo "nothing for this shard (see commands-select's summary)"
 
   # Every file's duration over the four shards of a run that tested vcs-commands, slowest first,
   # in this job's summary (statewalker/webrun-vcs#880); the merged list stays as an artifact.
@@ -160,6 +250,23 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
+  # After vcs-commands passed whole: the cache entry saying a full run passed with this git and
+  # node, which lets later runs select related tests (commands-select). Saved from any ref; the
+  # entries of main (nightly, manual, a push) are the ones every pull request sees.
+  commands-full-pass:
+    needs: [commands-select, commands-tests]
+    if: needs.commands-select.outputs.mode == 'all' && needs.commands-tests.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: mkdir -p "$RUNNER_TEMP/full-pass" && date -u > "$RUNNER_TEMP/full-pass/passed"
+      - uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/full-pass
+          key: ${{ needs.commands-select.outputs.marker }}
+
   # The lockfile-only pull request that .github/workflows/statewalker-update.yml opens: merged
   # once every other check on it passes, after checking it changes pnpm-lock.yaml alone
   # (statewalker/statewalker-ci's merge-lockfile.yml; statewalker-root docs/process/merging.md).
@@ -185,7 +292,7 @@ jobs:
   # the records being no test input), so the new head has the required check; a GITHUB_TOKEN
   # push would start no run and leave the pull request blocked.
   tested-record:
-    needs: [ci, commands-tests]
+    needs: [ci, commands-select, commands-tests]
     if: >-
       !cancelled()
       && github.event_name == 'pull_request'
@@ -204,11 +311,16 @@ jobs:
         with:
           persist-credentials: false
       # The shared workflow runs the tests and uploads no records: after a green run, every package
-      # passed (vcs-commands in the four commands-tests shards), so record the hashes of the tested
-      # commit. Either failing records nothing.
+      # passed (vcs-commands in the four commands-tests shards, when they ran its whole suite), so
+      # record the hashes of the tested commit. Either failing records nothing.
       - name: Record the tested hashes
         if: ${{ needs.ci.result == 'success' && needs.commands-tests.result == 'success' }}
-        run: node scripts/tested.mjs record
+        # vcs-commands only after its whole suite ran (not a related selection)
+        env:
+          COMMANDS_MODE: ${{ needs.commands-select.outputs.mode }}
+        run: |
+          if [ "$COMMANDS_MODE" = all ]; then node scripts/tested.mjs record
+          else node scripts/tested.mjs record --exclude=packages/vcs-commands; fi
       - name: Push token
         id: token
         uses: actions/create-github-app-token@v3

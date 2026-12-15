@@ -1045,12 +1045,18 @@ importers:
 
   packages/vcs-meta:
     dependencies:
+      '@statewalker/vcs-commands':
+        specifier: workspace:^
+        version: link:../vcs-commands
       '@statewalker/vcs-core':
         specifier: workspace:^
         version: link:../vcs-core
       '@statewalker/vcs-utils':
         specifier: workspace:^
         version: link:../vcs-utils
+      '@statewalker/vcs-working-tree':
+        specifier: workspace:^
+        version: link:../vcs-working-tree
     devDependencies:
       '@statewalker/vcs-store-files':
         specifier: workspace:^
