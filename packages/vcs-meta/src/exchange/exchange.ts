@@ -1,8 +1,14 @@
 import type { History, ObjectId, PersonIdent } from "@statewalker/vcs-core";
 
-import { type MetaConflictDecision, threeWayMergeMeta, twoWayMergeMeta } from "../format/merge.js";
-import { MetaState } from "../format/model.js";
-import { readMetaTree, updateMetaTree, writeMetaTree } from "../format/tree-io.js";
+import {
+  type MetaConflictDecision,
+  MetaState,
+  readMetaTree,
+  threeWayMergeMeta,
+  twoWayMergeMeta,
+  updateMetaTree,
+  writeMetaTree,
+} from "../format/index.js";
 
 /** The metadata ref names of a namespace (`meta.namespace`, default `meta`). */
 export interface MetaRefNames {
