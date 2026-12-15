@@ -44,7 +44,9 @@ jobs:
   #   of every test (configuration, fixtures, the lockfile, .tested/config.json) runs them all;
   # - all: the version pull request, the nightly and manual runs, and any run on a git or node
   #   version no full run has passed with yet (the `vcs-commands-full-pass-*` cache entry that
-  #   commands-full-pass saves).
+  #   commands-full-pass saves). A full run that fails deletes the entry of its ref
+  #   (commands-full-fail), so after a red nightly on main every run is full until one passes
+  #   (statewalker/webrun-vcs#930).
   # Only a full run records the package as tested (tested-record).
   commands-select:
     runs-on: ubuntu-latest
@@ -266,6 +268,37 @@ jobs:
         with:
           path: ${{ runner.temp }}/full-pass
           key: ${{ needs.commands-select.outputs.marker }}
+
+  # After vcs-commands failed whole: the entry commands-full-pass saved for this git and node is
+  # deleted (on main for every ref, else for this run's ref), so later runs test
+  # everything again until a full run passes and saves it anew (statewalker/webrun-vcs#930).
+  # Without it a red nightly left pull requests selecting related tests on a broken main. A
+  # cancelled run deletes nothing; a fork's pull request has no write access (its own entry stays).
+  commands-full-fail:
+    needs: [commands-select, commands-tests]
+    if: ${{ !cancelled() && needs.commands-select.outputs.mode == 'all' && needs.commands-tests.result == 'failure' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete the full-pass entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ needs.commands-select.outputs.marker }}
+          REF: ${{ github.ref }}
+        run: |
+          # On main: every ref's entry of the key, so a pull request whose own full run passed
+          # (entry under refs/pull/N/merge, which it looks up before main's) runs whole too.
+          # Elsewhere: the run's own ref only, so a pull request never deletes main's entry.
+          # 404: no entry to delete.
+          query="key=$KEY"
+          scope="every ref"
+          if [ "$REF" != refs/heads/main ]; then query="$query&ref=$REF"; scope="$REF"; fi
+          if gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?$query" --silent; then
+            echo "deleted $KEY for $scope: later runs test vcs-commands whole until one passes" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no $KEY entry deleted for $scope" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # The lockfile-only pull request that .github/workflows/statewalker-update.yml opens: merged
   # once every other check on it passes, after checking it changes pnpm-lock.yaml alone
