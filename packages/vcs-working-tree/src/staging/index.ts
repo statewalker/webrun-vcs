@@ -22,6 +22,8 @@ export * from "./split-index.js";
 // Staging interface
 export * from "./staging.js";
 export * from "./staging-edits.js";
+// In-memory cache-tree of the database staging stores
+export * from "./staging-tree-cache.js";
 // Index refresh: fresh stats, compare-and-set
 export * from "./stat-refresh.js";
 export * from "./types.js";
