@@ -6,11 +6,12 @@ const TREE = 0o040000;
 
 /**
  * One edit of `editTree`: an entry set at a path (a file, a symlink, a gitlink, or a whole
- * tree by its id), or the entry at a path removed.
+ * tree by its id), or the entry at a path removed: a non-tree entry only, as an index removes
+ * one, or, `recursive`, whatever is there, a whole directory included (`git rm -r --cached`).
  */
 export type TreeEdit =
   | { path: string; mode: number; id: ObjectId; remove?: undefined }
-  | { path: string; remove: true };
+  | { path: string; remove: true; recursive?: boolean };
 
 /** A directory being edited: its stored id until something in it changes. */
 interface Dir {
@@ -36,8 +37,8 @@ type Entry = { mode: number; id: ObjectId | undefined; dir?: Dir };
  * `update-index --replace --index-info`, then `write-tree`. So an edit replaces whatever is
  * on its path (a file under a file's name makes it a directory, a file in place of a
  * directory drops the directory), a later edit wins over an earlier one, a removal takes
- * only a non-tree entry (an index holds no entry for a directory), a directory left empty
- * goes, and modes are canonical (100664 is stored as 100644). Edits that change nothing give
+ * only a non-tree entry (an index holds no entry for a directory) unless it is `recursive`
+ * (`git rm -r --cached`), a directory left empty goes, and modes are canonical (100664 is stored as 100644). Edits that change nothing give
  * `base` back, storing nothing.
  */
 export async function editTree(
@@ -48,7 +49,7 @@ export async function editTree(
   const root: Dir = { id: base, entries: undefined, changed: false };
   for (const edit of edits) {
     const names = splitPath(edit.path);
-    if (edit.remove) await removeAt(trees, root, names);
+    if (edit.remove) await removeAt(trees, root, names, edit.recursive === true);
     else await setAt(trees, root, names, { mode: canonTreeMode(edit.mode), id: edit.id });
   }
   if (!root.changed) return base ?? trees.store([]);
@@ -110,7 +111,12 @@ async function setAt(
   for (const d of path) d.changed = true;
 }
 
-async function removeAt(trees: Trees, root: Dir, names: string[]): Promise<void> {
+async function removeAt(
+  trees: Trees,
+  root: Dir,
+  names: string[],
+  recursive: boolean,
+): Promise<void> {
   const path: Dir[] = [];
   let dir = root;
   for (let i = 0; i < names.length - 1; i++) {
@@ -125,7 +131,7 @@ async function removeAt(trees: Trees, root: Dir, names: string[]): Promise<void>
   path.push(dir);
   const name = names[names.length - 1];
   const old = entries.get(name);
-  if (!old || old.mode === TREE) return;
+  if (!old || (old.mode === TREE && !recursive)) return;
   entries.delete(name);
   for (const d of path) d.changed = true;
 }

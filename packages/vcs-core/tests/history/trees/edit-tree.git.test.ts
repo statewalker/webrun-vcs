@@ -73,6 +73,16 @@ const CASES: Record<string, { base: string[]; edits: TreeEdit[] }> = {
     base: ["a-", "a0"],
     edits: [set("a/x"), set("a.b")],
   },
+  "a recursive removal takes a whole directory (git rm -r --cached)": {
+    base: BASE,
+    edits: [
+      { path: "a", remove: true, recursive: true },
+      set("a/new"),
+      { path: "z/deep", remove: true, recursive: true },
+      { path: "README", remove: true, recursive: true },
+      { path: "no/such", remove: true, recursive: true },
+    ],
+  },
   "everything removed is the empty tree": {
     base: ["one", "d/two"],
     edits: [remove("one"), remove("d/two")],
@@ -141,10 +151,19 @@ describeGit("editTree matches git read-tree + update-index --index-info + write-
     );
     const base = git(["write-tree", "--missing-ok"], index);
     git(["read-tree", base], index);
-    const input = edits
-      .map((e) => ("remove" in e ? line(0, ZERO, e.path) : line(e.mode, e.id, e.path)))
-      .join("");
-    git(["update-index", "--add", "--replace", "--index-info"], index, input);
+    // the edits in order: a recursive removal is `git rm -r --cached`, the others index lines
+    let input = "";
+    const flush = () => {
+      if (input) git(["update-index", "--add", "--replace", "--index-info"], index, input);
+      input = "";
+    };
+    for (const e of edits) {
+      if (e.remove && e.recursive) {
+        flush();
+        git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", e.path], index);
+      } else input += e.remove ? line(0, ZERO, e.path) : line(e.mode, e.id, e.path);
+    }
+    flush();
     return { base, edited: git(["write-tree", "--missing-ok"], index) };
   }
 
