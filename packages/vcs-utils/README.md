@@ -34,7 +34,7 @@ No peer dependencies. SHA-1 is this package's own, a port of git's sha1dc (WebAs
 | `@statewalker/vcs-utils/encoding` | Git varints: `readVarint`, `writeVarint`, `readOfsVarint`, `writeOfsVarint`, `readPackHeader`, `writePackHeader` |
 | `@statewalker/vcs-utils/streams` | `collect`, `toArray`, `concat`, `mapStream`, `toLines`, `toChunks`, `splitStream`, `slice`, `readHeader` (with a required `maxLength`), `readPrefix`, `BufferedByteReader`, streaming request bodies (`requestBody`, `fetchWithRequestBody`, `shouldStreamRequestBody`, `toReadableStream`, ...), port streams (`writeStream`, `readStream`, `createPortStream`, ...) |
 | `@statewalker/vcs-utils/cache` | `LRUCache` |
-| `@statewalker/vcs-utils/files` | `FilesApi` type, `createInMemoryFilesApi`, `AtomicFiles` and `atomicFilesOver` (lock-file primitives), `readFile`, `readText`, `tryReadText`, `readAt`, `readRange`, path helpers, `FileMode`, `createSubtreeFilesApi` and `createMountedFilesApi`, `createSymlinkFilesApi` (simulated links over any FilesApi), `followFilesLinks`/`resolveFilesLinks`/`physicalFilesPath` (a path with its links followed through `lstat`/`readlink`, as `realpath(3)`), `withSharedPerm` and `parseSharedRepository` (`core.sharedRepository`), `withReadOnlyObjectFiles` (object and pack files written 0444, as git writes them) |
+| `@statewalker/vcs-utils/files` | `FilesApi` type, `createInMemoryFilesApi`, `AtomicFiles` and `atomicFilesOver` (lock-file primitives), `readFile`, `readText`, `tryReadText`, `readAt`, `readRange`, path helpers, `FileMode`, `createSubtreeFilesApi` and `createMountedFilesApi`, `createSymlinkFilesApi` (simulated links over any FilesApi), `followFilesLinks`/`resolveFilesLinks`/`physicalFilesPath` (a path with its links followed through `lstat`/`readlink`, as `realpath(3)`), `lstatKind`, `withSharedPerm` and `parseSharedRepository` (`core.sharedRepository`), `withReadOnlyObjectFiles` (object and pack files written 0444, as git writes them) |
 | `@statewalker/vcs-utils/ports` | Request/response over `MessagePort`: `callPort`, `listenPort`, `callBidi`, `listenBidi`, `send`, `receive`, `sendIterator`, `receiveIterator`, `ioSend`, `ioHandle`, ... |
 | `@statewalker/vcs-utils/pack` | Pack helpers: `parsePackHeader`, `computeObjectId`, `computeObjectIdFromStream`, `SizeMismatchError`, `packTypeToString`, async varint readers |
 
@@ -107,7 +107,7 @@ An `ObjectFormat` is git's `struct git_hash_algo`: the raw and hex id lengths, t
 import { bytesToHex, createSha256 } from "@statewalker/vcs-utils/hash";
 
 const h = createSha256();
-for await (const chunk of files.read(["weights.bin"])) h.update(chunk);
+for await (const chunk of files.read("/weights.bin")) h.update(chunk);
 const oid = bytesToHex(h.digest()); // the Git LFS object id
 ```
 
@@ -143,7 +143,7 @@ import { createInflater } from "@statewalker/vcs-utils/compression";
 
 // A pack: zlib streams back to back, no lengths. Inflate one and keep the rest.
 const inf = createInflater();
-let rest = new Uint8Array(0);
+let rest: Uint8Array = new Uint8Array(0);
 const output: Uint8Array[] = [];
 for (const chunk of chunks) {
   const { out, done, consumed } = inf.push(chunk);

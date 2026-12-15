@@ -27,7 +27,7 @@ await history.initialize();
 Deno can use the npm packages directly:
 
 ```typescript
-import { createMemoryHistory } from "npm:@statewalker/vcs-core@^0.17";
+import { createMemoryHistory } from "npm:@statewalker/vcs-core@^0.18";
 ```
 
 `@statewalker/vcs-utils-node` holds the Node adapters (the Node `FilesApi` from `createNodeFilesApi`,
@@ -69,7 +69,7 @@ It writes `importmap.json` with every package `@statewalker/vcs-core` needs. Put
 
 ```html
 <script type="module">
-  import { createMemoryHistory } from "https://esm.sh/@statewalker/vcs-core@0.17";
+  import { createMemoryHistory } from "https://esm.sh/@statewalker/vcs-core@0.18";
 </script>
 ```
 
@@ -85,7 +85,7 @@ It writes `importmap.json` with every package `@statewalker/vcs-core` needs. Put
 | `@statewalker/vcs-transport` | Git protocols (fetch, push, clone) | npm, CDN |
 | `@statewalker/vcs-transport-adapters` | Core to transport adapters | npm, CDN |
 | `@statewalker/vcs-transport-lfs` | Git LFS batch protocol, basic transfer | npm, CDN |
-| `@statewalker/vcs-transport-xet` | Git LFS xet chunk transfer | npm, CDN |
+| `@statewalker/vcs-transport-xet` | Hugging Face Xet reads, webrun-chunks LFS transfer | npm, CDN |
 | `@statewalker/vcs-transport-httpeers` | git and Git LFS over an httpeers mesh | npm, CDN |
 | `@statewalker/vcs-store-files` | File-backed storage backend | npm, CDN |
 | `@statewalker/vcs-store-mem` | In-memory storage backend | npm, CDN |

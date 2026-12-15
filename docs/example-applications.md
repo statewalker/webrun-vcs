@@ -255,7 +255,7 @@ pnpm --filter @statewalker/vcs-demo-webrtc-p2p-sync dev
 
 **Location:** [apps/demos/lfs-download-huggingface](../apps/demos/lfs-download-huggingface) — **node**
 
-Downloads a real HuggingFace model's large object (`pytorch_model.bin` from `hf-internal-testing/tiny-random-gpt2`) over the **standard Git-LFS batch + basic (whole-object) transfer** using `@statewalker/vcs-transport-lfs`. Runs live against huggingface.co: it reads and parses the LFS pointer, `lfsDownload(...)` streams the bytes into a content-store while verifying SHA-256 == oid, then the demo independently re-verifies the whole-file SHA-256 and byte length. Part of the large-object plane (ADR-0003).
+Downloads a real HuggingFace model's large object (`pytorch_model.bin` from `hf-internal-testing/tiny-random-gpt2`) over the **standard Git-LFS batch + basic (whole-object) transfer** using `@statewalker/vcs-transport-lfs`. Runs live against huggingface.co: it reads and parses the LFS pointer, `lfsDownload(...)` streams the bytes into a content-store while verifying SHA-256 == oid, then the demo independently re-verifies the whole-file SHA-256 and byte length.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-lfs-huggingface start
