@@ -63,7 +63,8 @@ describe.skipIf(!git3)("extensions.objectStorage (git master)", () => {
     mkdirSync(dir, { recursive: true });
     const init = Git.init()
       .setFilesApi(createNodeFilesApi({ rootDir: dir }))
-      .setEnvironment(createNodeGitHostEnvironment({ env: env(extra) }));
+      // git 3.0's defaults, as the oracle's own init (a SHA-256 repository)
+      .setEnvironment(createNodeGitHostEnvironment({ env: env(extra), breakingChanges: true }));
     try {
       const result = await init.call();
       return { status: 0, lines: result.warnings ?? [] };
@@ -435,7 +436,9 @@ describe.skipIf(!git3)("extensions.objectStorage (git master)", () => {
       dir,
       join(dir, "ours"),
       (c) => c.setURI(up).setObjectStorageFormat("files").setRecurseSubmodules(true),
-      { extraEnv: ALLOW_FILE },
+      // the upstream's hash (git 3.0's SHA-256), which ours' hand-opened destination cannot
+      // switch to as a clone into a repository of its own does
+      { extraEnv: ALLOW_FILE, objectFormat: "sha256" },
     );
     expect(result.submodules?.exitCode ?? 0).toBe(0);
     for (const side of ["native", "ours"]) {

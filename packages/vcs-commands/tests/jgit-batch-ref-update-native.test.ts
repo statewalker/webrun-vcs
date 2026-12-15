@@ -359,8 +359,9 @@ const BATCH_CASES: BatchCase[] = [
   },
 ];
 
-const ZERO = "0".repeat(40);
-const BAD = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+/** JGit's null id and missing object, in the width of the repository's ids (`like`) */
+const zeroLike = (like: string) => "0".repeat(like.length);
+const badLike = (like: string) => "deadbeef".repeat(like.length / 8);
 
 const gits = [PATH_GIT, git3()].filter((g): g is NativeGit => g !== undefined);
 
@@ -406,6 +407,7 @@ for (const git of gits) {
             // the refs loose, so its packed-refs is that of a `pack-refs --all` after them
             const twins = new RefTwins(root, git, format);
             const { A, B } = twins.objects();
+            const ZERO = zeroLike(A);
             twins.split();
             const refs = await twins.oursRefs();
             for (let i = 0; i < 2; i++) {
@@ -445,6 +447,8 @@ async function runCase(
 ): Promise<void> {
   const twins = new RefTwins(root, git, format, c.config ? { config: c.config } : {});
   const ids = twins.objects();
+  const ZERO = zeroLike(ids.A);
+  const BAD = badLike(ids.A);
   const idOf = (s: Sym) =>
     s === "A" ? ids.A : s === "B" ? ids.B : s === "bad" ? BAD : (undefined as unknown as string);
   // JGit's writeLooseRef writes a loose file on files (a ref on reftable), writeRef updates
