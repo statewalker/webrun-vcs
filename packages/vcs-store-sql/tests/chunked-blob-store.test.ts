@@ -74,7 +74,16 @@ describe("SqlNativeBlobStore chunked storage", () => {
     });
 
     it("stores blob exactly at threshold inline", async () => {
-      const content = new Uint8Array(CHUNK_THRESHOLD).fill(65);
+      // bytes deflate cannot shrink: a small blob that compresses well is stored as one
+      // compressed chunk row instead (webrun-vcs#890)
+      const content = new Uint8Array(CHUNK_THRESHOLD);
+      let x = 2_463_534_242;
+      for (let i = 0; i < content.length; i++) {
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        content[i] = x & 0xff;
+      }
       const id = await store.store(toStream(content));
 
       const rows = await db.query<{ storage_type: string | null }>(

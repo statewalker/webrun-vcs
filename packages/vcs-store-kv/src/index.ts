@@ -11,6 +11,7 @@ export * from "./adapters/index.js";
 // Binary storage (new architecture)
 export * from "./binary-storage/index.js";
 // Store implementations
+export * from "./kv-gc-strategy.js";
 export * from "./kv-ref-store.js";
 export * from "./kv-staging-store.js";
 // KV Store interface and utilities

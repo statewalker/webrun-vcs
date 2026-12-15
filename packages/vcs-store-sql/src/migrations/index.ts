@@ -375,6 +375,28 @@ export const migrations: Migration[] = [
 ];
 
 /**
+ * Throw when `version` is newer than this build's latest migration: a newer build wrote
+ * that database, and its rows may hold formats this build cannot read, so it is refused
+ * rather than misread.
+ */
+function assertSchemaReadable(version: number): void {
+  const latest = migrations.reduce((max, m) => Math.max(max, m.version), 0);
+  if (version > latest) {
+    throw new Error(
+      `database schema version ${version} is newer than this build's (${latest}): open it with a newer @statewalker/vcs-store-sql`,
+    );
+  }
+}
+
+/**
+ * Refuse a database of a schema version newer than this build's, without migrating it
+ * (for `autoMigrate: false`); a database without a schema is accepted.
+ */
+export async function checkSchemaVersion(db: DatabaseClient): Promise<void> {
+  assertSchemaReadable(await getSchemaVersion(db));
+}
+
+/**
  * Initialize database schema and run pending migrations
  *
  * Creates the schema_version table if it doesn't exist and applies
@@ -396,6 +418,8 @@ export async function initializeSchema(db: DatabaseClient): Promise<void> {
     "SELECT MAX(version) as version FROM schema_version",
   );
   const currentVersion = rows[0]?.version ?? 0;
+
+  assertSchemaReadable(currentVersion);
 
   // Apply pending migrations in order
   for (const migration of migrations) {
