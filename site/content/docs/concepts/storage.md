@@ -86,7 +86,10 @@ it reads what `git init`, `git commit`, `git pack-refs` and `git repack` produce
 [packs](/docs/concepts/object-model/#packs-hold-many-objects-some-as-deltas) first, then loose objects, as git does. Objects a
 command creates are written loose, a received pack is kept or exploded as git's `unpackLimit`
 decides, and `repack()` and `gc()` pack them as git does (with `.rev` files, bitmaps,
-multi-pack-indexes and commit-graphs). Ref updates take git's `.lock` files and rename, and reftable
+multi-pack-indexes and commit-graphs). Code that writes many objects at once can write them as one
+pack instead (`beginBulkCheckIn`), and code that writes through a `History` alone can run git's
+`gc --auto` when git would (`maybeAutoGc`); see the
+[vcs-store-files reference](/docs/packages/vcs-store-files/). Ref updates take git's `.lock` files and rename, and reftable
 repositories (`git init --ref-format=reftable`) are read and written as git's reftable backend
 writes them, so this code and native git can share one repository.
 
