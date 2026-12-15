@@ -133,4 +133,28 @@ describe("MetaCommands", () => {
     });
     await expect(a.meta.remoteAdd("../y.git", "x")).rejects.toThrow("already exists");
   });
+
+  it("commits a batch of edits as one serialize commit", async () => {
+    const { a } = await setup();
+    const history = a.git.history;
+    if (!history) throw new Error("no history");
+    const tip = await a.meta.batch(async (m) => {
+      await m.set("project", "gone", "soon");
+      await m.rm("project", "gone");
+      await m.setAdd("path:src", "owners", "alice");
+    });
+    const commit = await history.commits.load(tip as string);
+    expect(commit?.parents).toEqual([]);
+    expect(commit?.message).toBe(
+      "git-meta: serialize (3 changes)\n\nA\tproject\tgone\nD\tproject\tgone\nA\tpath:src\towners",
+    );
+    expect(await a.meta.get("project")).toEqual([]);
+    await expect(
+      a.meta.batch(async (m) => {
+        await m.set("project", "x", "1");
+        throw new Error("abandoned");
+      }),
+    ).rejects.toThrow("abandoned");
+    expect(await resolveMetaRef(history, metaRefNames().local)).toBe(tip);
+  });
 });

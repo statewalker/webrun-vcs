@@ -144,8 +144,13 @@ describeCli("git-meta reference CLI compatibility", () => {
       await w.ours.setAdd(t, "owners", "alice");
       await w.ours.setAdd(t, "owners", "bob");
       await w.ours.setRm(t, "owners", "bob");
-      await w.ours.set(t, "gone", "soon");
-      await w.ours.rm(t, "gone");
+      // set and removed in one serialize commit: the CLI's pull indexes the keys a non-tip
+      // commit's message adds as recoverable history ("promised"), so a removal in a later
+      // commit than the set would bring the key back in its view (its own too)
+      await w.ours.batch(async (m) => {
+        await m.set(t, "gone", "soon");
+        await m.rm(t, "gone");
+      });
     }
     await w.ours.remoteAdd("../remote.git");
     await w.ours.push();
@@ -183,6 +188,10 @@ describeCli("git-meta reference CLI compatibility", () => {
         "agent:model": `model of ${t}`,
         "review:comments": ["first", "second"],
         owners: ["alice"],
+        // `remote add --init` writes the CLI's default prune rules on the project
+        ...(t === "project"
+          ? { "meta:prune:max-keys": "10000", "meta:prune:min-keys": "5000" }
+          : {}),
       });
     }
   });

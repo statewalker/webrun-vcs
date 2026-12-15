@@ -78,6 +78,13 @@ export type MetaGetResult = Array<{ key: string; value: string | string[] }>;
 
 const DEFAULT_ATTEMPTS = 5;
 
+interface PendingEdits {
+  commit: ObjectId | undefined;
+  state: MetaState;
+  changes: MetaChange[];
+  dirty: Set<string>;
+}
+
 /**
  * git-meta's commands over a {@link Git} facade, after the reference `git meta` CLI: each edit
  * reads `refs/<ns>/local/main`, changes it and commits it at once (there is no local index),
@@ -96,6 +103,7 @@ const DEFAULT_ATTEMPTS = 5;
 export class MetaCommands {
   private namespaceCache?: string;
   private whoCache?: MetaIdentity;
+  private pending?: PendingEdits;
 
   constructor(
     private readonly git: Git,
@@ -167,25 +175,64 @@ export class MetaCommands {
     apply: (state: MetaState, target: MetaTarget, ctx: MetaEditContext) => void,
   ): Promise<ObjectId | undefined> {
     const resolved = await this.resolveTarget(target);
-    const { local } = await this.refNames();
     const who = await this.who();
     const now = this.now();
-    const { commit, state } = await readMetaRef(this.history, local);
-    apply(state, resolved, { email: who.email, now });
-    const change: MetaChange = {
-      op: op === "M" && !commit ? "A" : op,
+    const own = this.pending === undefined;
+    const pending = this.pending ?? (await this.startPending());
+    apply(pending.state, resolved, { email: who.email, now });
+    pending.changes.push({
+      op: op === "M" && !pending.commit ? "A" : op,
       target: formatMetaTarget(resolved),
       key,
-    };
-    return serializeMeta(this.history, {
-      ref: local,
-      state,
-      expected: commit,
-      dirtyBasePaths: new Set([metaTargetBasePath(resolved)]),
-      changes: [change],
-      who,
-      now,
     });
+    pending.dirty.add(metaTargetBasePath(resolved));
+    return own ? this.commitPending(pending) : undefined;
+  }
+
+  private async startPending(): Promise<PendingEdits> {
+    const { commit, state } = await readMetaRef(this.history, (await this.refNames()).local);
+    return { commit, state, changes: [], dirty: new Set() };
+  }
+
+  private async commitPending(pending: PendingEdits): Promise<ObjectId | undefined> {
+    if (pending.changes.length === 0) return undefined;
+    return serializeMeta(this.history, {
+      ref: (await this.refNames()).local,
+      state: pending.state,
+      expected: pending.commit,
+      dirtyBasePaths: pending.dirty,
+      changes: pending.changes,
+      who: await this.who(),
+      now: this.now(),
+    });
+  }
+
+  /**
+   * Runs several edits as one serialize commit, as the reference CLI commits every change made
+   * since its last serialize together (one `A`/`M`/`D` line each). Nothing is committed when
+   * `body` throws. Edits of this instance made concurrently with a batch join it.
+   *
+   * @example
+   * ```typescript
+   * await meta.batch(async (m) => {
+   *   await m.set("project", "owner", "alice");
+   *   await m.rm("project", "old-owner");
+   * });
+   * ```
+   */
+  async batch(body: (meta: MetaCommands) => Promise<void>): Promise<ObjectId | undefined> {
+    if (this.pending) {
+      await body(this);
+      return undefined;
+    }
+    const pending = await this.startPending();
+    this.pending = pending;
+    try {
+      await body(this);
+    } finally {
+      this.pending = undefined;
+    }
+    return this.commitPending(pending);
   }
 
   /** `git meta set <target> <key> <value>` */

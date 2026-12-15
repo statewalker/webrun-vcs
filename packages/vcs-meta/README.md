@@ -83,6 +83,7 @@ console.log(await meta.get("commit:HEAD")); // [{ key: "agent:model", value: "cl
 | `setAdd`, `setRm` | `set:add`, `set:rm` |
 | `remoteAdd`, `remoteRemove`, `remotes` | `remote add`, `remote remove`, `remote list` |
 | `pull`, `push`, `sync` | `pull`, `push`, `sync` |
+| `batch(async (m) => ...)` | the changes one `git meta serialize` commits together |
 
 `push` follows the CLI's loop: it rewrites the local commit on the last fetched head, pushes, and on a non-fast-forward rejection fetches, merges and tries again (five attempts). A `commit:` target shorter than a full id is resolved as a revision (`commit:HEAD`).
 
@@ -100,4 +101,5 @@ This package follows what the reference CLI (git-meta-lib at `4cdd98c`) does, si
 - **Whole-key tombstone content.** The spec stores the deleted value (the `__value` blob, or the `__set` tree) at `__tombstones/<key>/__deleted`. The CLI writes a JSON blob `{"timestamp":<ms>,"email":"..."}` and reads only that.
 - **List entry tombstones.** The spec writes `<key>/__tombstones/<entry-id>/__deleted` holding the entry. The CLI writes and reads `<key>/__list/__tombstones/<entry-id>` holding the JSON tombstone. `list:pop` writes no tombstone at all (only removing an entry by index does), so a popped entry comes back from a remote that still has it.
 - **History shape.** The spec asks for linear history. The CLI's materialize writes a local merge commit with two parents; the push then rewrites it as one commit on the remote head, so the pushed history stays linear.
+- **Removals across commits.** The CLI's `pull` indexes history: every key a non-tip commit's message adds (`A`/`M` lines) is recorded as recoverable ("promised") unless the local store already has it, and `D` lines are skipped. So a key set in one serialize commit and removed in a later one shows again in a fresh clone of the CLI, whoever wrote the commits. Each command here commits on its own, so group a set and its removal with `batch` when the CLI will read them.
 - **Tracking ref.** The primary metadata remote is fetched into `refs/<ns>/remotes/main`; only "side" remotes get `refs/<ns>/remotes/<name>/main`.
