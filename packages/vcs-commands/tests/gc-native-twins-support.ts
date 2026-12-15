@@ -53,6 +53,8 @@ export function gcEnv(home: string, extra: Record<string, string> = {}): Record<
     ...(process.env.GIT_DEFAULT_REF_FORMAT
       ? { GIT_DEFAULT_REF_FORMAT: process.env.GIT_DEFAULT_REF_FORMAT }
       : {}),
+    // and SHA-1 objects (git master's breaking-changes default is SHA-256)
+    ...(process.env.GIT_DEFAULT_HASH ? { GIT_DEFAULT_HASH: process.env.GIT_DEFAULT_HASH } : {}),
     GIT_AUTHOR_DATE: date,
     GIT_COMMITTER_DATE: date,
     ...extra,
