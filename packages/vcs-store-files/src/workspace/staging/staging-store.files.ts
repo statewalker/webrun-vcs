@@ -28,6 +28,8 @@ import {
   type IndexReadSettings,
   type IndexStatUpdate,
   type IndexVersion,
+  type IndexWriteListener,
+  IndexWriteListeners,
   keepMatchingEntries,
   keepMatchingMode,
   MergeStage,
@@ -543,10 +545,12 @@ export class FileStagingStore implements Staging {
       this._entries = [];
       this.updateTime = 0;
       this.version = undefined;
+      this.writeListeners.remember(this._entries);
       return;
     }
     this._entries = read.entries;
     this.asRead.reset(this._entries);
+    this.writeListeners.remember(this._entries);
     this.version = this.indexFile.version;
     this.updateTime = read.lastModified;
   }
@@ -585,7 +589,7 @@ export class FileStagingStore implements Staging {
     this.asRead.reset(this._entries);
     this.updateTime = await this.indexMtime();
     await this.writeHook?.();
-    this.tellWritten();
+    await this.writeListeners.tell(this._entries);
   }
 
   /**
@@ -619,7 +623,7 @@ export class FileStagingStore implements Staging {
         this.skipWorktreeCleared = new Set();
         this.asRead.reset(written);
         this.updateTime = await this.indexMtime();
-        this.tellWritten();
+        await this.writeListeners.tell(written);
       },
       rollback: () => lock.rollback(),
       reread: async () => {
@@ -629,6 +633,7 @@ export class FileStagingStore implements Staging {
         this.version = this.indexFile.version;
         this.updateTime = read.lastModified;
         written = this._entries;
+        this.writeListeners.remember(this._entries);
       },
     };
   }
@@ -669,24 +674,10 @@ export class FileStagingStore implements Staging {
   /** Told after each write of the index file (see `Staging.setWriteHook`). */
   private writeHook?: () => Promise<void>;
   /** Told after each write of the index file (see `Staging.addWriteListener`). */
-  private readonly writeListeners = new Set<() => void>();
+  private readonly writeListeners = new IndexWriteListeners();
 
-  addWriteListener(listener: () => void): () => void {
-    const entry = () => listener();
-    this.writeListeners.add(entry);
-    return () => {
-      this.writeListeners.delete(entry);
-    };
-  }
-
-  private tellWritten(): void {
-    for (const listener of [...this.writeListeners]) {
-      try {
-        listener();
-      } catch {
-        // a listener's failure never fails the write
-      }
-    }
+  addWriteListener(listener: IndexWriteListener): () => void {
+    return this.writeListeners.add(listener, () => this._entries);
   }
 
   setWriteHook(hook: (() => Promise<void>) | undefined): void {
@@ -766,7 +757,7 @@ export class FileStagingStore implements Staging {
     this._entries = entries;
     this.updateTime = await this.indexMtime();
     await this.writeHook?.();
-    this.tellWritten();
+    await this.writeListeners.tell(this._entries);
     return true;
   }
 

@@ -19,6 +19,8 @@ import type {
 } from "@statewalker/vcs-working-tree";
 import {
   EntriesAsRead,
+  type IndexWriteListener,
+  IndexWriteListeners,
   keepMatchingEntries,
   keepMatchingMode,
   MergeStage,
@@ -461,7 +463,7 @@ export class KVStaging implements Staging {
   async read(): Promise<void> {
     // the time of the last write, stored with the entries (git: the index file's mtime)
     this.updateTime = (await this.storedUpdateTime()) ?? Date.now();
-    await this.rememberEntries();
+    this.writeListeners.remember(await this.rememberEntries());
   }
 
   async write(): Promise<void> {
@@ -478,6 +480,21 @@ export class KVStaging implements Staging {
     }
     await this.rememberEntries(smudged);
     await this._written();
+    await this.writeListeners.tell(smudged);
+  }
+
+  /**
+   * Told after each `write()` (see `Staging.addWriteListener`): the entries are stored as
+   * they are edited, so `write()` is the point a command commits its index.
+   */
+  private readonly writeListeners = new IndexWriteListeners();
+
+  addWriteListener(listener: IndexWriteListener): () => void {
+    return this.writeListeners.add(listener, async () => {
+      const list: StagingEntry[] = [];
+      for await (const entry of this.listEntries()) list.push(entry);
+      return list;
+    });
   }
 
   async isOutdated(): Promise<boolean> {
@@ -511,10 +528,11 @@ export class KVStaging implements Staging {
   }
 
   /** Remembers the entries as they are now (after a read or an explicit write). */
-  private async rememberEntries(entries?: StagingEntry[]): Promise<void> {
+  private async rememberEntries(entries?: StagingEntry[]): Promise<StagingEntry[]> {
     const list = entries ?? [];
     if (!entries) for await (const entry of this.listEntries()) list.push(entry);
     this.asRead.remember(list);
+    return list;
   }
 
   /** @internal - Used by builder/editor: records the time of this write with the entries. */

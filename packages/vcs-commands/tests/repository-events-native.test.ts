@@ -31,7 +31,7 @@ import {
 import type { RepositoryEvent } from "@statewalker/vcs-working-tree";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { Git } from "../src/index.js";
+import { Git, ResetMode } from "../src/index.js";
 import { type HookTwin, hookTwins, nativeIn, nativeIs25x } from "./hooks-native-support.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
 import { gitOut, putFile } from "./status-native-support.js";
@@ -339,6 +339,126 @@ describeGit("repository events: as native git writes", () => {
       ["checkout", "--", "a.txt"],
       (g) => g.checkout().addPath("a.txt").call(),
       (d) => putFile(d, "a.txt", "dirty\n"),
+    );
+  });
+
+  it("ref updates, their tree diffs and index paths as native git changes them (statewalker/webrun-vcs#895)", async () => {
+    const dir = base();
+    // the refs (HEAD included) and the index's entries as native git leaves them
+    const refValues = (d: string) => {
+      const out = new Map<string, string>();
+      for (const line of git(d, ["for-each-ref", "--format=%(refname) %(objectname) %(symref)"])
+        .split("\n")
+        .filter(Boolean)) {
+        const [name, id, target] = line.split(" ");
+        out.set(name, `${id} ${target ?? ""}`.trim());
+      }
+      out.set(
+        "HEAD",
+        `${git(d, ["rev-parse", "HEAD"]).trim()} ${gitMaybe(d, ["symbolic-ref", "-q", "HEAD"]).trim()}`.trim(),
+      );
+      // the root refs for-each-ref leaves out (reset writes ORIG_HEAD)
+      const orig = gitMaybe(d, ["rev-parse", "-q", "--verify", "ORIG_HEAD"]).trim();
+      if (orig) out.set("ORIG_HEAD", orig);
+      return out;
+    };
+    const indexEntries = (d: string) => {
+      const out = new Map<string, string>();
+      for (const line of git(d, ["ls-files", "-s"]).split("\n").filter(Boolean)) {
+        const tab = line.indexOf("\t");
+        const path = line.slice(tab + 1);
+        out.set(path, `${out.get(path) ?? ""}${line.slice(0, tab)};`);
+      }
+      return out;
+    };
+    const changedKeys = (a: Map<string, string>, b: Map<string, string>) =>
+      [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.get(k) !== b.get(k)).sort();
+
+    const scenario = async (
+      args: string[],
+      run: (g: Git) => Promise<unknown>,
+      prepare?: (d: string) => void,
+    ) => {
+      const [theirs, mine] = hookTwins(root, dir);
+      prepare?.(theirs.dir);
+      prepare?.(mine.dir);
+      const refsBefore = refValues(theirs.dir);
+      const indexBefore = indexEntries(theirs.dir);
+      const native = nativeIn(theirs, root, args);
+      expect(native.status, native.stderr).toBe(0);
+      const refsAfter = refValues(theirs.dir);
+      const label = args.join(" ");
+
+      const g = await oursIn(mine);
+      const seen = observe(g);
+      await run(g);
+      seen.stop();
+      expect(state(mine.dir), label).toBe(state(theirs.dir));
+
+      // every ref native git changed, with its old and new value, told once
+      const updates = seen.events.flatMap((e) => (e.type === "refs-changed" ? e.updates : []));
+      const values = (u: {
+        oldId?: string;
+        newId?: string;
+        oldTarget?: string;
+        newTarget?: string;
+      }) => ({
+        old: `${u.oldId ?? ""} ${u.oldTarget ?? ""}`.trim(),
+        new: `${u.newId ?? ""} ${u.newTarget ?? ""}`.trim(),
+      });
+      const told = new Map<string, { old: string; new: string }>();
+      for (const u of updates) {
+        const v = values(u);
+        const prev = told.get(u.name);
+        told.set(u.name, { old: prev?.old ?? v.old, new: v.new });
+      }
+      const net = [...told]
+        .filter(([, v]) => v.old !== v.new)
+        .map(([name]) => name)
+        .sort();
+      expect(net, label).toEqual(changedKeys(refsBefore, refsAfter));
+      for (const name of net) {
+        expect(told.get(name), `${label}: ${name}`).toEqual({
+          old: refsBefore.get(name) ?? "",
+          new: refsAfter.get(name) ?? "",
+        });
+      }
+      // each update's diff is native `git diff-tree -r` between its two values
+      for (const u of updates) {
+        if (!u.oldId || !u.newId || u.oldId === u.newId) continue;
+        const paths: string[] = [];
+        for await (const change of u.diff()) paths.push(change.path);
+        const nativePaths = git(theirs.dir, ["diff-tree", "-r", "--name-only", u.oldId, u.newId])
+          .split("\n")
+          .filter(Boolean);
+        expect(paths, `${label}: diff of ${u.name}`).toEqual(nativePaths);
+      }
+      // the paths of the index entries native git changed
+      const paths = new Set(
+        seen.events.flatMap((e) => (e.type === "index-changed" ? e.paths : [])),
+      );
+      expect([...paths].sort(), label).toEqual(changedKeys(indexBefore, indexEntries(theirs.dir)));
+      return seen.events;
+    };
+
+    const change = (d: string) => putFile(d, "a.txt", "changed\n");
+    await scenario(["add", "a.txt"], (g) => g.add().addFilepattern("a.txt").call(), change);
+    await scenario(
+      ["commit", "-qm", "two"],
+      (g) => g.commit().setMessage("two").call(),
+      (d) => {
+        change(d);
+        putFile(d, "d/new.txt", "new\n");
+        git(d, ["add", "-A"]);
+      },
+    );
+    await scenario(["checkout", "-q", "other"], (g) => g.checkout().setName("other").call());
+    await scenario(["branch", "topic", "other"], (g) =>
+      g.branchCreate().setName("topic").setStartPoint("other").call(),
+    );
+    await scenario(["rm", "-q", "d/f.txt"], (g) => g.rm().addFilepattern("d/f.txt").call());
+    await scenario(["reset", "-q", "--hard", "other"], (g) =>
+      g.reset().setMode(ResetMode.HARD).setRef("other").call(),
     );
   });
 
