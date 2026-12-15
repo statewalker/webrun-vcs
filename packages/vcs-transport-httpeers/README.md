@@ -277,6 +277,8 @@ verified object, or a copy it sent whole that failed to verify.
 | `MeshRedirectError` | Thrown for a redirect to another origin, or too many |
 | `gitServiceOf(request)`, `isReceivePackRequest(request)` | The service of a git request, read as the transport's server reads it |
 | `withMeshAccess(access, next)` | The access middleware for other handlers: `next(request, { peer, capabilities })` |
+| `refusal(status, message)` | The JSON error `Response` (401 or 403, `{ error: message }`) the access checks answer with, for other handlers to refuse alike |
+| `defaultOwnNamespace(peer)` | The default own namespace, `refs/peers/<peer>/`, or `undefined` when the peer id cannot be one ref component |
 | `gitRules({ contributors? })`, `GIT_READ`, `GIT_WRITE`, `GIT_WRITE_OWN` | The default rule set and capability names |
 | `MeshAccessOptions` | `{ issuer, rules?, keys?, revocation?, selfPeer?, provenPeer?, now? }` |
 | `RANGED_TRANSFER` | `"ranged"` |
