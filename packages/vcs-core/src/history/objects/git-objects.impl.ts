@@ -16,6 +16,7 @@ import {
   inflateWhole,
   LOOSE_OBJECT_COMPRESSION_LEVEL,
 } from "@statewalker/vcs-utils/compression";
+import { spill } from "@statewalker/vcs-utils/files";
 import { type Hasher, isHexObjectId, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import { bytesToHex } from "@statewalker/vcs-utils/hash/utils";
 import { SizeMismatchError } from "@statewalker/vcs-utils/pack";
@@ -511,50 +512,23 @@ export function createGitObjects(
 
     async putUnsized(type, content) {
       if (!TYPES.has(type)) throw new TypeError(`unknown object type ${type}`);
-      // Read up to the threshold; content that ends there is put from memory.
-      const it =
-        Symbol.asyncIterator in Object(content)
-          ? (content as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
-          : (content as Iterable<Uint8Array>)[Symbol.iterator]();
-      const head: Uint8Array[] = [];
-      let size = 0;
-      let ended = false;
-      while (size <= spoolThreshold) {
-        const r = await it.next();
-        if (r.done) {
-          ended = true;
-          break;
-        }
-        head.push(r.value);
-        size += r.value.length;
-      }
-      if (ended) return put(type, size, head);
-      async function* rest() {
-        let done = false;
-        try {
-          yield* head.splice(0);
-          for (let r = await it.next(); !r.done; r = await it.next()) yield r.value;
-          done = true;
-        } finally {
-          // stopped early (a failing spool): release the source
-          if (!done) await it.return?.();
-        }
-      }
-      if (!store.spool) {
-        // No temporary storage: collect the rest in memory.
-        const all: Uint8Array[] = [];
-        let total = 0;
-        for await (const c of rest()) {
-          all.push(c);
-          total += c.length;
-        }
-        return put(type, total, all);
-      }
-      const spooled = await store.spool(rest());
+      // Up to the threshold, content is put from memory; longer content is spooled, whole, to
+      // the store's temporary storage (or collected, where it has none), then read again.
+      const spool = store.spool?.bind(store);
+      const spilled = await spill(content, {
+        memoryLimit: spoolThreshold,
+        overflow: spool
+          ? async (rest) => {
+              const s = await spool(rest);
+              return { size: s.size, read: () => s.read(), dispose: () => s.dispose() };
+            }
+          : undefined,
+      });
       try {
-        return await put(type, spooled.size, spooled.read());
+        const held = spilled.memory;
+        return await put(type, spilled.size, held ? [...held] : spilled.read());
       } finally {
-        await spooled.dispose();
+        await spilled.dispose();
       }
     },
     async putRaw(id, rawBytes) {
