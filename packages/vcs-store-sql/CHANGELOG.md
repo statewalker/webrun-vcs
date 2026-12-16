@@ -1,5 +1,23 @@
 # @statewalker/vcs-store-sql
 
+## 0.20.0
+
+### Minor Changes
+
+- a34be4e: `createKvObjectStores`, `createSqlObjectStores`, `KVRefStore` and `SQLRefStore` take an
+  `objectFormat` option, so the KV and SQL stores hold SHA-256 repositories: object ids are
+  SHA-256 and refs accept 64-digit ids.
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies [44de5aa]
+- Updated dependencies [2cd07f9]
+- Updated dependencies [da81b72]
+  - @statewalker/vcs-working-tree@0.20.0
+  - @statewalker/vcs-core@0.19.0
+  - @statewalker/vcs-utils@0.15.0
+
 ## 0.19.0
 
 ### Minor Changes

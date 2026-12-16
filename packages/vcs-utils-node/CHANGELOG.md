@@ -1,5 +1,19 @@
 # @statewalker/vcs-utils-node
 
+## 0.16.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: dist/files-CEKaBIon.js, dist/files-CHWL2-hC.js, dist/files/index.js, dist/index.js
+  - @statewalker/vcs-utils crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [da81b72]
+  - @statewalker/vcs-utils@0.15.0
+
 ## 0.15.2
 
 ### Patch Changes
