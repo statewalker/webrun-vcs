@@ -427,6 +427,22 @@ describe("createOverlayTreeFilesApi: POSIX members", () => {
     expect(await files.stats("/link")).toMatchObject({ kind: "file", size: 3 });
   });
 
+  it("a move or copy into a path beneath a link is refused before anything changes", async () => {
+    const { files } = await fresh();
+    await files.write("/keep.txt", [enc("precious")]);
+    await files.write("/dir/x", [enc("x")]);
+    await files.symlink(enc("dir"), "/link");
+    const before = files.baseTreeId;
+    await expect(files.move("/keep.txt", "/link/keep.txt")).rejects.toBeInstanceOf(
+      BeyondSymlinkError,
+    );
+    await expect(files.copy("/dir", "/link/copy")).rejects.toBeInstanceOf(BeyondSymlinkError);
+    expect(await files.exists("/keep.txt")).toBe(true);
+    const tree = await files.commit();
+    expect(tree).not.toBe(before);
+    expect(await readText(files, "/keep.txt")).toBe("precious");
+  });
+
   it("lstat reports directories and gitlinks as directories with git's modes", async () => {
     const history = createMemoryHistory();
     await history.initialize();
