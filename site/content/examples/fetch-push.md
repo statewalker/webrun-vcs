@@ -9,7 +9,9 @@ protocols in process. Then over git's smart HTTP protocol, with a server that al
 tab, so you can see the requests git makes.
 
 A page cannot clone from GitHub or GitLab directly: they send no CORS headers, so the browser
-refuses to read their answers.
+refuses to read their answers. It reaches them through a [same-origin
+front](/docs/packages/vcs-transport/transports/#browsers-and-servers-without-cors) that forwards
+git's requests.
 
 ```js cell hidden
 import { step } from "@site/lib/git-demo.ts";
