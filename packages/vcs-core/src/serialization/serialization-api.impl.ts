@@ -251,7 +251,7 @@ export class DefaultSerializationApi implements SerializationApi {
    */
   async exportObject(
     id: ObjectId,
-  ): Promise<{ type: ObjectTypeString; content: AsyncIterable<Uint8Array> }> {
+  ): Promise<{ type: ObjectTypeString; content: AsyncIterable<Uint8Array>; size?: number }> {
     // Check structured types first — their load() methods validate the type
     // header, so they work correctly even when all objects share the same
     // storage (e.g. file-backed .git/objects).  Blobs are checked last
@@ -274,7 +274,8 @@ export class DefaultSerializationApi implements SerializationApi {
     if (await this._blobs.has(id)) {
       const content = await this._blobs.load(id);
       if (!content) throw new Error(`Blob not found: ${id}`);
-      return { type: "blob", content };
+      // the size from the store, so the blob streams (typedStoreObjects never collects it)
+      return { type: "blob", content, size: await this._blobs.size(id) };
     }
 
     throw new Error(`Object not found: ${id}`);
