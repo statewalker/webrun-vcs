@@ -48,6 +48,9 @@ catalogs:
     '@statewalker/webrun-files-browser':
       specifier: ^0.12.0
       version: 0.12.1
+    '@statewalker/webrun-files-composite':
+      specifier: ^0.13.0
+      version: 0.13.0
     '@statewalker/webrun-files-mem':
       specifier: ^0.12.0
       version: 0.12.1
@@ -985,6 +988,43 @@ importers:
         specifier: 'catalog:'
         version: 0.3.0
     devDependencies:
+      '@statewalker/vcs-utils-node':
+        specifier: workspace:^
+        version: link:../vcs-utils-node
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.4
+      rolldown:
+        specifier: 'catalog:'
+        version: 1.2.12
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.4)(@vitest/browser-playwright@5.1.0)(@vitest/coverage-v8@5.1.0)(@vitest/ui@5.1.0)(jsdom@23.2.0)(vite@8.3.8(@types/node@26.6.4)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/vcs-images:
+    dependencies:
+      '@statewalker/vcs-core':
+        specifier: workspace:^
+        version: link:../vcs-core
+      '@statewalker/vcs-utils':
+        specifier: workspace:^
+        version: link:../vcs-utils
+      '@statewalker/webrun-files-composite':
+        specifier: 'catalog:'
+        version: 0.13.0
+    devDependencies:
+      '@statewalker/vcs-store-files':
+        specifier: workspace:^
+        version: link:../vcs-store-files
+      '@statewalker/vcs-store-kv':
+        specifier: workspace:^
+        version: link:../vcs-store-kv
+      '@statewalker/vcs-store-sql':
+        specifier: workspace:^
+        version: link:../vcs-store-sql
       '@statewalker/vcs-utils-node':
         specifier: workspace:^
         version: link:../vcs-utils-node
@@ -2952,6 +2992,9 @@ packages:
 
   '@statewalker/webrun-files-browser@0.12.1':
     resolution: {integrity: sha512-QZRhk9CXW1hGKFANlZq+LzQTngQ7ntr9Wc7D/Bd/LVMrvAuNQSUZV3pe2VSkzkyCDTC2DiBSHni8lRcyETT3fA==}
+
+  '@statewalker/webrun-files-composite@0.13.0':
+    resolution: {integrity: sha512-Z7e4Ab5qerDyuhxnl0cadpHbmZQC2qcyhO484IVkCU9yab+z7iHXs4ET+6cO6LYt5sXlmflYU9dx91drTM5yVA==}
 
   '@statewalker/webrun-files-mem@0.12.1':
     resolution: {integrity: sha512-LX7Byo1Hosaxsq1ReN009um60YmiwpDK3lWZGHUwOL6fA3yFGDXFZD6x0rvpkJ+lVXSGtQdABgrMGNKl3PLirA==}
@@ -6090,6 +6133,10 @@ snapshots:
       '@statewalker/webrun-streams': 0.6.2
 
   '@statewalker/webrun-files-browser@0.12.1':
+    dependencies:
+      '@statewalker/webrun-files': 0.12.1
+
+  '@statewalker/webrun-files-composite@0.13.0':
     dependencies:
       '@statewalker/webrun-files': 0.12.1
 

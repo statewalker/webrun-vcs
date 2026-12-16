@@ -37,6 +37,7 @@ catalog:
   "@biomejs/biome": ^2.5.15
   "@statewalker/webrun-files": "^0.12.0"
   "@statewalker/webrun-files-browser": "^0.12.0"
+  "@statewalker/webrun-files-composite": "^0.13.0"
   "@statewalker/webrun-files-mem": "^0.12.0"
   "@statewalker/webrun-files-node": "^0.12.0"
   "@types/node": ^26.6.4
