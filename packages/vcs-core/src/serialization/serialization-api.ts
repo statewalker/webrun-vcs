@@ -251,13 +251,16 @@ export interface SerializationApi {
   /**
    * Export single object in Git format
    *
-   * Returns object type and raw content (without header).
+   * Returns object type and raw content (without header), and for a blob its size, so the
+   * content can be streamed without collecting it first.
    *
    * @param id Object ID to export
    */
   exportObject(id: ObjectId): Promise<{
     type: ObjectTypeString;
     content: AsyncIterable<Uint8Array>;
+    /** The content's length, when known without reading it (a blob's `Blobs.size`) */
+    size?: number;
   }>;
 
   /**

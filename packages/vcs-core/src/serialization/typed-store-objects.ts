@@ -11,11 +11,31 @@ import { CorruptObjectError, ObjectIdMismatchError } from "../history/objects/gi
 import type { ObjectTypeString } from "../history/objects/object-types.js";
 import type { UnpackTarget } from "../pack/index.js";
 
+async function* once(data: Uint8Array): AsyncGenerator<Uint8Array> {
+  yield data;
+}
+
+/** `content` as it comes, failing at its end when it was not `size` bytes long. */
+async function* checkedLength(
+  id: ObjectId,
+  content: AsyncIterable<Uint8Array>,
+  size: number,
+): AsyncGenerator<Uint8Array> {
+  let n = 0;
+  for await (const chunk of content) {
+    n += chunk.length;
+    if (n > size) throw new CorruptObjectError(`${id}: more than ${size} bytes`);
+    yield chunk;
+  }
+  if (n !== size) throw new CorruptObjectError(`${id}: ${n} bytes, ${size} declared`);
+}
+
 export interface TypedStoreAccess {
   has(id: ObjectId): Promise<boolean>;
+  /** The object; with `size` (a blob's) its content is streamed, else collected to measure it. */
   exportObject(
     id: ObjectId,
-  ): Promise<{ type: ObjectTypeString; content: AsyncIterable<Uint8Array> }>;
+  ): Promise<{ type: ObjectTypeString; content: AsyncIterable<Uint8Array>; size?: number }>;
   importObject(
     type: ObjectTypeString,
     content: Iterable<Uint8Array>,
@@ -52,33 +72,31 @@ async function collect(chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>)
  * ```
  */
 export function typedStoreObjects(access: TypedStoreAccess): UnpackTarget {
-  const load = async (id: ObjectId) => {
+  /**
+   * The object as a stream when its size is known up front (a blob), else collected: a large
+   * blob is never held whole (statewalker/webrun-vcs#962), and a content of another length
+   * than the size fails at its end.
+   */
+  const open = async (id: ObjectId) => {
     if (!(await access.has(id))) return undefined;
-    const { type, content } = await access.exportObject(id);
-    return { type, data: await collect(content) };
+    const { type, content, size } = await access.exportObject(id);
+    if (size === undefined || size < 0) {
+      const data = await collect(content);
+      return { type, size: data.length, content: once(data) };
+    }
+    return { type, size, content: checkedLength(id, content, size) };
   };
   const store = async (type: ObjectTypeString, data: Uint8Array) =>
     access.importObject(type, [data], data.length);
   return {
     has: (id) => access.has(id),
-    async get(id) {
-      const obj = await load(id);
-      if (!obj) return undefined;
-      const { type, data } = obj;
-      return {
-        type,
-        size: data.length,
-        content: (async function* () {
-          yield data;
-        })(),
-      };
-    },
+    get: open,
     getRaw(id) {
       return (async function* () {
-        const obj = await load(id);
+        const obj = await open(id);
         if (!obj) return;
-        yield enc.encode(`${obj.type} ${obj.data.length}\0`);
-        yield obj.data;
+        yield enc.encode(`${obj.type} ${obj.size}\0`);
+        yield* obj.content;
       })();
     },
     async put(type, size, content) {

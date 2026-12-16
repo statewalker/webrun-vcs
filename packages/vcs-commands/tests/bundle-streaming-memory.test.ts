@@ -171,10 +171,10 @@ describe.each(stores)("bundles stream on the $name store", (store) => {
     await writeFile(path, created.bundle as AsyncIterable<Uint8Array>, () => writing.sample());
     const writePeak = writing.peak;
     expect((await stat(path)).size).toBeGreaterThan(PACK_SIZE);
-    // The memory store keeps each object as one compressed buffer, and reading it may inflate
-    // it whole (Node 24's inflater, given the whole buffer at once): one object, never the pack
-    const storeReads = store.name === "memory" ? BLOB_SIZE : 0;
-    expect(writePeak).toBeLessThan(storeReads + BUDGET);
+    // every store streams each blob into the pack: the memory store's typed stores too, which
+    // once collected a blob whole (twice, parts and joined) to learn its size
+    // (statewalker/webrun-vcs#962, #963)
+    expect(writePeak).toBeLessThan(BUDGET);
 
     // the header alone is read: the rest of the file stays unread
     let headerChunks = 0;
