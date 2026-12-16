@@ -1,5 +1,18 @@
 # @statewalker/vcs-commands
 
+## 0.22.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-transport crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [db62012]
+  - @statewalker/vcs-transport@0.21.0
+
 ## 0.21.0
 
 ### Minor Changes
