@@ -468,6 +468,42 @@ describeGit("git bundle (t6020-bundle-misc, t5607-clone-bundle)", () => {
     }
   });
 
+  it("streamed bundles (statewalker/webrun-vcs#952): native git reads ours, ours reads git's in small chunks", async () => {
+    // ours, written through callStream to a file: native verify and unbundle take it
+    const created = await ours
+      .bundleCreate()
+      .setCompatibility(compatibility)
+      .addArgument("--all")
+      .callStream();
+    expect(created.exitCode).toBe(0);
+    const parts: Uint8Array[] = [];
+    for await (const chunk of created.bundle as AsyncIterable<Uint8Array>) parts.push(chunk);
+    const file = join(root, "streamed.bundle");
+    writeFileSync(file, Buffer.concat(parts));
+    expect(run(repo, ["bundle", "verify", file]).status).toBe(0);
+    // native's, read 7 bytes at a time: header split across chunks, pack streamed
+    const native = nativeCreate(["--all"]);
+    const bytes = new Uint8Array(readFileSync(native.file));
+    const chunks = (async function* () {
+      for (let at = 0; at < bytes.length; at += 7) yield bytes.subarray(at, at + 7);
+    })();
+    const a = mkdtempSync(join(root, "unb-stream-native-"));
+    const b = mkdtempSync(join(root, "unb-stream-ours-"));
+    gitOk(a, ["init", "-q"]);
+    gitOk(b, ["init", "-q"]);
+    const expected = run(a, ["bundle", "unbundle", native.file]);
+    const result = await (await openOurs(b)).bundleUnbundle().setBundle(chunks, native.file).call();
+    expect({ status: result.exitCode, stdout: result.stdout, stderr: result.stderr }).toEqual({
+      status: expected.status,
+      stdout: expected.stdout,
+      stderr: expected.stderr,
+    });
+    const objects = (dir: string) =>
+      gitOk(dir, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"]);
+    expect(objects(b)).toBe(objects(a));
+    expect(run(b, ["fsck", "--connectivity-only", "--no-dangling"]).status).toBe(0);
+  });
+
   it('t6020-bundle-misc.sh: "verify catches unreachable, broken prerequisites"', async () => {
     const from = join(root, "clone-from");
     mkdirSync(from);

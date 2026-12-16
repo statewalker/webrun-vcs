@@ -34,6 +34,7 @@ import {
   joinPath,
   moveCompleting,
   type PosixFilesApi,
+  spill,
 } from "@statewalker/vcs-utils/files";
 
 const FANOUT = /^[0-9a-f]{2}$/;
@@ -219,29 +220,7 @@ export function filesStagingStore(
     async spool(content) {
       // A tmp_obj_ file: native git ignores it and sweepStaged removes it after a crash.
       await ensureDir(objectsDir);
-      const tmp = joinPath(objectsDir, tmpName());
-      let size = 0;
-      try {
-        await files.write(
-          tmp,
-          (async function* () {
-            for await (const chunk of content) {
-              size += chunk.length;
-              yield chunk;
-            }
-          })(),
-        );
-      } catch (e) {
-        await files.remove(tmp).catch(() => false);
-        throw e;
-      }
-      return {
-        size,
-        read: () => files.read(tmp),
-        dispose: async () => {
-          await files.remove(tmp).catch(() => false);
-        },
-      };
+      return spill(content, { files, dir: objectsDir, memoryLimit: 0, name: tmpName });
     },
 
     async *get(id) {

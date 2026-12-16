@@ -31,11 +31,11 @@ import {
   gitDeltaIndexBytes,
 } from "@statewalker/vcs-utils/diff";
 import { encodeGitPath } from "@statewalker/vcs-utils/encoding";
+import { spill } from "@statewalker/vcs-utils/files";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import { CRC32 } from "@statewalker/vcs-utils/hash/crc32";
 import { hexToBytes } from "@statewalker/vcs-utils/hash/utils";
 import type { FilesApi } from "../common/files/index.js";
-import { joinPath } from "../common/files/index.js";
 import type { ObjectId } from "../common/id/index.js";
 import { DEFAULT_BIG_FILE_THRESHOLD } from "../history/blobs/index.js";
 
@@ -680,11 +680,16 @@ export async function* writePackSplit(
       chunks.push(hasher.digest());
       yield { chunks, count: entries.length, entries };
     } else {
-      const tmp = joinPath(spool.dir, `tmp_pack_${Math.random().toString(36).slice(2, 10)}`);
+      // the part's body in a `tmp_pack_*` file, read back behind its header with the trailer
+      // hashed on the way; the file goes once the next part is asked for
+      const spooled = await spill(body(), {
+        files: spool.files,
+        dir: spool.dir,
+        memoryLimit: 0,
+        name: () => `tmp_pack_${Math.random().toString(36).slice(2, 10)}`,
+      });
       try {
-        await spool.files.write(tmp, body());
         const head = header();
-        const files = spool.files;
         yield {
           count: entries.length,
           entries,
@@ -692,7 +697,7 @@ export async function* writePackSplit(
             const hasher = format.createUnsafeHasher();
             hasher.update(head);
             yield head;
-            for await (const c of files.read(tmp)) {
+            for await (const c of spooled.read()) {
               hasher.update(c);
               yield c;
             }
@@ -700,7 +705,7 @@ export async function* writePackSplit(
           })(),
         };
       } finally {
-        await spool.files.remove(tmp).catch(() => false);
+        await spooled.dispose();
       }
     }
     part++;
