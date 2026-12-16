@@ -20,5 +20,7 @@ export * from "./path-utils.js";
 export * from "./resolve-links.js";
 // core.sharedRepository modes (adjust_shared_perm)
 export * from "./shared-perm.js";
+// Spill buffers: content in memory up to a limit, the rest in a temporary file
+export * from "./spill.js";
 // Portable simulated symbolic links (and modes, case folding) over any FilesApi
 export * from "./symlink-files-api.js";
