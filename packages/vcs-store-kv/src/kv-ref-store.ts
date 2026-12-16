@@ -41,6 +41,7 @@ import {
   RefStorage,
   symrefReflogWrites,
 } from "@statewalker/vcs-core";
+import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import type { KVStore } from "./kv-store.js";
 
 /** The key holding all refs. */
@@ -174,7 +175,15 @@ export class KVRefStore implements Refs {
   /** The last root read and its decoded refs: reused while the bytes are unchanged. */
   private cache: { bytes: Uint8Array; refs: Snapshot; seq: number } | undefined;
 
-  constructor(private kv: KVStore) {}
+  /**
+   * @param kv the key-value store holding the refs
+   * @param options `objectFormat`: the ids a direct value may be (default SHA-1), as the
+   *   repository's `extensions.objectFormat` says
+   */
+  constructor(
+    private kv: KVStore,
+    private readonly options: { objectFormat?: ObjectFormat } = {},
+  ) {}
 
   /** Read the root. The returned map is a private copy the caller may change. */
   private async read(): Promise<{ bytes: Uint8Array | undefined; refs: Snapshot; seq: number }> {
@@ -258,7 +267,7 @@ export class KVRefStore implements Refs {
    */
   async set(refName: string, objectId: ObjectId, log?: RefLogOptions): Promise<void> {
     // a direct value is an object id, never a name (see isRefObjectId)
-    if (!isRefObjectId(objectId)) {
+    if (!isRefObjectId(objectId, this.options.objectFormat)) {
       throw new Error(`cannot update ${refName}: ${refName}: invalid-object-id`);
     }
     // a name git's ref transaction refuses (check_refname_format, one level allowed)
@@ -330,6 +339,7 @@ export class KVRefStore implements Refs {
     const result = await this.update<BatchResult>(
       async (refs, seq) => {
         const plan = await planRefBatch(commands, {
+          objectFormat: this.options.objectFormat,
           read: (name) => toRef(name, refs.get(name)),
           hasChildren: (name) => {
             const prefix = `${name}/`;

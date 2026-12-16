@@ -30,6 +30,7 @@ import {
   type SymbolicRefLogOptions,
   symrefReflogWrites,
 } from "@statewalker/vcs-core";
+import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import type { DatabaseClient } from "./database-client.js";
 
 /**
@@ -113,7 +114,15 @@ function rowToRef(row: RefRow): Ref | SymbolicRef {
  * SQL-based Refs: table `vcs_ref`, batches in one transaction.
  */
 export class SQLRefStore implements Refs {
-  constructor(private db: DatabaseClient) {}
+  /**
+   * @param db the database holding table `vcs_ref`
+   * @param options `objectFormat`: the ids a direct value may be (default SHA-1), as the
+   *   repository's `extensions.objectFormat` says
+   */
+  constructor(
+    private db: DatabaseClient,
+    private readonly options: { objectFormat?: ObjectFormat } = {},
+  ) {}
 
   /** The shallow commits (git's shallow file), table `vcs_shallow`. */
   async getShallow(): Promise<ObjectId[]> {
@@ -154,6 +163,7 @@ export class SQLRefStore implements Refs {
     if (commands.length === 0) return { ok: true, rejected: [] };
     return this.db.transaction(async (tx) => {
       const plan = await planRefBatch(commands, {
+        objectFormat: this.options.objectFormat,
         read: async (name) => {
           const rows = await tx.query<RefRow>("SELECT * FROM vcs_ref WHERE name = ?", [name]);
           return rows[0] ? rowToRef(rows[0]) : undefined;
@@ -323,7 +333,7 @@ export class SQLRefStore implements Refs {
    */
   async set(refName: string, objectId: ObjectId, log?: RefLogOptions): Promise<void> {
     // a direct value is an object id, never a name (see isRefObjectId)
-    if (!isRefObjectId(objectId)) {
+    if (!isRefObjectId(objectId, this.options.objectFormat)) {
       throw new Error(`cannot update ${refName}: ${refName}: invalid-object-id`);
     }
     // a name git's ref transaction refuses (check_refname_format, one level allowed)
