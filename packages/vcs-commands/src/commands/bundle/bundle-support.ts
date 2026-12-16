@@ -8,6 +8,7 @@ import { createRepositoryFacade } from "@statewalker/vcs-transport";
 
 import { GitCommand } from "../../git-command.js";
 import type { BundleHeader } from "./bundle-format.js";
+import type { StreamedBundle } from "./bundle-stream.js";
 import { type OpenedBundle, type VerifyBundleOptions, verifyBundleIn } from "./bundle-verify.js";
 
 /** The commands reading a bundle against the repository. */
@@ -31,12 +32,12 @@ export abstract class BundleCommandBase<T> extends GitCommand<T> {
   }
 
   /**
-   * bundle.c's `unbundle`: the bundle verified (git's lines on failure), then its pack
-   * indexed and kept (`index-pack --fix-thin --stdin`), a filtered bundle's marked as a
+   * bundle.c's `unbundle`: the bundle verified (git's lines on failure, the pack left
+   * unread), then its pack (whole, or streamed: never collected) indexed and kept (`index-pack --fix-thin --stdin`), a filtered bundle's marked as a
    * promisor pack (`--promisor=from-bundle`).
    */
   protected async unbundleInto(
-    bundle: OpenedBundle,
+    bundle: OpenedBundle | Pick<StreamedBundle, "header" | "pack">,
     options: VerifyBundleOptions = {},
   ): Promise<{ ok: boolean; stderr: string; packId?: string }> {
     const verified = await this.verifyBundle(bundle.header, options);
@@ -44,14 +45,16 @@ export abstract class BundleCommandBase<T> extends GitCommand<T> {
     const history = historyWithoutLazyFetch(this._workingCopy.history);
     const facade = createRepositoryFacade({ history });
     const pack = bundle.pack;
+    // index-pack reads the pack as it comes (spooled to the store, indexed from there)
+    const stream: AsyncIterable<Uint8Array> =
+      pack instanceof Uint8Array
+        ? (async function* () {
+            yield pack;
+          })()
+        : pack;
     let imported: { packId?: string };
     try {
-      imported = await facade.importPack(
-        (async function* () {
-          yield pack;
-        })(),
-        { keepPack: true },
-      );
+      imported = await facade.importPack(stream, { keepPack: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const fatal = message.startsWith("fatal: ") ? message : `fatal: ${message}`;
