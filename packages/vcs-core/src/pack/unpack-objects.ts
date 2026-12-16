@@ -32,6 +32,7 @@ import {
 } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
 import { deltaPackError, ObjectTooLargeError, PackError } from "./index-pack.js";
+import type { MemoryProfile } from "./memory-profile.js";
 import { DeltaBaseCache, type ResolvedObject } from "./pack-file.js";
 
 /** An incoming object whose id the store already holds with other bytes (a SHA-1 collision). */
@@ -44,6 +45,12 @@ export type UnpackTarget = Pick<GitObjects, "put" | "putRaw" | "get" | "getRaw" 
   Partial<Pick<GitObjects, "objectFormat">>;
 
 export interface UnpackObjectsOptions {
+  /**
+   * Limits for small hosts (`MemoryProfile`): `resolvedBaseCache` (the base cache here, and
+   * index-pack's when `importPack` keeps the pack), `deltaStash` and `maxObjectSize`, each used
+   * where the option of its own is not given.
+   */
+  memory?: MemoryProfile;
   /** Largest object (or delta) accepted, by its header and by delta results. Default 1 GiB. */
   maxObjectSize?: number;
   /** Bytes of recent objects kept as delta bases; others are read back from the store. Default 16 MiB. */
@@ -293,9 +300,13 @@ export async function unpackObjects(
   pack: AsyncIterable<Uint8Array>,
   options: UnpackObjectsOptions = {},
 ): Promise<UnpackResult> {
-  const maxObjectSize = options.maxObjectSize ?? 2 ** 30;
+  const memory = options.memory ?? {};
+  const maxObjectSize = options.maxObjectSize ?? memory.maxObjectSize ?? 2 ** 30;
   const bigObjectThreshold = Math.min(options.bigObjectThreshold ?? 16 * 2 ** 20, maxObjectSize);
-  const cache = new DeltaBaseCache(options.baseCacheBytes ?? 16 * 2 ** 20);
+  const cache = new DeltaBaseCache(
+    options.baseCacheBytes ?? memory.resolvedBaseCache ?? 16 * 2 ** 20,
+    { keepOversized: memory.keepOversizedBase ?? true },
+  );
   const format = options.objectFormat ?? objectFormatOf(objects as GitObjects);
   const raw = format.rawLength;
   const result: UnpackResult = {

@@ -5,7 +5,7 @@
  * sweep temporaries and write the commit-graph. One gc at a time, under `gc.pid`.
  */
 
-import type { FilesApi, GitObjects, History, PackSet } from "@statewalker/vcs-core";
+import type { FilesApi, GitObjects, History, MemoryProfile, PackSet } from "@statewalker/vcs-core";
 import {
   graftFileBaseDir,
   graftFileReader,
@@ -76,6 +76,8 @@ export interface GcOptions {
   objects?: GitObjects;
   /** The installed packs (default: `history.packs`); without them, gc does not repack */
   packs?: PackSet;
+  /** Limits for small hosts (`MemoryProfile`) of the repack (see `RepackTarget.memory`) */
+  memory?: MemoryProfile;
   /** If true, report what would be removed without changing anything (default: false) */
   dryRun?: boolean;
   /**
@@ -606,6 +608,7 @@ async function collect(options: GcOptions): Promise<GcResult> {
         files,
         gitDir,
         all,
+        ...(options.memory ? { memory: options.memory } : {}),
         ...aggressive,
         ...(keepPacks.length ? { keepPacks } : {}),
         // --prune=now: repack -a (nothing unreachable kept); else --cruft, or -A

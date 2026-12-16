@@ -37,6 +37,7 @@ import type { FilesApi } from "../common/files/index.js";
 import type { ObjectId } from "../common/id/index.js";
 import { CorruptObjectError } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
+import type { MemoryProfile, PackMemoryStats } from "./memory-profile.js";
 import { encodePackMtimes } from "./pack-mtimes.js";
 import { encodeReverseIndex } from "./pack-reverse-index.js";
 import type { PackEntryInfo } from "./unpack-objects.js";
@@ -99,6 +100,13 @@ export interface InstallPackOptions {
    * 32 MiB; 0 keeps none.
    */
   deltaStashBytes?: number;
+  /**
+   * Limits for small hosts (`MemoryProfile`): `resolvedBaseCache`, `deltaStash` and
+   * `maxObjectSize`, each used where the option of its own is not given.
+   */
+  memory?: MemoryProfile;
+  /** Filled with the peaks of the resolved-base cache and the delta stash once resolved. */
+  memoryStats?: PackMemoryStats;
   /**
    * Called for every received object once the whole pack is resolved (before it is
    * installed): the entries sent whole first, then the deltas, each group in pack order (the
@@ -447,6 +455,10 @@ class DeltaStash {
   private left: number;
   constructor(budget: number) {
     this.left = budget;
+  }
+  /** bytes of the slabs allocated (`PackMemoryStats.deltaStashPeakBytes`) */
+  get allocatedBytes(): number {
+    return this.slabs.length * DeltaStash.SLAB;
   }
   /** Room for the data of entry `i` (`size` bytes), or undefined when it is not kept. */
   reserve(i: number, size: number): Uint8Array | undefined {
@@ -826,6 +838,8 @@ class Resolver {
   private depth = 0;
   private evictFrom = 0; // levels below this hold no content
   private held = 0;
+  /** the most `held` reached (`PackMemoryStats.resolvedBasePeakBytes`) */
+  peakHeld = 0;
   constructor(
     private readonly t: Entries,
     private readonly load: (i: number) => Uint8Array | Promise<Uint8Array>,
@@ -922,6 +936,7 @@ class Resolver {
     this.contents[d] = c;
     if (c) {
       this.held += c.length + OBJECT_OVERHEAD;
+      if (this.held > this.peakHeld) this.peakHeld = this.held;
       if (d < this.evictFrom) this.evictFrom = d;
     }
   }
@@ -1357,13 +1372,14 @@ export async function installPack(
 ): Promise<InstalledPack> {
   if (options.namePrefix !== undefined && !/^[A-Za-z0-9._-]+$/.test(options.namePrefix))
     throw new Error(`invalid pack name prefix: ${options.namePrefix}`);
-  const maxObjectSize = options.maxObjectSize ?? 2 ** 30;
+  const memory = options.memory ?? {};
+  const maxObjectSize = options.maxObjectSize ?? memory.maxObjectSize ?? 2 ** 30;
   const format = options.objectFormat ?? SHA1_OBJECT_FORMAT;
-  const baseCacheBytes = options.baseCacheBytes ?? 32 * 2 ** 20;
+  const baseCacheBytes = options.baseCacheBytes ?? memory.resolvedBaseCache ?? 32 * 2 ** 20;
   const maxPackSize = options.maxPackSize ?? Number.POSITIVE_INFINITY;
   const windowBytes = options.windowBytes ?? 2 ** 16;
   const windowCount = Math.max(1, options.windowCount ?? 16);
-  const stash = new DeltaStash(options.deltaStashBytes ?? 32 * 2 ** 20);
+  const stash = new DeltaStash(options.deltaStashBytes ?? memory.deltaStash ?? 32 * 2 ** 20);
   const dir = packDir.replace(/\/+$/, "");
   const id = rand();
   const tmpPack = `${dir}/tmp_pack_${id}`;
@@ -1426,6 +1442,10 @@ export async function installPack(
     if (options.externalBase)
       await completeThin(t, resolver, options.externalBase, store, maxObjectSize);
     resolving.stop();
+    if (options.memoryStats) {
+      options.memoryStats.resolvedBasePeakBytes = resolver.peakHeld;
+      options.memoryStats.deltaStashPeakBytes = stash.allocatedBytes;
+    }
     store.release();
     win.release();
     stash.release();

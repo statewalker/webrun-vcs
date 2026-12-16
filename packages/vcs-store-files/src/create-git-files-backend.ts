@@ -13,6 +13,7 @@ import type {
   FilesApi,
   GitObjects,
   History,
+  MemoryProfile,
   PackSet,
 } from "@statewalker/vcs-core";
 import {
@@ -25,6 +26,7 @@ import {
   openPackSet,
   type PromisorPack,
   packNameOf,
+  profiledLimit,
   withLazyFetch,
 } from "@statewalker/vcs-core";
 import { parseGitBool } from "@statewalker/vcs-utils/encoding";
@@ -176,6 +178,13 @@ export interface GitFilesBackendOptions {
   workTree?: string;
   /** Each of git's error lines (`error: ...`) while the alternates are read */
   onAlternatesError?: (line: string) => void;
+  /**
+   * Limits for small hosts (`MemoryProfile`, e.g. `SMALL_HOST_MEMORY_PROFILE`): the pack set's
+   * delta-base cache (capping `core.deltaBaseCacheLimit`: the lower one applies), whether it
+   * keeps an oversized base, the largest object held whole, and index-pack's caches for the
+   * packs installed. Returned with the backend, so `repack({ ...backend })` and `gc` follow it.
+   */
+  memory?: MemoryProfile;
 }
 
 /**
@@ -194,6 +203,8 @@ export interface GitFilesBackendResult {
   files: FilesApi;
   /** Path of the `.git` directory within `files`. */
   gitDir: string;
+  /** The memory profile the backend was opened with (`GitFilesBackendOptions.memory`). */
+  memory?: MemoryProfile;
 }
 
 /**
@@ -314,7 +325,12 @@ export async function createGitFilesBackend(
   const packs = await openPackSet(files, packDir, {
     externalBase: (id) => looseOnly.get(id),
     freshenMaxAgeMs,
-    baseCacheBytes: packSettings.baseCacheBytes,
+    baseCacheBytes: profiledLimit(
+      undefined,
+      options.memory?.deltaBaseCache,
+      packSettings.baseCacheBytes,
+    ),
+    ...(options.memory ? { memory: options.memory } : {}),
     multiPackIndex: packSettings.multiPackIndex,
     writeReverseIndex: packSettings.writeReverseIndex,
     readReverseIndex: packSettings.readReverseIndex,
@@ -343,7 +359,16 @@ export async function createGitFilesBackend(
     alternates.dissociate = async () => {
       const file = joinPath(objectsDir, "info", "alternates");
       if ((await files.stats(file))?.kind !== "file") return;
-      await repack({ history, objects, packs, looseStorage, files, gitDir, all: true });
+      await repack({
+        history,
+        objects,
+        packs,
+        looseStorage,
+        files,
+        gitDir,
+        all: true,
+        ...(options.memory ? { memory: options.memory } : {}),
+      });
       await files.remove(file);
       await alternates.refresh();
       // a graph read from an alternate is gone with it
@@ -469,7 +494,15 @@ export async function createGitFilesBackend(
   if (options.objectsDir !== undefined) {
     markRelocatedObjects(objectsDir, objects, packs, history.objects, history.packs);
   }
-  return { history, objects, packs, looseStorage, files, gitDir };
+  return {
+    history,
+    objects,
+    packs,
+    looseStorage,
+    files,
+    gitDir,
+    ...(options.memory ? { memory: options.memory } : {}),
+  };
 }
 
 /**

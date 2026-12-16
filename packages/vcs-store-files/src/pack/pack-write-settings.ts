@@ -4,7 +4,12 @@
  * the zlib level, and whether a `.rev` file goes beside the pack.
  */
 
-import type { DeltaSearchOptions, FilesApi } from "@statewalker/vcs-core";
+import {
+  type DeltaSearchOptions,
+  type FilesApi,
+  type MemoryProfile,
+  profiledLimit,
+} from "@statewalker/vcs-core";
 import type { GitHostEnvironment } from "@statewalker/vcs-working-tree";
 import {
   configFilesApiOf,
@@ -111,6 +116,11 @@ export async function readPackWriteSettings(
 export function packDeltaSearch(
   settings: PackWriteSettings,
   given: boolean | DeltaSearchOptions | undefined,
+  /**
+   * Limits for small hosts: `deltaWindow` and `deltaCache` cap `pack.windowMemory` and
+   * `pack.deltaCacheSize` (the lower one applies); options given explicitly still win.
+   */
+  memory?: MemoryProfile,
 ): boolean | DeltaSearchOptions {
   if (given === false) return false;
   const fromConfig: DeltaSearchOptions = {};
@@ -123,6 +133,18 @@ export function packDeltaSearch(
     fromConfig.deltaCacheSize =
       settings.deltaCacheSize === 0 ? Number.POSITIVE_INFINITY : settings.deltaCacheSize;
   const explicit = typeof given === "object" ? given : {};
+  const windowMemory = profiledLimit(
+    explicit.windowMemory,
+    memory?.deltaWindow,
+    fromConfig.windowMemory,
+  );
+  if (windowMemory !== undefined) fromConfig.windowMemory = windowMemory;
+  const deltaCacheSize = profiledLimit(
+    explicit.deltaCacheSize,
+    memory?.deltaCache,
+    fromConfig.deltaCacheSize,
+  );
+  if (deltaCacheSize !== undefined) fromConfig.deltaCacheSize = deltaCacheSize;
   const merged = { ...fromConfig, ...explicit };
   return Object.keys(merged).length === 0 ? true : merged;
 }

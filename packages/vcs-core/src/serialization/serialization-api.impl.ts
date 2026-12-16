@@ -206,6 +206,7 @@ export class DefaultSerializationApi implements SerializationApi {
             ? { depth: options.maxChainDepth }
             : true,
       ofsDelta: options.ofsDelta ?? true,
+      ...(options.memory ? { memory: options.memory } : {}),
     };
   }
 
@@ -221,6 +222,7 @@ export class DefaultSerializationApi implements SerializationApi {
       unpackLimit: options.keepPack ? 1 : (options.unpackLimit ?? this.unpackLimit),
       quarantine: options.quarantine,
       ...(options.maxObjectSize !== undefined ? { maxObjectSize: options.maxObjectSize } : {}),
+      ...(options.memory ? { memory: options.memory } : {}),
       ...(options.onObject ? { onObject: options.onObject } : {}),
       ...(options.onContent ? { onContent: options.onContent } : {}),
       ...(options.progress ? { progress: options.progress } : {}),

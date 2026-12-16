@@ -15,7 +15,7 @@ import type { ProgressMonitor } from "@statewalker/vcs-utils";
 import type { ObjectId } from "../common/id/index.js";
 import type { ObjectQuarantine } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
-import type { WrittenPackEntry } from "../pack/index.js";
+import type { MemoryProfile, WrittenPackEntry } from "../pack/index.js";
 import type { ResolvedObjectFilter } from "../pack/object-filter/index.js";
 import type { PackEntryInfo } from "../pack/unpack-objects.js";
 
@@ -91,6 +91,8 @@ export interface PackImportOptions {
   onContent?: (id: ObjectId, type: ObjectTypeString, content: Uint8Array) => void;
   /** index-pack's progress of a kept pack ("Receiving objects", "Resolving deltas") */
   progress?: ProgressMonitor;
+  /** Limits for small hosts (`MemoryProfile`), passed to the import (see `importPack`) */
+  memory?: MemoryProfile;
 }
 
 /**
@@ -105,6 +107,8 @@ export interface PackOptions {
   ofsDelta?: boolean;
   /** Reuse entries stored in the backend's packs as they are (default: true) */
   reuse?: boolean;
+  /** Limits for small hosts (`MemoryProfile`), passed to `writePack` */
+  memory?: MemoryProfile;
 }
 
 /**

@@ -26,6 +26,7 @@ import {
   installPack,
   PackError,
 } from "./index-pack.js";
+import type { MemoryProfile } from "./memory-profile.js";
 import {
   badPackIntId,
   MIDX_CHAIN_DIR,
@@ -56,6 +57,11 @@ type Resume = { packs: readonly PackFile[]; at: number } & (
 );
 
 export interface OpenPackSetOptions {
+  /**
+   * Limits for small hosts (`MemoryProfile`): `deltaBaseCache`, `keepOversizedBase` and
+   * `maxObjectSize`, each used where the option of its own is not given.
+   */
+  memory?: MemoryProfile;
   /**
    * Bytes of resolved delta bases kept across reads, for the whole set (git's
    * core.deltaBaseCacheLimit). Default 96 MiB, as git's.
@@ -171,6 +177,8 @@ export interface PackSet {
   packs(): Promise<readonly PackFile[]>;
   /** Whether `install` writes `.rev` files unless told otherwise (`pack.writeReverseIndex`). */
   readonly writeReverseIndex?: boolean;
+  /** The delta-base cache the set's packs share (its `limit`, `bytes`, `peakBytes`). */
+  readonly baseCache?: DeltaBaseCache;
   /** Installs a pack with `installPack` into the directory and adds it to the set. */
   install(source: AsyncIterable<Uint8Array>, options?: InstallPackOptions): Promise<InstalledPack>;
   /**
@@ -235,7 +243,8 @@ export async function openPackSet(
   options: OpenPackSetOptions = {},
 ): Promise<PackSet> {
   const dir = packDir.replace(/\/+$/, "");
-  const maxObjectSize = options.maxObjectSize ?? 2 ** 30;
+  const memory = options.memory ?? {};
+  const maxObjectSize = options.maxObjectSize ?? memory.maxObjectSize ?? 2 ** 30;
   const objectFormat = options.objectFormat ?? SHA1_OBJECT_FORMAT;
   const sha1 = objectFormat.name === "sha1";
   // every `*.idx`, as git's prepare_packed_git_one: `pack-<id>.idx`, and the names
@@ -246,7 +255,10 @@ export async function openPackSet(
   /** how long freshen trusts a pack it saw: capped, as a write it skips is never retried */
   const freshenTrust = Math.min(rescanInterval, 1000);
   const freshenMaxAge = options.freshenMaxAgeMs ?? 60 * 60 * 1000;
-  const baseCache = new DeltaBaseCache(options.baseCacheBytes ?? DEFAULT_DELTA_BASE_CACHE_LIMIT);
+  const baseCache = new DeltaBaseCache(
+    options.baseCacheBytes ?? memory.deltaBaseCache ?? DEFAULT_DELTA_BASE_CACHE_LIMIT,
+    { keepOversized: memory.keepOversizedBase ?? true },
+  );
   let packs: PackFile[] = [];
   const byName = new Map<string, PackFile>();
   /** opens in flight, shared by scans and installs of the same pack */
@@ -968,9 +980,11 @@ export async function openPackSet(
       return [...packs];
     },
     writeReverseIndex: options.writeReverseIndex ?? true,
+    baseCache,
     async install(source, o) {
       const r = await installPack(files, dir, source, {
         maxObjectSize,
+        ...(options.memory ? { memory: options.memory } : {}),
         writeReverseIndex: options.writeReverseIndex ?? true,
         ...(sha1 ? {} : { objectFormat }),
         ...o,

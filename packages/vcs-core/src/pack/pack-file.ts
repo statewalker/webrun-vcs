@@ -56,6 +56,7 @@ import type { ObjectId } from "../common/id/index.js";
 import { type GitObject, ObjectIdMismatchError } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
 import { PackError } from "./index-pack.js";
+import type { MemoryProfile } from "./memory-profile.js";
 import {
   parseReverseIndex,
   ReverseIndexError,
@@ -151,6 +152,11 @@ export interface OpenPackOptions {
   baseCacheBytes?: number;
   /** A cache shared with other packs (a pack set's); `baseCacheBytes` is then ignored. */
   baseCache?: DeltaBaseCache;
+  /**
+   * Limits for small hosts (`MemoryProfile`): `deltaBaseCache`, `keepOversizedBase` and
+   * `maxObjectSize`, each used where the option of its own is not given.
+   */
+  memory?: MemoryProfile;
   /**
    * Largest object held in memory: a delta's instructions, a delta's result, a commit, tree or
    * tag, a blob read as a delta's base. A whole blob read on its own streams and is not limited.
@@ -516,7 +522,18 @@ export class DeltaBaseCache {
   private allocated = 0;
   private slabCount = 0;
   private hitCount = 0;
-  constructor(readonly limit: number) {}
+  private readonly keepOversized: boolean;
+  /**
+   * `options.keepOversized` (default true, git's add_delta_base_cache): the entry just added
+   * stays even alone over `limit`. False drops an entry larger than `limit` instead (the caller
+   * keeps using it), so the cache never holds more than `limit` (`MemoryProfile.keepOversizedBase`).
+   */
+  constructor(
+    readonly limit: number,
+    options: { keepOversized?: boolean } = {},
+  ) {
+    this.keepOversized = options.keepOversized ?? true;
+  }
   /** bytes the cache holds, by its accounting */
   get bytes(): number {
     return this.held;
@@ -609,6 +626,7 @@ export class DeltaBaseCache {
   private add<K>(map: Map<K, CachedBase<K>>, key: K, value: ResolvedObject): void {
     const length = value.data.length;
     if (map.has(key)) return;
+    if (!this.keepOversized && length > this.limit) return;
     const slab =
       length > ON_HEAP_MAX && length <= SLAB_MAX ? this.slabs.get(value.data.buffer) : undefined;
     const e: CachedBase<K> = {
@@ -1019,11 +1037,15 @@ export async function openPack(
   idxPath: string,
   options: OpenPackOptions = {},
 ): Promise<PackFile> {
+  const memory = options.memory ?? {};
   const cache =
     options.baseCache ??
-    new DeltaBaseCache(options.baseCacheBytes ?? DEFAULT_DELTA_BASE_CACHE_LIMIT);
+    new DeltaBaseCache(
+      options.baseCacheBytes ?? memory.deltaBaseCache ?? DEFAULT_DELTA_BASE_CACHE_LIMIT,
+      { keepOversized: memory.keepOversizedBase ?? true },
+    );
   const cacheLimit = cache.limit;
-  const maxObjectSize = options.maxObjectSize ?? 2 ** 30;
+  const maxObjectSize = options.maxObjectSize ?? memory.maxObjectSize ?? 2 ** 30;
   const format = options.objectFormat ?? SHA1_OBJECT_FORMAT;
   /** bytes of an id and of the trailer */
   const raw = format.rawLength;
