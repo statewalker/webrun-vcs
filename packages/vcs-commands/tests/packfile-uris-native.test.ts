@@ -30,7 +30,7 @@ import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
 } from "@statewalker/vcs-utils-node/files";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { openLocalRemote } from "../src/commands/local-transport.js";
 import { type Git, servedRepositoryOf } from "../src/index.js";
@@ -200,11 +200,6 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   let files: ScopedServer<string[]>;
   /** The scope the repositories of `beforeAll` name (no test downloads through it). */
   let setupUrl: string;
-  /** This test's scope: its URL and the paths downloaded through it. */
-  let scopeUrl: string;
-  let requests: string[];
-  /** This test's copies of the repositories (`scoped`), by name. */
-  let copies: Map<string, string>;
   const blobs: Record<string, string> = {};
   const packs: Record<string, string> = {};
   /** Each repository's `uploadpack.blobPackfileUri` entries: object, pack hash, pack. */
@@ -318,28 +313,30 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
     await removeTempDir(root);
   }, CLEANUP_TIMEOUT);
 
-  beforeEach(() => {
-    ({ baseUrl: scopeUrl, bucket: requests } = files.scope());
-    copies = new Map();
-  });
-
   /**
-   * This test's copy of the served repository `name`, its packfile URIs naming this test's
-   * scope; the same copy for every call of one test.
+   * A new scope of the static server for the calling test, taken once at its start: `requests`
+   * holds the paths downloaded through it, and `scoped(name)` is the test's copy of the served
+   * repository `name` (the same copy for every call), its packfile URIs naming this scope. A
+   * test that overran its timeout keeps its own scope whatever the next test takes.
    */
-  const scoped = (name: string): string => {
-    let copy = copies.get(name);
-    if (copy === undefined) {
-      copy = `${name}-${/\/(s\d+)$/.exec(scopeUrl)?.[1]}`;
-      execFileSync("cp", ["-a", join(srv, name), join(srv, copy)]);
-      const repo = join(srv, copy);
-      git(repo, "config", "--unset-all", "uploadpack.blobpackfileuri");
-      for (const e of exclusions[name] ?? []) {
-        git(repo, "config", "--add", "uploadpack.blobpackfileuri", uriOf(scopeUrl, e));
+  const takeScope = () => {
+    const { baseUrl, bucket: requests } = files.scope();
+    const copies = new Map<string, string>();
+    const scoped = (name: string): string => {
+      let copy = copies.get(name);
+      if (copy === undefined) {
+        copy = `${name}-${/\/(s\d+)$/.exec(baseUrl)?.[1]}`;
+        execFileSync("cp", ["-a", join(srv, name), join(srv, copy)]);
+        const repo = join(srv, copy);
+        git(repo, "config", "--unset-all", "uploadpack.blobpackfileuri");
+        for (const e of exclusions[name] ?? []) {
+          git(repo, "config", "--add", "uploadpack.blobpackfileuri", uriOf(baseUrl, e));
+        }
+        copies.set(name, copy);
       }
-      copies.set(name, copy);
-    }
-    return copy;
+      return copy;
+    };
+    return { requests, scoped };
   };
 
   const nativeUrl = (repo: string) => `file://${join(srv, repo)}`;
@@ -378,6 +375,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "part of packfile response provided as URI": a native client and our server`, async () => {
+    const { scoped } = takeScope();
     const theirs = await nativeClone(nativeUrl(scoped("two")));
     expect(theirs.status, theirs.stderr).toBe(0);
     const mine = await nativeClone(ourUrl(scoped("two")));
@@ -400,6 +398,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "part of packfile response provided as URI": a native client and our smart-HTTP server`, async () => {
+    const { scoped } = takeScope();
     const theirs = await nativeClone(nativeUrl(scoped("two")));
     const mine = await nativeClone(`${oursHttp.baseUrl}/${scoped("two")}`);
     expect(mine.status, mine.stderr).toBe(0);
@@ -409,6 +408,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "part of packfile response provided as URI": our client and native upload-pack`, async () => {
+    const { scoped, requests } = takeScope();
     const dir = fresh("o");
     git(root, "init", "-q", "-b", "main", dir);
     git(dir, "config", "protocol.version", "2");
@@ -433,6 +433,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "packfile URIs with fetch instead of clone": a native client and our server`, async () => {
+    const { scoped } = takeScope();
     const run = async (url: string) => {
       const dir = fresh("f");
       git(root, "init", "-q", dir);
@@ -451,6 +452,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "packfile URI preserves an existing keep file": our client and native upload-pack`, async () => {
+    const { scoped } = takeScope();
     const run = async (ourClient: boolean) => {
       const dir = fresh(ourClient ? "o" : "n");
       git(root, "init", "-q", "-b", "main", dir);
@@ -490,6 +492,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "fetching with valid packfile URI but invalid hash fails"`, async () => {
+    const { scoped } = takeScope();
     const theirs = await nativeClone(nativeUrl(scoped("bad")));
     expect(theirs.status).not.toBe(0);
     const line = /fatal: .*pack downloaded from .* does not match expected hash .*/.exec(
@@ -525,6 +528,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "packfile-uri with transfer.fsckobjects": our client and native upload-pack`, async () => {
+    const { scoped } = takeScope();
     for (const repo of ["one", "modules", "badmodules"]) {
       const theirs = await nativeClone(nativeUrl(scoped(repo)), "-c", "transfer.fsckobjects=1");
       const dir = fresh("o");
@@ -623,6 +627,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "part of packfile response provided as URI": our client asks only for http and https`, async () => {
+    const { scoped } = takeScope();
     const dir = fresh("o");
     git(root, "init", "-q", "-b", "main", dir);
     git(dir, "config", "protocol.version", "2");
