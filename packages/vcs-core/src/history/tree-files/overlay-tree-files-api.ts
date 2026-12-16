@@ -3,11 +3,15 @@
  * until `commit()` stores them as a new tree. No index, no worktree.
  */
 import {
+  BeyondSymlinkError,
+  type DirectoryEntry,
   type FileInfo,
   type FileStats,
-  type FilesApi,
+  isBeyondSymlinkError,
+  type LinkStats,
   type ListOptions,
   normalizePath,
+  type PosixFilesApi,
   type ReadOptions,
 } from "@statewalker/vcs-utils/files";
 import type { ObjectId } from "../../common/index.js";
@@ -29,7 +33,7 @@ export interface OverlayTreeFilesApiOptions {
 }
 
 /** A FilesApi over a tree with its writes kept aside (see {@link createOverlayTreeFilesApi}). */
-export interface OverlayTreeFilesApi extends FilesApi {
+export interface OverlayTreeFilesApi extends PosixFilesApi {
   /** The tree the overlay is over: the source's tree, then the last `commit()`'s */
   readonly baseTreeId: ObjectId;
   append(path: string, content: Iterable<Uint8Array> | AsyncIterable<Uint8Array>): Promise<void>;
@@ -43,6 +47,26 @@ export interface OverlayTreeFilesApi extends FilesApi {
    * storing nothing, when nothing changed.
    */
   commit(): Promise<ObjectId>;
+  /**
+   * The entry itself: `kind` and `size` (of the file, of the link's target, 0 for a
+   * directory), `mode` its git mode (100644, 100755, 120000, 040000, 160000), `lastModified` 0
+   */
+  lstat(path: string): Promise<LinkStats | undefined>;
+  /** The target of the symbolic link at `path`; undefined for anything else */
+  readlink(path: string): Promise<Uint8Array | undefined>;
+  /**
+   * A symbolic link (a 120000 entry whose blob is `target`), its parent directories made; an
+   * entry already at `path` is refused (EEXIST)
+   */
+  symlink(target: Uint8Array, path: string): Promise<void>;
+  /**
+   * A regular file becomes 100755 when `mode` has the owner's execute bit, else 100644 (git's
+   * `ce_permissions`); a directory or gitlink is left as it is (git stores no directory mode);
+   * a symbolic link is refused (EPERM), a missing path too (ENOENT)
+   */
+  chmod(path: string, mode: number): Promise<void>;
+  /** The entries of a directory with their kinds, in git's tree order */
+  listKinds(path: string): Promise<DirectoryEntry[]>;
 }
 
 const TYPE_MASK = 0o170000;
@@ -50,6 +74,7 @@ const TREE = 0o040000;
 const SYMLINK = 0o120000;
 const GITLINK = 0o160000;
 const REGULAR = 0o100644;
+const EXECUTABLE = 0o100755;
 
 /** A directory of the overlay: the base tree it shows (none: it hides any), and its changes. */
 interface Dir {
@@ -87,6 +112,11 @@ const isSymlink = (mode: number) => (mode & TYPE_MASK) === SYMLINK;
  * - `mkdir` makes a directory shown until the commit, which, as git, stores no empty one.
  * - A gitlink of the base reads as an empty directory and a symbolic link as a file with no
  *   content (as `createTreeFilesApi`); both are kept as they are.
+ * - The POSIX members follow git's index: `chmod` sets or clears the executable bit of a
+ *   regular file (100755 or 100644), `symlink` writes a 120000 entry, `lstat` and `readlink`
+ *   read entries without following links. A write over a link replaces it with a regular file
+ *   (as a write through a new file renamed into place does). A path beneath a link is refused
+ *   with `BeyondSymlinkError` (`exists` answers false), as the `PosixFilesApi` contract asks.
  *
  * @example
  * ```typescript
@@ -108,6 +138,8 @@ export async function createOverlayTreeFilesApi(
 }
 
 class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
+  readonly refusesBeyondLinks = true;
+  readonly pathSeparators = "/";
   private root: Dir;
   private readonly baseDirs = new Map<ObjectId, Promise<Map<string, TreeEntry>>>();
 
@@ -142,7 +174,61 @@ class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
   }
 
   async exists(path: string): Promise<boolean> {
-    return (await this.find(path)) !== undefined;
+    try {
+      return (await this.find(path)) !== undefined;
+    } catch (error) {
+      if (isBeyondSymlinkError(error)) return false;
+      throw error;
+    }
+  }
+
+  async lstat(path: string): Promise<LinkStats | undefined> {
+    const found = await this.find(path);
+    if (!found) return undefined;
+    if (found.kind === "dir") return { kind: "directory", size: 0, lastModified: 0, mode: TREE };
+    if (isGitlink(found.mode)) {
+      return { kind: "directory", size: 0, lastModified: 0, mode: found.mode };
+    }
+    const size = await this.history.blobs.size(found.id);
+    if (size < 0) throw errnoError("EIO", `blob ${found.id} of '${path}' is missing`);
+    return {
+      kind: isSymlink(found.mode) ? "symlink" : "file",
+      size,
+      lastModified: 0,
+      mode: found.mode,
+    };
+  }
+
+  async readlink(path: string): Promise<Uint8Array | undefined> {
+    const found = await this.find(path);
+    if (found?.kind !== "leaf" || !isSymlink(found.mode)) return undefined;
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    for await (const chunk of readBlobRange(this.history.blobs, found.id, path, {})) {
+      chunks.push(chunk);
+      length += chunk.length;
+    }
+    const target = new Uint8Array(length);
+    let at = 0;
+    for (const chunk of chunks) {
+      target.set(chunk, at);
+      at += chunk.length;
+    }
+    return target;
+  }
+
+  async listKinds(path: string): Promise<DirectoryEntry[]> {
+    const found = await this.find(path);
+    if (found?.kind !== "dir") return [];
+    return (await this.children(found)).map(([name, child]) => ({
+      name,
+      kind:
+        child.kind === "dir" || isGitlink(child.mode)
+          ? "directory"
+          : isSymlink(child.mode)
+            ? "symlink"
+            : "file",
+    }));
   }
 
   async *list(path: string, options: ListOptions = {}): AsyncIterable<FileInfo> {
@@ -197,7 +283,9 @@ class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
     const names = namesOf(path, "write");
     const old = await this.find(path);
     const id = await this.history.blobs.store(content);
-    const mode = old?.kind === "leaf" && !isGitlink(old.mode) ? old.mode : REGULAR;
+    // a link is replaced (never written through), a gitlink or directory too
+    const mode =
+      old?.kind === "leaf" && !isGitlink(old.mode) && !isSymlink(old.mode) ? old.mode : REGULAR;
     const parent = await this.openDir(names.slice(0, -1));
     parent.children.set(names[names.length - 1], { kind: "leaf", mode, id });
   }
@@ -223,6 +311,39 @@ class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
     return true;
   }
 
+  async symlink(target: Uint8Array, path: string): Promise<void> {
+    const names = namesOf(path, "symlink");
+    if (await this.find(path)) throw errnoError("EEXIST", `file already exists, symlink '${path}'`);
+    await this.guardParent(path, names);
+    const id = await this.history.blobs.store([target]);
+    const parent = await this.openDir(names.slice(0, -1));
+    parent.children.set(names[names.length - 1], { kind: "leaf", mode: SYMLINK, id });
+  }
+
+  async chmod(path: string, mode: number): Promise<void> {
+    const names = namesOf(path, "chmod", true);
+    const found = await this.find(path);
+    if (!found) throw errnoError("ENOENT", `no such file or directory, chmod '${path}'`);
+    if (found.kind === "dir" || isGitlink(found.mode)) return;
+    if (isSymlink(found.mode)) {
+      throw errnoError("EPERM", `operation not permitted on a symbolic link, chmod '${path}'`);
+    }
+    const next = mode & 0o100 ? EXECUTABLE : REGULAR;
+    if (next === found.mode) return;
+    const parent = await this.openDir(names.slice(0, -1));
+    parent.children.set(names[names.length - 1], { kind: "leaf", mode: next, id: found.id });
+  }
+
+  /** Refuses a path whose parent is a symbolic link (a link further up makes `find` throw). */
+  private async guardParent(path: string, names: string[]): Promise<void> {
+    if (names.length < 2) return;
+    const parentPath = `/${names.slice(0, -1).join("/")}`;
+    const parent = await this.find(parentPath);
+    if (parent?.kind === "leaf" && isSymlink(parent.mode)) {
+      throw new BeyondSymlinkError(normalizePath(path), parentPath);
+    }
+  }
+
   /**
    * A directory at `path`, its parents made; nothing for a directory or a gitlink already
    * there (as `mkdir -p`). A file at the path is refused (EEXIST), one on the way too (ENOTDIR).
@@ -234,6 +355,9 @@ class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
       if (!found) break;
       if (found.kind === "dir") continue;
       if (i === names.length && isGitlink(found.mode)) return;
+      if (i < names.length && isSymlink(found.mode)) {
+        throw new BeyondSymlinkError(normalizePath(path), `/${names.slice(0, i).join("/")}`);
+      }
       throw i === names.length
         ? errnoError("EEXIST", `file already exists, mkdir '${path}'`)
         : errnoError("ENOTDIR", `not a directory, mkdir '${path}'`);
@@ -301,8 +425,13 @@ class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
   /** What `path` shows, reading only the base trees on the way; undefined when nothing. */
   private async find(path: string): Promise<Found | undefined> {
     let at: Found = { kind: "dir", dir: this.root, tree: this.root.base };
+    let walked = "";
     for (const name of namesOf(path, "find", true)) {
-      if (at.kind !== "dir") return undefined;
+      if (at.kind !== "dir") {
+        if (isSymlink(at.mode)) throw new BeyondSymlinkError(normalizePath(path), walked);
+        return undefined;
+      }
+      walked = `${walked}/${name}`;
       const node: Node | undefined = at.dir?.children.get(name);
       if (node) {
         if (node.kind === "removed") return undefined;
@@ -352,6 +481,7 @@ class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
 
   private async place(target: string, node: Node): Promise<void> {
     const names = namesOf(target, "place");
+    await this.guardParent(target, names);
     const parent = await this.openDir(names.slice(0, -1));
     parent.children.set(names[names.length - 1], node);
   }

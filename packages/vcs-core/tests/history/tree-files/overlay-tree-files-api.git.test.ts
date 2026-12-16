@@ -8,17 +8,22 @@
 import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
+  chmodSync,
   cpSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { BeyondSymlinkError } from "@statewalker/vcs-utils/files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   createMemoryHistory,
@@ -264,5 +269,181 @@ describe("createOverlayTreeFilesApi", () => {
     const entries = [];
     for await (const e of (await history.trees.load(committed)) ?? []) entries.push(e);
     expect(entries.map((e) => e.mode)).toEqual([0o100755]);
+  });
+});
+
+/** An operation of the POSIX members, applied both to the overlay and to a real directory. */
+type PosixOp =
+  | Op
+  | ["chmod", string, number]
+  | ["symlink", string, string]
+  | ["write-over-link", string, string];
+
+async function applyPosixOverlay(files: OverlayTreeFilesApi, ops: PosixOp[]): Promise<void> {
+  for (const op of ops) {
+    if (op[0] === "chmod") await files.chmod(op[1], op[2]);
+    else if (op[0] === "symlink") await files.symlink(enc(op[1]), op[2]);
+    else if (op[0] === "write-over-link") await files.write(op[1], [enc(op[2])]);
+    else await applyOverlay(files, [op]);
+  }
+}
+
+function applyPosixDir(root: string, ops: PosixOp[]): void {
+  for (const op of ops) {
+    const at = join(root, op[1]);
+    if (op[0] === "chmod") chmodSync(at, op[2]);
+    else if (op[0] === "symlink") {
+      const link = join(root, op[2]);
+      mkdirSync(dirname(link), { recursive: true });
+      symlinkSync(op[1], link);
+    } else if (op[0] === "write-over-link") {
+      // as the FilesApi writes: a new file renamed over the link, never through it
+      rmSync(at);
+      writeFileSync(at, op[2]);
+    } else applyDir(root, [op]);
+  }
+}
+
+const POSIX_PHASES: Array<[string, PosixOp[]]> = [
+  [
+    "executables and symbolic links written into the empty tree",
+    [
+      ["write", "/bin/run", "#!/bin/sh"],
+      ["chmod", "/bin/run", 0o755],
+      ["write", "/bin/plain", "plain"],
+      ["chmod", "/bin/plain", 0o700],
+      ["write", "/bin/group-x", "gx"],
+      ["chmod", "/bin/group-x", 0o654],
+      ["symlink", "run", "/bin/alias"],
+      ["symlink", "../missing/target", "/links/dangling"],
+      ["symlink", "/abs/target", "/links/absolute"],
+      ["write", "/doc/a", "a"],
+      ["symlink", "doc", "/doc-link"],
+    ],
+  ],
+  [
+    "modes changed back, links replaced, moved and removed",
+    [
+      ["chmod", "/bin/run", 0o644],
+      ["chmod", "/bin/group-x", 0o755],
+      ["chmod", "/doc", 0o700],
+      ["write-over-link", "/bin/alias", "now a file"],
+      ["move", "/links/dangling", "/moved-link"],
+      ["remove", "/links/absolute"],
+      ["write", "/bin/plain", "plain changed"],
+    ],
+  ],
+];
+
+describeGit("the overlay's POSIX members commit git's trees", () => {
+  let root: string;
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    LANG: "C",
+    LC_ALL: "C",
+  };
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: root, env }).toString().trim();
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "overlay-tree-files-posix-"));
+    git("init", "-q");
+  });
+  afterAll(() => removeTempDir(root), CLEANUP_TIMEOUT);
+
+  it("chmod, symlink, lstat and readlink give git add -A && git write-tree's trees", async () => {
+    const history = createMemoryHistory();
+    await history.initialize();
+    const files = await createOverlayTreeFilesApi(history);
+    for (const [name, ops] of POSIX_PHASES) {
+      await applyPosixOverlay(files, ops);
+      applyPosixDir(root, ops);
+      // before the commit, the overlay's lstat and readlink read as the real files
+      for (const path of listDirPaths(root)) {
+        const real = lstatSync(join(root, path));
+        const ours = await files.lstat(path);
+        expect(ours?.kind, `${name}: ${path}`).toBe(
+          real.isSymbolicLink() ? "symlink" : real.isDirectory() ? "directory" : "file",
+        );
+        if (real.isSymbolicLink()) {
+          const target = await files.readlink(path);
+          expect(new TextDecoder().decode(target), path).toBe(readlinkSync(join(root, path)));
+          expect(ours?.mode).toBe(0o120000);
+          expect(ours?.size).toBe(real.size);
+        } else if (real.isFile()) {
+          expect(ours?.mode, path).toBe(real.mode & 0o100 ? 0o100755 : 0o100644);
+          expect(await files.readlink(path)).toBeUndefined();
+        }
+      }
+      const tree = await files.commit();
+      git("add", "-A");
+      expect(tree, name).toBe(git("write-tree"));
+    }
+  });
+});
+
+/** Every path below `root` (directories, files and links), `.git` left out. */
+function listDirPaths(root: string, dir = ""): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+    if (entry.name === ".git") continue;
+    const path = `${dir}/${entry.name}`;
+    out.push(path);
+    if (entry.isDirectory()) out.push(...listDirPaths(root, path));
+  }
+  return out;
+}
+
+describe("createOverlayTreeFilesApi: POSIX members", () => {
+  async function fresh(): Promise<{ history: History; files: OverlayTreeFilesApi }> {
+    const history = createMemoryHistory();
+    await history.initialize();
+    return { history, files: await createOverlayTreeFilesApi(history) };
+  }
+
+  it("symlink refuses an existing entry; chmod refuses a link and a missing path", async () => {
+    const { files } = await fresh();
+    await files.write("/f", [enc("f")]);
+    await files.symlink(enc("f"), "/l");
+    await expect(files.symlink(enc("x"), "/f")).rejects.toThrow(/EEXIST/);
+    await expect(files.symlink(enc("x"), "/l")).rejects.toThrow(/EEXIST/);
+    await expect(files.chmod("/l", 0o755)).rejects.toThrow(/EPERM/);
+    await expect(files.chmod("/missing", 0o755)).rejects.toThrow(/ENOENT/);
+  });
+
+  it("refuses paths beneath a symbolic link, as the PosixFilesApi contract asks", async () => {
+    const { files } = await fresh();
+    await files.write("/dir/f", [enc("f")]);
+    await files.symlink(enc("dir"), "/link");
+    expect(files.refusesBeyondLinks).toBe(true);
+    expect(await files.exists("/link/f")).toBe(false);
+    await expect(files.lstat("/link/f")).rejects.toBeInstanceOf(BeyondSymlinkError);
+    await expect(files.write("/link/g", [enc("g")])).rejects.toBeInstanceOf(BeyondSymlinkError);
+    await expect(files.readlink("/link/f")).rejects.toBeInstanceOf(BeyondSymlinkError);
+    // the link itself still reads as a link
+    expect(await files.lstat("/link")).toMatchObject({ kind: "symlink", size: 3, mode: 0o120000 });
+    expect(await files.stats("/link")).toMatchObject({ kind: "file", size: 3 });
+  });
+
+  it("lstat reports directories and gitlinks as directories with git's modes", async () => {
+    const history = createMemoryHistory();
+    await history.initialize();
+    const blob = await history.blobs.store([enc("x")]);
+    const sub = await history.trees.store([{ name: "x", mode: 0o100755, id: blob }]);
+    const tree = await history.trees.store([
+      { name: "d", mode: 0o040000, id: sub },
+      { name: "m", mode: 0o160000, id: "1".repeat(40) },
+    ]);
+    const files = await createOverlayTreeFilesApi(history, { tree });
+    expect(await files.lstat("/d")).toMatchObject({ kind: "directory", size: 0, mode: 0o040000 });
+    expect(await files.lstat("/m")).toMatchObject({ kind: "directory", size: 0, mode: 0o160000 });
+    expect(await files.lstat("/d/x")).toMatchObject({ kind: "file", size: 1, mode: 0o100755 });
+    expect(await files.lstat("/nothing")).toBeUndefined();
+    expect(await files.listKinds("/")).toEqual([
+      { name: "d", kind: "directory" },
+      { name: "m", kind: "directory" },
+    ]);
   });
 });
