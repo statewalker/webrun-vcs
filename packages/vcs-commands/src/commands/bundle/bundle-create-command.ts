@@ -28,12 +28,8 @@ import { approxidateCareful } from "../git-date.js";
 import { RevListCommand } from "../rev-list-command.js";
 import { unknownRevisionMessage } from "../revision-range.js";
 import { commitSubject } from "../shortlog.js";
-import {
-  type BundleHeader,
-  type BundlePrerequisite,
-  type BundleRef,
-  encodeBundleHeader,
-} from "./bundle-format.js";
+import type { BundleHeader, BundlePrerequisite, BundleRef } from "./bundle-format.js";
+import { writeBundleStream } from "./bundle-stream.js";
 import type { BundleCommandResult } from "./bundle-verify.js";
 
 /** What {@link BundleCreateCommand} made. */
@@ -42,6 +38,17 @@ export interface BundleCreateResult extends BundleCommandResult {
   bundle?: Uint8Array;
   /** Its header */
   header?: BundleHeader;
+}
+
+/** What {@link BundleCreateCommand.callStream} made: the bundle as a stream. */
+export interface BundleCreateStreamResult extends BundleCommandResult {
+  /** The header written first; undefined when git fails */
+  header?: BundleHeader;
+  /**
+   * The header's bytes, then the pack's chunks as they are written (read once); undefined
+   * when git fails
+   */
+  bundle?: AsyncIterable<Uint8Array>;
 }
 
 const USAGE = [
@@ -62,7 +69,8 @@ const USAGE = [
  * empty bundle.`, exit 128).
  *
  * The version is 2 unless `setVersion(3)`, a SHA-256 repository or a filter asks for 3
- * (`@object-format=`, `@filter=`). The bundle is returned (`result.bundle`); writing it (git's
+ * (`@object-format=`, `@filter=`). The bundle is returned (`result.bundle`; `callStream()`
+ * gives it as a stream, never held whole); writing it (git's
  * lock file, `-` for stdout) is the caller's. Progress (`--progress`, `-q`) is not printed.
  */
 export class BundleCreateCommand extends GitCommand<BundleCreateResult> {
@@ -103,9 +111,58 @@ export class BundleCreateCommand extends GitCommand<BundleCreateResult> {
     return this;
   }
 
-  async call(): Promise<BundleCreateResult> {
+  /**
+   * The bundle as a stream: the walk, the refs and the prerequisites are settled first (git's
+   * deaths thrown here), then `bundle` yields the header and the pack's chunks as pack-objects
+   * writes them, so the bundle is never held. It is read once; a pack-objects failure is
+   * thrown from its iteration.
+   *
+   * @example
+   * ```typescript
+   * const { bundle } = await git.bundleCreate().addArgument("--all").callStream();
+   * await files.write("repo.bundle", bundle);
+   * ```
+   */
+  async callStream(): Promise<BundleCreateStreamResult> {
     this.checkCallable();
     this.setCallable(false);
+    const plan = await this.plan();
+    // an `error()` return: exit 1, no bundle
+    if ("failed" in plan) return { exitCode: 1, stdout: "", stderr: plan.failed };
+    const { stderr, header, wants, haves, filter } = plan;
+    // write_pack_data: pack-objects --thin --delta-base-offset over the pending objects
+    const facade = createRepositoryFacade({
+      history: historyWithoutLazyFetch(this._workingCopy.history),
+    });
+    const pack = facade.exportPack(new Set(wants), new Set(haves), {
+      thin: true,
+      ofsDelta: true,
+      ...(filter !== undefined ? { filterSpec: filter } : {}),
+    });
+    return { exitCode: 0, stdout: "", stderr, header, bundle: writeBundleStream(header, pack) };
+  }
+
+  /** The bundle collected into one buffer ({@link callStream} for a stream). */
+  async call(): Promise<BundleCreateResult> {
+    const streamed = await this.callStream();
+    if (!streamed.bundle)
+      return { exitCode: streamed.exitCode, stdout: streamed.stdout, stderr: streamed.stderr };
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of streamed.bundle) chunks.push(chunk);
+    return { ...streamed, bundle: concat(chunks) };
+  }
+
+  /** create_bundle up to write_pack_data: the header, and the pack's wants and haves. */
+  private async plan(): Promise<
+    | { failed: string }
+    | {
+        stderr: string;
+        header: BundleHeader;
+        wants: ObjectId[];
+        haves: ObjectId[];
+        filter?: string;
+      }
+  > {
     let stderr = "";
     const revList = new RevListCommand(this._workingCopy).setCommittish(false).setBoundary(true);
     let filter: string | undefined;
@@ -236,7 +293,7 @@ export class BundleCreateCommand extends GitCommand<BundleCreateResult> {
       throw error;
     }
     if (unrecognized !== undefined) {
-      return { exitCode: 1, stdout: "", stderr: `error: unrecognized argument: ${unrecognized}\n` };
+      return { failed: `error: unrecognized argument: ${unrecognized}\n` };
     }
     const format = this.objectFormat;
     const minVersion = format.name !== "sha1" || filter !== undefined ? 3 : 2;
@@ -349,19 +406,7 @@ export class BundleCreateCommand extends GitCommand<BundleCreateResult> {
       prerequisites,
       references,
     };
-    // write_pack_data: pack-objects --thin --delta-base-offset over the pending objects
-    const facade = createRepositoryFacade({
-      history: historyWithoutLazyFetch(this._workingCopy.history),
-    });
-    const chunks: Uint8Array[] = [encodeBundleHeader(header)];
-    for await (const chunk of facade.exportPack(new Set(wants), new Set(haves), {
-      thin: true,
-      ofsDelta: true,
-      ...(filter !== undefined ? { filterSpec: filter } : {}),
-    })) {
-      chunks.push(chunk);
-    }
-    return { exitCode: 0, stdout: "", stderr, bundle: concat(chunks), header };
+    return { stderr, header, wants, haves, ...(filter !== undefined ? { filter } : {}) };
   }
 
   /** The type of the object `id` names. */
