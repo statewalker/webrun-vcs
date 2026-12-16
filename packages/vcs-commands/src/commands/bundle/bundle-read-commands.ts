@@ -16,13 +16,9 @@
 
 import type { BundleHeader, BundleRef } from "./bundle-format.js";
 import { listBundleRefs } from "./bundle-format.js";
+import { readBundleStream } from "./bundle-stream.js";
 import { BundleCommandBase } from "./bundle-support.js";
-import {
-  type BundleCommandResult,
-  type BundleInput,
-  bundleBytes,
-  openBundle,
-} from "./bundle-verify.js";
+import type { BundleCommandResult, BundleInput } from "./bundle-verify.js";
 
 /** What a bundle command read. */
 export interface BundleReadResult extends BundleCommandResult {
@@ -45,7 +41,9 @@ abstract class BundleReadCommand<T> extends BundleCommandBase<T> {
   protected readonly refNames: string[] = [];
 
   /**
-   * The bundle's bytes, and the name git reports it by (its path as given; `<stdin>` for
+   * The bundle, whole or as a stream of chunks (read only up to its header for `verify` and
+   * `list-heads`, its pack streamed into index-pack for `unbundle`: never collected), and the
+   * name git reports it by (its path as given; `<stdin>` for
    * `-`, the default).
    */
   setBundle(bundle: BundleInput, name = "<stdin>"): this {
@@ -68,7 +66,7 @@ abstract class BundleReadCommand<T> extends BundleCommandBase<T> {
     if (this.input === undefined) {
       return { ok: false as const, error: "fatal: need a <file> argument\n" };
     }
-    return openBundle(await bundleBytes(this.input), this.name);
+    return readBundleStream(this.input, this.name);
   }
 }
 
@@ -93,6 +91,7 @@ export class BundleVerifyCommand extends BundleReadCommand<BundleReadResult> {
     const opened = await this.read();
     if (!opened.ok) return { exitCode: 1, stdout: "", stderr: opened.error };
     const { header } = opened.bundle;
+    await opened.bundle.close();
     const verified = await this.verifyBundle(
       header,
       this.quiet ? { quiet: true } : { verbose: true },
@@ -119,6 +118,7 @@ export class BundleListHeadsCommand extends BundleReadCommand<BundleReadResult> 
     const opened = await this.read();
     if (!opened.ok) return { exitCode: 1, stdout: "", stderr: opened.error };
     const { header } = opened.bundle;
+    await opened.bundle.close();
     return {
       exitCode: 0,
       stdout: listBundleRefs(header.references, this.refNames),
@@ -139,7 +139,7 @@ export class BundleUnbundleCommand extends BundleReadCommand<BundleUnbundleResul
     const opened = await this.read();
     if (!opened.ok) return { exitCode: 1, stdout: "", stderr: opened.error, refs: [] };
     const { header } = opened.bundle;
-    const unbundled = await this.unbundleInto(opened.bundle);
+    const unbundled = await this.unbundleInto(opened.bundle).finally(() => opened.bundle.close());
     if (!unbundled.ok) {
       return { exitCode: 1, stdout: "", stderr: unbundled.stderr, header, refs: [] };
     }
