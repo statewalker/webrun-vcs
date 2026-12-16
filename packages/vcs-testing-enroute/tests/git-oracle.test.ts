@@ -20,11 +20,13 @@ import {
   ourCommits,
   ourRepo,
   requireNativeGit,
+  START_TIMEOUT,
   settlesWithin,
   standIn,
   startServer,
   tempDirs,
 } from "./helpers.js";
+import { CLEANUP_TIMEOUT } from "./temp-dir-support.js";
 
 /**
  * Enroute as a smart-HTTP server oracle (statewalker/webrun-vcs#946; the predictions are the
@@ -44,11 +46,11 @@ describeEnroute("Enroute oracle · SHA-1 over smart HTTP (enroute dev)", () => {
     server = await startServer({ mode: "dev" });
     root = tmp.make();
     env = nativeGitEnv(tmp.make("enroute-home-"));
-  });
+  }, START_TIMEOUT);
   afterAll(async () => {
     await server?.stop();
-    tmp.cleanup();
-  });
+    await tmp.cleanup();
+  }, CLEANUP_TIMEOUT);
 
   requireNativeGit();
 

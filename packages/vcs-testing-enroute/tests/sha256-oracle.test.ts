@@ -12,9 +12,11 @@ import {
   ourCommits,
   ourRepo,
   requireNativeGit,
+  START_TIMEOUT,
   startServer,
   tempDirs,
 } from "./helpers.js";
+import { CLEANUP_TIMEOUT } from "./temp-dir-support.js";
 
 /**
  * A SHA-256 repository on Enroute (statewalker/webrun-vcs#946). `enroute dev` cannot allow
@@ -32,11 +34,11 @@ describeEnroute("Enroute oracle · SHA-256 (enroute serve, allow_sha256)", () =>
     server = await startServer({ mode: "serve" });
     root = tmp.make();
     env = nativeGitEnv(tmp.make("enroute-home-"));
-  });
+  }, START_TIMEOUT);
   afterAll(async () => {
     await server?.stop();
-    tmp.cleanup();
-  });
+    await tmp.cleanup();
+  }, CLEANUP_TIMEOUT);
 
   requireNativeGit();
 

@@ -4,7 +4,7 @@
  * the export that lets native `git fsck` judge what ours holds.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryHistory, type History } from "@statewalker/vcs-core";
@@ -23,6 +23,10 @@ import {
   startEnroute,
 } from "../src/index.js";
 import { standInEnabled, startStandIn } from "./stand-in.js";
+import { removeTempDir } from "./temp-dir-support.js";
+
+/** The `beforeAll` limit for downloading Enroute once and starting a node. */
+export const START_TIMEOUT = 600_000;
 
 /**
  * The oracle's `describe`: skipped unless ENROUTE=1. With ENROUTE=1 an Enroute that cannot be
@@ -53,8 +57,9 @@ export function tempDirs() {
       dirs.push(d);
       return d;
     },
-    cleanup() {
-      for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    /** Removes every directory made, asynchronously (`removeTempDir`, CLAUDE.md's cleanup rule). */
+    async cleanup() {
+      for (const d of dirs.splice(0)) await removeTempDir(d);
     },
   };
 }
@@ -219,8 +224,7 @@ export async function ourCommits(repo: OurRepo, tip: string): Promise<string[]> 
 /**
  * Exports our repository (refs, objects reachable from them, shallow list) into a fresh bare
  * native repository of the same object format and runs `git fsck --strict` there: native git
- * judges what ours holds. `missingOk` (a partial clone's export) runs fsck with
- * `--connectivity-only` instead, since the filtered blobs are absent on purpose.
+ * judges what ours holds.
  */
 export async function fsckExport(
   env: NodeJS.ProcessEnv,
