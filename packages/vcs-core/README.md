@@ -158,6 +158,23 @@ the tree is the one `git add -A && git write-tree` gives after the same operatio
 checkout, so an empty directory (`mkdir`) is shown until the commit and then dropped. Making the
 commit object and moving the ref are left to the caller.
 
+The overlay is a `PosixFilesApi`. Its POSIX members follow git's index:
+
+```typescript
+await files.write("/bin/run", [new TextEncoder().encode("#!/bin/sh\n")]);
+await files.chmod("/bin/run", 0o755); // 100755, as git stores an executable
+await files.symlink(new TextEncoder().encode("run"), "/bin/alias"); // a 120000 entry
+await files.lstat("/bin/alias"); // { kind: "symlink", size: 3, mode: 0o120000, ... }
+await files.readlink("/bin/alias"); // the target's bytes
+```
+
+`chmod` makes a regular file 100755 when the mode has the owner's execute bit and 100644
+otherwise (git's `ce_permissions`); it leaves directories alone, and refuses a link (`EPERM`)
+and a missing path (`ENOENT`). `symlink` refuses an existing entry (`EEXIST`). `lstat` gives an
+entry's git mode, and `readlink` a link's target. A write over a link replaces the link with a
+regular file and never writes through it. A path beneath a link is refused with
+`BeyondSymlinkError`, and `exists` answers false for it.
+
 ### Compare and edit trees without a checkout
 
 ```typescript
