@@ -342,7 +342,7 @@ describeEnroute("Enroute oracle · SHA-1 over smart HTTP (enroute dev)", () => {
 
   it("an OPTIONS preflight: Enroute's CORS answer", async (ctx) => {
     if (standIn) ctx.skip();
-    seed("cors", 1);
+    seed("cors", 3);
     const answers: string[] = [];
     let held = true;
     for (const path of [
