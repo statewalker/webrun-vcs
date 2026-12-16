@@ -85,6 +85,10 @@ export default defineConfig({
         replacement: path.resolve(rootDir, "packages/vcs-core/src"),
       },
       {
+        find: "@statewalker/vcs-images",
+        replacement: path.resolve(rootDir, "packages/vcs-images/src"),
+      },
+      {
         find: "@statewalker/vcs-store-kv",
         replacement: path.resolve(rootDir, "packages/vcs-store-kv/src"),
       },

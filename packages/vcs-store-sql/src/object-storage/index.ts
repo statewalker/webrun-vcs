@@ -18,6 +18,7 @@ import {
   type Tags,
   type Trees,
 } from "@statewalker/vcs-core";
+import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import { SqlRawStore } from "../binary-storage/sql-raw-store.js";
 import type { DatabaseClient } from "../database-client.js";
 
@@ -48,6 +49,8 @@ export interface CreateSqlObjectStoresOptions {
   db: DatabaseClient;
   /** Table name for raw objects (default: "raw_objects") */
   tableName?: string;
+  /** The repository's object format: ids are SHA-256 for `SHA256_OBJECT_FORMAT` (default SHA-1) */
+  objectFormat?: ObjectFormat;
 }
 
 /**
@@ -71,11 +74,14 @@ export interface CreateSqlObjectStoresOptions {
  * ```
  */
 export function createSqlObjectStores(options: CreateSqlObjectStoresOptions): SqlObjectStores {
-  const { db, tableName = "raw_objects" } = options;
+  const { db, tableName = "raw_objects", objectFormat } = options;
 
   // SqlRawStore implements RawStorage directly
   const storage = new SqlRawStore(db, tableName);
-  const objects = createGitObjects(rawStorageStaging(storage));
+  const objects = createGitObjects(
+    rawStorageStaging(storage),
+    objectFormat ? { objectFormat } : {},
+  );
 
   return {
     objects,

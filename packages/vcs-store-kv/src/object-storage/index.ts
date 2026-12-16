@@ -15,6 +15,7 @@ import {
   type GitObjects,
   rawStorageStaging,
 } from "@statewalker/vcs-core";
+import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import { KvRawStore } from "../binary-storage/index.js";
 import type { KVStore } from "../kv-store.js";
 
@@ -42,6 +43,8 @@ export interface CreateKvObjectStoresOptions {
   kv: KVStore;
   /** Optional prefix for keys (defaults to "objects:") */
   prefix?: string;
+  /** The repository's object format: ids are SHA-256 for `SHA256_OBJECT_FORMAT` (default SHA-1) */
+  objectFormat?: ObjectFormat;
 }
 
 /**
@@ -72,11 +75,14 @@ export interface CreateKvObjectStoresOptions {
  * ```
  */
 export function createKvObjectStores(options: CreateKvObjectStoresOptions): KvObjectStores {
-  const { kv, prefix = "objects:" } = options;
+  const { kv, prefix = "objects:", objectFormat } = options;
 
   // KvRawStore implements RawStorage directly
   const storage = new KvRawStore(kv, prefix);
-  const objects = createGitObjects(rawStorageStaging(storage));
+  const objects = createGitObjects(
+    rawStorageStaging(storage),
+    objectFormat ? { objectFormat } : {},
+  );
 
   return {
     objects,

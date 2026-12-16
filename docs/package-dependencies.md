@@ -32,6 +32,10 @@ graph TD
         store-kv["@statewalker/vcs-store-kv<br/>Key-value storage"]
     end
 
+    subgraph "Images"
+        images["@statewalker/vcs-images<br/>Layers and images as git commits"]
+    end
+
     subgraph "Working Tree"
         working-tree["@statewalker/vcs-working-tree<br/>Index, checkout, worktree, status"]
     end
@@ -53,6 +57,9 @@ graph TD
     workspace --> core
     workspace --> transport
     workspace --> utils
+
+    images --> core
+    images --> utils
 
     meta --> commands
     meta --> core
@@ -113,6 +120,7 @@ graph TD
 | `@statewalker/vcs-transport-lfs` | utils | `@statewalker/webrun-content-store`, `@statewalker/webrun-http-streams` |
 | `@statewalker/vcs-transport-xet` | transport-lfs | `@noble/hashes`, `@statewalker/webrun-content-store`, `@statewalker/webrun-content-transfer`, `@statewalker/webrun-streams`, `@statewalker/webrun-http-streams` |
 | `@statewalker/vcs-transport-httpeers` | core, transport, transport-lfs, utils | `@statewalker/httpeers-access`, `@statewalker/httpeers-core`, `@statewalker/webrun-streams`, `@statewalker/webrun-http-streams` |
+| `@statewalker/vcs-images` | core, utils | `@statewalker/webrun-files-composite` |
 | `@statewalker/vcs-store-files` | core, working-tree, utils | |
 | `@statewalker/vcs-store-mem` | core, working-tree, utils | |
 | `@statewalker/vcs-store-sql` | core, working-tree, utils | peer: `sql.js` |
