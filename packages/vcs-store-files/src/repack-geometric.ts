@@ -541,9 +541,9 @@ export async function geometricRepack(options: RepackOptions): Promise<RepackRes
       packs,
       reuseObjects: options.reuseObjects ?? true,
       reuseDeltas: options.reuseDeltas ?? true,
-      deltaSearch: packDeltaSearch(settings, options.deltaSearch),
-      ...(options.bigFileThreshold !== undefined
-        ? { bigFileThreshold: options.bigFileThreshold }
+      deltaSearch: packDeltaSearch(settings, options.deltaSearch, options.memory),
+      ...((options.bigFileThreshold ?? options.memory?.bigFileThreshold) !== undefined
+        ? { bigFileThreshold: options.bigFileThreshold ?? options.memory?.bigFileThreshold }
         : {}),
       ...(settings.compression !== undefined ? { compression: settings.compression } : {}),
     };

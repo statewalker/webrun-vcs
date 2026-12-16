@@ -45,6 +45,7 @@ export { DEFAULT_BIG_FILE_THRESHOLD };
 import { type GitObject, type GitObjects, objectFormatOf } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
 import { MissingObjectError } from "./list-objects.js";
+import type { MemoryProfile, PackMemoryStats } from "./memory-profile.js";
 import type { PackedEntry, PackedEntryKind } from "./pack-file.js";
 
 /** What `writePack` reads objects from. */
@@ -142,6 +143,13 @@ export interface WritePackOptions {
   haves?: Iterable<PackObjectRef>;
   /** Blobs larger than this are written whole, never searched (git's core.bigFileThreshold). Default 50 MiB. */
   bigFileThreshold?: number;
+  /**
+   * Limits for small hosts (`MemoryProfile`): `deltaWindow` and `deltaCache` for the delta
+   * search, `bigFileThreshold`; each used where the option of its own is not given.
+   */
+  memory?: MemoryProfile;
+  /** Filled with the delta search's peaks (window, delta cache) once it ends. */
+  memoryStats?: PackMemoryStats;
   /** Delta islands: reused and searched deltas stay within them, core objects first. */
   islands?: DeltaIslandRules;
   /** Called after each entry is written (for an idx: offsets and CRC-32). */
@@ -385,9 +393,8 @@ async function planPack(
       : streamed(once(d));
   const compressObject = (o: GitObject, id: ObjectId): AsyncIterable<Uint8Array> =>
     o.size <= SYNC_DEFLATE_LIMIT ? syncDeflated(o, id, level ?? -1) : streamed(sized(o, id));
-  const bigFileThreshold = options.bigFileThreshold ?? DEFAULT_BIG_FILE_THRESHOLD;
-  const search =
-    options.deltaSearch === true ? {} : options.deltaSearch ? options.deltaSearch : undefined;
+  const bigFileThreshold = bigFileThresholdOf(options);
+  const search = deltaSearchOf(options);
   const onEntry = options.onEntry;
   const islands = options.islands;
 
@@ -466,7 +473,8 @@ async function planPack(
       format.rawLength,
       islands,
       options.progress,
-      options.bigFileThreshold,
+      options.bigFileThreshold ?? options.memory?.bigFileThreshold,
+      options.memoryStats,
     );
   }
 
@@ -553,7 +561,7 @@ export async function* writePackSplit(
   const limit = options.maxPackSize;
   const { format, ofsDelta, compressBytes, compressObject, search, order, writeOrder } =
     await planPack(objects, ids, options);
-  const bigFileThreshold = options.bigFileThreshold ?? DEFAULT_BIG_FILE_THRESHOLD;
+  const bigFileThreshold = bigFileThresholdOf(options);
   const hashSize = format.rawLength;
   const spool = options.spool;
   /** the part each object went to */
@@ -928,6 +936,23 @@ interface WindowEntry {
   delta?: Uint8Array;
 }
 
+/** `bigFileThreshold`, else the memory profile's, else the default. */
+function bigFileThresholdOf(options: WritePackOptions): number {
+  return options.bigFileThreshold ?? options.memory?.bigFileThreshold ?? DEFAULT_BIG_FILE_THRESHOLD;
+}
+
+/** The delta search: off, or its options over the memory profile's window and delta cache. */
+function deltaSearchOf(options: WritePackOptions): DeltaSearchOptions | undefined {
+  const given = options.deltaSearch;
+  if (!given) return undefined;
+  const memory = options.memory;
+  return {
+    ...(memory?.deltaWindow !== undefined ? { windowMemory: memory.deltaWindow } : {}),
+    ...(memory?.deltaCache !== undefined ? { deltaCacheSize: memory.deltaCache } : {}),
+    ...(given === true ? {} : given),
+  };
+}
+
 /** git's default core.bigFileThreshold, the limit of pack-objects' delta candidates. */
 const GIT_BIG_FILE_THRESHOLD = 512 * 2 ** 20;
 
@@ -967,6 +992,7 @@ async function searchDeltas(
   progress?: ProgressMonitor,
   /** the core.bigFileThreshold git's count follows (git's default when none is given) */
   progressBigFileThreshold?: number,
+  stats?: PackMemoryStats,
 ) {
   const windowSize = o.window ?? 10;
   const depth = o.depth ?? 50;
@@ -974,7 +1000,16 @@ async function searchDeltas(
   const gitBigFileThreshold = progressBigFileThreshold ?? GIT_BIG_FILE_THRESHOLD;
   const windowMemory = o.windowMemory ?? 256 * 2 ** 20;
   const coder = coderOf(o);
-  let cacheLeft = o.deltaCacheSize ?? 16 * 2 ** 20;
+  const deltaCacheSize = o.deltaCacheSize ?? 16 * 2 ** 20;
+  let cacheLeft = deltaCacheSize;
+  let peakHeld = 0;
+  const noteHeld = () => {
+    if (held > peakHeld) peakHeld = held;
+  };
+  if (stats) {
+    stats.windowPeakBytes = 0;
+    stats.deltaCachePeakBytes = 0;
+  }
   if (windowSize <= 0 || depth <= 0) return;
 
   // haves only as bases for objects of the same type and name (git's preferred bases by path)
@@ -1036,6 +1071,7 @@ async function searchDeltas(
       w.data = await load(objects, w.p.id);
       w.bytes += w.data.length;
       held += w.data.length;
+      noteHeld();
     }
     return w.data;
   };
@@ -1064,6 +1100,7 @@ async function searchDeltas(
       const extra = coder.indexBytes(src.index);
       src.bytes += extra;
       held += extra;
+      noteHeld();
     }
     const d = coder.encode(src.index, data, maxSize);
     if (!d) return 0;
@@ -1133,6 +1170,11 @@ async function searchDeltas(
   }
   if (unsearched > 0) compressing.tick(unsearched);
   compressing.stop();
+  if (stats) {
+    stats.windowPeakBytes = peakHeld;
+    // computed deltas stay until written: what the cache gave out is its peak
+    stats.deltaCachePeakBytes = deltaCacheSize - cacheLeft;
+  }
 }
 
 async function* once(d: Uint8Array): AsyncGenerator<Uint8Array> {

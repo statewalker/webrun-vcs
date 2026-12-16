@@ -18,9 +18,11 @@ import type {
   History,
   ListedObject,
   ListObjectsSource,
+  MemoryProfile,
   ObjectId,
   Pack,
   PackBitmapWriteOptions,
+  PackMemoryStats,
   PackSet,
   PseudoMergeRef,
   Refs,
@@ -91,6 +93,17 @@ export interface RepackTarget {
   objects: GitObjects;
   /** The installed packs: the new pack is installed here, replaced ones are removed. */
   packs: PackSet;
+  /**
+   * Limits for small hosts (`MemoryProfile`, the backend's own when the target is a backend):
+   * the delta window and delta cache (capping `pack.windowMemory`/`pack.deltaCacheSize`) and
+   * `bigFileThreshold` of the packs written; options given explicitly win.
+   */
+  memory?: MemoryProfile;
+  /**
+   * Filled with the delta search's peaks (`PackMemoryStats`) of the pack written (the main
+   * pack; a split or cruft pack's search reports into it too, the last one winning).
+   */
+  memoryStats?: PackMemoryStats;
   /** The loose objects. */
   looseStorage: FileRawStorage;
   /** The FilesApi the repository lives in (reflogs, index, `.keep` files). */
@@ -873,8 +886,9 @@ export async function repackListed(
     packs,
     reuseObjects: options.reuseObjects ?? true,
     reuseDeltas: options.reuseDeltas ?? true,
-    deltaSearch: packDeltaSearch(settings, options.deltaSearch),
-    bigFileThreshold: options.bigFileThreshold,
+    deltaSearch: packDeltaSearch(settings, options.deltaSearch, options.memory),
+    bigFileThreshold: options.bigFileThreshold ?? options.memory?.bigFileThreshold,
+    ...(options.memoryStats ? { memoryStats: options.memoryStats } : {}),
     ...(settings.compression !== undefined ? { compression: settings.compression } : {}),
     ...(islands ? { islands } : {}),
   };

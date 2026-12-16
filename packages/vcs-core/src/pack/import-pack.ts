@@ -136,7 +136,7 @@ export async function importPack(
     return { ...result, quarantined: false };
   }
   const unpackLimit = options.unpackLimit ?? DEFAULT_UNPACK_LIMIT;
-  const maxObjectSize = options.maxObjectSize ?? 2 ** 30;
+  const maxObjectSize = options.maxObjectSize ?? options.memory?.maxObjectSize ?? 2 ** 30;
   const it = pack[Symbol.asyncIterator]();
   const head: Uint8Array[] = [];
   let seen = 0;
@@ -200,6 +200,7 @@ async function importStream(
       externalBase,
       maxObjectSize,
       baseCacheBytes: options.baseCacheBytes,
+      ...(options.memory ? { memory: options.memory } : {}),
       ...(options.onObject ? { onObject: options.onObject } : {}),
       ...(options.onContent ? { onContent: options.onContent } : {}),
       ...(options.progress ? { progress: options.progress } : {}),
