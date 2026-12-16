@@ -1,5 +1,22 @@
 # @statewalker/vcs-working-tree
 
+## 0.20.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-utils crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [44de5aa]
+- Updated dependencies [2cd07f9]
+- Updated dependencies [da81b72]
+  - @statewalker/vcs-core@0.19.0
+  - @statewalker/vcs-utils@0.15.0
+
 ## 0.19.0
 
 ### Minor Changes

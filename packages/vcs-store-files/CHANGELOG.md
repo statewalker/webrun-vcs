@@ -1,5 +1,22 @@
 # @statewalker/vcs-store-files
 
+## 0.20.0
+
+### Minor Changes
+
+- 44de5aa: A memory profile for small hosts (statewalker/webrun-vcs#954). `MemoryProfile` bounds the pack set's delta-base cache, the delta search window and delta cache of `writePack`, index-pack's resolved-base cache and delta stash, `bigFileThreshold` and the largest object held whole; `SMALL_HOST_MEMORY_PROFILE` is the preset for 128 MB hosts (16 MiB caches and window, blobs over 1 MiB never delta-searched). `openPack`, `openPackSet`, `writePack`, `writePackSplit`, `installPack`, `importPack`, `unpackObjects`, `exportPack`/`importPack` of the serialization API, `createGitFilesBackend`, `repack` and `gc` take it as `memory`; an explicit option wins and the repository's config applies only where it is lower. With `keepOversizedBase: false` the delta-base cache drops a base larger than its limit instead of keeping it. `writePack` and `installPack` report their peaks through `memoryStats`, and a pack set exposes its `baseCache`. Without a profile nothing changes.
+
+### Patch Changes
+
+- da81b72: A reusable spill buffer (`@statewalker/vcs-utils/files`): `spill(content, { files, dir })` and the push-based `createSpill` keep content up to `memoryLimit` (1 MiB) in memory and write longer content, whole, to a temporary file of the given FilesApi, then offer its `size`, a re-readable `read(range?)`, `moveTo(path)` (a `move` of the temporary, no byte copied) and `dispose()`; `sweepSpills` removes the temporaries a host evicted mid-write left behind. `GitObjects.putUnsized`, the files staging store's `spool` and `writePackSplit`'s spool now use it, with unchanged behaviour.
+- Updated dependencies
+- Updated dependencies [44de5aa]
+- Updated dependencies [2cd07f9]
+- Updated dependencies [da81b72]
+  - @statewalker/vcs-working-tree@0.20.0
+  - @statewalker/vcs-core@0.19.0
+  - @statewalker/vcs-utils@0.15.0
+
 ## 0.19.0
 
 ### Minor Changes
