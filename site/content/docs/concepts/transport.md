@@ -98,7 +98,9 @@ const refStore = createTransportRefStore(history.refs);
 Failures differ by layer: HTTP operations throw with git's words (`fatal: repository '<url>/' not
 found` for a 404, an `AuthenticationError` for 401/403); duplex operations (`fetchOverDuplex`,
 `pushOverDuplex`) return `{ success: false, error }` instead of throwing. From a browser, an
-HTTP server must allow CORS.
+HTTP server must allow CORS; most git servers (GitHub, GitLab) do not, and a page reaches them
+through a [same-origin front](/docs/packages/vcs-transport/transports/#browsers-and-servers-without-cors)
+(`createGitHttpPassThrough`).
 
 ## The same protocol over any transport
 

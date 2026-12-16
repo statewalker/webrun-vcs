@@ -375,6 +375,74 @@ A server that relies on `uploadpack.allowAnySHA1InWant` staying off without hidi
 unreachable object a client must not fetch by id) turns the dumb protocol off with
 `getAnyFile: false`: its object files hand out every object the repository holds.
 
+### Browsers and servers without CORS
+
+```typescript
+// a Service Worker of the page's own origin (or a Worker, Deno.serve, Bun.serve, an edge host)
+import { createGitHttpPassThrough } from "@statewalker/vcs-transport";
+
+const handleGit = createGitHttpPassThrough({
+  prefix: "/git/",
+  upstreams: { github: "https://github.com/", work: "https://git.example.com/team/" },
+});
+
+self.addEventListener("fetch", (event) => {
+  if (new URL(event.request.url).pathname.startsWith("/git/")) {
+    event.respondWith(handleGit(event.request));
+  }
+});
+```
+
+```typescript
+// the page clones through its own origin
+await git.clone().setURI(`${location.origin}/git/github/owner/repo.git`).call();
+// https://app.example.com/git/github/owner/repo.git/info/refs?service=git-upload-pack
+//   → https://github.com/owner/repo.git/info/refs?service=git-upload-pack
+```
+
+A page can only read the answer of a cross-origin request when the server allows it (CORS), and
+every smart-HTTP request needs a preflight first: `Git-Protocol` is not a CORS-safelisted header,
+and neither are git's `Content-Type` values (`application/x-git-upload-pack-request`). GitHub,
+GitLab, `git http-backend` behind a plain web server and many other git servers answer no
+preflight, so the browser refuses every request to them before git's protocol starts. The page
+can always reach its own origin, so the supported way is a **same-origin front** that forwards
+git's requests: `createGitHttpPassThrough` is one, written with Web APIs only (`Request`,
+`Response`, `fetch`), or a reverse proxy of your web server does the same job.
+
+What a front must pass, and what `createGitHttpPassThrough` passes:
+
+- the four smart-HTTP requests and nothing else: `GET <repo>/info/refs?service=git-upload-pack`
+  or `?service=git-receive-pack`, `POST <repo>/git-upload-pack`, `POST <repo>/git-receive-pack`
+  (the dumb protocol's file requests, LFS and anything else answer 404 or 403);
+- the request headers `Git-Protocol` (protocol v2 is asked for there: drop it and the server
+  falls back to v0), `Content-Type`, `Content-Encoding` (large upload-pack requests are gzipped),
+  `Accept`, `Authorization` and `User-Agent`;
+- the bodies unchanged, both ways: a front must not rewrite, re-encode or buffer-and-transform
+  pkt-lines or packs. Request bodies are read whole before forwarding unless
+  `streamRequestBodies: true` (a Service Worker's `fetch` streams an upload only over HTTP/2);
+- the answer's status, `Content-Type`, the caching headers, `WWW-Authenticate` (the client's
+  credential prompt and Digest answers need the 401 challenge) and `Retry-After`; never
+  `Set-Cookie`. `fetch` hands over the answer decoded, so `Content-Encoding` is not passed on.
+
+It is **not an open proxy**: the only targets are the `upstreams` named at creation, and the
+request names one by its key, never by a URL. Every segment of the repository path must be a
+plain name once decoded (no `..`, no encoded `/` or `\`), so a base with a path
+(`https://git.example.com/team/`) allows only the repositories below it. A redirect from an
+upstream is followed only to another allowed upstream, rewritten to the front's path; any other
+answers 502.
+
+Credentials: the front sees every credential the page sends (`Authorization`), so it must run
+where the page's users trust it, over HTTPS, without logging headers. It forwards no cookies:
+the front's own session cookie never reaches an upstream, and an upstream cannot set one on the
+front's origin. Keep the upstream list to the hosts the page needs, so a user's token for one
+server is never sent to another.
+
+A front on another origin than the page (an edge Worker under its own host name) is itself a
+cross-origin server: list the pages' origins in `allowOrigins` and it answers their preflights
+and marks its answers (`Access-Control-Allow-Origin`, `WWW-Authenticate` and `Retry-After`
+exposed); with no `allowOrigins` it adds no CORS header and serves same-origin pages only.
+Hosting a public CORS proxy for every git server is out of scope: name the upstreams.
+
 ## git://
 
 ```typescript
