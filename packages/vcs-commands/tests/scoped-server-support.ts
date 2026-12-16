@@ -25,13 +25,15 @@ export interface ScopedServer<T> {
 
 /**
  * Serves `handler` on loopback, in scopes. `observe` gets the (inflated) body of each
- * upload-pack POST, as latin1 text, with the bucket of the scope it came through. Requests
+ * upload-pack POST, as latin1 text, with the bucket of the scope it came through;
+ * `onRequest`, when given, the path (scope prefix stripped) of every request. Requests
  * outside any scope are refused (404).
  */
 export async function serveScoped<T>(
   handler: (request: Request) => Promise<Response>,
   newBucket: () => T,
   observe: (body: string, bucket: T) => void,
+  onRequest?: (path: string, bucket: T) => void,
 ): Promise<ScopedServer<T>> {
   const buckets = new Map<string, T>();
   let next = 0;
@@ -41,6 +43,7 @@ export async function serveScoped<T>(
     const bucket = m ? buckets.get(m[1] as string) : undefined;
     if (!m || bucket === undefined) return new Response("no such scope", { status: 404 });
     url.pathname = m[2] as string;
+    onRequest?.(url.pathname, bucket);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
     const raw = hasBody ? Buffer.from(await request.arrayBuffer()) : undefined;
     if (raw && request.method === "POST" && url.pathname.endsWith("/git-upload-pack")) {
@@ -79,5 +82,20 @@ export function serveCounting(
       if (text.includes("command=ls-refs")) counts.lsRefs++;
       else counts.fetch++;
     },
+  );
+}
+
+/**
+ * A scoped server recording the path of each request a scope's URL received (a static file
+ * server's downloads, as packfile URIs name them: statewalker/webrun-vcs#943).
+ */
+export function serveRecording(
+  handler: (request: Request) => Promise<Response>,
+): Promise<ScopedServer<string[]>> {
+  return serveScoped<string[]>(
+    handler,
+    () => [],
+    () => {},
+    (path, requests) => requests.push(path),
   );
 }
