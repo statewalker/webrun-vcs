@@ -58,6 +58,7 @@ async function storeDirectory(
     const below = `${relative}/${name}`;
     const kind = listed ?? (files.lstat ? await files.lstat(path) : await files.stats(path))?.kind;
     if (kind === "directory") {
+      options.check?.(below, TREE, undefined);
       const id = await storeDirectory(history, files, path, below, options);
       if (id !== undefined) entries.push({ name, mode: TREE, id });
       continue;

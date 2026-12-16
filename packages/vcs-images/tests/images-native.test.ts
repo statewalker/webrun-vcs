@@ -177,6 +177,8 @@ for (const format of ["sha1", "sha256"] as const) {
         { "/.wh.": "" },
         { "/d/.wh.y": { link: "elsewhere" } },
         { "/.wh..wh..opq": { exec: "" } },
+        { "/.wh.secret/payload": "a directory under a whiteout's name" },
+        { "/d/.wh..wh..opq/x": "x" },
       ];
       for (const files of specs) {
         const work = tempDir(dirs, "images-src-");
