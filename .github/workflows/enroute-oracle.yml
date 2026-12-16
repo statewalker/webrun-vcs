@@ -1,0 +1,98 @@
+name: Enroute oracle
+
+# Our smart-HTTP client (vcs-transport) against a real Enroute, a second server oracle beside
+# Gitea (statewalker/webrun-vcs#946): packages/vcs-testing-enroute downloads the pinned release,
+# checks it against its pin and the release's SHA256SUMS, and runs `enroute dev` (and
+# `enroute serve` with SHA-256 allowed). Weekly, by hand, and on pull requests that touch the
+# transport, what it is built on, the dependencies or the oracle. The archive is cached under a
+# key derived from src/release.ts, which pins the version and its hashes. Each test's outcome
+# against the research note's predictions (statewalker/statewalker-root#607) is written to the
+# job summary.
+on:
+  schedule:
+    - cron: "43 3 * * 2"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "packages/vcs-transport/src/**"
+      - "packages/vcs-core/src/**"
+      - "packages/vcs-utils/src/**"
+      - "packages/vcs-testing-enroute/**"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".github/workflows/enroute-oracle.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: enroute-oracle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      # A per-user cache directory: the helper refuses one others can write.
+      - name: Cache directory
+        run: echo "ENROUTE_CACHE_DIR=$HOME/.cache/webrun-vcs-enroute" >> "$GITHUB_ENV"
+
+      - name: Restore the Enroute release
+        id: enroute-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/webrun-vcs-enroute
+          key: enroute-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/vcs-testing-enroute/src/release.ts') }}
+
+      - name: Native git
+        run: git --version
+
+      # Only the oracle and the packages it depends on.
+      - name: Install
+        run: pnpm install --frozen-lockfile --filter @statewalker/vcs-testing-enroute...
+
+      - name: Build
+        run: pnpm --filter "@statewalker/vcs-testing-enroute^..." run build
+
+      - name: Typecheck
+        run: pnpm --filter @statewalker/vcs-testing-enroute run typecheck
+
+      # The outcome table goes to the job summary: what this run found, row by row.
+      - name: Oracle tests
+        run: |
+          {
+            echo "## Enroute oracle: predictions against this run"
+            echo
+            echo "Enroute $(grep -o 'ENROUTE_VERSION = "[^"]*"' packages/vcs-testing-enroute/src/release.ts | cut -d'"' -f2), $(git --version)"
+            echo
+            echo "| Feature | Predicted | Observed | Held |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ENROUTE_RESULTS="$GITHUB_STEP_SUMMARY" pnpm --filter @statewalker/vcs-testing-enroute run test:oracle
+
+      # Saved even when the tests fail, so a failing week does not download again;
+      # skipped when the key was restored (a cache entry is immutable) or nothing was fetched.
+      - name: Check for a fetched release
+        id: fetched
+        if: always() && steps.enroute-cache.outputs.cache-hit != 'true'
+        run: |
+          if ls "$ENROUTE_CACHE_DIR"/enroute-*.tar.gz >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save the Enroute release
+        if: always() && steps.fetched.outputs.present == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/webrun-vcs-enroute
+          key: ${{ steps.enroute-cache.outputs.cache-primary-key }}
