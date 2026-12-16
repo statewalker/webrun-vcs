@@ -378,19 +378,20 @@ unreachable object a client must not fetch by id) turns the dumb protocol off wi
 ### Browsers and servers without CORS
 
 ```typescript
-// a Service Worker of the page's own origin (or a Worker, Deno.serve, Bun.serve, an edge host)
+// on the server of the page's own origin: an edge Worker, Deno.serve, Bun.serve, a Node adapter
 import { createGitHttpPassThrough } from "@statewalker/vcs-transport";
 
 const handleGit = createGitHttpPassThrough({
   prefix: "/git/",
-  upstreams: { github: "https://github.com/", work: "https://git.example.com/team/" },
+  upstreams: { github: "https://github.com/" },
 });
 
-self.addEventListener("fetch", (event) => {
-  if (new URL(event.request.url).pathname.startsWith("/git/")) {
-    event.respondWith(handleGit(event.request));
-  }
-});
+export default {
+  fetch(request: Request) {
+    if (new URL(request.url).pathname.startsWith("/git/")) return handleGit(request);
+    return serveSite(request); // the page itself
+  },
+};
 ```
 
 ```typescript
@@ -409,6 +410,12 @@ can always reach its own origin, so the supported way is a **same-origin front**
 git's requests: `createGitHttpPassThrough` is one, written with Web APIs only (`Request`,
 `Response`, `fetch`), or a reverse proxy of your web server does the same job.
 
+The front runs on a server, never in the browser: a Service Worker or a Web Worker of the page
+is still the page's origin, and the browser applies CORS to its `fetch` as to the page's, so a
+pass-through there fails exactly as the page does. Serve it from the page's own host (an edge
+Worker in front of the site, a route of its Deno, Bun or Node server, or a `location` block of
+its reverse proxy).
+
 What a front must pass, and what `createGitHttpPassThrough` passes:
 
 - the four smart-HTTP requests and nothing else: `GET <repo>/info/refs?service=git-upload-pack`
@@ -419,7 +426,7 @@ What a front must pass, and what `createGitHttpPassThrough` passes:
   `Accept`, `Authorization` and `User-Agent`;
 - the bodies unchanged, both ways: a front must not rewrite, re-encode or buffer-and-transform
   pkt-lines or packs. Request bodies are read whole before forwarding unless
-  `streamRequestBodies: true` (a Service Worker's `fetch` streams an upload only over HTTP/2);
+  `streamRequestBodies: true` (not every host's `fetch` streams an upload);
 - the answer's status, `Content-Type`, the caching headers, `WWW-Authenticate` (the client's
   credential prompt and Digest answers need the 401 challenge) and `Retry-After`; never
   `Set-Cookie`. `fetch` hands over the answer decoded, so `Content-Encoding` is not passed on.
@@ -428,13 +435,18 @@ It is **not an open proxy**: the only targets are the `upstreams` named at creat
 request names one by its key, never by a URL. Every segment of the repository path must be a
 plain name once decoded (no `..`, no encoded `/` or `\`), so a base with a path
 (`https://git.example.com/team/`) allows only the repositories below it. A redirect from an
-upstream is followed only to another allowed upstream, rewritten to the front's path; any other
-answers 502.
+upstream is followed only to an allowed upstream on the same host, rewritten to the front's
+path; any other answers 502 (a redirect to another host, rewritten to the front's one origin,
+would carry the client's `Authorization` along, which a client drops across hosts).
 
 Credentials: the front sees every credential the page sends (`Authorization`), so it must run
 where the page's users trust it, over HTTPS, without logging headers. It forwards no cookies:
 the front's own session cookie never reaches an upstream, and an upstream cannot set one on the
-front's origin. Keep the upstream list to the hosts the page needs, so a user's token for one
+front's origin. Every upstream of a front shares the front's origin, and git's credential
+helpers key credentials by host (`credential.useHttpPath` is off by default), so a token
+approved for one upstream is offered to the others. Keep one upstream host per front origin
+(one host name per upstream, such as `github.git.example.com`), or give the client per-URL
+credentials (git's helpers under `credential.useHttpPath=true`), so a user's token for one
 server is never sent to another.
 
 A front on another origin than the page (an edge Worker under its own host name) is itself a

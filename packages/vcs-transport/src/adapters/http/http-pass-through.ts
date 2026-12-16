@@ -4,9 +4,10 @@
  * Every smart-HTTP request a browser makes needs a CORS preflight: `Git-Protocol` is not a
  * CORS-safelisted header, and neither are git's `Content-Type` values. GitHub, GitLab and many
  * other git servers answer no preflight, so a page cannot reach them across origins. A page can
- * reach its own origin, though: this handler runs there (a Service Worker, a Worker, a
- * Workers-style edge host, a Deno or Bun server) and forwards git's requests to the upstreams it
- * was given, and nothing else.
+ * reach its own origin, though: this handler runs there, on a server (a Workers-style edge host,
+ * a Deno or Bun server, a Node adapter, behind the site's reverse proxy), and forwards git's
+ * requests to the upstreams it was given, and nothing else. It cannot run inside the browser
+ * (a Service Worker or a Web Worker): the browser applies CORS to their `fetch` too.
  *
  * ```ts
  * const handleGit = createGitHttpPassThrough({
@@ -39,7 +40,7 @@ export interface GitHttpPassThroughOptions {
   allowOrigins?: readonly string[];
   /**
    * Forward request bodies as streams (`duplex: "half"`) instead of reading them whole first.
-   * Off by default: a Service Worker's `fetch` streams an upload only over HTTP/2 or later.
+   * Off by default: not every host's `fetch` streams an upload (browsers' only over HTTP/2).
    */
   streamRequestBodies?: boolean;
 }
@@ -157,7 +158,7 @@ export function createGitHttpPassThrough(
     if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
       // a redirect may only lead to another allowed upstream, named through the front
       const location = response.headers.get("location");
-      const front = location ? frontLocation(location, target.url, url, prefix, upstreams) : null;
+      const front = location ? frontLocation(location, target, url, prefix, upstreams) : null;
       if (response.type === "opaqueredirect" || !front) {
         await response.body?.cancel();
         return refuse(502, corsOrigin, "redirect outside the allowed upstreams");
@@ -221,7 +222,7 @@ function resolveTarget(
   url: URL,
   prefix: string,
   upstreams: Map<string, Upstream>,
-): { url: string; method: "GET" | "POST" } | number {
+): { url: string; method: "GET" | "POST"; upstream: Upstream } | number {
   if (!url.pathname.startsWith(prefix)) return 404;
   const segments = url.pathname.slice(prefix.length).split("/");
   const upstream = upstreams.get(segments[0] ?? "");
@@ -266,23 +267,29 @@ function resolveTarget(
   ) {
     return 404;
   }
-  return { url: target.href, method };
+  return { url: target.href, method, upstream };
 }
 
-/** The front's URL for a redirect target inside one of the upstreams, else null */
+/**
+ * The front's URL for a redirect target inside one of the upstreams of the redirecting
+ * upstream's origin, else null. Every upstream shares the front's origin, so a redirect to
+ * another host rewritten to the front would keep the client's `Authorization` (a client drops it
+ * only across hosts): such a redirect is refused instead.
+ */
 function frontLocation(
   location: string,
-  from: string,
+  from: { url: string; upstream: Upstream },
   front: URL,
   prefix: string,
   upstreams: Map<string, Upstream>,
 ): string | null {
   let target: URL;
   try {
-    target = new URL(location, from);
+    target = new URL(location, from.url);
   } catch {
     return null;
   }
+  if (target.origin !== from.upstream.base.origin) return null;
   for (const upstream of upstreams.values()) {
     const { base } = upstream;
     if (target.origin !== base.origin || !target.pathname.startsWith(base.pathname)) continue;

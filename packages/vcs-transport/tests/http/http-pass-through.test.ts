@@ -273,6 +273,26 @@ describe("createGitHttpPassThrough: redirects", () => {
         new Response(null, {
           status: 301,
           headers: {
+            location: "https://git.example.org/mirror/moved.git/info/refs?service=git-upload-pack",
+          },
+        }),
+    );
+    const response = await passThrough(upstream, {
+      upstreams: { hub: "https://git.example.org/", mirror: "https://git.example.org/mirror/" },
+    })(new Request(`${FRONT}/git/hub/notes.git/info/refs?service=git-upload-pack`));
+    expect(response.status).toBe(301);
+    // the first upstream listed that holds the target names it
+    expect(response.headers.get("location")).toBe(
+      `${FRONT}/git/hub/mirror/moved.git/info/refs?service=git-upload-pack`,
+    );
+  });
+
+  it("refuses a redirect to an allowed upstream of another host (credentials would follow)", async () => {
+    const upstream = recordingUpstream(
+      () =>
+        new Response(null, {
+          status: 301,
+          headers: {
             location:
               "https://other.example.net/teams/core/moved.git/info/refs?service=git-upload-pack",
           },
@@ -281,10 +301,8 @@ describe("createGitHttpPassThrough: redirects", () => {
     const response = await passThrough(upstream)(
       new Request(`${FRONT}/git/hub/notes.git/info/refs?service=git-upload-pack`),
     );
-    expect(response.status).toBe(301);
-    expect(response.headers.get("location")).toBe(
-      `${FRONT}/git/team/moved.git/info/refs?service=git-upload-pack`,
-    );
+    expect(response.status).toBe(502);
+    expect(response.headers.get("location")).toBeNull();
   });
 
   it("refuses a redirect leaving the allowed upstreams", async () => {
