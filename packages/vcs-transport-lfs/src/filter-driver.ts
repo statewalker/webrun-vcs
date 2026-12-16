@@ -19,6 +19,15 @@ export interface LfsFilterContext {
 export interface LfsFilterDriver {
   clean(content: Uint8Array, context: LfsFilterContext): Promise<Uint8Array>;
   smudge(content: Uint8Array, context: LfsFilterContext): Promise<Uint8Array>;
+  /**
+   * The smudge of a pointer whose object the store holds, as the object's stream and size
+   * (`FilterDriver.smudgeStream`): the object is never held whole. Undefined for anything
+   * else (not a pointer, an empty or missing object), which {@link smudge} handles.
+   */
+  smudgeStream(
+    content: Uint8Array,
+    context: LfsFilterContext,
+  ): Promise<{ size: number; stream: AsyncIterable<Uint8Array> } | undefined>;
   /** `git lfs install` sets `filter.lfs.required=true` */
   required: boolean;
 }
@@ -89,6 +98,13 @@ export function createLfsFilterDriver(
       const result = await store.put(bytes, { oid: pointer.oid, size: pointer.size });
       if (!result.ok) throw new Error(`git-lfs smudge: ${result.reason}`);
       return bytes;
+    },
+    async smudgeStream(content) {
+      const pointer = parseLfsPointer(content);
+      if (!pointer || pointer.size === 0) return undefined;
+      const size = await store.size(pointer.oid);
+      if (size === undefined) return undefined;
+      return { size, stream: chunksOf(store.read(pointer.oid)) };
     },
   };
 }

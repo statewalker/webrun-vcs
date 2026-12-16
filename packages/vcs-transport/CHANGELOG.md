@@ -1,5 +1,41 @@
 # @statewalker/vcs-transport
 
+## 0.21.0
+
+### Minor Changes
+
+- db62012: **vcs-transport:** `createGitHttpPassThrough` is a same-origin front for git smart-HTTP servers that send no CORS headers (GitHub, GitLab, `git http-backend`): a `(request: Request) => Promise<Response>` for the page's own server (an edge Worker, Deno, Bun or a Node adapter; not a Service Worker, whose `fetch` is CORS-bound) that forwards only git's four smart-HTTP requests to an explicit list of upstreams, with `Git-Protocol`, `Content-Type`, `Content-Encoding` and `Authorization`, never cookies, and refuses every other target (no open proxy) and every redirect to another host. `allowOrigins` lets a front on another origin answer CORS preflights. The transports guide explains the recipe (statewalker/webrun-vcs#949).
+
+## 0.20.1
+
+### Patch Changes
+
+- 8738b0e: README: document the batch-11 features (repository events with ref updates and index paths, streaming smudge and archives, `pushToDeployWorkingCopy`/`updateWorktree`, `Git.init()`'s config on a FilesApi, ref batch id width, gc speed-ups, the vcs-meta API and commands) (statewalker/webrun-vcs#915).
+- 4b69216: README: document the 0.18/0.20 features (`diffTrees`, `editTree`, `Blobs.read` ranges, `createOverlayTreeFilesApi`, bulk check-in, `needsAutoGc`/`maybeAutoGc`, SQL small-blob compression and `compact()`, `KvGcStrategy`, incremental staging, LFS `put` without an oid, `git init`'s SHA-256 default under `breakingChanges`) and fix examples that no longer matched the code (statewalker/webrun-vcs#915).
+- Updated dependencies [8738b0e]
+- Updated dependencies [4b69216]
+- Updated dependencies [3637657]
+- Updated dependencies [83b2718]
+  - @statewalker/vcs-core@0.18.1
+  - @statewalker/vcs-utils@0.14.1
+
+## 0.20.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: README.md
+  - @statewalker/vcs-core crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [ee7d97d]
+- Updated dependencies [4fd6294]
+- Updated dependencies [7a506f2]
+- Updated dependencies [89fce3f]
+  - @statewalker/vcs-core@0.18.0
+
 ## 0.19.0
 
 ### Minor Changes

@@ -12,6 +12,7 @@ import {
   createGitFilesHistoryFromFiles,
   createWorkingCopyConfig,
   FileStagingStore,
+  type GitWorkingCopyConfig,
   HostPaths,
   hostPathOf,
   hostRootOf,
@@ -31,6 +32,7 @@ import {
   type ObjectFormat,
   objectFormatByName,
   SHA1_OBJECT_FORMAT,
+  SHA256_OBJECT_FORMAT,
 } from "@statewalker/vcs-utils";
 import {
   adjustSharedPerm,
@@ -110,7 +112,10 @@ export class InitCommand {
   private worktreeEnabled = false;
   private worktreeStore?: Worktree;
   private environment?: GitHostEnvironment;
-  /** `--object-format`; undefined: `$GIT_DEFAULT_HASH`, `init.defaultObjectFormat`, else sha1 */
+  /**
+   * `--object-format`; undefined: `$GIT_DEFAULT_HASH`, `init.defaultObjectFormat`, else sha1
+   * (sha256 with `breakingChanges`)
+   */
   private objectFormatName?: string;
   /** `--ref-format`; undefined: git's default (see {@link defaultRefFormat}) */
   private refFormat?: string;
@@ -215,7 +220,8 @@ export class InitCommand {
    * Set the object format of the new repository (`git init --object-format=<format>`):
    * `sha1` (git's default) or `sha256`. Without it, `$GIT_DEFAULT_HASH`
    * (`GitHostEnvironment.defaultHash`), then `init.defaultObjectFormat` from the system or
-   * global configuration (or `git -c`), else SHA-1. A name git does not know fails the call
+   * global configuration (or `git -c`), else SHA-1 (SHA-256 with
+   * `GitHostEnvironment.breakingChanges`, git 3.0). A name git does not know fails the call
    * (`UnknownHashAlgorithmError`), and so does re-initialising an existing repository with
    * another format (`ReinitializeHashError`); an existing repository keeps its own otherwise.
    *
@@ -453,6 +459,9 @@ export class InitCommand {
     // one it stays in memory.
     let history: History;
     let staging: Staging;
+    // the repository's configuration on files (`<gitDir>/config`), read and written as the
+    // files backend's working copy does it; none in memory
+    let repositoryConfig: GitWorkingCopyConfig | undefined;
     let resultGitDir = gitDir;
     // re-init from a linked worktree: its administrative directory (the common one gets
     // the templates, config, objects and refs)
@@ -629,6 +638,18 @@ export class InitCommand {
         });
       history = await open(fresh);
       await history.initialize();
+      // what commands configure (a clone's remote, `git remote add`, `git config`) goes to
+      // the file, so a reopened repository and native git see it (statewalker/webrun-vcs#866)
+      repositoryConfig = await createWorkingCopyConfig(
+        configFilesApiOf(sharedFiles),
+        dir,
+        undefined,
+        {
+          // `includeIf "gitdir:"` matches the host path, as the files backend's config does
+          gitDirPath: await this.hostPath(repoFiles, dir),
+          ...(this.environment ? { environment: this.environment } : {}),
+        },
+      );
       // files_ref_store_create_on_disk: refs (adjusted even when it exists), refs/heads and
       // refs/tags made where missing
       if (!fresh && (await readRepositoryFormat(repoFiles, dir)).refStorage === "files") {
@@ -731,9 +752,10 @@ export class InitCommand {
       staging: staging as unknown as Staging,
       worktree: worktree as unknown as Worktree,
       stash: {} as never, // Stash not available for newly init'd repos
-      // Config not set for newly init'd repos; the host's environment, when given, is read
-      // from it by the commands (identities, dates)
-      config: (this.environment ? { environment: this.environment } : {}) as never,
+      // The repository's file over a FilesApi; in memory a plain bag, the host's environment,
+      // when given, read from it by the commands (identities, dates)
+      config: (repositoryConfig ??
+        (this.environment ? { environment: this.environment } : {})) as never,
       checkout,
       async getHead() {
         const ref = await history.refs.resolve("HEAD");
@@ -1030,7 +1052,9 @@ export class InitCommand {
   /**
    * The format of a new repository without `--object-format` (validate_hash_algorithm):
    * `$GIT_DEFAULT_HASH` (an unknown name dies), else `init.defaultObjectFormat` (git 2.45+;
-   * an unknown name warns and is ignored), else SHA-1.
+   * an unknown name warns and is ignored), else git's `GIT_HASH_DEFAULT`: SHA-1, or SHA-256
+   * with `GitHostEnvironment.breakingChanges` (git master 02a08d785a, "setup: fix hash
+   * algorithm detection").
    */
   private async defaultObjectFormat(warnings: string[]): Promise<ObjectFormat> {
     const env = this.environment?.defaultHash;
@@ -1044,7 +1068,7 @@ export class InitCommand {
       if (found) return found;
       warnings.push(`warning: unknown hash algorithm '${configured.value}'`);
     }
-    return SHA1_OBJECT_FORMAT;
+    return this.environment?.breakingChanges ? SHA256_OBJECT_FORMAT : SHA1_OBJECT_FORMAT;
   }
 
   /**

@@ -54,7 +54,10 @@ const { history } = await createGitFilesBackend({ files, gitDir: ".git", create:
 
 Every backend applies [ref batches](/docs/concepts/branches-and-merging/#ref-updates-are-atomic-and-logged) atomically,
 and every one computes git's ids, so objects move between them, and over [the
-transport](/docs/concepts/transport/), without changing ids. SHA-1 is the default; `vcs-store-files`
+transport](/docs/concepts/transport/), without changing ids. Every staging store (the index) tells
+its writes with the paths they changed (`Staging.addWriteListener`), so a working copy's
+`index-changed` events, like its `refs-changed` events with each ref's old and new id, work over
+any backend (see the [vcs-working-tree reference](/docs/packages/vcs-working-tree/)). SHA-1 is the default; `vcs-store-files`
 and the memory history also hold SHA-256 repositories, the SQL and KV stores SHA-1 only.
 
 ## Files go through a FilesApi
@@ -86,7 +89,10 @@ it reads what `git init`, `git commit`, `git pack-refs` and `git repack` produce
 [packs](/docs/concepts/object-model/#packs-hold-many-objects-some-as-deltas) first, then loose objects, as git does. Objects a
 command creates are written loose, a received pack is kept or exploded as git's `unpackLimit`
 decides, and `repack()` and `gc()` pack them as git does (with `.rev` files, bitmaps,
-multi-pack-indexes and commit-graphs). Ref updates take git's `.lock` files and rename, and reftable
+multi-pack-indexes and commit-graphs). Code that writes many objects at once can write them as one
+pack instead (`beginBulkCheckIn`), and code that writes through a `History` alone can run git's
+`gc --auto` when git would (`maybeAutoGc`); see the
+[vcs-store-files reference](/docs/packages/vcs-store-files/). Ref updates take git's `.lock` files and rename, and reftable
 repositories (`git init --ref-format=reftable`) are read and written as git's reftable backend
 writes them, so this code and native git can share one repository.
 

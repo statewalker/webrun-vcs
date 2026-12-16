@@ -27,7 +27,7 @@ No peer dependencies. Runs anywhere modern JavaScript runs (browser, Node, worke
 | Export | What it is |
 | --- | --- |
 | `createMemoryObjectStores(options?)` | `{ objects, blobs, trees, commits, tags }` with **Git-compatible SHA-1 ids**, backed by a `MemoryRawStorage`. Pass `{ storage }` to reuse an existing one. |
-| `MemoryStagingStore` | In-memory `Staging` (the index): entries, conflict stages, builder/editor, `readTree`/`writeTree`. |
+| `MemoryStagingStore` | In-memory `Staging` (the index): entries, conflict stages, builder/editor, `readTree`/`writeTree`; `addWriteListener` tells each `write()` with the paths it changed (`IndexWrite`), which a working copy's `index-changed` events use. |
 | `MemoryRefs` | In-memory `Refs` (re-exported from `@statewalker/vcs-core`). |
 | `MemoryRawStorage` | In-memory `RawStorage` key/bytes map (re-exported from `@statewalker/vcs-core`). |
 | `MemBinStore`, `createMemBinStore()` | `BinStore` combining a `MemoryRawStorage` and a `MemDeltaStore`. |
@@ -144,6 +144,11 @@ Tree entries are sorted in Git canonical order (directories compare as `name/`) 
 `MemoryStagingStore` keeps entries in one array sorted by `(path, stage)` and looks them up by
 binary search. `read()`, `write()` and `isOutdated()` exist for interface compatibility; nothing
 is persisted.
+
+`writeTree` keeps an in-memory cache-tree (`StagingTreeCache` from `@statewalker/vcs-working-tree`)
+and after an edit stores only the trees on the edited paths, reusing the others. `readTree(trees,
+treeId, { keepExisting: true })` lays the tree over the staged entries as `git read-tree T1 T2`
+does: an entry of the tree replaces the staged entry of the same path and stage, the rest stay.
 
 ### What breaks
 

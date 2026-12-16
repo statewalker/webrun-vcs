@@ -1,0 +1,84 @@
+name: git-meta oracle
+
+# Compatibility of @statewalker/vcs-meta with git-meta's reference CLI
+# (https://github.com/git-meta/git-meta): the CLI is built from a pinned commit and exported
+# as $GIT_META; packages/vcs-meta/tests/reference-cli-compat.test.ts, which skips without it
+# in the main CI, then writes with one side and reads with the other through a shared remote.
+# The build is cached under the pinned commit; moving the pin rebuilds it.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "packages/vcs-meta/**"
+      - ".github/workflows/git-meta-oracle.yml"
+  push:
+    branches: [main]
+    paths:
+      - "packages/vcs-meta/**"
+      - ".github/workflows/git-meta-oracle.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: git-meta-oracle-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # git-meta's main at the time the package followed it (git-meta-lib's behaviour, README)
+  GIT_META_REV: 4cdd98c801fce9fbeefab065fe2cd283004e6f36
+
+jobs:
+  git-meta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Restore the git-meta build
+        id: git-meta-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/git-meta
+          key: git-meta-${{ runner.os }}-${{ runner.arch }}-${{ env.GIT_META_REV }}
+
+      - name: Build git-meta
+        if: steps.git-meta-cache.outputs.cache-hit != 'true'
+        # rust-toolchain.toml pins the toolchain; rustup installs it on first use
+        run: |
+          git init -q "$RUNNER_TEMP/git-meta"
+          git -C "$RUNNER_TEMP/git-meta" fetch -q --depth 1 https://github.com/git-meta/git-meta "$GIT_META_REV"
+          git -C "$RUNNER_TEMP/git-meta" checkout -q FETCH_HEAD
+          (cd "$RUNNER_TEMP/git-meta" && cargo build --release --locked -p git-meta-cli)
+          mkdir -p "$HOME/git-meta/bin"
+          cp "$RUNNER_TEMP/git-meta/target/release/git-meta" "$HOME/git-meta/bin/git-meta"
+
+      - name: Save the git-meta build
+        if: steps.git-meta-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/git-meta
+          key: ${{ steps.git-meta-cache.outputs.cache-primary-key }}
+
+      - name: The oracle
+        run: |
+          echo "GIT_META=$HOME/git-meta/bin/git-meta" >> "$GITHUB_ENV"
+          "$HOME/git-meta/bin/git-meta" --version
+          git --version
+
+      - name: Install
+        run: pnpm install --frozen-lockfile --filter @statewalker/vcs-meta...
+
+      - name: Build
+        run: pnpm --filter "@statewalker/vcs-meta^..." run build
+
+      - name: Reference CLI twins
+        working-directory: packages/vcs-meta
+        run: npx vitest run --reporter=verbose tests/reference-cli-compat.test.ts

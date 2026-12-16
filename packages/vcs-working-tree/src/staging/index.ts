@@ -15,6 +15,10 @@ export * from "./index-extensions.js";
 export * from "./index-file.js";
 // Index format (DIRC parsing/serialization)
 export * from "./index-format.js";
+// Write listeners: the paths each write changed
+export * from "./index-write-listeners.js";
+// In-memory cache-tree of the database staging stores
+export * from "./read-tree-overlay.js";
 // Sparse index (sdir): expanded on read, collapsed on write
 export * from "./sparse-index.js";
 // Split index (link): shared index merged on read, split on write
@@ -22,7 +26,6 @@ export * from "./split-index.js";
 // Staging interface
 export * from "./staging.js";
 export * from "./staging-edits.js";
-// In-memory cache-tree of the database staging stores
 export * from "./staging-tree-cache.js";
 // Index refresh: fresh stats, compare-and-set
 export * from "./stat-refresh.js";

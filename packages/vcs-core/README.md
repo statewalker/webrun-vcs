@@ -26,7 +26,7 @@ pnpm add @statewalker/vcs-core
 | Import path | Contents |
 |-------------|----------|
 | `@statewalker/vcs-core` | Everything from `history`, `storage` and `backend`, plus `createVcsCore`, GC (`GcOrchestrator`, `MemoryGcStrategy`), `FileMode`, `ObjectId`, `PersonIdent` and the file helpers re-exported from `@statewalker/vcs-utils/files` |
-| `@statewalker/vcs-core/history` | `History`, `HistoryWithOperations`, typed stores (`Blobs`, `Trees`, `Commits`, `Tags`, `Refs`), factories (`createMemoryHistory`, `createMemoryHistoryWithOperations`, `createGitFilesHistory`, `createHistoryFromStores`, `createHistoryFromComponents`), object/commit/tree/tag formats, ref constants (`HEAD`, `R_HEADS`, ...) |
+| `@statewalker/vcs-core/history` | `History`, `HistoryWithOperations`, typed stores (`Blobs`, `Trees`, `Commits`, `Tags`, `Refs`), factories (`createMemoryHistory`, `createMemoryHistoryWithOperations`, `createGitFilesHistory`, `createHistoryFromStores`, `createHistoryFromComponents`), tree helpers (`diffTrees`, `editTree`, `readBlobRange`), tree views (`createTreeFilesApi`, `createOverlayTreeFilesApi`), object/commit/tree/tag formats, ref constants (`HEAD`, `R_HEADS`, ...) |
 | `@statewalker/vcs-core/storage` | Raw storage (`MemoryRawStorage`, `CompressedRawStorage`, `ChunkedRawStorage`, ...), delta engine and strategies, webrun-storage adapters (`blobStoreToRawStorage`, `kvStoreRefs`) |
 | `@statewalker/vcs-core/backend` | Backend registry (`createHistory`, `registerHistoryBackendFactory`), `BackendCapabilities`, `StorageOperations`, pack files (`openPackSet`, `listObjects`, `writePack`, `readPackIndex`, `installPack`, `importPack`, `unpackObjects`, ...) |
 | `@statewalker/vcs-core/serialization` | `SerializationApi`, `DefaultSerializationApi`, `createSerializationApi(history)` (not in the root export) |
@@ -91,6 +91,17 @@ const readme = await history.trees.getEntry(treeId, "README.md");
 const commit = await history.commits.load(commitId); // Commit | undefined
 ```
 
+A part of a blob is read without the rest:
+
+```typescript
+import { readBlobRange } from "@statewalker/vcs-core";
+
+const part = await readBlobRange(history.blobs, blobId, { start: 4096, length: 512 });
+for await (const chunk of part ?? []) process(chunk);
+```
+
+The bytes are those `git cat-file blob <id> | dd iflag=skip_bytes,count_bytes skip=<start> count=<length>` gives, for loose objects, packed entries and deltas alike (`start` defaults to 0, `length` to the end). `Blobs.read(id, range)` does this in the stores that have it: a blob held in memory (a resolved delta, a small packed entry) is cut from that buffer, which is kept for the next range read (32 MiB at most), and a streamed blob is inflated only up to the range's end and released. `readBlobRange` uses `read` where the store has it and otherwise cuts the range from `load`. A missing blob gives `undefined`; a negative or fractional `start` or `length` throws `RangeError`.
+
 ### Browse a revision as files
 
 ```typescript
@@ -114,12 +125,78 @@ and reading a file fetches its blob through the store's lazy fetch. Every write 
 with `ReadOnlyFilesError` (`code: "EROFS"`), and a source that names no tree (a blob, a missing
 object) with `TreeSourceError`.
 
+### Write files over a tree, then commit them
+
+```typescript
+import { createOverlayTreeFilesApi } from "@statewalker/vcs-core";
+
+const files = await createOverlayTreeFilesApi(history, { tree: "refs/heads/main" });
+await files.write("/state/step.json", [new TextEncoder().encode("{}\n")]);
+await files.move("/notes.txt", "/archive/notes.txt");
+await files.remove("/tmp");
+
+const tree = await files.commit(); // the new tree id, now the overlay's base
+const next = await history.commits.store({
+  tree,
+  parents: [commitId],
+  author: me,
+  committer: me,
+  message: "Update state\n",
+});
+await history.refs.compareAndSwap("refs/heads/main", commitId, next);
+```
+
+`createOverlayTreeFilesApi(history, { tree })` is the writable twin of `createTreeFilesApi`: a
+`FilesApi` over a tree (a tree, commit, tag id or ref, resolved once; the empty tree without
+`tree`) whose writes, appends, removals, moves and copies stay in an overlay beside it. Reads
+show the overlay over the tree and read only the base trees a path reaches. `write` stores the
+content as a blob at once; an overwritten file keeps its mode, a new one is 100644. A directory
+moved or copied is only its tree id: no bytes are read. `commit()` stores the overlay through
+`editTree` (only the trees on changed paths), returns the new tree id and makes it the base
+(`baseTreeId`), giving the base back when nothing changed. No index and no worktree are involved:
+the tree is the one `git add -A && git write-tree` gives after the same operations on a
+checkout, so an empty directory (`mkdir`) is shown until the commit and then dropped. Making the
+commit object and moving the ref are left to the caller.
+
+### Compare and edit trees without a checkout
+
+```typescript
+import { diffTrees, editTree, FileMode } from "@statewalker/vcs-core";
+
+for await (const change of diffTrees(history.trees, parent.tree, commit.tree)) {
+  if (!change.old) console.log("A", change.path);
+  else if (!change.new) console.log("D", change.path);
+  else console.log("M", change.path, change.old.id, change.new.id);
+}
+
+const tree = await editTree(history.trees, commit.tree, [
+  { path: "src/a.ts", mode: FileMode.REGULAR_FILE, id: blobId },
+  { path: "docs/old.md", remove: true },
+  { path: "build", remove: true, recursive: true },
+]);
+```
+
+`diffTrees(trees, a, b, prefix?)` yields the pairs `git diff-tree -r a b` gives, in its order: a
+`TreeChange` with the `path` (under `prefix` when given) and its `old` and `new` sides
+(`{ mode, id }`, absent for an added or removed path). `a` or `b` undefined is the empty tree. The
+walk is lazy: equal subtrees are skipped by id and never read, and stopping the iteration stops
+the reads. A file and a directory of one name are two paths; gitlinks are leaves; there is no
+rename detection.
+
+`editTree(trees, base, edits)` stores `base` (undefined: the empty tree) with the edits applied
+in order, reading and storing again only the trees on the edited paths. Its trees are native
+git's for the same edits through an index (`read-tree`, `update-index --replace --index-info`,
+`write-tree`): an edit replaces whatever is on its path, a later edit wins, a removal takes only
+a non-tree entry unless it is `recursive` (`git rm -r --cached`), a directory left empty goes,
+and modes are canonical (100664 is stored as 100644). Edits that change nothing give `base`
+back.
+
 ### Walk history and refs
 
 ```typescript
 const head = await history.refs.resolve("HEAD"); // follows symbolic refs: { name, objectId, ... }
 
-for await (const id of history.commits.walkAncestry(head!.objectId, { limit: 20 })) {
+for await (const id of history.commits.walkAncestry(head?.objectId ?? [], { limit: 20 })) {
   const c = await history.commits.load(id);
   console.log(id.slice(0, 7), c?.message.split("\n")[0]);
 }
@@ -148,7 +225,7 @@ const r = await history.refs.batch([
 if (!r.ok) console.log(r.rejected); // e.g. [{ name: "refs/heads/main", reason: "mismatch" }]
 ```
 
-A batch applies every command or none. It is checked as `git update-ref --stdin` checks it: names must be `HEAD` or valid names under `refs/`, a ref may appear once, a ref and a ref below it (`refs/a`, `refs/a/b`) cannot both exist, and each `old` must match. A command naming a symbolic ref (such as `HEAD`) updates its target, unless `noDeref: true` asks to update the name itself. `rejected` tells which commands failed and why (`mismatch`, `invalid-name`, `duplicate`, `df-conflict`, `invalid-command`, `not-atomic`, `locked`, `unsupported`). Two rules go beyond git, on purpose: a detached HEAD cannot join a multi-ref batch (`not-atomic`; git files could not commit it atomically with packed refs), and symbolic-ref chains are followed for at most 5 refs, git's limit for reading refs. `compareAndSwap` is a one-command batch.
+A batch applies every command or none. It is checked as `git update-ref --stdin` checks it: names must be `HEAD` or valid names under `refs/`, a ref may appear once, a ref and a ref below it (`refs/a`, `refs/a/b`) cannot both exist, and each `old` must match. Both `new` and `old` must be full lowercase hex ids of the repository's object format: a 40-hex `old` in a SHA-256 repository is refused as `invalid-object-id`, as `git update-ref --stdin` dies `invalid <old-oid>`, never compared and reported as a `mismatch` (`null`, an absent `old` and the format's null id stay as they are). A command naming a symbolic ref (such as `HEAD`) updates its target, unless `noDeref: true` asks to update the name itself. `rejected` tells which commands failed and why (`mismatch`, `invalid-name`, `duplicate`, `df-conflict`, `invalid-command`, `invalid-object-id`, `not-atomic`, `locked`, `unsupported`). Two rules go beyond git, on purpose: a detached HEAD cannot join a multi-ref batch (`not-atomic`; git files could not commit it atomically with packed refs), and symbolic-ref chains are followed for at most 5 refs, git's limit for reading refs. `compareAndSwap` is a one-command batch.
 
 ```typescript
 await refs.batch([{ name: "refs/heads/main", old: c1, new: c2 }], {
@@ -200,7 +277,7 @@ for await (const chunk of writePack(objects, listed, { packs, deltaSearch: true 
   await send(chunk);
 }
 
-// the same through a history: serialization.exportPack(wants, haves)
+// the same through a HistoryWithOperations: serialization.exportPack(wants, haves)
 const pack = history.serialization.exportPack([localTip], [remoteTip]);
 ```
 
@@ -213,7 +290,7 @@ This is git's `rev-list --objects` piped into `pack-objects`. Pushes (the transp
 - `packs` (none): where stored entries are reused, a `PackSet` or anything with `entry(id)`. With `reuseObjects` (true) a whole object is copied as stored, its compressed bytes untouched. With `reuseDeltas` (true) a delta is copied too when its base is written in the same pack, or is a have of a thin pack; a delta whose base is neither is written whole. Copies of the same objects in two packs that are deltas on each other are written whole once, to break the cycle.
 - `ofsDelta` (true): a delta on a base in the pack is an OFS delta whose back-offset is computed for this pack (a reused REF delta becomes one); `false` writes REF deltas only, for receivers that did not ask for `ofs-delta`.
 - `deltaSearch` (false; `true` or `{ window, depth, maxObjectSize, windowMemory, deltaCacheSize }`): git's windowed search. Candidates are sorted by type, git's name hash of their path, haves first and size, largest first; each is tried against the previous `window` (10) objects of its type with `encodeGitDelta`, within git's size limit, and keeps the smallest delta whose base is less than `depth` (50) deep. Only the window is held: objects over `maxObjectSize` (16 MiB) are not searched, the window drops its oldest objects past `windowMemory` (256 MiB), and computed deltas past `deltaCacheSize` (16 MiB) are computed again when they are written. Objects reused as deltas are neither targets nor bases. `depth` bounds reused chains too, as git's `break_delta_chains` does: a stored chain deeper than `depth` (50 also when the search is off) is broken by writing an object whole, and an object with reused deltas on it becomes a delta only if their chains stay within `depth`, so repeated export and repack cycles cannot grow chains toward the reader's limit.
-- `bigFileThreshold` (50 MiB, git's `core.bigFileThreshold`): larger blobs are written whole and never searched; whole objects of any size stream from the store through zlib.
+- `bigFileThreshold` (50 MiB, git's `core.bigFileThreshold`): larger blobs are written whole and never searched; whole objects of any size stream from the store through zlib. An object or delta of at most 64 KiB is deflated in one synchronous call (pako on a pooled state) rather than through a `CompressionStream` each (a quarter less time for a gc of many small loose objects); larger ones stream. The level is zlib's default unless `compression` is given.
 - `thin` (false) with `haves`: the search may pick a have as a base, and reused deltas on haves are kept; haves are never written. Only haves whose path name hash matches an object being written are searched, as git picks its preferred bases by name.
 - `onEntry`: called after each entry with its id, offset, CRC-32, kind, base and whether it was reused, which is what an `.idx` needs.
 
@@ -333,7 +410,7 @@ A multi-pack-index (`objects/pack/multi-pack-index`, or the incremental `multi-p
 ### Reachability bitmaps
 
 ```typescript
-const index = await packs.bitmap(); // the first pack's usable `.bitmap`, or undefined
+const index = await packs.bitmap?.(); // the first pack's usable `.bitmap`, or undefined
 if (index) {
   const result = await bitmapWalk(index, objects, { wants: [tip], haves: [theirTip] });
   console.log(result.count); // git rev-list --use-bitmap-index --count --objects tip ^theirTip
@@ -461,7 +538,7 @@ Object type codes, the commit model, reflog types and the delta index (16-byte b
 
 ### Delta compression and GC are pluggable
 
-`storage` holds a delta engine split into three replaceable parts: a `CandidateFinder` (which objects might be good bases), a `DeltaCompressor` (compute and apply a delta) and a `DeltaDecisionStrategy` (whether a delta is worth keeping, maximum chain depth). Ready-made strategies: `createGitNativeStrategy()`, `createBlobOnlyStrategy()`, `createPackStrategy()`, `createNetworkStrategy()`. `GcOrchestrator` with a `GcStrategy` (`MemoryGcStrategy` for raw storage) prunes unreachable objects.
+`storage` holds a delta engine split into three replaceable parts: a `CandidateFinder` (which objects might be good bases), a `DeltaCompressor` (compute and apply a delta) and a `DeltaDecisionStrategy` (whether a delta is worth keeping, maximum chain depth). Ready-made strategies: `createGitNativeStrategy()`, `createBlobOnlyStrategy(allowedTypes)`, `createPackStrategy()`, `createNetworkStrategy()`. `GcOrchestrator` with a `GcStrategy` (`MemoryGcStrategy` for raw storage) prunes unreachable objects.
 
 ### Dependencies
 

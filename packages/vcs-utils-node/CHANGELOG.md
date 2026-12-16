@@ -1,5 +1,22 @@
 # @statewalker/vcs-utils-node
 
+## 0.15.2
+
+### Patch Changes
+
+- 8738b0e: README: document the batch-11 features (repository events with ref updates and index paths, streaming smudge and archives, `pushToDeployWorkingCopy`/`updateWorktree`, `Git.init()`'s config on a FilesApi, ref batch id width, gc speed-ups, the vcs-meta API and commands) (statewalker/webrun-vcs#915).
+- 3637657: gc is faster (statewalker/webrun-vcs#908): the loose objects directory is listed once per run instead of five times (`FileRawStorage.withCachedListing()`, kept up to date by the run's own writes and removes, `noteStored` for objects written beside it; emptied fan-out directories go through `rmdir` where the FilesApi has it, never listed or stat'ed first), `sweepStaged` takes that listing, pack entries of at most 64 KiB are deflated in one synchronous call (pako, web-only) instead of a `CompressionStream` each, and gc and repack run over `files.withLstatCache?.()` (Node: each path component is checked for links once per run). The Node FilesApi's lstat-cache view keeps what it verified when it removes a file (only a directory's removal forgets it). On a repository of 7850 loose objects gc went from 17.8k to 16.5k FilesApi calls (1353 `list` to 324, 363 `stats` to 100) and from 3.4 s to 1.8 s locally (native git: 0.75 s).
+- Updated dependencies [4b69216]
+  - @statewalker/vcs-utils@0.14.1
+
+## 0.15.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - files changed: README.md
+
 ## 0.15.0
 
 ### Minor Changes

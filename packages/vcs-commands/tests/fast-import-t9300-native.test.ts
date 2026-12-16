@@ -97,14 +97,25 @@ function gitIn(cwd: string, args: string[], input?: Uint8Array | string, fd?: nu
 /** Refs with their reflogs, and every object. */
 function repositoryState(dir: string) {
   const refs = gitIn(dir, ["for-each-ref", "--format=%(refname) %(objectname)"]).stdout;
-  const reflogs = refs
+  const names = refs
     .split("\n")
     .filter(Boolean)
-    .map((line) => {
-      const ref = line.split(" ")[0] as string;
-      return `${ref}\n${gitIn(dir, ["log", "-g", "--date=raw", "--format=%H %gn <%ge> %gd %gs", ref]).stdout}`;
-    })
-    .join("");
+    .map((line) => line.split(" ")[0] as string);
+  // `git log -g` of each ref, run by one shell (statewalker/webrun-vcs#880: one spawn per ref
+  // and state was most of the file's time); each ref's output ends with a NUL
+  const logs = spawnSync(
+    "sh",
+    [
+      "-c",
+      `for ref; do git log -g --date=raw --format='%H %gn <%ge> %gd %gs' "$ref"; printf '\\0'; done`,
+      "sh",
+      ...names,
+    ],
+    { cwd: dir, env: env(), encoding: "latin1" },
+  )
+    .stdout.split("\0")
+    .slice(0, names.length);
+  const reflogs = names.map((ref, i) => `${ref}\n${logs[i] ?? ""}`).join("");
   const objects = gitIn(dir, ["cat-file", "--batch-all-objects", "--batch-check"]).stdout;
   return { refs, reflogs, objects: objects.split("\n").sort() };
 }

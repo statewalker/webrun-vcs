@@ -46,7 +46,6 @@ const git3 = git3Binary();
 const git2561 =
   process.env.GIT2561 && existsSync(process.env.GIT2561) ? process.env.GIT2561 : undefined;
 
-const ZERO = "0".repeat(40);
 const IDENT = "Interop Tester <interop@example.com> 1112911993 +0000";
 
 describe.skipIf(!git3)("writing reftable repositories (git 3.0 oracle)", () => {
@@ -82,7 +81,14 @@ describe.skipIf(!git3)("writing reftable repositories (git 3.0 oracle)", () => {
     mkdirSync(dir, { recursive: true });
     const files = createNodeFilesApi({ rootDir: dir });
     let command = new InitCommand().setFilesApi(files).setInitialBranch("main");
-    command = setup ? setup(command) : command.setRefFormat("reftable");
+    // git 3.0's defaults (a SHA-256 repository), as `$GIT3 init` makes its twin
+    command = setup
+      ? setup(command)
+      : command
+          .setRefFormat("reftable")
+          .setEnvironment(
+            createNodeGitHostEnvironment({ env: nativeGit3Env(root), breakingChanges: true }),
+          );
     await command.call();
   }
 
@@ -424,6 +430,8 @@ describe.skipIf(!git3)("writing reftable repositories (git 3.0 oracle)", () => {
     g(theirs, ["symbolic-ref", "refs/heads/sym", "refs/heads/main"]);
     g(theirs, ["update-ref", "-d", "refs/heads/sym"]);
 
+    // the null id of the repository's hash (git 3.0: SHA-256)
+    const ZERO = "0".repeat(c1.length);
     const lines: string[] = [];
     const record: RefTransactionHook = async (state, updates, context) => {
       lines.push(state);
@@ -462,7 +470,16 @@ describe.skipIf(!git3)("writing reftable repositories (git 3.0 oracle)", () => {
     const stack = join(repo, ".git", "reftable");
     writeFileSync(join(stack, "0x000000000001-0x000000000001-deadbeef.ref"), "stale");
     await git.gc().call();
-    expect(readdirSync(stack).filter((n) => n.endsWith(".ref")).length).toBe(1);
+    // the stale table is gone and every table left is listed: pack-refs compacted the stack
+    // into one, and the reflog expiry after it may add one more (as native gc does: how many
+    // remain depends on the tables' sizes, so on the hash)
+    const listed = readFileSync(join(stack, "tables.list"), "utf8").split("\n").filter(Boolean);
+    expect(
+      readdirSync(stack)
+        .filter((n) => n.endsWith(".ref"))
+        .sort(),
+    ).toEqual(listed.sort());
+    expect(listed).not.toContain("0x000000000001-0x000000000001-deadbeef.ref");
     expect(g(repo, ["cat-file", "-t", dropped])).toBe("commit\n");
     expect(g(repo, ["fsck", "--no-progress", "--no-dangling"])).toBe("");
     expect(g(repo, ["refs", "verify"])).toBe("");

@@ -225,7 +225,7 @@ pnpm --filter @statewalker/vcs-demo-offline-pwa dev
 
 **Location:** [apps/demos/vcs-webrtc-sync](../apps/demos/vcs-webrtc-sync) — **browser**
 
-A repository over a picked folder or memory, synced between two windows over a WebRTC data channel with copy-paste signaling and a `webrun-rpc` port stack. Known gap: no side registers a Git server for the peer (`servePeer()` is never called), so push and fetch currently fail; see the app's README.
+A repository over a picked folder or memory, synced between two windows over a WebRTC data channel with copy-paste signaling and a `webrun-rpc` port stack. Each window serves the other (`servePeer()`: upload-pack and receive-pack over the data channel), so **Fetch** brings the peer's branches into `refs/remotes/peer/*` and **Push** moves the peer's `main` and, as git's `receive.denyCurrentBranch=updateInstead`, its working tree (`pushToDeployWorkingCopy`), refused while that window has uncommitted changes; see the app's README.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-webrtc-sync dev
@@ -255,7 +255,7 @@ pnpm --filter @statewalker/vcs-demo-webrtc-p2p-sync dev
 
 **Location:** [apps/demos/lfs-download-huggingface](../apps/demos/lfs-download-huggingface) — **node**
 
-Downloads a real HuggingFace model's large object (`pytorch_model.bin` from `hf-internal-testing/tiny-random-gpt2`) over the **standard Git-LFS batch + basic (whole-object) transfer** using `@statewalker/vcs-transport-lfs`. Runs live against huggingface.co: it reads and parses the LFS pointer, `lfsDownload(...)` streams the bytes into a content-store while verifying SHA-256 == oid, then the demo independently re-verifies the whole-file SHA-256 and byte length. Part of the large-object plane (ADR-0003).
+Downloads a real HuggingFace model's large object (`pytorch_model.bin` from `hf-internal-testing/tiny-random-gpt2`) over the **standard Git-LFS batch + basic (whole-object) transfer** using `@statewalker/vcs-transport-lfs`. Runs live against huggingface.co: it reads and parses the LFS pointer, `lfsDownload(...)` streams the bytes into a content-store while verifying SHA-256 == oid, then the demo independently re-verifies the whole-file SHA-256 and byte length.
 
 ```bash
 pnpm --filter @statewalker/vcs-demo-lfs-huggingface start

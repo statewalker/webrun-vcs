@@ -17,7 +17,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { GitObjects, Refs, RefTransactionHook } from "@statewalker/vcs-core";
+import {
+  type GitObjects,
+  objectFormatOf,
+  type Refs,
+  type RefTransactionHook,
+} from "@statewalker/vcs-core";
 import { createGitFilesBackend } from "@statewalker/vcs-store-files";
 import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 import { type HookSession, refTransactionHookOf } from "../src/index.js";
@@ -84,13 +89,19 @@ export class RefTwins {
     readonly root: string,
     readonly git: NativeGit,
     readonly format: RefFormat,
-    options: { bare?: boolean; config?: Record<string, string> } = {},
+    options: {
+      bare?: boolean;
+      config?: Record<string, string>;
+      /** The base's hash (`init --object-format`), else the native git's default */
+      objectFormat?: "sha1" | "sha256";
+    } = {},
   ) {
     this.env = { ...git.env(root), GIT_EDITOR: "true" };
     this.base = join(root, "base");
     this.theirs = join(root, "theirs");
     this.ours = join(root, "ours");
     const init = ["init", "-q", "-b", "master"];
+    if (options.objectFormat) init.push(`--object-format=${options.objectFormat}`);
     if (format === "reftable") init.push("--ref-format=reftable");
     else if (supportsFormat(git, "reftable")) init.push("--ref-format=files");
     this.g(root, [...init, "base"]);
@@ -198,7 +209,9 @@ export class RefTwins {
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     } as unknown as HookSession;
-    const hook: RefTransactionHook = refTransactionHookOf(session);
+    const hook: RefTransactionHook = refTransactionHookOf(session, {
+      objectFormat: objectFormatOf(history),
+    });
     (refs as Refs & { setTransactionHook?(h: RefTransactionHook): void }).setTransactionHook?.(
       hook,
     );
@@ -286,6 +299,10 @@ export class RefTwins {
 export function refusalOf(stderr: string): { name: string; reason: string } | undefined {
   const line = stderr.split("\n").find((l) => l.startsWith("fatal: ") || l.startsWith("error: "));
   if (!line) return undefined;
+  // update-ref --stdin's parse errors name the ref unquoted: `fatal: update <ref>: invalid
+  // <old-oid>: <value>` (2.43: `<oldvalue>`, `<newvalue>`)
+  const malformed = /^fatal: \w+ (\S+): invalid <(?:old|new)(?:-oid|value)>/.exec(line);
+  if (malformed) return { name: malformed[1] as string, reason: "invalid-object-id" };
   const named = /'([^']+)'/.exec(line)?.[1] ?? "";
   if (/with nonexistent object/.test(line)) return { name: named, reason: "missing-object" };
   if (/trying to write non-commit object/.test(line)) return { name: named, reason: "non-commit" };

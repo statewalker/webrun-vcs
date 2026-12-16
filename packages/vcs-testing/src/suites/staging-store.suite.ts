@@ -606,6 +606,85 @@ export function createStagingStoreTests(name: string, factory: StagingStoreFacto
         expect(await ctx.stagingStore.hasEntry("file.txt")).toBe(true);
       });
 
+      it("keepExisting: the tree's entries replace staged ones of their path, others stay (webrun-vcs#904)", async () => {
+        if (!ctx.trees) return;
+        // native `git read-tree T1 T2` (no -m) overlays T2 on T1 so: a from T2, b from T1, c
+        const builder = ctx.stagingStore.createBuilder();
+        builder.add(createEntry("a", { objectId: fakeObjectId("a1") }));
+        builder.add(createEntry("b", { objectId: fakeObjectId("b") }));
+        builder.add(createEntry("d/x", { objectId: fakeObjectId("x1") }));
+        await builder.finish();
+        const sub = await ctx.trees.store([
+          { name: "x", mode: FileMode.REGULAR_FILE, id: fakeObjectId("x2") },
+        ]);
+        const treeId = await ctx.trees.store([
+          { name: "a", mode: FileMode.EXECUTABLE_FILE, id: fakeObjectId("a2") },
+          { name: "c", mode: FileMode.REGULAR_FILE, id: fakeObjectId("c") },
+          { name: "d", mode: FileMode.TREE, id: sub },
+        ]);
+        await ctx.stagingStore.readTree(ctx.trees, treeId, { keepExisting: true });
+        const entries = await collectEntries(ctx.stagingStore.entries());
+        expect(
+          entries.map((e) => `${e.mode.toString(8)} ${e.objectId} ${e.stage} ${e.path}`),
+        ).toEqual([
+          `100755 ${fakeObjectId("a2")} 0 a`,
+          `100644 ${fakeObjectId("b")} 0 b`,
+          `100644 ${fakeObjectId("c")} 0 c`,
+          `100644 ${fakeObjectId("x2")} 0 d/x`,
+        ]);
+        expect(await ctx.stagingStore.getEntryCount()).toBe(4);
+      });
+
+      it("prefix: the tree's entries are staged under it (webrun-vcs#911)", async () => {
+        if (!ctx.trees) return;
+        // native `git read-tree --prefix=p/ T` stages T's `a` as `p/a`
+        const builder = ctx.stagingStore.createBuilder();
+        builder.add(createEntry("b", { objectId: fakeObjectId("b") }));
+        await builder.finish();
+        const sub = await ctx.trees.store([
+          { name: "x", mode: FileMode.REGULAR_FILE, id: fakeObjectId("x") },
+        ]);
+        const treeId = await ctx.trees.store([
+          { name: "a", mode: FileMode.REGULAR_FILE, id: fakeObjectId("a") },
+          { name: "d", mode: FileMode.TREE, id: sub },
+        ]);
+        await ctx.stagingStore.readTree(ctx.trees, treeId, { keepExisting: true, prefix: "p" });
+        const entries = await collectEntries(ctx.stagingStore.entries());
+        expect(entries.map((e) => `${e.objectId} ${e.stage} ${e.path}`)).toEqual([
+          `${fakeObjectId("b")} 0 b`,
+          `${fakeObjectId("a")} 0 p/a`,
+          `${fakeObjectId("x")} 0 p/d/x`,
+        ]);
+        // the tree written back holds the read tree under `p`
+        const written = await ctx.stagingStore.writeTree(ctx.trees);
+        const top: { name: string; id: string }[] = [];
+        for await (const e of (await ctx.trees.load(written)) ?? []) top.push(e);
+        expect(top.map((e) => e.name)).toEqual(["b", "p"]);
+        expect(top.find((e) => e.name === "p")?.id).toBe(treeId);
+      });
+
+      it("stage: the tree's entries are staged at that stage, beside stage 0 (webrun-vcs#911)", async () => {
+        if (!ctx.trees) return;
+        const builder = ctx.stagingStore.createBuilder();
+        builder.add(createEntry("a", { objectId: fakeObjectId("a0") }));
+        await builder.finish();
+        const treeId = await ctx.trees.store([
+          { name: "a", mode: FileMode.REGULAR_FILE, id: fakeObjectId("a2") },
+        ]);
+        await ctx.stagingStore.readTree(ctx.trees, treeId, {
+          keepExisting: true,
+          stage: MergeStage.OURS,
+        });
+        const entries = await collectEntries(ctx.stagingStore.entries());
+        expect(entries.map((e) => `${e.objectId} ${e.stage} ${e.path}`)).toEqual([
+          `${fakeObjectId("a0")} 0 a`,
+          `${fakeObjectId("a2")} 2 a`,
+        ]);
+        expect((await ctx.stagingStore.getEntry("a", MergeStage.OURS))?.objectId).toBe(
+          fakeObjectId("a2"),
+        );
+      });
+
       it("reads a link and a directory of one name as the directory's files (webrun-vcs#247)", async () => {
         if (!ctx.trees) return;
         // a crafted tree (fsck: duplicateEntries) holding a link `d` and a directory `d`, and a
@@ -724,6 +803,79 @@ export function createStagingStoreTests(name: string, factory: StagingStoreFacto
 
         expect(await ctx.stagingStore.hasEntry("file-name_test.txt")).toBe(true);
         expect(await ctx.stagingStore.hasEntry("file.multiple.dots.txt")).toBe(true);
+      });
+    });
+
+    describe("write listeners (statewalker/webrun-vcs#895)", () => {
+      it("tells each write the paths whose entries changed", async () => {
+        const staging = ctx.stagingStore;
+        await staging.read();
+        const seed = staging.createBuilder();
+        seed.add(createEntry("a.txt"));
+        seed.add(createEntry("d/b.txt"));
+        seed.add(createEntry("d/c.txt"));
+        await seed.finish();
+        await staging.write();
+
+        const writes: string[][] = [];
+        const stop = staging.addWriteListener?.((write) => writes.push([...write.paths]));
+        expect(stop).toBeTypeOf("function");
+
+        // changed id, removed, added, a conflict's stages; an untouched entry is not told
+        const editor = staging.createBuilder();
+        editor.add(createEntry("a.txt", { objectId: fakeObjectId("a2") }));
+        editor.add(createEntry("d/c.txt"));
+        editor.add(createEntry("e.txt"));
+        editor.add(createEntry("m.txt", { stage: MergeStage.BASE }));
+        editor.add(createEntry("m.txt", { stage: MergeStage.OURS }));
+        await editor.finish();
+        await staging.write();
+        expect(writes).toEqual([["a.txt", "d/b.txt", "e.txt", "m.txt"]]);
+
+        // a write changing nothing tells no path; stat data alone is no change
+        await staging.write();
+        const restat = staging.createBuilder();
+        for await (const e of staging.entries()) {
+          restat.add({ ...e, size: e.size + 1, mtime: e.mtime + 5000 });
+        }
+        await restat.finish();
+        await staging.write();
+        expect(writes.slice(1)).toEqual([[], []]);
+
+        // a mode or a flag is a change
+        await staging.setEntry(createEntry("e.txt", { mode: FileMode.EXECUTABLE_FILE }));
+        const flagged = await staging.getEntry("d/c.txt");
+        if (!flagged) throw new Error("d/c.txt missing");
+        await staging.setEntry({ ...flagged, skipWorktree: true });
+        await staging.write();
+        expect(writes[3]).toEqual(["d/c.txt", "e.txt"]);
+
+        stop?.();
+        await staging.setEntry(createEntry("z.txt"));
+        await staging.write();
+        expect(writes).toHaveLength(4);
+      });
+
+      it("compares with the index as read, and tells every listener", async () => {
+        const staging = ctx.stagingStore;
+        await staging.read();
+        await staging.setEntry(createEntry("a.txt"));
+        await staging.write();
+        const first: string[][] = [];
+        const second: string[][] = [];
+        const stopFirst = staging.addWriteListener?.((w) => first.push([...w.paths]));
+        staging.addWriteListener?.(() => {
+          throw new Error("a failing listener");
+        });
+        const stopSecond = staging.addWriteListener?.((w) => second.push([...w.paths]));
+        await staging.read();
+        await staging.removeEntry("a.txt");
+        await staging.setEntry(createEntry("b.txt"));
+        await staging.write();
+        expect(first).toEqual([["a.txt", "b.txt"]]);
+        expect(second).toEqual(first);
+        stopFirst?.();
+        stopSecond?.();
       });
     });
   });

@@ -17,8 +17,6 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -46,6 +44,7 @@ import {
   startTcpServer,
 } from "./native-connect-support.js";
 import { nativeGitAvailable } from "./native-git-http-backend.js";
+import { type ScopedServer, serveRecording } from "./scoped-server-support.js";
 import { gitOut, gitRun, testEnv } from "./status-native-support.js";
 import { CLEANUP_TIMEOUT, removeTempDir } from "./temp-dir-support.js";
 
@@ -66,44 +65,25 @@ function nativeDaemon(): Duplex {
   return childDuplex(spawn("git", daemonArgs(srv), { env: testEnv(root) }));
 }
 
-/** A static file server over `docroot` (lib-httpd's `/dumb/`), counting its requests. */
-async function startStaticServer(): Promise<{
-  url: string;
-  requests: string[];
-  close(): Promise<void>;
-}> {
-  const requests: string[] = [];
-  const sockets = new Set<Socket>();
-  const server: Server = createServer((req, res) => {
-    requests.push(req.url ?? "");
-    const name = (req.url ?? "").replace(/^\/dumb\//, "");
+/**
+ * A static file server over `docroot` (lib-httpd's `/dumb/`), in scopes: each test's
+ * repositories name its own scope's URL in their packfile URIs, so a download still running
+ * after a test overran its timeout is recorded in that test's scope, never in the next
+ * test's (statewalker/webrun-vcs#943).
+ */
+function startStaticServer(): Promise<ScopedServer<string[]>> {
+  return serveRecording(async (request) => {
+    const name = new URL(request.url).pathname.replace(/^\/dumb\//, "");
     const path = join(docroot, name);
-    if (name.includes("/") || !existsSync(path)) {
-      res.writeHead(404).end();
-      return;
-    }
+    if (name.includes("/") || !existsSync(path)) return new Response(null, { status: 404 });
     const body = readFileSync(path);
-    res.writeHead(200, {
-      "content-type": "application/octet-stream",
-      "content-length": body.length,
+    return new Response(body, {
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-length": String(body.length),
+      },
     });
-    res.end(body);
   });
-  server.on("connection", (s) => {
-    sockets.add(s);
-    s.on("close", () => sockets.delete(s));
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  return {
-    url: `http://127.0.0.1:${port}`,
-    requests,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
-  };
 }
 
 /**
@@ -217,9 +197,16 @@ async function rawV2(duplex: Duplex, path: string, request: string): Promise<str
 describeGit("protocol v2 packfile URIs, as native git", () => {
   let ours: { port: number; close(): Promise<void> };
   let oursHttp: LoopbackServer;
-  let files: Awaited<ReturnType<typeof startStaticServer>>;
+  let files: ScopedServer<string[]>;
+  /** The scope the repositories of `beforeAll` name (no test downloads through it). */
+  let setupUrl: string;
   const blobs: Record<string, string> = {};
   const packs: Record<string, string> = {};
+  /** Each repository's `uploadpack.blobPackfileUri` entries: object, pack hash, pack. */
+  const exclusions: Record<string, Array<{ obj: string; hash: string; pack: string }>> = {};
+
+  const uriOf = (base: string, e: { obj: string; hash: string; pack: string }) =>
+    `${e.obj} ${e.hash} ${base}/dumb/mypack-${e.pack}.pack`;
 
   /**
    * t5702's configure_exclusion: `git pack-objects` of the blob `file` holds into the docroot,
@@ -234,13 +221,10 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
     })
       .toString()
       .trim();
-    git(
-      repo,
-      "config",
-      "--add",
-      "uploadpack.blobpackfileuri",
-      `${obj} ${hash ? hash(pack) : pack} ${files.url}/dumb/mypack-${pack}.pack`,
-    );
+    const entry = { obj, hash: hash ? hash(pack) : pack, pack };
+    git(repo, "config", "--add", "uploadpack.blobpackfileuri", uriOf(setupUrl, entry));
+    const name = repo.slice(srv.length + 1);
+    exclusions[name] = [...(exclusions[name] ?? []), entry];
     blobs[file] = obj;
     packs[file] = pack;
     return obj;
@@ -269,6 +253,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
     mkdirSync(srv);
     mkdirSync(docroot);
     files = await startStaticServer();
+    setupUrl = files.scope().baseUrl;
 
     // "part of packfile response provided as URI": two blobs, each offloaded
     const two = makeRepo("two", { "my-blob": "my-blob\n", "other-blob": "other-blob\n" });
@@ -328,6 +313,32 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
     await removeTempDir(root);
   }, CLEANUP_TIMEOUT);
 
+  /**
+   * A new scope of the static server for the calling test, taken once at its start: `requests`
+   * holds the paths downloaded through it, and `scoped(name)` is the test's copy of the served
+   * repository `name` (the same copy for every call), its packfile URIs naming this scope. A
+   * test that overran its timeout keeps its own scope whatever the next test takes.
+   */
+  const takeScope = () => {
+    const { baseUrl, bucket: requests } = files.scope();
+    const copies = new Map<string, string>();
+    const scoped = (name: string): string => {
+      let copy = copies.get(name);
+      if (copy === undefined) {
+        copy = `${name}-${/\/(s\d+)$/.exec(baseUrl)?.[1]}`;
+        execFileSync("cp", ["-a", join(srv, name), join(srv, copy)]);
+        const repo = join(srv, copy);
+        git(repo, "config", "--unset-all", "uploadpack.blobpackfileuri");
+        for (const e of exclusions[name] ?? []) {
+          git(repo, "config", "--add", "uploadpack.blobpackfileuri", uriOf(baseUrl, e));
+        }
+        copies.set(name, copy);
+      }
+      return copy;
+    };
+    return { requests, scoped };
+  };
+
   const nativeUrl = (repo: string) => `file://${join(srv, repo)}`;
   const ourUrl = (repo: string) => `git://127.0.0.1:${ours.port}/${repo}`;
   const URI_PROTOCOLS = ["-c", "protocol.version=2", "-c", "fetch.uriprotocols=http,https"];
@@ -364,9 +375,10 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "part of packfile response provided as URI": a native client and our server`, async () => {
-    const theirs = await nativeClone(nativeUrl("two"));
+    const { scoped } = takeScope();
+    const theirs = await nativeClone(nativeUrl(scoped("two")));
     expect(theirs.status, theirs.stderr).toBe(0);
-    const mine = await nativeClone(ourUrl("two"));
+    const mine = await nativeClone(ourUrl(scoped("two")));
     expect(mine.status, mine.stderr).toBe(0);
     // the section, on band 1 (its lines in git's object hash order: compared sorted)
     const response = fetchResponse(mine.trace);
@@ -386,8 +398,9 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "part of packfile response provided as URI": a native client and our smart-HTTP server`, async () => {
-    const theirs = await nativeClone(nativeUrl("two"));
-    const mine = await nativeClone(`${oursHttp.baseUrl}/two`);
+    const { scoped } = takeScope();
+    const theirs = await nativeClone(nativeUrl(scoped("two")));
+    const mine = await nativeClone(`${oursHttp.baseUrl}/${scoped("two")}`);
     expect(mine.status, mine.stderr).toBe(0);
     expect([...fetchResponse(mine.trace)].sort()).toEqual([...fetchResponse(theirs.trace)].sort());
     expect(packContents(mine.dir)).toEqual(packContents(theirs.dir));
@@ -395,21 +408,22 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "part of packfile response provided as URI": our client and native upload-pack`, async () => {
+    const { scoped, requests } = takeScope();
     const dir = fresh("o");
     git(root, "init", "-q", "-b", "main", dir);
     git(dir, "config", "protocol.version", "2");
     git(dir, "config", "fetch.uriprotocols", "http,https");
-    const before = files.requests.length;
     await (await oursAt(dir))
       .fetch()
-      .setRemote("git://localhost/two")
+      .setRemote(`git://localhost/${scoped("two")}`)
       .setRefSpecs("+refs/heads/main:refs/remotes/o/main")
       .setTransports(createDefaultTransports({ openSocket: async () => nativeDaemon() }))
       .call();
-    expect(files.requests.slice(before).sort()).toEqual(
+    // this test's scope: a download of an earlier test that overran never lands here
+    expect([...requests].sort()).toEqual(
       [`/dumb/mypack-${packs["my-blob"]}.pack`, `/dumb/mypack-${packs["other-blob"]}.pack`].sort(),
     );
-    const theirs = await nativeClone(nativeUrl("two"));
+    const theirs = await nativeClone(nativeUrl(scoped("two")));
     expect(packContents(dir)).toEqual(packContents(theirs.dir));
     // each offloaded pack is the server's, byte for byte (its name is its checksum)
     expect(packFiles(dir)).toContain(`pack-${packs["my-blob"]}.pack`);
@@ -419,6 +433,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "packfile URIs with fetch instead of clone": a native client and our server`, async () => {
+    const { scoped } = takeScope();
     const run = async (url: string) => {
       const dir = fresh("f");
       git(root, "init", "-q", dir);
@@ -426,8 +441,8 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
       expect(r.status, r.stderr).toBe(0);
       return dir;
     };
-    const theirs = await run(nativeUrl("one"));
-    const mine = await run(ourUrl("one"));
+    const theirs = await run(nativeUrl(scoped("one")));
+    const mine = await run(ourUrl(scoped("one")));
     expect(packContents(mine)).toEqual(packContents(theirs));
     expect(packContents(mine)[0]).toEqual([blobs["my-blob"]]);
     // the server's own pack differs by its bytes (our pack writer): named by its role; git
@@ -437,6 +452,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "packfile URI preserves an existing keep file": our client and native upload-pack`, async () => {
+    const { scoped } = takeScope();
     const run = async (ourClient: boolean) => {
       const dir = fresh(ourClient ? "o" : "n");
       git(root, "init", "-q", "-b", "main", dir);
@@ -448,12 +464,17 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
         git(dir, "config", "fetch.uriprotocols", "http,https");
         await (await oursAt(dir))
           .fetch()
-          .setRemote("git://localhost/one")
+          .setRemote(`git://localhost/${scoped("one")}`)
           .setRefSpecs("+refs/heads/main:refs/remotes/o/main")
           .setTransports(createDefaultTransports({ openSocket: async () => nativeDaemon() }))
           .call();
       } else {
-        const r = await gitAsync(root, dir, [...URI_PROTOCOLS, "fetch", "-q", nativeUrl("one")]);
+        const r = await gitAsync(root, dir, [
+          ...URI_PROTOCOLS,
+          "fetch",
+          "-q",
+          nativeUrl(scoped("one")),
+        ]);
         // git before 2.5x's fix dies on the keep file http-fetch could not create
         if (r.status !== 0) {
           expect(r.stderr).toContain("expected keep then TAB at start of http-fetch output");
@@ -471,14 +492,15 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "fetching with valid packfile URI but invalid hash fails"`, async () => {
-    const theirs = await nativeClone(nativeUrl("bad"));
+    const { scoped } = takeScope();
+    const theirs = await nativeClone(nativeUrl(scoped("bad")));
     expect(theirs.status).not.toBe(0);
     const line = /fatal: .*pack downloaded from .* does not match expected hash .*/.exec(
       theirs.stderr,
     )?.[0];
     expect(line, theirs.stderr).toBeDefined();
     // a native client and our server
-    const mine = await nativeClone(ourUrl("bad"));
+    const mine = await nativeClone(ourUrl(scoped("bad")));
     expect(mine.status).toBe(theirs.status);
     expect(mine.stderr).toContain(line as string);
     expect(existsSync(mine.dir)).toBe(false);
@@ -491,7 +513,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
     try {
       await (await oursAt(dir))
         .fetch()
-        .setRemote("git://localhost/bad")
+        .setRemote(`git://localhost/${scoped("bad")}`)
         .setRefSpecs("+refs/heads/main:refs/remotes/o/main")
         .setTransports(createDefaultTransports({ openSocket: async () => nativeDaemon() }))
         .call();
@@ -506,8 +528,9 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "packfile-uri with transfer.fsckobjects": our client and native upload-pack`, async () => {
+    const { scoped } = takeScope();
     for (const repo of ["one", "modules", "badmodules"]) {
-      const theirs = await nativeClone(nativeUrl(repo), "-c", "transfer.fsckobjects=1");
+      const theirs = await nativeClone(nativeUrl(scoped(repo)), "-c", "transfer.fsckobjects=1");
       const dir = fresh("o");
       git(root, "init", "-q", "-b", "main", dir);
       git(dir, "config", "protocol.version", "2");
@@ -517,7 +540,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
       try {
         await (await oursAt(dir))
           .fetch()
-          .setRemote(`git://localhost/${repo}`)
+          .setRemote(`git://localhost/${scoped(repo)}`)
           .setRefSpecs("+refs/heads/main:refs/remotes/o/main")
           .setTransports(createDefaultTransports({ openSocket: async () => nativeDaemon() }))
           .call();
@@ -604,6 +627,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
   });
 
   it(`t5702-protocol-v2.sh: "part of packfile response provided as URI": our client asks only for http and https`, async () => {
+    const { scoped } = takeScope();
     const dir = fresh("o");
     git(root, "init", "-q", "-b", "main", dir);
     git(dir, "config", "protocol.version", "2");
@@ -611,7 +635,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
     const serverTrace = fresh("trace");
     await (await oursAt(dir))
       .fetch()
-      .setRemote("git://localhost/one")
+      .setRemote(`git://localhost/${scoped("one")}`)
       .setRefSpecs("+refs/heads/main:refs/remotes/o/main")
       .setTransports(
         createDefaultTransports({
@@ -638,7 +662,7 @@ describeGit("protocol v2 packfile URIs, as native git", () => {
         "fetch.uriprotocols=ftp,https,http",
         "fetch",
         "-q",
-        nativeUrl("one"),
+        nativeUrl(scoped("one")),
       ],
       { GIT_TRACE_PACKET: nativeTrace },
     );

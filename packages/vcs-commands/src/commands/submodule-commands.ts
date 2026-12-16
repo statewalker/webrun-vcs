@@ -11,6 +11,7 @@ import { isGitDirectory } from "@statewalker/vcs-store-files";
 import type { GitTransportRegistry, HttpCredentialHelper } from "@statewalker/vcs-transport";
 import { decodeGitPath } from "@statewalker/vcs-utils/encoding";
 import { type FilesApi, readFile } from "@statewalker/vcs-utils/files";
+import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import { computeObjectId } from "@statewalker/vcs-utils/pack";
 import type { GitHostEnvironment, WorkingCopy } from "@statewalker/vcs-working-tree";
 
@@ -524,30 +525,38 @@ export abstract class SubmoduleCommandBase extends GitCommand<SubmoduleCommandRe
       };
       try {
         const environment = hostEnvironmentOf(this.workingCopy);
-        // git clone --separate-git-dir: a new repository there
-        const init = new InitCommand().setFilesApi(gitFiles).setGitDir(gitDir);
-        if (environment) init.setEnvironment(environment);
-        await init.call();
-        // create_default_files: a repository with a worktree logs its refs
-        await setInConfigFile(
-          this.workingCopy,
-          `${gitDir}/config`,
-          "core.logallrefupdates",
-          "true",
-        );
-        await worktree.connectGitlink?.(path, gitDir);
-        const inner = await worktree.openGitlink?.(path, {
-          // always: git-submodule.sh exports GIT_PROTOCOL_FROM_USER=0 whatever the host
-          // (without a host environment: one that reads no host files, as none does)
-          environment: notFromUser(environment ?? { readFile: async () => undefined }),
-        });
-        if (!inner) throw new GitApiError(`fatal: could not open the clone at '${hostPath}'`);
+        // git clone --separate-git-dir: a new repository there (in `format`: the remote's,
+        // once the clone learned it, as git's clone initializes it with the remote's hash)
+        const prepare = async (format?: ObjectFormat) => {
+          if (format) await gitFiles.remove(gitDir);
+          const init = new InitCommand().setFilesApi(gitFiles).setGitDir(gitDir);
+          if (environment) init.setEnvironment(environment);
+          if (format) init.setObjectFormat(format.name);
+          await init.call();
+          // create_default_files: a repository with a worktree logs its refs
+          await setInConfigFile(
+            this.workingCopy,
+            `${gitDir}/config`,
+            "core.logallrefupdates",
+            "true",
+          );
+          await worktree.connectGitlink?.(path, gitDir);
+          const opened = await worktree.openGitlink?.(path, {
+            // always: git-submodule.sh exports GIT_PROTOCOL_FROM_USER=0 whatever the host
+            // (without a host environment: one that reads no host files, as none does)
+            environment: notFromUser(environment ?? { readFile: async () => undefined }),
+          });
+          if (!opened) throw new GitApiError(`fatal: could not open the clone at '${hostPath}'`);
+          return opened;
+        };
+        const inner = await prepare();
         // the clone runs at the superproject's top: a relative path is read from there
         const cloneUrl = isLocalRelativePath(realrepo) ? `${top}/${realrepo}` : realrepo;
         const clone = new CloneCommand(inner)
           .setURI(cloneUrl)
           .setNoCheckout(true)
-          .setDirectory(hostPath);
+          .setDirectory(hostPath)
+          .setReopener(prepare);
         if (options.depth !== undefined && options.depth > 0) clone.setDepth(options.depth);
         for (const reference of options.references ?? []) clone.addReference(reference);
         if (options.filter !== undefined) clone.setFilter(options.filter);

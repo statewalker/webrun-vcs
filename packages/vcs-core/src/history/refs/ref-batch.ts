@@ -72,7 +72,7 @@ export type RefRejectReason =
   | "duplicate"
   /** A malformed command, such as a delete whose `old` says "must not exist". */
   | "invalid-command"
-  /** A value to write (`new`) that is no full hex object id (git's "not a valid SHA1"). */
+  /** A value to write (`new`) or to expect (`old`) that is no full hex object id of the repository's format (git's "not a valid SHA1", update-ref's `invalid <old-oid>`). */
   | "invalid-object-id"
   /**
    * A name outside `refs/` (a detached HEAD) in a multi-ref batch. This is a
@@ -413,7 +413,12 @@ export async function planRefBatch(
     else if (seen.has(c.name)) early.push({ name: c.name, reason: "duplicate" });
     else if (c.new === null && c.old === null) {
       early.push({ name: c.name, reason: "invalid-command" });
-    } else if (c.new !== null && !isRefObjectId(c.new, view.objectFormat)) {
+    } else if (
+      (c.new !== null && !isRefObjectId(c.new, view.objectFormat)) ||
+      // update-ref's `invalid <old-oid>`: an old value of another hash's width (or no id at
+      // all) is malformed, never compared (it would read as a mismatch)
+      (c.old !== null && c.old !== undefined && !isRefObjectId(c.old, view.objectFormat))
+    ) {
       early.push({ name: c.name, reason: "invalid-object-id" });
     } else if (c.reflog && (c.new === null || !c.reflog.every(validOwnLine))) {
       // own reflog lines: on a written ref only, with object ids and an identity

@@ -19,6 +19,7 @@ in the browser).
 
 ```
  vcs-workspace        file sync + versioning, via @statewalker/webrun-files-sync
+ vcs-meta             git-meta: metadata trees exchanged over refs/meta/*
       |
  vcs-commands         the Git API
       |
@@ -52,6 +53,7 @@ The exact edges are in [docs/package-dependencies.md](docs/package-dependencies.
 | [`@statewalker/vcs-store-sql`](packages/vcs-store-sql) | SQL storage; sql.js adapter included (peer: `sql.js`). | [npm](https://www.npmjs.com/package/@statewalker/vcs-store-sql) |
 | [`@statewalker/vcs-store-kv`](packages/vcs-store-kv) | Storage over a key-value store (IndexedDB, LocalStorage and similar). | [npm](https://www.npmjs.com/package/@statewalker/vcs-store-kv) |
 | [`@statewalker/vcs-workspace`](packages/vcs-workspace) | Publish, update, checkpoint and restore: file sync combined with Git history. | [npm](https://www.npmjs.com/package/@statewalker/vcs-workspace) |
+| [`@statewalker/vcs-meta`](packages/vcs-meta) | [git-meta](https://git-meta.com/): metadata on commits, change ids, branches, paths and the project, stored as Git trees and exchanged over `refs/meta/*`; `gitMeta(git)` commands interoperate with the reference `git meta` CLI. | [npm](https://www.npmjs.com/package/@statewalker/vcs-meta) |
 | [`@statewalker/vcs-utils`](packages/vcs-utils) | SHA-1 (sha1dc) and SHA-256, CRC32, compression, text/binary diff, delta encoding, POSIX regex, streams, `MessagePort` and `FilesApi` helpers. | [npm](https://www.npmjs.com/package/@statewalker/vcs-utils) |
 | [`@statewalker/vcs-utils-node`](packages/vcs-utils-node) | Node.js adapters: the Node `FilesApi`, sockets as `MessagePort`s, hook runner, gpg/ssh signer and verifier, host environment. | [npm](https://www.npmjs.com/package/@statewalker/vcs-utils-node) |
 | [`@statewalker/vcs-testing`](packages/vcs-testing) | Shared test suites for storage backends. Private. | |
@@ -171,9 +173,11 @@ console.log(commit.id);
 | --- | --- |
 | `pnpm build` | `pnpm -r run build` |
 | `pnpm test` | `pnpm -r run test` |
+| `pnpm test:changed` / `pnpm test:status` | Test only the packages whose inputs changed since they last passed / show which those are (`scripts/tested.mjs`, records in `.tested/`) |
 | `pnpm test:app` | `turbo run test:app` (Playwright app tests) |
-| `pnpm typecheck` | `pnpm -r run typecheck` |
-| `pnpm lint` / `pnpm lint:check` / `pnpm lint:fix` | `biome check --write .` / `biome check .` / with `--unsafe` fixes |
+| `pnpm t-coverage` | Count the tests ported from git's `t/` per script and family (`scripts/t-coverage.mjs`) |
+| `pnpm typecheck` / `pnpm typecheck:tests` | `pnpm -r run typecheck` / the same for each package's tests |
+| `pnpm lint` / `pnpm lint:check` / `pnpm lint:fix` | `biome check --write .` / `biome check .` plus the changeset and pack-contents checks / with `--unsafe` fixes |
 | `pnpm format` / `pnpm format:check` / `pnpm format:fix` | `biome format --write .` / `biome format .` / `biome check --write --unsafe .` |
 | `pnpm deps:check` | List outdated dependencies (`scripts/update-deps.sh --check-only`) |
 | `pnpm deps:update` (`:safe`, `:interactive`) | Update the catalog and dependencies; `:safe` also runs tests and build |
@@ -189,6 +193,19 @@ only declared dependencies and that packed manifests contain no `workspace:` or 
 specifiers. Public packages are published to npm from CI with changesets and npm provenance; see
 [docs/releasing.md](docs/releasing.md).
 
+A package is tested only when its inputs changed since it last passed (`scripts/tested.mjs`, records
+in `.tested/`). `@statewalker/vcs-commands` runs in four shard jobs of its own, in tiers chosen by the
+`commands-select` job: nothing when the change reaches none of its inputs, the related test files on
+pull requests and pushes to `main`, and the whole suite on the version pull request, nightly and on a
+new git or Node version. To see which of its tests a change reaches:
+
+```sh
+node scripts/affected-tests.mjs --package=packages/vcs-commands --changed=packages/vcs-commands/src/commands/request-pull-command.ts
+```
+
+Each shard also reports its slowest test files (`scripts/test-durations.mjs`); the `test-durations`
+job merges them into one table in the run's summary and a `durations` artifact.
+
 ### Files
 
 | Path | Contents |
@@ -197,7 +214,7 @@ specifiers. Public packages are published to npm from CI with changesets and npm
 | `apps/{examples,demos,benchmarks}/*` | Runnable apps. |
 | `docs/` | Documentation site sources and [`docs/package-dependencies.md`](docs/package-dependencies.md). |
 | `ARCHITECTURE.md` | How the packages fit together: layers, FilesApi, MessagePorts, the host environment, transports, serving. |
-| `scripts/` | Dependency update script and debugging scripts for packs and GC. |
+| `scripts/` | The dependency update script, CI helpers (`tested.mjs`, `affected-tests.mjs`, `test-durations.mjs`, `t-coverage.mjs`, `git3-twins.mjs`, the changeset and pack-contents checks), benchmarks (`bench-*.mjs`) and debugging scripts for packs and GC. |
 | `pnpm-workspace.yaml` | Workspace globs and dependency catalogs. |
 | `turbo.json` | Task graph for `test:app`. |
 | `biome.json` | Lint and format configuration. |

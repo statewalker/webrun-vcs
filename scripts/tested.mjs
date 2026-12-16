@@ -26,9 +26,10 @@
 //
 //   --records-unchanged-from=<commit>         fail if .tested/ records differ from that commit's
 //   --package=<dir>                           status/run: only these packages (repeatable)
-//   --exclude=<dir>                           status/run: leave these packages out (repeatable);
-//                                             CI tests packages/vcs-commands in shard jobs of its
-//                                             own (`status --package=... --json` says whether)
+//   --exclude=<dir>                           status/run/record: leave these packages out
+//                                             (repeatable); CI tests packages/vcs-commands in shard
+//                                             jobs of its own (`status --package=... --json` says
+//                                             whether), and records it only after a full run
 //
 // --source=worktree (default outside CI) hashes the working tree, uncommitted changes included;
 // --source=head (default when CI is set) hashes the HEAD commit.
@@ -461,6 +462,9 @@ if (command === "hash") {
   let written = 0;
   for (const pkg of hashes.values()) {
     if (!pkg.command || isSkipped(pkg) || hasPass(RECORDS, pkg)) continue;
+    // CI: a package whose run tested only a selection of its tests is not recorded
+    if (excluded.includes(pkg.dir) || (onlyPackages.length && !onlyPackages.includes(pkg.dir)))
+      continue;
     writeRecord(RECORDS, pkg.dir, pkg.hash);
     written++;
   }

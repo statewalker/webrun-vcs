@@ -24,6 +24,8 @@ import {
   readIndexChecksum,
 } from "./index-file.js";
 import { INDEX_VERSION_2, type IndexVersion, reuseEntryEncoding } from "./index-format.js";
+import { type IndexWriteListener, IndexWriteListeners } from "./index-write-listeners.js";
+import { overlayTreeEntries } from "./read-tree-overlay.js";
 import type {
   ConflictResolution,
   EntryIteratorOptions,
@@ -244,16 +246,16 @@ export class GitStaging implements Staging {
   async readTree(trees: Trees, treeId: ObjectId, options?: ReadTreeOptions): Promise<void> {
     this.unwritten = true;
     const before = options?.keepMatching ? this._entries : undefined;
-    if (!options?.keepExisting) {
-      this._entries = [];
-      // a whole tree replaces the index: git's read-tree and unpack-trees drop resolve-undo
-      if (!options?.keepResolveUndo) this.indexFile.clearResolveUndo();
-    }
+    const existing = this._entries;
+    this._entries = [];
+    // a whole tree replaces the index: git's read-tree and unpack-trees drop resolve-undo
+    if (!options?.keepExisting && !options?.keepResolveUndo) this.indexFile.clearResolveUndo();
 
     const prefix = options?.prefix ?? "";
     const stage = options?.stage ?? MergeStage.MERGED;
 
     await this.addTreeRecursive(trees, treeId, prefix, stage);
+    if (options?.keepExisting) this._entries = overlayTreeEntries(existing, this._entries);
     this.sortEntries();
     if (before) {
       this._entries = keepMatchingEntries(before, this._entries, keepMatchingMode(options));
@@ -360,10 +362,12 @@ export class GitStaging implements Staging {
       this._entries = [];
       this.updateTime = 0;
       this.version = undefined;
+      this.writeListeners.remember(this._entries);
       return;
     }
     this._entries = read.entries;
     this.asRead.reset(this._entries);
+    this.writeListeners.remember(this._entries);
     this.version = this.indexFile.version;
     this.updateTime = read.lastModified;
   }
@@ -402,7 +406,7 @@ export class GitStaging implements Staging {
     this.asRead.reset(this._entries);
     this.updateTime = await this.indexMtime();
     await this.writeHook?.();
-    this.tellWritten();
+    await this.writeListeners.tell(this._entries);
   }
 
   /**
@@ -436,7 +440,7 @@ export class GitStaging implements Staging {
         this.skipWorktreeCleared = new Set();
         this.asRead.reset(written);
         this.updateTime = await this.indexMtime();
-        this.tellWritten();
+        await this.writeListeners.tell(written);
       },
       rollback: () => lock.rollback(),
       reread: async () => {
@@ -446,6 +450,7 @@ export class GitStaging implements Staging {
         this.version = this.indexFile.version;
         this.updateTime = read.lastModified;
         written = this._entries;
+        this.writeListeners.remember(this._entries);
       },
     };
   }
@@ -486,24 +491,10 @@ export class GitStaging implements Staging {
   /** Told after each write of the index file (see `Staging.setWriteHook`). */
   private writeHook?: () => Promise<void>;
   /** Told after each write of the index file (see `Staging.addWriteListener`). */
-  private readonly writeListeners = new Set<() => void>();
+  private readonly writeListeners = new IndexWriteListeners();
 
-  addWriteListener(listener: () => void): () => void {
-    const entry = () => listener();
-    this.writeListeners.add(entry);
-    return () => {
-      this.writeListeners.delete(entry);
-    };
-  }
-
-  private tellWritten(): void {
-    for (const listener of [...this.writeListeners]) {
-      try {
-        listener();
-      } catch {
-        // a listener's failure never fails the write
-      }
-    }
+  addWriteListener(listener: IndexWriteListener): () => void {
+    return this.writeListeners.add(listener, () => this._entries);
   }
 
   setWriteHook(hook: (() => Promise<void>) | undefined): void {
@@ -583,7 +574,7 @@ export class GitStaging implements Staging {
     this._entries = entries;
     this.updateTime = await this.indexMtime();
     await this.writeHook?.();
-    this.tellWritten();
+    await this.writeListeners.tell(this._entries);
     return true;
   }
 

@@ -100,6 +100,10 @@
           "label": "vcs-workspace"
         },
         {
+          "page": "docs/packages/vcs-meta",
+          "label": "vcs-meta"
+        },
+        {
           "page": "docs/packages/vcs-transport",
           "label": "vcs-transport"
         },
@@ -206,6 +210,7 @@
     "packages/vcs-transport-httpeers/README.md": "docs/packages/vcs-transport-httpeers",
     "packages/vcs-commands/README.md": "docs/packages/vcs-commands",
     "packages/vcs-workspace/README.md": "docs/packages/vcs-workspace",
+    "packages/vcs-meta/README.md": "docs/packages/vcs-meta",
     "packages/vcs-testing/README.md": "docs/packages/vcs-testing",
     "packages/vcs-testing-gitea/README.md": "docs/packages/vcs-testing-gitea",
     "packages/vcs-integration-tests/README.md": "docs/packages/vcs-integration-tests",

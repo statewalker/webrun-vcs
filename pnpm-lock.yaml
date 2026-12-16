@@ -44,16 +44,16 @@ catalogs:
       version: 0.4.0
     '@statewalker/webrun-files':
       specifier: ^0.12.0
-      version: 0.12.0
+      version: 0.12.1
     '@statewalker/webrun-files-browser':
       specifier: ^0.12.0
-      version: 0.12.0
+      version: 0.12.1
     '@statewalker/webrun-files-mem':
       specifier: ^0.12.0
-      version: 0.12.0
+      version: 0.12.1
     '@statewalker/webrun-files-node':
       specifier: ^0.12.0
-      version: 0.12.0
+      version: 0.12.1
     '@statewalker/webrun-files-sync':
       specifier: ^0.3.0
       version: 0.3.0
@@ -264,13 +264,13 @@ importers:
         version: link:../../../packages/vcs-working-tree
       '@statewalker/webrun-files':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-browser':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
     devDependencies:
       '@playwright/test':
         specifier: 'catalog:'
@@ -471,13 +471,13 @@ importers:
         version: link:../../../packages/vcs-working-tree
       '@statewalker/webrun-files':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-browser':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -520,13 +520,13 @@ importers:
         version: link:../../../packages/vcs-working-tree
       '@statewalker/webrun-files':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-browser':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-msgpack':
         specifier: 'catalog:'
         version: 0.14.2
@@ -569,13 +569,13 @@ importers:
         version: link:../../../packages/vcs-working-tree
       '@statewalker/webrun-files':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-browser':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       jszip:
         specifier: 'catalog:'
         version: 3.10.2
@@ -618,13 +618,13 @@ importers:
         version: link:../../../packages/vcs-working-tree
       '@statewalker/webrun-files':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-browser':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       peerjs:
         specifier: 'catalog:'
         version: 1.5.5
@@ -1043,6 +1043,40 @@ importers:
         specifier: 'catalog:'
         version: 5.1.0(@types/node@26.6.4)(@vitest/browser-playwright@5.1.0)(@vitest/coverage-v8@5.1.0)(@vitest/ui@5.1.0)(jsdom@23.2.0)(vite@8.3.8(@types/node@26.6.4)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
 
+  packages/vcs-meta:
+    dependencies:
+      '@statewalker/vcs-commands':
+        specifier: workspace:^
+        version: link:../vcs-commands
+      '@statewalker/vcs-core':
+        specifier: workspace:^
+        version: link:../vcs-core
+      '@statewalker/vcs-utils':
+        specifier: workspace:^
+        version: link:../vcs-utils
+      '@statewalker/vcs-working-tree':
+        specifier: workspace:^
+        version: link:../vcs-working-tree
+    devDependencies:
+      '@statewalker/vcs-store-files':
+        specifier: workspace:^
+        version: link:../vcs-store-files
+      '@statewalker/vcs-utils-node':
+        specifier: workspace:^
+        version: link:../vcs-utils-node
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.4
+      rolldown:
+        specifier: 'catalog:'
+        version: 1.2.12
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.4)(@vitest/browser-playwright@5.1.0)(@vitest/coverage-v8@5.1.0)(@vitest/ui@5.1.0)(jsdom@23.2.0)(vite@8.3.8(@types/node@26.6.4)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
+
   packages/vcs-store-files:
     dependencies:
       '@statewalker/vcs-core':
@@ -1189,6 +1223,27 @@ importers:
         specifier: 'catalog:'
         version: 5.1.0(@types/node@26.6.4)(@vitest/browser-playwright@5.1.0)(@vitest/coverage-v8@5.1.0)(@vitest/ui@5.1.0)(jsdom@23.2.0)(vite@8.3.8(@types/node@26.6.4)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
 
+  packages/vcs-testing-enroute:
+    devDependencies:
+      '@statewalker/vcs-core':
+        specifier: workspace:^
+        version: link:../vcs-core
+      '@statewalker/vcs-transport':
+        specifier: workspace:^
+        version: link:../vcs-transport
+      '@statewalker/vcs-utils':
+        specifier: workspace:^
+        version: link:../vcs-utils
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.4
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.4)(@vitest/browser-playwright@5.1.0)(@vitest/coverage-v8@5.1.0)(@vitest/ui@5.1.0)(jsdom@23.2.0)(vite@8.3.8(@types/node@26.6.4)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
+
   packages/vcs-testing-gitea:
     devDependencies:
       '@statewalker/vcs-core':
@@ -1205,7 +1260,7 @@ importers:
         version: link:../vcs-utils-node
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.4
@@ -1316,7 +1371,7 @@ importers:
         version: link:../vcs-commands
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.4
@@ -1347,7 +1402,7 @@ importers:
         version: link:../vcs-utils-node
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-storage':
         specifier: 'catalog:'
         version: 0.3.0
@@ -1387,7 +1442,7 @@ importers:
     devDependencies:
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-storage':
         specifier: 'catalog:'
         version: 0.3.0
@@ -1411,10 +1466,10 @@ importers:
         version: 2.4.0
       '@statewalker/webrun-files':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       pako:
         specifier: 'catalog:'
         version: 3.0.2
@@ -1448,10 +1503,10 @@ importers:
         version: link:../vcs-utils
       '@statewalker/webrun-files':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-node':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-rpc':
         specifier: 'catalog:'
         version: 0.15.2
@@ -1513,7 +1568,7 @@ importers:
         version: 0.3.0
       '@statewalker/webrun-files':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-files-sync':
         specifier: 'catalog:'
         version: 0.3.0
@@ -1529,7 +1584,7 @@ importers:
         version: link:../vcs-utils-node
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
-        version: 0.12.0
+        version: 0.12.1
       '@statewalker/webrun-storage':
         specifier: 'catalog:'
         version: 0.3.0
@@ -2895,20 +2950,20 @@ packages:
   '@statewalker/webrun-content-transfer@0.4.0':
     resolution: {integrity: sha512-zRcVqyQXz+wbAFQJDZJ3YARLuKaqWYoEJUN6NrB1PHD1fDhiIXByrMIKMl17ggXjaJ7V+1BXLMSkbGnBcfNc4Q==}
 
-  '@statewalker/webrun-files-browser@0.12.0':
-    resolution: {integrity: sha512-HZhkQAHM3qGE77VlKvRdFxA5xHx4Do+4gOTF7Jm0omi6OHDNyUYpDKEmSKXweWFtMtmpqHtuP2r9qjW6w1PAbg==}
+  '@statewalker/webrun-files-browser@0.12.1':
+    resolution: {integrity: sha512-QZRhk9CXW1hGKFANlZq+LzQTngQ7ntr9Wc7D/Bd/LVMrvAuNQSUZV3pe2VSkzkyCDTC2DiBSHni8lRcyETT3fA==}
 
-  '@statewalker/webrun-files-mem@0.12.0':
-    resolution: {integrity: sha512-q8UZAUs3YIvJDPkYKHFvOhBTas0IKP41SJKDVQwxJbmcGrMyH2AbNRltX086VfA6PhO5TXoQW/UQNAEhUOGGUA==}
+  '@statewalker/webrun-files-mem@0.12.1':
+    resolution: {integrity: sha512-LX7Byo1Hosaxsq1ReN009um60YmiwpDK3lWZGHUwOL6fA3yFGDXFZD6x0rvpkJ+lVXSGtQdABgrMGNKl3PLirA==}
 
-  '@statewalker/webrun-files-node@0.12.0':
-    resolution: {integrity: sha512-csbL7FFDwvizDTLEEYEBQmCzRinlX5MI32RJjmxuzCzz5i49qkVkc/znbYwZ4Zm13R+baQ9yqbR2RsnhCjq9EA==}
+  '@statewalker/webrun-files-node@0.12.1':
+    resolution: {integrity: sha512-+ky0Iw/p7sg6AgR/MsabWu6rFOSnVZt+gSkaOvV1Hp8WfUd/VzR68ohVYiafyw81K5XqZDQq6WCwSwRYTY0CPA==}
 
   '@statewalker/webrun-files-sync@0.3.0':
     resolution: {integrity: sha512-qDz9cMw0KRitgzNoVgFsAEzZujqRF/NXUbHGEwQfgY/87Gt7gu65BHI3yHAeZsbz30QfTMH1THgmr66Kcwf57g==}
 
-  '@statewalker/webrun-files@0.12.0':
-    resolution: {integrity: sha512-8Ygw0JjouDAJ2nNXx8plZkZQ/Pesfdmdtrsyi97sArvjAmzyZ4xZ2e3eyqXEt4MUlc6oG4Q7bVnOvzzQpVWMaA==}
+  '@statewalker/webrun-files@0.12.1':
+    resolution: {integrity: sha512-jkAoRQe51GoaqM/kPD80b1khWeAKbIbaqS8Q5f7jhQxKd6QZg3dCIyGKes7BphvRYb2re0bDbbelHl8i2s59Fw==}
 
   '@statewalker/webrun-http-streams@0.8.2':
     resolution: {integrity: sha512-bCEmDUSmXJmduNsn6eLj0Yv7HmfBNpNR3DUqA2Zndtd4Ct+WYVWlcxtblTQXH/eBRDoekRj8xyR1sJo5O3SRYw==}
@@ -3535,8 +3590,8 @@ packages:
     resolution: {integrity: sha512-dKx12eRCVIzqCxFGplyFKJMPvLEWgmNtUrpTiJIR5u97zEhRG8ySrtboPHZXx7daLxQVrl643cTzbab2tkQjxg==}
     engines: {node: '>= 0.4'}
 
-  form-data@4.0.6:
-    resolution: {integrity: sha512-vKatAh4SlVfgbv+YtmhiRjhEMJsYpsG1Y2rMQtR+SVSbytsSD1YGzDIcrAJmdFec88u/+VoGmxnl+80gL1tRCQ==}
+  form-data@4.0.7:
+    resolution: {integrity: sha512-ih1mhUKO67ZUiadFzRnVmvt++G5h/Cvz2+NBUrxB9ll8z89J3sTnvxRWFXPNttCUE0+XYUnWm8zrBx2xJ89J5g==}
     engines: {node: '>= 6'}
 
   fs-extra@9.1.0:
@@ -4705,8 +4760,8 @@ packages:
       utf-8-validate:
         optional: true
 
-  ws@8.23.1:
-    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
+  ws@8.23.2:
+    resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -6025,33 +6080,33 @@ snapshots:
 
   '@statewalker/webrun-content-store@0.3.0':
     dependencies:
-      '@statewalker/webrun-files': 0.12.0
+      '@statewalker/webrun-files': 0.12.1
       '@statewalker/webrun-storage': 0.3.0
 
   '@statewalker/webrun-content-transfer@0.4.0':
     dependencies:
       '@statewalker/webrun-content-store': 0.3.0
-      '@statewalker/webrun-files': 0.12.0
+      '@statewalker/webrun-files': 0.12.1
       '@statewalker/webrun-streams': 0.6.2
 
-  '@statewalker/webrun-files-browser@0.12.0':
+  '@statewalker/webrun-files-browser@0.12.1':
     dependencies:
-      '@statewalker/webrun-files': 0.12.0
+      '@statewalker/webrun-files': 0.12.1
 
-  '@statewalker/webrun-files-mem@0.12.0':
+  '@statewalker/webrun-files-mem@0.12.1':
     dependencies:
-      '@statewalker/webrun-files': 0.12.0
+      '@statewalker/webrun-files': 0.12.1
 
-  '@statewalker/webrun-files-node@0.12.0':
+  '@statewalker/webrun-files-node@0.12.1':
     dependencies:
-      '@statewalker/webrun-files': 0.12.0
+      '@statewalker/webrun-files': 0.12.1
 
   '@statewalker/webrun-files-sync@0.3.0':
     dependencies:
-      '@statewalker/webrun-files': 0.12.0
+      '@statewalker/webrun-files': 0.12.1
       '@statewalker/webrun-merge': 0.3.0
 
-  '@statewalker/webrun-files@0.12.0': {}
+  '@statewalker/webrun-files@0.12.1': {}
 
   '@statewalker/webrun-http-streams@0.8.2':
     dependencies:
@@ -6059,7 +6114,7 @@ snapshots:
 
   '@statewalker/webrun-merge@0.3.0':
     dependencies:
-      '@statewalker/webrun-files': 0.12.0
+      '@statewalker/webrun-files': 0.12.1
 
   '@statewalker/webrun-msgpack@0.14.2':
     dependencies:
@@ -6071,7 +6126,7 @@ snapshots:
 
   '@statewalker/webrun-storage@0.3.0':
     dependencies:
-      '@statewalker/webrun-files': 0.12.0
+      '@statewalker/webrun-files': 0.12.1
 
   '@statewalker/webrun-streams-livekit@0.5.2(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))':
     dependencies:
@@ -6712,7 +6767,7 @@ snapshots:
     dependencies:
       is-callable: 1.2.7
 
-  form-data@4.0.6:
+  form-data@4.0.7:
     dependencies:
       asynckit: 0.4.0
       combined-stream: 1.0.8
@@ -7002,7 +7057,7 @@ snapshots:
       cssstyle: 4.6.0
       data-urls: 5.0.0
       decimal.js: 10.6.0
-      form-data: 4.0.6
+      form-data: 4.0.7
       html-encoding-sniffer: 4.0.0
       http-proxy-agent: 7.0.2
       https-proxy-agent: 7.0.6
@@ -7017,7 +7072,7 @@ snapshots:
       whatwg-encoding: 3.1.1
       whatwg-mimetype: 4.0.0
       whatwg-url: 14.2.0
-      ws: 8.23.1
+      ws: 8.23.2
       xml-name-validator: 5.0.0
     transitivePeerDependencies:
       - bufferutil
@@ -8054,7 +8109,7 @@ snapshots:
 
   ws@8.22.0: {}
 
-  ws@8.23.1:
+  ws@8.23.2:
     optional: true
 
   xml-name-validator@5.0.0:

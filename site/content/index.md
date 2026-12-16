@@ -59,6 +59,7 @@ adds the commands.
 <div class="vcs-layer"><div class="vcs-layer-name">API</div><div class="vcs-layer-items">
 <a class="vcs-layer-item vcs-layer-item--top" href="/docs/packages/vcs-commands/"><span class="vcs-layer-pkg">vcs-commands</span><span class="vcs-layer-note">the Git API: add, commit, merge, rebase, stash, fetch, push, clone, gc…</span><span class="vcs-layer-uses">uses core, store-files, store-mem, transport, utils, working-tree</span></a>
 <a class="vcs-layer-item vcs-layer-item--top" href="/docs/packages/vcs-workspace/"><span class="vcs-layer-pkg">vcs-workspace</span><span class="vcs-layer-note">file sync + versioning: publish, update, checkpoint, restore</span><span class="vcs-layer-uses">uses core, transport, utils, working-tree</span></a>
+<a class="vcs-layer-item vcs-layer-item--top" href="/docs/packages/vcs-meta/"><span class="vcs-layer-pkg">vcs-meta</span><span class="vcs-layer-note">git-meta: metadata on commits, branches, paths, exchanged over refs/meta/*</span><span class="vcs-layer-uses">uses commands, core, utils, working-tree</span></a>
 </div></div>
 <div class="vcs-layer"><div class="vcs-layer-name">Transport</div><div class="vcs-layer-items">
 <a class="vcs-layer-item" href="/docs/packages/vcs-transport/"><span class="vcs-layer-pkg">vcs-transport</span><span class="vcs-layer-note">wire protocol v0/v1/v2 over HTTP, git://, ssh, ext::, MessagePorts; serving</span><span class="vcs-layer-uses">uses core, utils</span></a>

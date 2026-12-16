@@ -27,11 +27,12 @@ No peer dependencies. One entry point, `@statewalker/vcs-transport-lfs` (ESM, wi
 | `basicUserIdentity(request)` | The Basic user name, for `locks.identify`. It does not check the password: only safe behind an `authorize` that verifies Basic passwords |
 | `normalizeLockPath(path)` | The path a lock is kept under (`./a//b` is `a/b`); `undefined` for an empty path, `..` or control characters |
 | `LfsLock`, `LfsLockStore`, `LfsStoredLock`, `LfsLockQuery`, `LfsLockPage`, `LfsLocksOptions`, `LfsLockOperation`, `LfsLocksClient`, `LfsLockClientOptions`, `LfsListLocksQuery`, `LfsVerifyLocksPage`, and the wire shapes `LfsCreateLockRequest`, `LfsListLocksResponse`, `LfsVerifyLocksRequest`, `LfsVerifyLocksResponse`, `LfsUnlockRequest`, `LfsLockRef`, `LfsLockOwner` | Locking types |
+| `createLfsFilterDriver(store, opts?)` | The `filter=lfs` clean/smudge driver over an `LfsObjectStore`, which a working copy registers as `filterDrivers: { lfs }`. `opts`: `LfsFilterDriverOptions` (`fetchMissing(pointer, context)`, `required`, default true). Its `smudgeStream` streams a held object from the store, with its size, so `git archive` never holds it whole. Types `LfsFilterDriver`, `LfsFilterContext` |
 | `contentStoreLfsObjects(store, resolver)` | The `LfsObjectStore` view of a content-store and its resolver (what the `(store, resolver, ...)` overloads use) |
 | `sha256Hex(content)` | `Promise<string>`: SHA-256 as bare hex (the LFS oid) of a buffer or a stream of chunks |
 | `createLfsPointer(content)` | `Promise<LfsPointer>`: oid and size of a buffer or stream, in one streaming pass (what a clean filter needs) |
 | `formatLfsPointer(pointer)`, `parseLfsPointer(textOrBytes)` | Write and read pointer files as git-lfs does (`EncodePointer`, `DecodeFrom`); `parseLfsPointer` returns `undefined` for anything git-lfs would not take as a pointer |
-| `storeVerified(store, resolver, content, expected)` | Store a stream while hashing it; record it only if it matches `expected.oid` (and `expected.size`). A refused object is not removed; the store's `gc` reclaims it |
+| `storeVerified(store, resolver, content, expected)` | Store a stream while hashing it; record it only if it matches `expected.oid` and `expected.size`, each when given (without an oid it is recorded under the oid computed while storing, which the result's `oid` gives). A refused object is not removed; the store's `gc` reclaims it |
 | `LFS_POINTER_VERSION`, `LFS_POINTER_MAX_SIZE` | `"version https://git-lfs.github.com/spec/v1"`; 1024, the bytes a pointer is read from |
 | `BASIC_TRANSFER`, `LFS_CONTENT_TYPE` | `"basic"` and `"application/vnd.git-lfs+json"` |
 | `BatchRequest`, `BatchResponse`, `BatchObjectRequest`, `BatchObjectResponse`, `BatchAction` | Batch API JSON shapes |
@@ -40,7 +41,7 @@ No peer dependencies. One entry point, `@statewalker/vcs-transport-lfs` (ESM, wi
 | `LfsServerOptions`, `LfsAuthorization`, `LfsOperation` | Server options |
 
 - `LfsPointer` is `{ oid, size, extensions? }`; `extensions` (`{ priority, name, oid }[]`, by priority) is present only for a pointer with `ext-N-name` lines.
-- `LfsObjectStore` is `{ size(oid), read(oid, range?), put(content, expected?, opts?), partial? }`. `put` hashes as it streams, in one pass, and makes the object visible only when its SHA-256 and its size match `expected.oid` and `expected.size`, each when given (without an oid it is stored under the oid computed while writing), answering `{ ok: true, oid, size }` or `{ ok: false, reason: "sha256 mismatch" | "size mismatch" | "too large" }`. `partial` (`LfsPartialStore`: `size`, `append`, `complete`, `remove`) keeps the bytes of unfinished downloads so they resume.
+- `LfsObjectStore` is `{ size(oid), read(oid, range?), put(content, expected?, opts?), partial? }`. `put` hashes as it streams, in one pass, and makes the object visible only when its SHA-256 and its size match `expected.oid` and `expected.size`, each when given (without an oid it is stored under the oid computed while writing); a mismatch, a stream shorter or longer than the size included, fails the put and makes nothing visible. It answers `{ ok: true, oid, size }` or `{ ok: false, reason: "sha256 mismatch" | "size mismatch" | "too large" }`. `partial` (`LfsPartialStore`: `size`, `append`, `complete`, `remove`) keeps the bytes of unfinished downloads so they resume.
 - `LfsResolver` is `{ toObject(lfsOid), record(lfsOid, objectId) }`. The package never persists this map; the caller owns it.
 - `FetchLike` is `(request: Request) => Response | Promise<Response>`. It defaults to the global `fetch`. A `serveLfs` handler has the same shape, so it can be passed directly for an in-process loopback.
 - `LfsTransferOptions` is `{ streamRequestBody?, headers?, credentials? }`. `streamRequestBody`: whether uploads stream their body; by default they stream outside browsers and are collected in browsers (see "Streaming" below). `headers` and `credentials` (`{ username, password }`, sent as Basic auth) go with the batch, and with each transfer whose href is on the endpoint's origin, unless the server marked the object `authenticated`; they never go to another origin (git-lfs scopes credentials per URL too). `headersFor(href)` gives headers for hrefs on other origins (a CDN, a bucket). An action's headers replace the client's of the same name, case-insensitively.
@@ -99,7 +100,8 @@ import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 import { createFilesLfsStore, lfsDownload, serveLfs } from "@statewalker/vcs-transport-lfs";
 
 // The objects of a repository on disk, where git-lfs keeps them.
-const store = createFilesLfsStore(createNodeFilesApi({ rootDir: repoDir }), ".git");
+const files = createNodeFilesApi({ rootDir: repoDir });
+const store = createFilesLfsStore(files, ".git");
 
 // A download that breaks keeps its bytes in .git/lfs/incomplete/<oid>.part;
 // running it again asks for the rest with `Range: bytes=N-`.
@@ -108,6 +110,11 @@ for await (const e of lfsDownload(store, "https://host/repo.git/info/lfs", point
 })) {
   if (e.type === "error") console.warn(e.oid, e.reason);
 }
+
+// Store a file whose oid is not known yet: it is hashed while it is written
+// and lands under the oid it hashes to, in one pass.
+const added = await store.put(files.read("weights.bin"));
+if (added.ok) console.log(added.oid, added.size); // the pointer of the stored object
 
 // Serve the same store: `git push` and `git clone` with `lfs.url` pointing here work.
 const handler = serveLfs(store, {
@@ -202,6 +209,16 @@ await store.gc([...mapping.values()]); // every store id some LFS oid maps to
 ### Streaming
 
 Downloads and server uploads always stream. `lfsUpload` sends a `ReadableStream` body with `duplex: "half"`, using `fetchWithRequestBody` from `@statewalker/vcs-utils/streams`, and a `content-length` (S3-style presigned URLs reject chunked uploads). The length is the size of the local object, read from its manifest, never a size the server sent: a wrong length would make the runtime's `fetch` reject the request (undici's `UND_ERR_REQ_CONTENT_LENGTH_MISMATCH`). When the local size disagrees with the requested pointer or with the batch response, that object gets a `size mismatch` error event and is not sent; any other failure, a rejected `fetch` included, also becomes that object's error event, and the other objects are still uploaded.
+
+The `filter=lfs` driver streams too. Besides `smudge`, which a checkout runs and which returns the whole object, `createLfsFilterDriver` has `smudgeStream` (vcs-working-tree's `FilterDriver.smudgeStream`): for a pointer whose object the store holds it returns `{ size, stream }` over `store.read(oid)`, so `git archive` (vcs-commands' `ArchiveCommand`) writes a multi-gigabyte LFS file into the archive chunk by chunk. Anything else (content that is no pointer, an empty object, an object the store lacks) returns `undefined` and is left to `smudge`, which may download it through `fetchMissing`:
+
+```typescript
+import { createLfsFilterDriver } from "@statewalker/vcs-transport-lfs";
+
+const lfs = createLfsFilterDriver(store);
+const streamed = await lfs.smudgeStream(pointerBytes, { path: "big.bin" });
+if (streamed) for await (const chunk of streamed.stream) sink.write(chunk); // streamed.size bytes
+```
 
 Node, Deno and Bun stream such bodies. Browsers collect the body first by default, because Firefox and Safari cannot stream request bodies and Chromium only can over HTTP/2; pass `{ streamRequestBody: true }` to stream there anyway, and a body that Chromium refuses before reading it is sent once more, collected. A streamed browser upload has no length, though: `content-length` is a forbidden header in browsers, which drop it, so the body goes out chunked and a presigned S3-style URL may reject it. A collected body gets its length from the browser, which is one more reason collecting is the browser default. The server answers a `GET` with the store's stream and the object's `content-length`.
 

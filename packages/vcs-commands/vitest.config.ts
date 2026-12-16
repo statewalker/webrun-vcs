@@ -7,6 +7,9 @@ export default defineConfig({
     globals: false,
     environment: "node",
     testTimeout: 10000,
+    // Synchronous child processes run through a small helper process: forking from a large
+    // vitest worker is what made the native-git twins slow (statewalker/webrun-vcs#880).
+    setupFiles: ["./tests/spawn-helper-setup.ts"],
   },
   resolve: {
     alias: [

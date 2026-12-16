@@ -795,7 +795,9 @@ export function historyTwins(
             messages: ["second reworded"],
             config: { "gpg.program": fakeGpg(), "commit.gpgsign": conf },
           });
-          expect(ok(t.ours, "cat-file", "commit", "HEAD").includes("gpgsig ")).toBe(signs);
+          expect(
+            ok(t.ours, "cat-file", "commit", "HEAD").match(/^gpgsig(-sha256)? /m) !== null,
+          ).toBe(signs);
         },
       );
       itSigning(
@@ -809,7 +811,9 @@ export function historyTwins(
             answers: ["y", "n"],
             config: { "gpg.program": fakeGpg(), "commit.gpgsign": conf },
           });
-          expect(ok(t.ours, "cat-file", "commit", "HEAD~2").includes("gpgsig ")).toBe(signs);
+          expect(
+            ok(t.ours, "cat-file", "commit", "HEAD~2").match(/^gpgsig(-sha256)? /m) !== null,
+          ).toBe(signs);
         },
       );
       itSigning(
@@ -824,7 +828,9 @@ export function historyTwins(
             config: { "gpg.program": fakeGpg(), "commit.gpgsign": conf },
           });
           for (const rev of ["HEAD~", "HEAD"]) {
-            expect(ok(t.ours, "cat-file", "commit", rev).includes("gpgsig ")).toBe(signs);
+            expect(
+              ok(t.ours, "cat-file", "commit", rev).match(/^gpgsig(-sha256)? /m) !== null,
+            ).toBe(signs);
           }
         },
       );

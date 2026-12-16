@@ -10,21 +10,30 @@
  * `ByteChannel` (`byteChannelFromDataChannel`), turns it into a pipe for
  * `webrun-rpc`'s port stack (`messageTargetOverByteChannel`), multiplexes
  * logical calls over it (`createPeerMux`: one port per call), and bridges each
- * call to the git transport with `webrunClientDuplex` / `serveRepoOverWebrun`.
+ * call to the git transport with `webrunClientDuplex` / `serveGitOverWebrun`.
+ *
+ * Each call starts with git-daemon's request line (`git-upload-pack /repo.git\0host=peer\0`),
+ * as `git://` does, so one handler serves both fetch (upload-pack) and push (receive-pack).
  */
 
+import { pushToDeployWorkingCopy } from "@statewalker/vcs-commands";
 import { DefaultSerializationApi, type History, isSymbolicRef } from "@statewalker/vcs-core";
 import {
+  type Duplex,
+  encodeGitProtocolRequest,
   type FetchResult,
   fetchOverDuplex,
+  type GitProtocolService,
   type PushResult,
   pushOverDuplex,
+  type ReceiveCommand,
   type RepositoryFacade,
-  serveRepoOverWebrun,
+  serveGitOverWebrun,
   type RefStore as TransportRefStore,
   webrunClientDuplex,
 } from "@statewalker/vcs-transport";
 import { createVcsRepositoryFacade } from "@statewalker/vcs-transport-adapters";
+import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import {
   byteChannelFromDataChannel,
   messageTargetOverByteChannel,
@@ -135,7 +144,7 @@ export async function fetchFromPeer(
   const { repository, refStore } = createRepositoryContext(history);
 
   return fetchOverDuplex({
-    duplex: webrunClientDuplex(mux.call),
+    duplex: await openPeerSession(mux, "git-upload-pack"),
     repository,
     refStore,
     refspecs: refspecs ?? ["+refs/heads/*:refs/remotes/peer/*"],
@@ -158,25 +167,98 @@ export async function pushToPeer(
   const { repository, refStore } = createRepositoryContext(history);
 
   return pushOverDuplex({
-    duplex: webrunClientDuplex(mux.call),
+    duplex: await openPeerSession(mux, "git-receive-pack"),
     repository,
     refStore,
     refspecs: refspecs ?? ["refs/heads/main:refs/heads/main"],
   });
 }
 
+/** The path both peers name their repository by in the request line. */
+export const PEER_REPOSITORY_PATH = "/repo.git";
+
+/** The virtual host of the request line (git-daemon's `host=`). */
+const PEER_HOST = "peer";
+
+/**
+ * Open one git session to the peer: a fresh call whose first pkt-line is git-daemon's
+ * request line naming `service`, as git's `git://` transport sends it.
+ */
+export async function openPeerSession(mux: PeerMux, service: GitProtocolService): Promise<Duplex> {
+  const duplex = webrunClientDuplex(mux.call);
+  await duplex.write(
+    encodeGitProtocolRequest({ service, path: PEER_REPOSITORY_PATH, host: PEER_HOST }),
+  );
+  return duplex;
+}
+
+/** What a window serves: its repository and, when it has one, its working copy. */
+export interface ServedPeerRepository {
+  history: History;
+  /**
+   * The working copy of `history`: receive-pack serves the repository as git's non-bare one
+   * under `receive.denyCurrentBranch=updateInstead`. Absent: served bare.
+   */
+  workingCopy?: WorkingCopy;
+}
+
+/** Options of {@link servePeer}. */
+export interface ServePeerOptions {
+  /**
+   * Called once a push the peer made has moved refs (git's post-receive): the commands that
+   * landed. The working tree is already updated when the current branch moved.
+   */
+  onPush?: (commands: readonly ReceiveCommand[]) => void;
+}
+
 /**
  * Register this side as a git server for incoming peer requests.
  *
- * Faithful to the old `servePeer`, which delegated to `serveOverDuplex` with no
- * explicit service — i.e. it served `git-upload-pack` (fetch). `serveRepoOverWebrun`
- * keeps that default. Returns the mux teardown that stops accepting new calls.
+ * Serves git-daemon's protocol over every call the peer opens: `git-upload-pack` answers
+ * its fetches and `git-receive-pack` its pushes (git-daemon's `--enable=receive-pack`).
+ * Served with its working copy, the repository is a non-bare one under
+ * `receive.denyCurrentBranch=updateInstead`: a push of the checked-out branch updates the
+ * working tree and the index as well (`pushToDeployWorkingCopy`), and is refused with git's
+ * reason ("Working directory has unstaged changes") while the working tree has changes.
+ * Served as a bare History, a push moves the ref only. Returns the teardown that stops
+ * accepting new calls.
  *
  * @param mux - The peer multiplexer (see {@link createPeerMux})
- * @param history - Local History instance to serve
+ * @param source - The History or repository to serve, or a function giving the current one
+ *   for each request (undefined while no repository is open: the peer is told there is none)
+ * @param options - {@link ServePeerOptions}
  * @returns Teardown that unregisters the server handler
  */
-export function servePeer(mux: PeerMux, history: History): () => Promise<void> {
-  const { repository, refStore } = createRepositoryContext(history);
-  return mux.serve(serveRepoOverWebrun({ repository, refStore }));
+export function servePeer(
+  mux: PeerMux,
+  source: History | ServedPeerRepository | (() => History | ServedPeerRepository | undefined),
+  options: ServePeerOptions = {},
+): () => Promise<void> {
+  const current = typeof source === "function" ? source : () => source;
+  return mux.serve(
+    serveGitOverWebrun({
+      enableReceivePack: true,
+      resolveRepository: async (path) => {
+        const served = path === PEER_REPOSITORY_PATH ? current() : undefined;
+        if (!served) return undefined;
+        const { history, workingCopy } =
+          "history" in served ? served : { history: served, workingCopy: undefined };
+        const onPush = options.onPush;
+        return {
+          ...createRepositoryContext(history),
+          settings: {
+            ...(workingCopy
+              ? {
+                  bare: false,
+                  denyCurrentBranch: "updateInstead" as const,
+                  updateWorktree: (_ref: string, newOid: string) =>
+                    pushToDeployWorkingCopy(workingCopy, newOid),
+                }
+              : {}),
+            ...(onPush ? { hooks: { postReceive: (commands) => onPush(commands) } } : {}),
+          },
+        };
+      },
+    }),
+  );
 }

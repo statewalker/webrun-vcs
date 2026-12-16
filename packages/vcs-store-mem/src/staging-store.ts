@@ -14,9 +14,12 @@ import type {
 import {
   dropFileReplacedByDirectory,
   EntriesAsRead,
+  type IndexWriteListener,
+  IndexWriteListeners,
   keepMatchingEntries,
   keepMatchingMode,
   MergeStage,
+  overlayTreeEntries,
   type RacyCheck,
   RemoveStagingStages,
   StagingTreeCache,
@@ -241,14 +244,14 @@ export class MemoryStagingStore implements Staging {
   async readTree(trees: Trees, treeId: ObjectId, options?: ReadTreeOptions): Promise<void> {
     const before = options?.keepMatching ? this._entries : undefined;
     this.treeCache.clear();
-    if (!options?.keepExisting) {
-      this._entries = [];
-    }
+    const existing = this._entries;
+    this._entries = [];
 
     const prefix = options?.prefix ?? "";
     const stage = options?.stage ?? MergeStage.MERGED;
 
     await this.addTreeRecursive(trees, treeId, prefix, stage);
+    if (options?.keepExisting) this._entries = overlayTreeEntries(existing, this._entries);
     this.sortEntries();
     if (before) {
       this._entries = keepMatchingEntries(before, this._entries, keepMatchingMode(options));
@@ -290,6 +293,7 @@ export class MemoryStagingStore implements Staging {
   async read(): Promise<void> {
     // nothing to load; the entries are now as read
     this.asRead.remember(this._entries);
+    this.writeListeners.remember(this._entries);
   }
 
   async write(): Promise<void> {
@@ -299,6 +303,14 @@ export class MemoryStagingStore implements Staging {
     );
     this.asRead.remember(this._entries);
     this.updateTime = Date.now();
+    await this.writeListeners.tell(this._entries);
+  }
+
+  /** Told after each `write()` (see `Staging.addWriteListener`). */
+  private readonly writeListeners = new IndexWriteListeners();
+
+  addWriteListener(listener: IndexWriteListener): () => void {
+    return this.writeListeners.add(listener, () => this._entries);
   }
 
   /**

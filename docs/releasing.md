@@ -10,7 +10,8 @@ and published to npm from CI. Nobody needs to version or publish by hand.
    package that differs and has no changeset yet, it writes one: a patch bump, or a minor bump on
    a `0.x` package when one of its dependencies moved past a breaking version.
 3. The job opens (or updates) a pull request titled `chore: version packages` with the version
-   bumps and `CHANGELOG.md` entries.
+   bumps and `CHANGELOG.md` entries. CI runs `@statewalker/vcs-commands`' whole test suite on that
+   pull request, where other pull requests run only the test files their change reaches.
 4. Merging that pull request publishes the changed packages to npm with provenance. CI
    authenticates to npm through trusted publishing (OIDC), so no npm token is stored in GitHub.
    A trusted publisher can only be added to a package that already exists, so a new package's
@@ -50,6 +51,11 @@ Add streaming support for large blob operations.
 One changeset per logical change. The summary becomes the `CHANGELOG.md` entry, so write it for
 users of the package.
 
+`pnpm lint:check` (run by CI) refuses a changeset that names a private package or a package
+outside the workspace, and a `major` bump of a `0.x` package: on `0.x` a breaking change is a
+`minor`, and 1.0.0 is set by hand in `package.json`. CI also compares each package's API with the
+version on npm and fails a breaking change that no changeset or version bump declares.
+
 ## Dependency updates
 
 Dependency updates arrive as weekly pull requests from Dependabot (`.github/dependabot.yml`),
@@ -69,7 +75,7 @@ change.
 | `@statewalker/vcs-transport` | Git protocols (fetch, push, clone) |
 | `@statewalker/vcs-transport-adapters` | Core to transport adapters |
 | `@statewalker/vcs-transport-lfs` | Git LFS batch protocol, basic transfer |
-| `@statewalker/vcs-transport-xet` | Git LFS xet chunk transfer |
+| `@statewalker/vcs-transport-xet` | Hugging Face Xet reads, webrun-chunks LFS transfer |
 | `@statewalker/vcs-transport-httpeers` | git and Git LFS over an httpeers mesh |
 | `@statewalker/vcs-store-files` | File-backed storage backend |
 | `@statewalker/vcs-store-mem` | In-memory storage backend |

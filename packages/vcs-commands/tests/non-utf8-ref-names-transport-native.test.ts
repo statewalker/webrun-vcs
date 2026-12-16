@@ -583,7 +583,18 @@ describeGit("ref names that are not UTF-8, over the wire", () => {
         const mine = join(root, `rt-ours-${counter}`);
         const theirs = join(root, `rt-native-${counter++}`);
         for (const d of [mine, theirs]) {
-          rgit(root, "init", "-q", "--bare", "-b", "main", "--ref-format=reftable", d);
+          // SHA-1 as the source (git master's breaking-changes default is SHA-256)
+          rgit(
+            root,
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            "--ref-format=reftable",
+            "--object-format=sha1",
+            d,
+          );
           rgit(d, "config", "protocol.version", version);
         }
         const r = spawnSync(
@@ -616,7 +627,17 @@ describeGit("ref names that are not UTF-8, over the wire", () => {
       const pushOurs = join(srv, `rtp-ours-${n}.git`);
       const pushNative = join(srv, `rtp-native-${n}.git`);
       for (const d of [pushOurs, pushNative]) {
-        rgit(root, "init", "-q", "--bare", "-b", "main", "--ref-format=reftable", d);
+        rgit(
+          root,
+          "init",
+          "-q",
+          "--bare",
+          "-b",
+          "main",
+          "--ref-format=reftable",
+          "--object-format=sha1",
+          d,
+        );
         rgit(d, "config", "maintenance.auto", "false");
         rgit(d, "config", "gc.auto", "0");
       }

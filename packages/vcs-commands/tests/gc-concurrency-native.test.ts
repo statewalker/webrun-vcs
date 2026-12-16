@@ -56,10 +56,13 @@ function pausing(at: (step: "repack" | "prune") => Promise<void>) {
     done.add(step);
     await at(step);
   };
-  return (base: FilesApi): FilesApi =>
+  const wrap = (base: FilesApi): FilesApi =>
     new Proxy(base, {
       get(target, prop, receiver) {
         const value = Reflect.get(target, prop, receiver);
+        // gc runs over an lstat-cache view: the steps are seen there too
+        if (prop === "withLstatCache" && typeof value === "function")
+          return (...a: unknown[]) => wrap(value.apply(target, a));
         if (prop === "write")
           return async (path: string, content: Iterable<Uint8Array>) => {
             // the repack's first pack file: its listing is made, nothing is removed yet
@@ -76,6 +79,7 @@ function pausing(at: (step: "repack" | "prune") => Promise<void>) {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
+  return wrap;
 }
 
 describeGit("gc beside native git (t6500-gc, t5304-prune, t6501-freshen-objects)", () => {

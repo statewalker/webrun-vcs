@@ -7,5 +7,6 @@
  */
 
 export * from "./http-duplex.js";
+export * from "./http-pass-through.js";
 export * from "./http-server.js";
 export * from "./served-http-handler.js";

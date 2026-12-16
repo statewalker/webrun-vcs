@@ -5,7 +5,7 @@
  * and filter drivers. A working copy installs one built from its attributes and
  * configuration (`createGitContentFilter`); without one, content passes as it is.
  */
-import type { CheckoutMetadata } from "../convert/filter-driver.js";
+import type { CheckoutMetadata, FilterDriverStream } from "../convert/filter-driver.js";
 
 /** How a clean conversion is run. */
 export interface ContentConversionOptions {
@@ -34,6 +34,20 @@ export interface ContentConversionOptions {
 export interface ContentConversion {
   /** Converts the whole content (clean or smudge, depending on how it was obtained) */
   apply(content: Uint8Array, options?: ContentConversionOptions): Promise<Uint8Array>;
+  /**
+   * A smudge ({@link WorktreeContentFilter.checkout}) whose filter driver can stream
+   * (`FilterDriver.smudgeStream`): the same conversion as {@link apply}, the driver's output
+   * returned as its stream rather than collected, for a consumer that writes it as it comes
+   * (`git archive`). Content the driver does not stream comes back whole. Absent on
+   * conversions that cannot stream.
+   *
+   * @throws FilterDriverError when a required filter driver is missing or fails before its
+   *   stream starts
+   */
+  applyStream?(
+    content: Uint8Array,
+    options?: ContentConversionOptions,
+  ): Promise<Uint8Array | FilterDriverStream>;
 }
 
 /**

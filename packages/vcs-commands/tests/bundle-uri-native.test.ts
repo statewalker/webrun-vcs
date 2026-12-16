@@ -30,7 +30,7 @@ import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
 } from "@statewalker/vcs-utils-node/files";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { openLocalRemote } from "../src/commands/local-transport.js";
 import {
@@ -547,8 +547,14 @@ git bundle create -q ALL.bundle --all
   describe.skipIf(!nativeHttp)("over HTTP", () => {
     let files: string;
     let server: Server;
+    // this test's scope of the server (`beforeEach`): its base URL and the GETs made through it.
+    // A test that overran its timeout and is still cloning records into its own scope, never
+    // into a later test's (statewalker/webrun-vcs#937)
     let base: string;
-    const requests: string[] = [];
+    let requests: string[] = [];
+    let serverBase: string;
+    let scopes = 0;
+    const scoped = new Map<string, string[]>();
 
     beforeAll(async () => {
       files = join(home, "www");
@@ -557,9 +563,17 @@ git bundle create -q ALL.bundle --all
         copyFileSync(join(from, `bundle-${n}.bundle`), join(files, `bundle-${n}.bundle`));
       }
       server = createServer((req, res) => {
-        requests.push(req.url ?? "");
+        const m = /^\/s(\d+)(\/.*)$/.exec(req.url ?? "");
+        const seen = m ? scoped.get(m[1] as string) : undefined;
+        if (!m || !seen) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const path = m[2] as string;
+        seen.push(path);
         try {
-          const body = readFileSync(join(files, (req.url ?? "/").slice(1)));
+          const body = readFileSync(join(files, path.slice(1)));
           res.writeHead(200, { "content-type": "application/octet-stream" });
           res.end(body);
         } catch {
@@ -568,7 +582,14 @@ git bundle create -q ALL.bundle --all
         }
       });
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      serverBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+
+    beforeEach(() => {
+      const id = String(scopes++);
+      requests = [];
+      scoped.set(id, requests);
+      base = `${serverBase}/s${id}`;
     });
 
     afterAll(async () => {

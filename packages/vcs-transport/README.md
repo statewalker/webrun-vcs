@@ -185,6 +185,17 @@ for (const u of result.updates) console.log(u.summary, u.remoteRef);
 - **Refspecs.** `src:dst`, `src` (to its own name), `+` to force, `:dst` to delete, `^src` to exclude; `src` may be a short name, `HEAD`/`@`, or any revision (`main~1`, `HEAD^`, `v1^{}`, `main^{tree}`, an abbreviated id: `resolveRevision`, with the facade's `resolvePrefix` for abbreviated ids) with a full or existing `dst`. A short `dst` names a remote ref the remote has; a new ref needs its full name unless the source is a branch or a tag (`main:topic` creates `refs/heads/topic`; otherwise git's "The destination you provided is not a full refname" error). Patterns push every matching local ref (a pattern wins over `:` for the refs it matches; two explicit refspecs for one remote ref are git's "dst ref … receives from more than one src"): `refs/heads/*:refs/heads/*` is `--all`, `refs/tags/*:refs/tags/*` `--tags`, `+refs/*:refs/*` with `prune: true` `--mirror`; `:` pushes the branches the remote has ("matching"). `prune` deletes the remote refs a pattern's destination (its source, without a colon) or `:` (branches) covers whose local source is gone. git's `push.default` (what a bare `git push` pushes) is the caller's: `PushCommand` pushes the configured `remote.<name>.push` refspecs, else follows `push.default` (`simple` by default, `current`, `upstream`, `matching`, `nothing`). A refspec error (a source that matches nothing, an ambiguous name, two sources for one ref) throws a `PushRefspecError` before anything is sent.
 - **Statuses** are named after git's: `ok`, `up-to-date`, `rejected-fetch-first` (the remote has a commit that is not here), `rejected-nonfastforward` (it is here, and no ancestor of the new value), `rejected-needs-force` (either end is no commit), `rejected-already-exists` (a tag), `rejected-stale` (a `forceWithLease` whose expected value is not the remote's), `rejected-nodelete` (no `delete-refs`), `atomic-push-failed`, `remote-rejected` (the server's `ng`, with its `message`), `remote-failure` (not reported). Each update carries git's status column as `summary` (`[new branch]`, `abc1234..def5678`, `+ abc1234...def5678 (forced update)`, `[rejected] (fetch first)`, `[remote rejected] (hook declined)`). `force` (or `+`) turns a local refusal into a forced update; a lease that holds forces too, a stale one refuses unless `force` is set; a lease value may be a revision, and an entry without `ref` covers every pushed ref the others do not name (at `trackingValue`). Refused refs are not sent; with `atomic` one refusal refuses all and nothing is sent.
 - **The request.** The commands carry the remote's advertised values as old ids. The client asks only for advertised capabilities: `report-status`, `side-band-64k`, `quiet` (with `quiet: true`), `atomic`, `push-options`, `object-format`, `agent`; asking for `atomic` or `pushOptions` the server does not advertise throws. The pack holds what the new values reach and no advertised tip that is here does (`.have` lines included), thin unless the server says `no-thin` or `thin: false`, with OFS deltas when the server says `ofs-delta`. A shallow repository (`refStore.getShallow`) sends its `shallow` lines first and a pack cut there. A push of deletes only sends no pack; a push with nothing to update sends no request (over a duplex, the flush that ends receive-pack). `dryRun` decides and reports, and sends nothing.
+- **The pre-push hook.** `prePush(updates, remoteRefs)` is git's pre-push hook: it gets every update once each has its status, and the remote's advertised refs (what the remote already has), before anything is sent, a dry run included. Answering `false` refuses the whole push, which throws `PushRefusedByHookError`:
+
+  ```typescript
+  await push({
+    url, repository, refStore, refspecs: ["main"],
+    // refuse to send anything the remote does not know yet to a protected branch
+    prePush: async (updates, remoteRefs) =>
+      updates.every((u) => u.remoteRef !== "refs/heads/release" || remoteRefs.some((r) => r.oid === u.newOid)),
+  });
+  ```
+
 - **The report** is read as it arrives: side-band channel 2 goes to `onProgress`, keep-alives (empty channel-1 packets) are skipped, channel 3 throws. `unpack` is the server's unpack status; a report without it, or with a line that is not `ok`/`ng`, leaves the refs it did not report as `remote-failure` (git's `[remote failure]`), and an `ng` without a reason reads `failed`, as git.
 
 The pieces are exported for other transports: `openHttpReceivePackConnection`, `openDuplexReceivePackConnection` (a `ReceivePackConnection`), `pushToConnection`, `matchPushRefs`, `setPushStatus`, `pushSummary`. A 401 or 403 is an `AuthenticationError`.
@@ -295,9 +306,9 @@ if (!result.success) throw new Error(result.error);
 console.log(result.updatedRefs, result.objectsImported);
 ```
 
-Over a `MessagePort`, wrap each end with `createMessagePortDuplex(port)`. Call `fetchOverDuplex` or `pushOverDuplex` on one side and `serveOverDuplex` on the other. `messagePortFetch(port, repository, refStore, options)` and `messagePortServe(port, repository, refStore, options)` do this in one call.
+Over a `MessagePort`, the client's end is `messagePortDuplex(port)` and the server runs on the other end through `serveOverPort(port, handler)` (see [One session over a MessagePort](#one-session-over-a-messageport)); call `fetchOverDuplex` or `pushOverDuplex` on one side and `serveOverDuplex` on the other. The deprecated `createMessagePortDuplex`, `messagePortFetch` and `messagePortServe` still work.
 
-`serveOverDuplex` options: `duplex`, `repository`, `refStore`, `service` (`"git-upload-pack"` by default, or `"git-receive-pack"`), `allowDeletes`, `allowNonFastForward`, `denyCurrentBranch`, `currentBranch`, `capabilities`, `protocolVersion` (`"1"` or `"2"`; v2 applies to upload-pack only), and for receive-pack `hooks`, `maxCommands`, `keepAliveMs`, `idleTimeoutMs`, `bare`, `denyDeleteCurrent`, `shallowUpdate`, `logger`.
+`serveOverDuplex` options include `duplex`, `repository`, `refStore`, `service` (`"git-upload-pack"` by default, or `"git-receive-pack"`), `allowDeletes`, `allowNonFastForward`, `denyCurrentBranch`, `updateWorktree`, `currentBranch`, `capabilities`, `protocolVersion` (`"1"` or `"2"`; v2 applies to upload-pack only), and for receive-pack `hooks`, `maxCommands`, `keepAliveMs`, `idleTimeoutMs`, `bare`, `denyDeleteCurrent`, `shallowUpdate`, `strictAtomic`, `procReceiveRefs`, `logger` (the rest, from hidden refs and namespaces to push certificates and `fsckObjects`, are git's server settings, described on `ServeOverDuplexOptions`).
 
 ### Receiving pushes
 
@@ -338,6 +349,22 @@ The connectivity check (`checkConnectivity`, git's `check_connected`) walks from
 As rev-list reads it, an object the trees of the edge commits (the existing parents of the new commits) name counts as present even when absent (`mark_edges_uninteresting`), so do the trees of the commits the walk collected as new and then found reachable from the refs, and in a repository with a promisor remote an absent promisor object is not followed (`--exclude-promisor-objects`, the facade's `isPromisorObject`, which `createRepositoryFacade` answers from the store's promisor and its `hasPromisorRemote` option) while an object a promisor pack holds is never walked (the facade's `isInPromisorPack`; a push whose every tip a promisor pack holds needs no walk, as `check_connected_promisor`), so a push into a partial clone is accepted without a lazy fetch. It needs the facade's `getObjectType`, `getTreeEntries`, `getTagInfo` and `CommitGraphInfo.tree` (`createRepositoryFacade` has them); without them only each tip's presence is checked.
 
 The report texts are git's: `funny refname`, `failed to update ref` (a stale old value, the same ref twice), `invalid new value provided` (a branch pointing at a non-commit, as git 2.55+; 2.43 said `failed to update ref`), `deletion of the current branch prohibited`, `branch is currently checked out` (a non-bare repository: `bare: false`), `non-fast-forward`, `shallow update not allowed` (unless `shallowUpdate` and the facade's `updateShallow`), `pre-receive hook declined`, `hook declined`, `unpacker error`; deleting a ref that does not exist is `ok`.
+
+A non-bare repository can take a push of its checked-out branch as git's `receive.denyCurrentBranch=updateInstead` does: receive-pack hands the pushed commit to `updateWorktree(ref, newOid, context)` (`ReceivePackConfig.updateWorktree`; a resolver sets it in `ServedRepository.settings`), after the update hook and before the ref moves. The reason it resolves to refuses the ref (`! [remote rejected] main -> main (<reason>)`); without `updateWorktree` the ref is refused with `denyCurrentBranch = updateInstead needs a worktree`. A server holding the working copy itself, such as a browser window serving its repository to a peer, passes vcs-commands' `pushToDeployWorkingCopy`, git's `push_to_deploy`:
+
+```ts
+import { pushToDeployWorkingCopy } from "@statewalker/vcs-commands";
+import { serveOverDuplex } from "@statewalker/vcs-transport";
+
+await serveOverDuplex({
+  duplex, repository, refStore, service: "git-receive-pack",
+  bare: false,
+  denyCurrentBranch: "updateInstead",
+  // refused with "Working directory has unstaged changes" (or "staged changes") while the
+  // working tree has changes, else the worktree and index are brought to newOid first
+  updateWorktree: (_ref, newOid) => pushToDeployWorkingCopy(workingCopy, newOid),
+});
+```
 
 With side-band, git's `error:` explanations and hook messages go to channel 2, `Checking connectivity: N, done.` too unless the client asked `quiet`, and keep-alive packets follow every `keepAliveMs` (5 s) while a received push is checked. Over smart HTTP the response head goes out as soon as the commands are authorized, so a relay that bounds a call by its first byte does not time out a long push; before that a malformed request or too many commands is a 400, an oversized body a 413, a refused push a 403; after it every failure is reported in band (an over-limit or idle body is `unpack request body larger than … bytes` / `unpack request idle for … ms`). report-status-v2 is advertised, as git does, and used when the client asks for it.
 

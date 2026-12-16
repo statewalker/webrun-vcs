@@ -1311,16 +1311,16 @@ export abstract class GitCommand<T> {
     }
     if (!this.refTransactionHook) {
       const env = this.refTransactionHookEnv();
-      const plain = refTransactionHookOf(this.hooks, env ? { env } : {});
+      const objectFormat = this.objectFormat;
+      const plain = refTransactionHookOf(this.hooks, { ...(env ? { env } : {}), objectFormat });
       // a git child process with variables of its own (withRefTransactionEnv) runs it with them
       this.refTransactionHook = (state, updates, context) => {
         const extra = this.refTransactionExtraEnv;
         if (!extra) return plain(state, updates, context);
-        return refTransactionHookOf(this.hooks, { env: { ...(env ?? {}), ...extra } })(
-          state,
-          updates,
-          context,
-        );
+        return refTransactionHookOf(this.hooks, {
+          env: { ...(env ?? {}), ...extra },
+          objectFormat,
+        })(state, updates, context);
       };
       commandTransactionHooks.add(this.refTransactionHook);
     }
