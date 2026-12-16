@@ -475,6 +475,8 @@ class OverlayTreeFilesApiImpl implements OverlayTreeFilesApi {
     }
     const found = await this.find(source);
     if (!found) return undefined;
+    // a target beneath a link is refused before a move removes its source
+    await this.guardParent(target, namesOf(target, op));
     if (found.kind === "leaf") return { ...found };
     return { kind: "dir", dir: cloneDir(found.dir ?? { base: found.tree, children: new Map() }) };
   }
