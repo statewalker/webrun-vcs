@@ -1,6 +1,6 @@
 {
   "name": "@statewalker/vcs-images",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "App images as git commits: layers, image manifests, read-only composed FilesApis and flattening",
   "bugs": {
     "url": "https://github.com/statewalker/webrun-vcs/issues"
