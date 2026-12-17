@@ -1,5 +1,13 @@
 # @statewalker/vcs-transport
 
+## 0.22.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core ^0.19.0 -> ^0.19.1
+
 ## 0.22.0
 
 ### Minor Changes

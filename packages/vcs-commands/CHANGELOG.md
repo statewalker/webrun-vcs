@@ -1,5 +1,21 @@
 # @statewalker/vcs-commands
 
+## 0.23.1
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core ^0.19.0 -> ^0.19.1
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @statewalker/vcs-store-files@0.20.1
+  - @statewalker/vcs-store-mem@0.20.1
+  - @statewalker/vcs-transport@0.22.1
+  - @statewalker/vcs-working-tree@0.20.1
+
 ## 0.23.0
 
 ### Minor Changes
