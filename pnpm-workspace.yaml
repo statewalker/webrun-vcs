@@ -15,7 +15,6 @@ catalog:
   "@statewalker/utils": "^0.4.2"
   "@types/qrcode": "^1.5.6"
   "hono": "^4.13.19"
-  "jszip": "^3.10.2"
   "qrcode": "^1.5.4"
   "vite": "^8.3.8"
   "vite-plugin-pwa": "^2.0.0"
