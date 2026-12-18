@@ -30,7 +30,6 @@ Package names follow `@statewalker/vcs-example-<name>`, `@statewalker/vcs-demo-<
 | [livekit-p2p-sync](#livekit-p2p-sync) | demo | LiveKit peer-to-peer sync |
 | [offline-first-pwa](#offline-first-pwa) | demo | Offline-first PWA |
 | [vcs-webrtc-sync](#vcs-webrtc-sync) | demo | WebRTC peer-to-peer sync |
-| [versioned-documents](#versioned-documents) | demo | DOCX/ODF document versioning |
 | [webrtc-p2p-sync](#webrtc-p2p-sync) | demo | WebRTC sync with QR signaling |
 | [lfs-download-huggingface](#lfs-download-huggingface) | demo | Real HuggingFace LFS download (SHA-256-verified) |
 | [xet-transfer-huggingface](#xet-transfer-huggingface) | demo | webrun-chunks dedup transfer of HF bytes |
@@ -231,15 +230,9 @@ A repository over a picked folder or memory, synced between two windows over a W
 pnpm --filter @statewalker/vcs-demo-webrtc-sync dev
 ```
 
-### versioned-documents
+### Document versioning
 
-**Location:** [apps/demos/versioned-documents](../apps/demos/versioned-documents) — **browser**
-
-Document versioning in the browser: a `.docx` or `.odt` is unzipped into its parts, each version is a commit in an in-memory repository, and versions can be listed, restored, downloaded rebuilt and compared part by part (`git.diff()`).
-
-```bash
-pnpm --filter @statewalker/vcs-demo-versioned-documents dev
-```
+Document versioning (DOCX/ODF parts as commits) now lives in statewalker-platform's doc-versions fragment: [statewalker-platform/fragments](https://github.com/statewalker/statewalker-platform/tree/main/fragments).
 
 ### webrtc-p2p-sync
 

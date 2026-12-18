@@ -40,7 +40,6 @@ need network access to huggingface.co.
 |---|---|---|---|
 | [`browser-vcs-app`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/browser-vcs-app) | browser | A VCS application in a page with swappable storage: memory, or a folder through the File System Access API. | `pnpm --filter @statewalker/vcs-demo-browser-app dev` |
 | [`offline-first-pwa`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/offline-first-pwa) | browser | A Progressive Web App doing git operations entirely in the browser, offline. | `pnpm --filter @statewalker/vcs-demo-offline-pwa dev` |
-| [`versioned-documents`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/versioned-documents) | browser | DOCX and ODF files decomposed so their parts version and diff meaningfully. | `pnpm --filter @statewalker/vcs-demo-versioned-documents dev` |
 | [`webrtc-p2p-sync`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/webrtc-p2p-sync) | browser | Peer-to-peer git sync over WebRTC data channels; PeerJS signaling, the session id shared as text, a URL or a QR code. | `pnpm --filter @statewalker/vcs-demo-webrtc-p2p-sync dev` |
 | [`vcs-webrtc-sync`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/vcs-webrtc-sync) | browser | A repository in a folder (File System Access API) or in memory, synced between two browser windows over WebRTC, signaling by copy-paste. Each window serves the other: fetch brings the peer's branches, push updates the peer's `main` and its files (`receive.denyCurrentBranch=updateInstead`). | `pnpm --filter @statewalker/vcs-demo-webrtc-sync dev` |
 | [`livekit-p2p-sync`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/livekit-p2p-sync) | browser | Peer-to-peer synchronization between clients through LiveKit. | `pnpm --filter @statewalker/vcs-demo-livekit-p2p-sync dev` |
@@ -49,6 +48,8 @@ need network access to huggingface.co.
 | [`git-cli-sandbox`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/git-cli-sandbox) | node | A git CLI over the porcelain API and a file-backed store, fetch/pull/push over HTTP included. Stale: not kept up to date with the current APIs. | `pnpm --filter @statewalker/vcs-demo-git-cli-sandbox start` |
 | [`lfs-download-huggingface`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/lfs-download-huggingface) | node | A real Hugging Face model file over standard Git LFS, SHA-256 verified. | `pnpm --filter @statewalker/vcs-demo-lfs-huggingface start` |
 | [`xet-transfer-huggingface`](https://github.com/statewalker/webrun-vcs/tree/HEAD/apps/demos/xet-transfer-huggingface) | node | The webrun-chunks transfer: only missing content-defined chunks move between content stores. | `pnpm --filter @statewalker/vcs-demo-xet-huggingface start` |
+
+Document versioning (DOCX/ODF parts as commits) now lives in statewalker-platform's doc-versions fragment: [statewalker-platform/fragments](https://github.com/statewalker/statewalker-platform/tree/main/fragments).
 
 The long descriptions, with every step, are in [Example applications](/docs/example-applications/).
 Benchmarks (delta compression, pack operations, realistic workloads) are under
