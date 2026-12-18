@@ -70,12 +70,14 @@ TypeScript sources in `src/`. Other `@statewalker/*` dependencies (`webrun-files
 | Folder | Contents | Run |
 | --- | --- | --- |
 | [`apps/examples/`](apps/examples) | Eleven numbered Node.js tutorials, from the object model to delta strategies. | `pnpm --filter @statewalker/vcs-example-01-quick-start start` |
-| [`apps/demos/`](apps/demos) | Node.js and browser demos: HTTP server, P2P sync over WebRTC/LiveKit, offline PWA, versioned documents, LFS/xet against HuggingFace. | Node: `start`; browser: `dev` (Vite) |
+| [`apps/demos/`](apps/demos) | Node.js and browser demos: HTTP server, P2P sync over WebRTC/LiveKit, offline PWA, LFS/xet against HuggingFace. | Node: `start`; browser: `dev` (Vite) |
 | [`apps/benchmarks/`](apps/benchmarks) | Delta compression, pack operations, realistic repository workloads. | `pnpm --filter @statewalker/vcs-benchmark-<name> start` |
 | [`docs/`](docs) | Repository guides as Markdown (example applications, dependency diagram, publishing, releasing), published through the website. | `pnpm --filter @statewalker/vcs-site dev` |
 | [`site/`](site) | The project website: docs, architecture, live examples and a playground running the packages in the browser ([site/README.md](site/README.md)). | `pnpm --filter @statewalker/vcs-site dev` |
 
 See [docs/example-applications.md](docs/example-applications.md) for each app.
+
+Document versioning (DOCX/ODF parts as commits) now lives in statewalker-platform's doc-versions fragment: [statewalker-platform/fragments](https://github.com/statewalker/statewalker-platform/tree/main/fragments).
 
 ## How to run it
 
