@@ -1,5 +1,9 @@
 # 06-internal-storage
 
+## Used by the platform
+
+This tutorial shows one part of the library. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show the whole of it at work, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments; see the [root README](../../../README.md#used-by-the-platform).
+
 A runnable tutorial on how objects are stored on disk, using the low-level APIs of `@statewalker/vcs-core`, `@statewalker/vcs-store-files` and `@statewalker/vcs-utils`. It writes loose objects into a real `.git` directory, bundles them into a pack file with an index, deletes the loose copies, uses the blob store as a plain content-addressable store, and walks through delta compression. The repository it builds is a valid Git repository that the `git` command line can read.
 
 ## Steps share one on-disk repository under `test-repo/`

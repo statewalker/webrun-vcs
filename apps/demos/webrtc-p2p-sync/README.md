@@ -1,5 +1,9 @@
 # WebRTC P2P Git Sync Demo
 
+## Used by the platform
+
+The [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) app of statewalker-platform shows peer sync end to end: its [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragment shares a folder with another peer of an HTTPeers mesh and keeps both copies in sync through [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git)'s push and pull.
+
 ## What it is
 
 A Vite single-page app that syncs Git repositories between browsers over WebRTC data channels, using PeerJS for signaling. One browser hosts a session and shares its id (as text, a URL or a QR code); others join it. Each **Sync** fetches the peer's branches with the Git wire protocol from `@statewalker/vcs-transport`, merges if the histories diverged, and pushes `main` back. A repository lives in memory or in a folder opened through the File System Access API, stored in Git's on-disk format.

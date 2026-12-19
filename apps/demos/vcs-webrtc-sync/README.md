@@ -1,5 +1,9 @@
 # VCS WebRTC Sync Demo
 
+## Used by the platform
+
+The [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) app of statewalker-platform shows peer sync end to end: its [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragment shares a folder with another peer of an HTTPeers mesh and keeps both copies in sync through [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git)'s push and pull.
+
 ## What it is
 
 A Vite single-page app for syncing a Git repository between two browser windows over a WebRTC data channel, with signaling done by copy-paste. Each window keeps a repository over a folder picked with the File System Access API or over in-memory storage, and can stage, commit, restore, and push to or fetch from the connected peer using the Git wire protocol from `@statewalker/vcs-transport`. No application server is involved; the connection uses public STUN servers for address discovery.

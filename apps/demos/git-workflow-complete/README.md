@@ -1,5 +1,9 @@
 # Complete Git Workflow Demo
 
+## Used by the platform
+
+The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show Git in the browser end to end: their [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) fragment gives a project status, diff, commit, log, branches, push and pull on a real `.git`.
+
 ## What it is
 
 A Node script that walks one repository through a full Git lifecycle using only the porcelain commands of `@statewalker/vcs-commands`: init, add, commit, branch, checkout, merge, log, diff, gc and status. It runs nine steps in one process and prints what each step did. No native `git` binary is called.
