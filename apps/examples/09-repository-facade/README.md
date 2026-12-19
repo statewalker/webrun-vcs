@@ -1,5 +1,9 @@
 # 09-repository-facade
 
+## Used by the platform
+
+This tutorial shows one part of the library. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show the whole of it at work, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments; see the [root README](../../../README.md#used-by-the-platform).
+
 ## What it is
 
 A runnable example that exposes an in-memory repository to the transport layer and fetches from it. It builds a server repository, inspects it through the `History` API and a `RepositoryFacade`, round-trips a pack with `exportPack` and `importPack`, adapts its core `Refs` to the transport `RefStore` contract, then serves it with `serveOverDuplex` and fetches it into a second repository with `fetchOverDuplex` over a web-standard `MessageChannel` (the global in browsers, workers and Node; no `node:` import). Everything runs in one process; nothing touches disk or the network.

@@ -1,5 +1,9 @@
 # 10-custom-storage
 
+## Used by the platform
+
+This tutorial shows one part of the library. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show the whole of it at work, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments; see the [root README](../../../README.md#used-by-the-platform).
+
 ## What it is
 
 A runnable example that builds `History` instances five ways, from the zero-config `createMemoryHistory()` to composing every store by hand with `createHistoryFromStores()`, and ends with two `History` instances that share one object store but keep separate refs. Each pattern writes a blob, a tree and a commit, so you can see that all of them behave the same from the outside. Everything is in memory.

@@ -1,5 +1,9 @@
 # Offline-First PWA Demo
 
+## Used by the platform
+
+The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show Git in the browser end to end: their [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) fragment gives a project status, diff, commit, log, branches, push and pull on a real `.git`.
+
 ## What it is
 
 A Vite single-page app, packaged as a Progressive Web App with `vite-plugin-pwa`, that creates a Git repository in the browser with `@statewalker/vcs-commands`, stages files, commits them and lists the history. After the first load of a production build, the service worker serves the app without a network. The page also shows the online/offline state and an install button when the browser offers one.

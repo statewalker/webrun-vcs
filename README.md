@@ -15,6 +15,21 @@ demos and benchmarks under `apps/`, a documentation site under `docs/`, and the 
 under `site/` (published from `main` to <https://vcs.statewalker.com>, with live examples that run the packages
 in the browser).
 
+## Used by the platform
+
+The demos and examples under `apps/` each show one part of the library. To see the whole of it at
+work, run the [statewalker-platform](https://github.com/statewalker/statewalker-platform) apps
+that use it:
+
+| Platform app | Fragments using webrun-vcs | What it shows |
+| --- | --- | --- |
+| [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) | [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git), [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) | A project kept in git in the browser (status, diff, commit, log, branches, push and pull on a real `.git`), checkpoints taken before every agent run, and projects synced with peers. |
+| [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) | [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git), [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) | A folder shared with another peer of an HTTPeers mesh, both copies kept in sync by git push, pull and merge over `vcs-transport-httpeers`. |
+
+The [`org.statewalker.doc-versions`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.doc-versions)
+fragment also uses webrun-vcs, to keep versions of `.docx` and `.odt` documents in a hidden
+repository; no platform app includes it yet.
+
 ## The shape
 
 ```

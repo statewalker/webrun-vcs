@@ -1,5 +1,9 @@
 # webrun-chunks Dedup Transfer over HuggingFace Bytes
 
+## Used by the platform
+
+No platform app uses this feature yet. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform use the rest of the library, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments.
+
 ## What it is
 
 A Node script that shows chunk-level deduplicated transfer with `@statewalker/vcs-transport-xet`, using a real HuggingFace model file as the payload. It fetches `pytorch_model.bin` once from `huggingface.co` over standard Git-LFS, then moves it between two in-memory content stores over the `webrun-chunks` transfer (formerly named `xet`; not Hugging Face Xet) in loopback (`serveWebrunChunks` server, `webrunChunksDownload` client), proving that only the missing chunks travel. It finishes with the fallback path: the same client against a plain LFS server moves the whole object.

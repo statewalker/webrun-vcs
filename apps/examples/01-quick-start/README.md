@@ -1,5 +1,9 @@
 # 01-quick-start
 
+## Used by the platform
+
+This tutorial shows one part of the library. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show the whole of it at work, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments; see the [root README](../../../README.md#used-by-the-platform).
+
 ## What it is
 
 A single script that walks through the smallest useful Git workflow with the low-level `History` API of `@statewalker/vcs-core`: create an in-memory history, store a file as a blob, wrap it in a tree, commit it, point `refs/heads/main` at the commit, make a second commit, and walk the history back. Nothing touches the disk and nothing goes over the network.

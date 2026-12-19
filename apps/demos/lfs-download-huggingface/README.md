@@ -1,5 +1,9 @@
 # LFS Download from HuggingFace
 
+## Used by the platform
+
+No platform app uses this feature yet. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform use the rest of the library, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments.
+
 ## What it is
 
 A Node script that downloads one real HuggingFace model file over the standard Git-LFS batch API with the `basic` (whole-object) transfer, using `lfsDownload()` from `@statewalker/vcs-transport-lfs`, stores it in a `@statewalker/webrun-content-store`, and verifies it by its whole-file SHA-256. It runs live against `huggingface.co`; there are no mocks or fixtures.

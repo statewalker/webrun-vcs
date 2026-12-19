@@ -1,5 +1,9 @@
 # 08-transport-basics
 
+## Used by the platform
+
+This tutorial shows one part of the library. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show the whole of it at work, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments; see the [root README](../../../README.md#used-by-the-platform).
+
 A runnable example of the Git smart-HTTP client in `@statewalker/vcs-transport`. It lists the refs of a public GitHub repository, checks whether a repository is reachable, clones it into an in-memory repository with `fetch()`, and fetches again incrementally. It needs network access: every operation talks to `https://github.com/octocat/Hello-World.git`, and one deliberately asks for a repository that does not exist. The repository lives in memory; nothing is written to disk.
 
 ## One file, five operations against one remote

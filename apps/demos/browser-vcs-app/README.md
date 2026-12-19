@@ -1,5 +1,9 @@
 # Browser VCS App
 
+## Used by the platform
+
+The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show Git in the browser end to end: their [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) fragment gives a project status, diff, commit, log, branches, push and pull on a real `.git`.
+
 ## What it is
 
 A single-page Vite app that runs Git operations in the browser with `@statewalker/vcs-commands`, over one of two file backends: an in-memory `FilesApi` or a folder the user picks through the File System Access API. It can initialize a repository, write files, stage them, commit, and show the last ten commits. There is no backend server.

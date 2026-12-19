@@ -1,5 +1,9 @@
 # 05-history-operations
 
+## Used by the platform
+
+This tutorial shows one part of the library. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show the whole of it at work, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments; see the [root README](../../../README.md#used-by-the-platform).
+
 A runnable tutorial that reads repository history with the `@statewalker/vcs-commands` porcelain and the `history.commits` API from `@statewalker/vcs-core`. Five steps cover log traversal, commit ancestry and merge bases, diffs between commits, blame, and tracking one file across commits. Everything runs in memory: nothing is written to disk and no network is used.
 
 ## Each step is one file that builds its own history

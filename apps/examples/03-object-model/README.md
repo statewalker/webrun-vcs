@@ -1,5 +1,9 @@
 # 03-object-model
 
+## Used by the platform
+
+This tutorial shows one part of the library. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show the whole of it at work, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments; see the [root README](../../../README.md#used-by-the-platform).
+
 ## What it is
 
 A step-by-step look at the four Git object types (blobs, trees, commits, annotated tags) and at refs, using the low-level `History` API of `@statewalker/vcs-core`. Five step scripts store objects in an in-memory history, read them back and print what they contain. Nothing is written to disk and nothing goes over the network.

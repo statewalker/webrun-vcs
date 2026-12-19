@@ -1,5 +1,9 @@
 # HTTP Git Server from Scratch
 
+## Used by the platform
+
+The [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) app of statewalker-platform shows a served repository end to end: its [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments push and pull between peers over git smart HTTP on an HTTPeers mesh.
+
 ## What it is
 
 A Node demo of a Git smart-HTTP server built on `@statewalker/vcs-transport`, served with Hono, with no `git http-backend` behind it. The main script creates a bare repository with the VCS object API, serves it, clones it with the VCS transport, commits a new file on a new branch, pushes the branch back, and checks the result by reading both repositories back through the library (`createGitFilesBackend`), with no native `git`. Two more scripts run the server alone and a VCS-transport client alone.

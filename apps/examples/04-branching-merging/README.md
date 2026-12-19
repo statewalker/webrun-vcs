@@ -1,5 +1,9 @@
 # 04-branching-merging
 
+## Used by the platform
+
+This tutorial shows one part of the library. The [Code studio](https://github.com/statewalker/statewalker-platform/tree/main/apps/code-studio) and [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) apps of statewalker-platform show the whole of it at work, through the [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git) and [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragments; see the [root README](../../../README.md#used-by-the-platform).
+
 ## What it is
 
 A closer look at branches and merges with `@statewalker/vcs-commands`: creating and listing branches, how `HEAD` works as a symbolic ref, fast-forward and three-way merges, tree-level and content-level merge strategies, what a conflict leaves in the staging area, and how rebase differs from merge. Seven step scripts run against an in-memory repository built from `@statewalker/vcs-core` and `@statewalker/vcs-working-tree`. Nothing is written to disk and nothing goes over the network.
