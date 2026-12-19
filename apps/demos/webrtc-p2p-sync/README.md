@@ -2,7 +2,7 @@
 
 ## Used by the platform
 
-The [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) app of statewalker-platform shows peer sync end to end: its [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragment shares a folder with another peer of an HTTPeers mesh and keeps both copies in sync through [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git)'s push and pull.
+The [File sync](https://github.com/statewalker/statewalker-platform/tree/main/apps/file-sync) app of statewalker-platform shows peer sync end to end, over an HTTPeers mesh rather than WebRTC or LiveKit: its [`org.statewalker.file-sync`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.file-sync) fragment shares a folder with another peer of an HTTPeers mesh and keeps both copies in sync through [`org.statewalker.git`](https://github.com/statewalker/statewalker-platform/tree/main/fragments/org.statewalker.git)'s push and pull.
 
 ## What it is
 
