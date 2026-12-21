@@ -74,7 +74,7 @@ jobs:
       # A full run's entry: present once vcs-commands passed whole with this git and node.
       - name: Full pass with these versions
         id: marker
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/full-pass
           key: ${{ steps.versions.outputs.marker }}
@@ -263,7 +263,7 @@ jobs:
       contents: read
     steps:
       - run: mkdir -p "$RUNNER_TEMP/full-pass" && date -u > "$RUNNER_TEMP/full-pass/passed"
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/full-pass
