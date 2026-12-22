@@ -864,6 +864,7 @@ export const serverFetchHandlers = new Map<string, FsmStateHandler<ProcessContex
                 : undefined,
               filterSpec: state.filterSpec,
               shallow: packShallow,
+              ...(config.memory ? { memory: config.memory } : {}),
             });
 
         // Band 1 with keep-alives until the first byte and errors on band 3; raw otherwise
