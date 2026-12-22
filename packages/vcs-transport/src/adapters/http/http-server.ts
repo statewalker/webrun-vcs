@@ -1693,7 +1693,7 @@ export function createHttpHandler(
 /**
  * Options for creating a Git HTTP server: those of {@link createHttpHandler}, which it wraps.
  */
-export type GitHttpServerOptions = HttpHandlerOptions;
+export interface GitHttpServerOptions extends HttpHandlerOptions {}
 
 /**
  * Git HTTP server interface.
