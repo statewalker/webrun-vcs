@@ -13,6 +13,7 @@ import {
 import { describe, expect, it } from "vitest";
 
 import {
+  createFetchHandler,
   createGitHttpServer,
   createHttpHandler,
   type GitHttpServerOptions,
@@ -157,6 +158,57 @@ describe("handler factories take every server option (statewalker/webrun-vcs#981
       const handler = make(resolveRepository, { memory: SMALL_HOST_MEMORY_PROFILE });
       expect(await text(await handler(v0Fetch(tip)))).toContain("PACK");
       expect(exported).toEqual([SMALL_HOST_MEMORY_PROFILE]);
+    });
+  }
+});
+
+describe("an explicit capabilities list (statewalker/webrun-vcs#985)", () => {
+  const withFetch: typeof factories = {
+    ...factories,
+    createFetchHandler: (resolveRepository, options) => {
+      const handler = createFetchHandler({ resolveRepository, ...options });
+      return async (request) => {
+        const query = new URLSearchParams(request.query).toString();
+        const response = await handler(
+          new Request(`http://localhost${request.path}${query ? `?${query}` : ""}`, {
+            method: request.method,
+            headers: request.headers,
+          }),
+        );
+        return {
+          status: response.status,
+          headers: {},
+          body: new Uint8Array(await response.arrayBuffer()),
+        };
+      };
+    },
+  };
+  for (const [name, make] of Object.entries(withFetch)) {
+    it(`${name}: v0 upload-pack advertises the given list, not the derived one`, async () => {
+      const { resolveRepository } = await served();
+      const derived = await text(await make(resolveRepository, {})(infoRefs()));
+      expect(derived).toContain("shallow");
+      const given = await text(
+        await make(resolveRepository, {
+          capabilities: ["multi_ack_detailed", "ofs-delta", "side-band-64k"],
+        })(infoRefs()),
+      );
+      expect(given).toContain("side-band-64k ofs-delta multi_ack_detailed");
+      expect(given).not.toContain("shallow");
+    });
+
+    it(`${name}: receive-pack keeps its own capabilities`, async () => {
+      const { resolveRepository } = await served();
+      const request: HttpRequest = {
+        method: "GET",
+        path: "/repo.git/info/refs",
+        query: { service: "git-receive-pack" },
+        headers: {},
+      };
+      const adv = await text(
+        await make(resolveRepository, { capabilities: ["ofs-delta", "side-band-64k"] })(request),
+      );
+      expect(adv).toContain("report-status");
     });
   }
 });

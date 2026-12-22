@@ -1532,13 +1532,10 @@ export function parseGitRequest(
 }
 
 /**
- * Options for createHttpHandler.
- */
-/**
  * The server options the handler factories take: every {@link HttpServerOptions} field but
- * `capabilities`, which `createHttpHandler` derives for each repository (v0 upload-pack's
- * want policy and object format), and `logger`, which they redeclare. A new server option
- * reaches every factory through this one definition.
+ * `capabilities` and `logger`, which {@link HttpHandlerOptions} redeclares (the factories
+ * serve both services, and an explicit `capabilities` is upload-pack's only). A new server
+ * option reaches every factory through this one definition.
  */
 export type HttpHandlerServerOptions = Omit<HttpServerOptions, "capabilities" | "logger">;
 
@@ -1549,6 +1546,13 @@ export interface HttpHandlerOptions extends HttpHandlerServerOptions {
     repository: RepositoryFacade;
     refStore: RefStore;
   } | null>;
+  /**
+   * v0 upload-pack's advertised capabilities, as given (see
+   * {@link HttpServerOptions.capabilities}). Default: derived for each repository from the
+   * want policy (`requestPolicy`, else `uploadPackRequestPolicy`) and its object format.
+   * Receive-pack keeps its own (`receivePack`): this list is never advertised for pushes.
+   */
+  capabilities?: string[];
   /** Optional logger */
   logger?: {
     info: (msg: string) => void;
@@ -1583,7 +1587,7 @@ export interface HttpHandlerOptions extends HttpHandlerServerOptions {
 export function createHttpHandler(
   options: HttpHandlerOptions,
 ): (request: HttpRequest) => Promise<HttpResponse> {
-  const { resolveRepository, logger, ...server } = options;
+  const { resolveRepository, logger, capabilities, ...server } = options;
 
   return async (request: HttpRequest): Promise<HttpResponse> => {
     // Parse the Git request
@@ -1632,7 +1636,9 @@ export function createHttpHandler(
     // v0 upload-pack advertises (and accepts) only what it implements for this repository
     const uploadPackOptions: HttpServerOptions = {
       ...serverOptions,
-      capabilities: defaultUploadPackCapabilities(v0RequestPolicy(serverOptions), repository, true),
+      capabilities:
+        capabilities ??
+        defaultUploadPackCapabilities(v0RequestPolicy(serverOptions), repository, true),
     };
 
     try {
