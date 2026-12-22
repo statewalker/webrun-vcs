@@ -1,5 +1,15 @@
 # @statewalker/vcs-store-mem
 
+## 0.20.2
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core ^0.19.1 -> ^0.19.2
+- Updated dependencies
+  - @statewalker/vcs-working-tree@0.20.2
+
 ## 0.20.1
 
 ### Patch Changes
