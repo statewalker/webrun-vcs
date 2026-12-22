@@ -1,5 +1,13 @@
 # @statewalker/vcs-images
 
+## 0.1.2
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-core ^0.19.1 -> ^0.19.2
+
 ## 0.1.1
 
 ### Patch Changes
