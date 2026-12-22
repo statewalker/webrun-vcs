@@ -1,5 +1,15 @@
 # @statewalker/vcs-transport-adapters
 
+## 0.22.2
+
+### Patch Changes
+
+- 5a70659: Served packs can be written under the host's `MemoryProfile` (statewalker/webrun-vcs#976): `createRepositoryFacade({ history, memory })` applies it to every pack the facade exports, `HttpServerOptions.memory` (and `createHttpHandler({ memory })`) to every upload-pack pack over v0/v1 and v2, and `ExportPackOptions.memory` to one export, winning over the facade's. Forward a backend's own with `memory: backend.memory`. Without one, nothing changes.
+- Updated dependencies [28ca672]
+- Updated dependencies [5a70659]
+  - @statewalker/vcs-core@0.19.2
+  - @statewalker/vcs-transport@0.22.2
+
 ## 0.22.1
 
 ### Patch Changes
