@@ -7,16 +7,11 @@
 import { OrderedMap } from "@statewalker/vcs-utils";
 import type { ObjectId } from "../../common/id/index.js";
 import { objectRemovalEpoch } from "../../storage/raw/object-removals.js";
-import {
-  CorruptObjectError,
-  type GitObjects,
-  InvalidObjectIdError,
-  objectFormatOf,
-} from "../objects/git-objects.js";
-import { PromisorFetchError } from "../objects/object-promisor.js";
+import { type GitObjects, objectFormatOf } from "../objects/git-objects.js";
 import {
   hasObjectOfType,
   objectHeader,
+  readStoredObject,
   removeObject,
   storeObject,
 } from "../objects/typed-object-access.js";
@@ -146,18 +141,7 @@ class GitTreeStore implements Trees {
 
   /** The tree's stored content, read whole; undefined if absent or not a tree. */
   private async readBytes(id: ObjectId): Promise<Uint8Array | undefined> {
-    let obj: Awaited<ReturnType<GitObjects["get"]>>;
-    try {
-      obj = await (this.objects.getNow ? this.objects.getNow(id) : this.objects.get(id));
-    } catch (e) {
-      if (e instanceof InvalidObjectIdError) return undefined;
-      // a stored object whose header cannot be read: as `has` reports it
-      if (e instanceof CorruptObjectError || e instanceof PromisorFetchError) throw e;
-      const reason = e instanceof Error ? `: ${e.message}` : "";
-      throw new CorruptObjectError(`object ${id} is stored but cannot be read${reason}`, {
-        cause: e,
-      });
-    }
+    const obj = await readStoredObject(this.objects, id);
     if (!obj) return undefined;
     if (obj.bytes) {
       // in memory already (the content needs no release)

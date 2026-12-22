@@ -24,7 +24,12 @@
  */
 
 import type { ObjectId } from "../../common/id/index.js";
-import { type GitObject, type GitObjects, objectFormatOf } from "./git-objects.js";
+import {
+  CorruptObjectError,
+  type GitObject,
+  type GitObjects,
+  objectFormatOf,
+} from "./git-objects.js";
 
 /** Fetches absent objects from the promisor remotes (what vcs-commands supplies). */
 export interface PromisorFetcher {
@@ -114,6 +119,17 @@ export class PromisorFetchError extends Error {
     this.objectId = objectId;
     this.warnings = warnings;
   }
+}
+
+/**
+ * Whether a read error must reach the caller instead of reading as an absent object: a stored
+ * object that cannot be read (`CorruptObjectError`), or a promised object the promisor remotes
+ * could not send (`PromisorFetchError`, git's `fatal: could not fetch <id> from promisor
+ * remote`). Read as absent, either would end a walk there: a history would look truncated
+ * and gc would drop what lies behind it (statewalker/webrun-vcs#972).
+ */
+export function isObjectReadFailure(e: unknown): e is CorruptObjectError | PromisorFetchError {
+  return e instanceof CorruptObjectError || e instanceof PromisorFetchError;
 }
 
 /**
