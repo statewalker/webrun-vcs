@@ -12,6 +12,7 @@
 import { FileMode } from "../../common/files/index.js";
 import type { ObjectId } from "../../common/id/object-id.js";
 import type { HistoryWithOperations } from "../../history/history.js";
+import { isObjectReadFailure } from "../../history/objects/object-promisor.js";
 import { ObjectType } from "../../history/objects/object-types.js";
 
 import type { DeltaTarget } from "./candidate-finder.js";
@@ -450,8 +451,9 @@ export class GCController {
       for (const parent of commit.parents) {
         await this.walkCommit(parent, reachable);
       }
-    } catch {
-      // Skip invalid commits
+    } catch (e) {
+      // skip invalid commits; a read failure (an unreachable promisor) would drop what lies behind
+      if (isObjectReadFailure(e)) throw e;
     }
   }
 
@@ -472,8 +474,9 @@ export class GCController {
           await this.walkTree(entry.id, reachable);
         }
       }
-    } catch {
-      // Skip invalid trees
+    } catch (e) {
+      // skip invalid trees, as above
+      if (isObjectReadFailure(e)) throw e;
     }
   }
 
