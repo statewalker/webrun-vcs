@@ -1561,6 +1561,11 @@ export interface HttpHandlerOptions {
   /** The `MemoryProfile` of served packs (see {@link HttpServerOptions.memory}) */
   memory?: MemoryProfile;
   /**
+   * upload-pack's partial clone filters (see {@link HttpServerOptions.uploadPackFilter});
+   * without it no `filter` is advertised and a filter request is not served
+   */
+  uploadPackFilter?: UploadPackFilterPolicy;
+  /**
    * Protocol v2: `fetch=... packfile-uris` and the `uploadpack.blobPackfileUri` values
    * (`<object-hash> <pack-hash> <uri>`): objects left out of the pack for a client taking
    * their URI's protocol (with `sideband-all`)
@@ -1628,6 +1633,7 @@ export function createHttpHandler(
     acknowledgeEveryHave,
     uploadPackBefore245,
     memory,
+    uploadPackFilter,
     blobPackfileUris,
     bundleUris,
     advertiseSID,
@@ -1664,6 +1670,7 @@ export function createHttpHandler(
       ...(acknowledgeEveryHave ? { acknowledgeEveryHave } : {}),
       ...(uploadPackBefore245 ? { uploadPackBefore245 } : {}),
       ...(memory ? { memory } : {}),
+      ...(uploadPackFilter ? { uploadPackFilter } : {}),
       ...(blobPackfileUris?.length ? { blobPackfileUris } : {}),
       ...(bundleUris !== undefined ? { bundleUris } : {}),
       ...(advertiseSID ? { advertiseSID } : {}),
@@ -1784,6 +1791,8 @@ export interface GitHttpServerOptions {
   v2Capabilities?: string[];
   /** Advertise and serve v2 `object-info` (see {@link HttpServerOptions.advertiseObjectInfo}) */
   advertiseObjectInfo?: boolean | "legacy";
+  /** upload-pack's partial clone filters (see {@link HttpServerOptions.uploadPackFilter}) */
+  uploadPackFilter?: UploadPackFilterPolicy;
   /** receive-pack hooks, limits and ref policies (see {@link ReceivePackServerOptions}) */
   receivePack?: ReceivePackServerOptions;
   /** upload-pack hooks and hidden refs (see {@link UploadPackServerOptions}) */
@@ -1837,6 +1846,7 @@ export function createGitHttpServer(options: GitHttpServerOptions): GitHttpServe
     protocolV2: options.protocolV2,
     v2Capabilities: options.v2Capabilities,
     advertiseObjectInfo: options.advertiseObjectInfo,
+    ...(options.uploadPackFilter ? { uploadPackFilter: options.uploadPackFilter } : {}),
     receivePack: options.receivePack,
     uploadPack: options.uploadPack,
     hideRefs: options.hideRefs,
