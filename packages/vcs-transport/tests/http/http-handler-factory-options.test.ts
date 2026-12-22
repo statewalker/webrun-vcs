@@ -1,8 +1,8 @@
 /**
  * The HTTP handler factories take every server option (statewalker/webrun-vcs#981):
  * `createHttpHandler` (and so `createFetchHandler`) and `createGitHttpServer` accept what
- * `HttpServerOptions` holds, apart from the upload-pack capabilities they derive per
- * repository, and every request is served with it.
+ * `HttpServerOptions` holds, and every request is served with it. Their `capabilities` is v0
+ * upload-pack's list, derived per repository unless given (statewalker/webrun-vcs#985).
  */
 import {
   createMemoryHistoryWithOperations,
