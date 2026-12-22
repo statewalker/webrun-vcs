@@ -1,5 +1,12 @@
 # @statewalker/vcs-transport
 
+## 0.22.3
+
+### Patch Changes
+
+- 4d46467: The HTTP handler factories take every server option (statewalker/webrun-vcs#981). `HttpHandlerOptions` (`createHttpHandler`, `createFetchHandler`) is now `HttpHandlerServerOptions` (every `HttpServerOptions` field but the per-repository `capabilities`) plus `resolveRepository` and `logger`, and `GitHttpServerOptions` extends it. So `keepAliveMs`, `uploadPackRequestPolicy`, `namespace`, and, through `createGitHttpServer`, `memory`, `allowRefInWant`, `allowSidebandAll`, `blobPackfileUris`, `bundleUris`, `advertiseSID`/`sessionId`, `promisorRemoteInfo`, `packObjectsHook` and the rest now reach every request instead of being dropped.
+- a735902: `createHttpHandler` (so `createFetchHandler` too) and `createGitHttpServer` take `uploadPackFilter` and forward it to upload-pack, as `handleUploadPack*` take it: a server made with `{ uploadPackFilter: { allowFilter: true } }` advertises `filter` and serves `filter blob:none` without blobs. Before, the option could not be passed and every blob was sent (statewalker/webrun-vcs#973).
+
 ## 0.22.2
 
 ### Patch Changes
