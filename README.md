@@ -1,5 +1,8 @@
 # StateWalker VCS
 
+**Website and documentation: <https://vcs.statewalker.com>**: the guides, the packages' references,
+the concepts and live examples that run the packages in the browser.
+
 Git, written in TypeScript against web APIs. It reads and writes git's objects, packs, indexes and
 refs byte for byte (SHA-1 and SHA-256, files and reftable ref storage), runs git's porcelain and
 plumbing commands with git's output, speaks the fetch and push protocols (v0, v1 and v2 over smart
@@ -12,8 +15,7 @@ synchronisation. [ARCHITECTURE.md](ARCHITECTURE.md) explains how the pieces fit 
 
 This repository is a pnpm workspace: the library packages under `packages/`, runnable examples,
 demos and benchmarks under `apps/`, a documentation site under `docs/`, and the project website
-under `site/` (published from `main` to <https://vcs.statewalker.com>, with live examples that run the packages
-in the browser).
+under `site/`, published from `main` to <https://vcs.statewalker.com>.
 
 ## Used by the platform
 

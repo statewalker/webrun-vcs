@@ -1,5 +1,13 @@
 # @statewalker/vcs-meta
 
+## 0.3.3
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-commands ^0.23.2 -> ^0.23.3
+
 ## 0.3.2
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@statewalker/vcs-meta",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "git-meta: structured metadata on commits, change ids, branches, paths and the project, stored as Git trees and exchanged over meta refs",
   "bugs": {
     "url": "https://github.com/statewalker/webrun-vcs/issues"
