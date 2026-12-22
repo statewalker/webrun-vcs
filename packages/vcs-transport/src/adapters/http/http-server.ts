@@ -1534,59 +1534,21 @@ export function parseGitRequest(
 /**
  * Options for createHttpHandler.
  */
-export interface HttpHandlerOptions {
+/**
+ * The server options the handler factories take: every {@link HttpServerOptions} field but
+ * `capabilities`, which `createHttpHandler` derives for each repository (v0 upload-pack's
+ * want policy and object format), and `logger`, which they redeclare. A new server option
+ * reaches every factory through this one definition.
+ */
+export type HttpHandlerServerOptions = Omit<HttpServerOptions, "capabilities" | "logger">;
+
+/** Options of {@link createHttpHandler}: the server options and the repository resolver. */
+export interface HttpHandlerOptions extends HttpHandlerServerOptions {
   /** Resolve repository by path */
   resolveRepository: (repoPath: string) => Promise<{
     repository: RepositoryFacade;
     refStore: RefStore;
   } | null>;
-  /** Which objects upload-pack serves by id (see {@link HttpServerOptions.requestPolicy}) */
-  requestPolicy?: UploadPackRequestPolicy;
-  /** Largest request body accepted (see {@link HttpServerOptions.maxRequestBodyBytes}) */
-  maxRequestBodyBytes?: number;
-  /** Serve protocol v2 to `Git-Protocol: version=2` (see {@link HttpServerOptions.protocolV2}) */
-  protocolV2?: boolean;
-  /** Capabilities of the v2 advertisement (see {@link HttpServerOptions.v2Capabilities}) */
-  v2Capabilities?: string[];
-  /** Advertise and serve v2 `object-info` (see {@link HttpServerOptions.advertiseObjectInfo}) */
-  advertiseObjectInfo?: boolean | "legacy";
-  /** v2 `ref-in-want` (see {@link HttpServerOptions.allowRefInWant}) */
-  allowRefInWant?: boolean;
-  /** v2 `sideband-all` (see {@link HttpServerOptions.allowSidebandAll}) */
-  allowSidebandAll?: boolean;
-  /** v2 ACKs of every have (see {@link HttpServerOptions.acknowledgeEveryHave}) */
-  acknowledgeEveryHave?: boolean;
-  /** v2 upload-pack as git before 2.45 (see {@link HttpServerOptions.uploadPackBefore245}) */
-  uploadPackBefore245?: boolean;
-  /** The `MemoryProfile` of served packs (see {@link HttpServerOptions.memory}) */
-  memory?: MemoryProfile;
-  /**
-   * upload-pack's partial clone filters (see {@link HttpServerOptions.uploadPackFilter});
-   * without it no `filter` is advertised and a filter request is not served
-   */
-  uploadPackFilter?: UploadPackFilterPolicy;
-  /**
-   * Protocol v2: `fetch=... packfile-uris` and the `uploadpack.blobPackfileUri` values
-   * (`<object-hash> <pack-hash> <uri>`): objects left out of the pack for a client taking
-   * their URI's protocol (with `sideband-all`)
-   */
-  blobPackfileUris?: readonly string[];
-  /** v2 `bundle-uri` (see {@link HttpServerOptions.bundleUris}) */
-  bundleUris?: readonly string[];
-  /** `session-id` advertised (see {@link HttpServerOptions.advertiseSID}) */
-  advertiseSID?: boolean;
-  /** The id {@link advertiseSID} advertises (see {@link HttpServerOptions.sessionId}) */
-  sessionId?: string;
-  /** v2 `promisor-remote` (see {@link HttpServerOptions.promisorRemoteInfo}) */
-  promisorRemoteInfo?: string;
-  /** upload-pack's pack-objects hook (see {@link HttpServerOptions.packObjectsHook}) */
-  packObjectsHook?: PackObjectsHook;
-  /** receive-pack hooks, limits and ref policies (see {@link ReceivePackServerOptions}) */
-  receivePack?: ReceivePackServerOptions;
-  /** upload-pack hooks and hidden refs (see {@link UploadPackServerOptions}) */
-  uploadPack?: UploadPackServerOptions;
-  /** Hidden ref patterns of both services (see {@link HttpServerOptions.hideRefs}) */
-  hideRefs?: string[];
   /** Optional logger */
   logger?: {
     info: (msg: string) => void;
@@ -1621,30 +1583,7 @@ export interface HttpHandlerOptions {
 export function createHttpHandler(
   options: HttpHandlerOptions,
 ): (request: HttpRequest) => Promise<HttpResponse> {
-  const {
-    resolveRepository,
-    requestPolicy,
-    maxRequestBodyBytes,
-    protocolV2,
-    v2Capabilities,
-    advertiseObjectInfo,
-    allowRefInWant,
-    allowSidebandAll,
-    acknowledgeEveryHave,
-    uploadPackBefore245,
-    memory,
-    uploadPackFilter,
-    blobPackfileUris,
-    bundleUris,
-    advertiseSID,
-    sessionId,
-    promisorRemoteInfo,
-    packObjectsHook,
-    receivePack,
-    uploadPack,
-    hideRefs,
-    logger,
-  } = options;
+  const { resolveRepository, logger, ...server } = options;
 
   return async (request: HttpRequest): Promise<HttpResponse> => {
     // Parse the Git request
@@ -1659,29 +1598,7 @@ export function createHttpHandler(
       };
     }
 
-    const serverOptions: HttpServerOptions = {
-      requestPolicy,
-      maxRequestBodyBytes,
-      protocolV2,
-      v2Capabilities,
-      advertiseObjectInfo,
-      ...(allowRefInWant ? { allowRefInWant } : {}),
-      ...(allowSidebandAll ? { allowSidebandAll } : {}),
-      ...(acknowledgeEveryHave ? { acknowledgeEveryHave } : {}),
-      ...(uploadPackBefore245 ? { uploadPackBefore245 } : {}),
-      ...(memory ? { memory } : {}),
-      ...(uploadPackFilter ? { uploadPackFilter } : {}),
-      ...(blobPackfileUris?.length ? { blobPackfileUris } : {}),
-      ...(bundleUris !== undefined ? { bundleUris } : {}),
-      ...(advertiseSID ? { advertiseSID } : {}),
-      ...(sessionId !== undefined ? { sessionId } : {}),
-      ...(promisorRemoteInfo !== undefined ? { promisorRemoteInfo } : {}),
-      ...(packObjectsHook ? { packObjectsHook } : {}),
-      receivePack,
-      uploadPack,
-      hideRefs,
-      logger,
-    };
+    const serverOptions: HttpServerOptions = { ...server, ...(logger ? { logger } : {}) };
     // git has no v2 push: receive-pack is v0 whatever the client asks
     const v2 = parsed.service === "git-upload-pack" && isProtocolV2Request(request, serverOptions);
 
@@ -1715,7 +1632,7 @@ export function createHttpHandler(
     // v0 upload-pack advertises (and accepts) only what it implements for this repository
     const uploadPackOptions: HttpServerOptions = {
       ...serverOptions,
-      capabilities: defaultUploadPackCapabilities(requestPolicy ?? "ADVERTISED", repository, true),
+      capabilities: defaultUploadPackCapabilities(v0RequestPolicy(serverOptions), repository, true),
     };
 
     try {
@@ -1774,37 +1691,9 @@ export function createHttpHandler(
 }
 
 /**
- * Options for creating a Git HTTP server.
+ * Options for creating a Git HTTP server: those of {@link createHttpHandler}, which it wraps.
  */
-export interface GitHttpServerOptions {
-  /** Resolve repository by path, returning facade and ref store */
-  resolveRepository: (
-    repoPath: string,
-  ) => Promise<{ repository: RepositoryFacade; refStore: RefStore } | null>;
-  /** Which objects upload-pack serves by id (see {@link HttpServerOptions.requestPolicy}) */
-  requestPolicy?: UploadPackRequestPolicy;
-  /** Largest request body accepted (see {@link HttpServerOptions.maxRequestBodyBytes}) */
-  maxRequestBodyBytes?: number;
-  /** Serve protocol v2 to `Git-Protocol: version=2` (see {@link HttpServerOptions.protocolV2}) */
-  protocolV2?: boolean;
-  /** Capabilities of the v2 advertisement (see {@link HttpServerOptions.v2Capabilities}) */
-  v2Capabilities?: string[];
-  /** Advertise and serve v2 `object-info` (see {@link HttpServerOptions.advertiseObjectInfo}) */
-  advertiseObjectInfo?: boolean | "legacy";
-  /** upload-pack's partial clone filters (see {@link HttpServerOptions.uploadPackFilter}) */
-  uploadPackFilter?: UploadPackFilterPolicy;
-  /** receive-pack hooks, limits and ref policies (see {@link ReceivePackServerOptions}) */
-  receivePack?: ReceivePackServerOptions;
-  /** upload-pack hooks and hidden refs (see {@link UploadPackServerOptions}) */
-  uploadPack?: UploadPackServerOptions;
-  /** Hidden ref patterns of both services (see {@link HttpServerOptions.hideRefs}) */
-  hideRefs?: string[];
-  /** Optional logger */
-  logger?: {
-    info: (msg: string) => void;
-    error: (msg: string, err?: unknown) => void;
-  };
-}
+export interface GitHttpServerOptions extends HttpHandlerOptions {}
 
 /**
  * Git HTTP server interface.
@@ -1839,19 +1728,7 @@ export interface GitHttpServer {
  * ```
  */
 export function createGitHttpServer(options: GitHttpServerOptions): GitHttpServer {
-  const handler = createHttpHandler({
-    resolveRepository: options.resolveRepository,
-    requestPolicy: options.requestPolicy,
-    maxRequestBodyBytes: options.maxRequestBodyBytes,
-    protocolV2: options.protocolV2,
-    v2Capabilities: options.v2Capabilities,
-    advertiseObjectInfo: options.advertiseObjectInfo,
-    ...(options.uploadPackFilter ? { uploadPackFilter: options.uploadPackFilter } : {}),
-    receivePack: options.receivePack,
-    uploadPack: options.uploadPack,
-    hideRefs: options.hideRefs,
-    logger: options.logger,
-  });
+  const handler = createHttpHandler(options);
 
   return {
     handleRequest: handler,
