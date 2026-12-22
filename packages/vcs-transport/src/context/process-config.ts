@@ -1,3 +1,4 @@
+import type { MemoryProfile } from "@statewalker/vcs-core";
 import type { UploadPackFilterPolicy } from "../fsm/fetch/upload-pack-filter.js";
 import type { UploadPackConfig } from "../fsm/fetch/upload-pack-hooks.js";
 import type { ReceiveDenyAction, ReceivePackConfig } from "../fsm/push/receive-pack-types.js";
@@ -284,6 +285,12 @@ export class ProcessConfiguration {
    * want-refs in a strmap (hash order, a repeated one refused)
    */
   uploadPackBefore245?: boolean;
+
+  /**
+   * upload-pack: the `MemoryProfile` every served pack is written under
+   * (`ExportPackOptions.memory`; see `HttpServerOptions.memory`)
+   */
+  memory?: MemoryProfile;
 
   /**
    * Protocol v2: git's `uploadpack.blobPackfileUri` values, `<object-hash> <pack-hash> <uri>`.

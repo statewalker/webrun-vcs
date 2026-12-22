@@ -16,6 +16,7 @@ import {
   findAbbrevLengths,
   type History,
   type HistoryWithOperations,
+  type MemoryProfile,
   type ObjectQuarantine,
   objectFormatOf,
   PromisorFetchError,
@@ -83,6 +84,13 @@ export interface HistoryFacadeConfig {
    * promisor says (a fetcher installed that reports promisor remotes).
    */
   hasPromisorRemote?: () => boolean;
+  /**
+   * Limits for small hosts (vcs-core's `MemoryProfile`) every pack the facade serves is written
+   * under: the delta window and cache, the big-file threshold (`exportPack`'s `writePack`).
+   * Forward a backend's own, `createRepositoryFacade({ history, memory: backend.memory })`.
+   * An export's `ExportPackOptions.memory` wins over it. Unset: the defaults.
+   */
+  memory?: MemoryProfile;
 }
 
 /**
@@ -122,6 +130,7 @@ export function createRepositoryFacade(config: HistoryFacadeConfig): RepositoryF
     config.useBitmaps,
     config.sparseFilterPatterns,
     config.maxTreeDepth,
+    config.memory,
   );
   const bare = config.bare ?? true;
   facade.isBare = () => bare;
@@ -180,6 +189,7 @@ function createRepositoryFacadeFromHistory(
   useBitmaps?: boolean,
   sparseFilterPatterns?: (text: string) => SparseFilterMatcher,
   maxTreeDepth?: number,
+  memory?: MemoryProfile,
 ): RepositoryFacade {
   const { commits, tags, refs } = history;
   const serialization =
@@ -316,6 +326,7 @@ function createRepositoryFacadeFromHistory(
         ...(excludeObjects.length > 0 ? { excludeObjects } : {}),
         ...(filter ? { filter } : {}),
         ...(maxTreeDepth !== undefined ? { maxTreeDepth } : {}),
+        ...((options?.memory ?? memory) ? { memory: options?.memory ?? memory } : {}),
         thinPack: options?.thin,
         shallow: options?.shallow,
         ...(useBitmaps === false ? { useBitmaps } : {}),

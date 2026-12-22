@@ -964,6 +964,7 @@ export const serverV2Handlers = new Map<string, FsmStateHandler<ProcessContext>>
                 filterSpec: req?.filter ?? undefined,
                 shallow: packShallow,
                 ...(leaveOut ? { leaveOut } : {}),
+                ...(ctx.config.memory ? { memory: ctx.config.memory } : {}),
                 // upload-pack's missing_allow_promisor: a client accepted a promisor remote
                 ...((ctx.output.acceptedPromisorRemotes?.length ?? 0) > 0
                   ? { missingAllowPromisor: true }

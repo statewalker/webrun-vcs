@@ -116,6 +116,7 @@ export class VcsRepositoryFacade implements RepositoryFacade {
     options?: ExportPackOptions,
   ): AsyncIterable<Uint8Array> {
     yield* this.serialization.exportPack(wants, exclude, {
+      ...(options?.memory ? { memory: options.memory } : {}),
       thinPack: options?.thin,
       shallow: options?.shallow,
       ofsDelta: options?.ofsDelta,

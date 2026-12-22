@@ -31,6 +31,7 @@
 
 import type {
   PackImportResult as CorePackImportResult,
+  MemoryProfile,
   PackEntryInfo,
 } from "@statewalker/vcs-core";
 import type { ProgressMonitor } from "@statewalker/vcs-utils";
@@ -121,6 +122,12 @@ export interface PackImportResult extends Omit<CorePackImportResult, "quarantine
 export interface ExportPackOptions {
   /** Use thin pack (deltas reference objects not in pack) */
   thin?: boolean;
+  /**
+   * Limits for small hosts (vcs-core's `MemoryProfile`: the delta window and cache, the
+   * big-file threshold) the pack is written under; wins over the facade's own
+   * (`HistoryFacadeConfig.memory`). Unset: the facade's, else the defaults.
+   */
+  memory?: MemoryProfile;
   /**
    * The client asked for `include-tag`: annotated tags of packed objects are added (git's
    * `pack-objects --include-tag`), from `includeTags` when given, else from the facade's own

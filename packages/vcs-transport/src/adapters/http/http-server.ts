@@ -10,6 +10,7 @@
  *   no v2 push)
  */
 
+import type { MemoryProfile } from "@statewalker/vcs-core";
 import type { RepositoryFacade } from "../../api/repository-facade.js";
 import {
   type ProcessContext as AdapterProcessContext,
@@ -171,6 +172,13 @@ export interface HttpServerOptions {
    * want-refs in a strmap (hash order, a repeated one refused)
    */
   uploadPackBefore245?: boolean;
+  /**
+   * upload-pack: limits for small hosts (vcs-core's `MemoryProfile`: the delta window and
+   * cache, the big-file threshold) every served pack is written under, over v0/v1 and v2.
+   * Wins over the repository facade's own (`HistoryFacadeConfig.memory`). Unset: the
+   * facade's, else the defaults.
+   */
+  memory?: MemoryProfile;
   /**
    * Protocol v2: `fetch=... packfile-uris` and the `uploadpack.blobPackfileUri` values
    * (`<object-hash> <pack-hash> <uri>`): objects left out of the pack for a client taking
@@ -923,6 +931,7 @@ export async function handleUploadPack(
     maxEmptyBatches: 10,
     keepAliveMs: options.keepAliveMs,
     hiddenRefs,
+    ...(options.memory ? { memory: options.memory } : {}),
     ...view.config,
     uploadPack: uploadPackConfig(options, request, context.repoPath),
     // each POST is one request of a stateless negotiation (git's --stateless-rpc)
@@ -982,6 +991,7 @@ export async function handleUploadPackV2(
     ...(options.allowSidebandAll ? { allowSidebandAll: true } : {}),
     ...(options.acknowledgeEveryHave ? { acknowledgeEveryHave: true } : {}),
     ...(options.uploadPackBefore245 ? { uploadPackBefore245: true } : {}),
+    ...(options.memory ? { memory: options.memory } : {}),
     ...(options.blobPackfileUris?.length ? { blobPackfileUris: options.blobPackfileUris } : {}),
     ...(options.bundleUris !== undefined ? { bundleUris: options.bundleUris } : {}),
     ...(advertisedSessionId(options) !== undefined
@@ -1548,6 +1558,8 @@ export interface HttpHandlerOptions {
   acknowledgeEveryHave?: boolean;
   /** v2 upload-pack as git before 2.45 (see {@link HttpServerOptions.uploadPackBefore245}) */
   uploadPackBefore245?: boolean;
+  /** The `MemoryProfile` of served packs (see {@link HttpServerOptions.memory}) */
+  memory?: MemoryProfile;
   /**
    * Protocol v2: `fetch=... packfile-uris` and the `uploadpack.blobPackfileUri` values
    * (`<object-hash> <pack-hash> <uri>`): objects left out of the pack for a client taking
@@ -1615,6 +1627,7 @@ export function createHttpHandler(
     allowSidebandAll,
     acknowledgeEveryHave,
     uploadPackBefore245,
+    memory,
     blobPackfileUris,
     bundleUris,
     advertiseSID,
@@ -1650,6 +1663,7 @@ export function createHttpHandler(
       ...(allowSidebandAll ? { allowSidebandAll } : {}),
       ...(acknowledgeEveryHave ? { acknowledgeEveryHave } : {}),
       ...(uploadPackBefore245 ? { uploadPackBefore245 } : {}),
+      ...(memory ? { memory } : {}),
       ...(blobPackfileUris?.length ? { blobPackfileUris } : {}),
       ...(bundleUris !== undefined ? { bundleUris } : {}),
       ...(advertiseSID ? { advertiseSID } : {}),
