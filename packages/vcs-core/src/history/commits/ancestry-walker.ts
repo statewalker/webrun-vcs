@@ -9,6 +9,7 @@
 import { insertByTimestamp, type TimestampEntry } from "@statewalker/vcs-utils";
 
 import type { ObjectId } from "../../common/id/index.js";
+import { isObjectReadFailure } from "../objects/object-promisor.js";
 import type { AncestryOptions, Commit } from "./commits.js";
 
 /**
@@ -62,8 +63,9 @@ export async function* walkAncestry(
       try {
         const commit = await ops.loadCommit(id);
         insertByTimestamp(queue, { id, timestamp: commit.committer.timestamp });
-      } catch {
-        // Skip missing commits
+      } catch (e) {
+        // skip missing commits; a read failure (an unreachable promisor) is no missing commit
+        if (isObjectReadFailure(e)) throw e;
       }
     }
   }
@@ -92,8 +94,9 @@ export async function* walkAncestry(
             id: parentId,
             timestamp: parent.committer.timestamp,
           });
-        } catch {
-          // Skip missing parents
+        } catch (e) {
+          // skip missing parents, as above
+          if (isObjectReadFailure(e)) throw e;
         }
       }
     }

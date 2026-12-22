@@ -4,8 +4,13 @@
  */
 import { collect } from "@statewalker/vcs-utils/streams";
 import type { ObjectId } from "../../common/id/index.js";
-import { CorruptObjectError, type GitObjects, InvalidObjectIdError } from "./git-objects.js";
-import { PromisorFetchError } from "./object-promisor.js";
+import {
+  CorruptObjectError,
+  type GitObject,
+  type GitObjects,
+  InvalidObjectIdError,
+} from "./git-objects.js";
+import { isObjectReadFailure } from "./object-promisor.js";
 import type { ObjectTypeString } from "./object-types.js";
 
 /**
@@ -43,6 +48,35 @@ export async function objectHeader(
 }
 
 /**
+ * One read of `id` as the typed stores read it: without a promise when the store has the
+ * object in memory (`getNow`), else through `get`. Undefined only for an absent object (or an
+ * id that is not one); a read failure passes through ({@link isObjectReadFailure}), and any
+ * other error of a stored object is `CorruptObjectError`, as `has` reports it.
+ */
+export function readStoredObject(
+  objects: GitObjects,
+  id: ObjectId,
+): GitObject | undefined | Promise<GitObject | undefined> {
+  let read: GitObject | undefined | Promise<GitObject | undefined>;
+  try {
+    read = objects.getNow ? objects.getNow(id) : objects.get(id);
+  } catch (e) {
+    return absentOrThrow(id, e);
+  }
+  return read instanceof Promise ? read.catch((e: unknown) => absentOrThrow(id, e)) : read;
+}
+
+/** A read error as `readStoredObject` reports it: undefined for an invalid id, else a throw */
+function absentOrThrow(id: ObjectId, e: unknown): undefined {
+  if (e instanceof InvalidObjectIdError) return undefined;
+  if (isObjectReadFailure(e)) throw e;
+  const reason = e instanceof Error ? `: ${e.message}` : "";
+  throw new CorruptObjectError(`object ${id} is stored but cannot be read${reason}`, {
+    cause: e,
+  });
+}
+
+/**
  * Whether the stored object `id` has `type`: false if it is absent or of another type. An
  * object that is stored but whose header cannot be read throws `CorruptObjectError` instead
  * of reading as absent, so a reachability walk (gc) never skips what lies behind it.
@@ -65,13 +99,7 @@ export async function hasObjectOfType(
   try {
     header = await objectHeader(objects, id);
   } catch (e) {
-    if (
-      e instanceof CorruptObjectError ||
-      e instanceof InvalidObjectIdError ||
-      e instanceof PromisorFetchError
-    ) {
-      throw e;
-    }
+    if (isObjectReadFailure(e) || e instanceof InvalidObjectIdError) throw e;
     const reason = e instanceof Error ? `: ${e.message}` : "";
     throw new CorruptObjectError(`object ${id} is stored but cannot be read${reason}`, {
       cause: e,

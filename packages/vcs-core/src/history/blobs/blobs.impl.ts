@@ -7,16 +7,12 @@
 
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import type { ObjectId } from "../../common/id/index.js";
-import {
-  CorruptObjectError,
-  type GitObject,
-  type GitObjects,
-  InvalidObjectIdError,
-} from "../objects/git-objects.js";
-import { PromisorFetchError, type PromisorRun } from "../objects/object-promisor.js";
+import type { GitObjects } from "../objects/git-objects.js";
+import type { PromisorRun } from "../objects/object-promisor.js";
 import {
   hasObjectOfType,
   objectHeader,
+  readStoredObject,
   removeObject,
   storeObject,
 } from "../objects/typed-object-access.js";
@@ -72,17 +68,7 @@ class GitBlobStore implements Blobs {
 
   /** `open`, which `load` and `size` read through (a view overriding `open` keeps them) */
   private async readObject(id: ObjectId): Promise<BlobRead | undefined> {
-    let obj: GitObject | undefined;
-    try {
-      obj = await (this.objects.getNow ? this.objects.getNow(id) : this.objects.get(id));
-    } catch (e) {
-      if (e instanceof InvalidObjectIdError) return undefined;
-      if (e instanceof CorruptObjectError || e instanceof PromisorFetchError) throw e;
-      const reason = e instanceof Error ? `: ${e.message}` : "";
-      throw new CorruptObjectError(`object ${id} is stored but cannot be read${reason}`, {
-        cause: e,
-      });
-    }
+    const obj = await readStoredObject(this.objects, id);
     if (!obj) return undefined;
     if (obj.type !== "blob") {
       if (!obj.bytes) await obj.content[Symbol.asyncIterator]().return?.();
