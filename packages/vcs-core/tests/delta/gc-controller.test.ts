@@ -6,6 +6,8 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { PromisorFetchError } from "../../src/history/objects/object-promisor.js";
+import { GCController } from "../../src/storage/delta/gc-controller.js";
 import {
   commitChain,
   countBlobs,
@@ -367,5 +369,27 @@ describe("GCController size cap on bases (P2.6 review)", () => {
     ).withConfig({ maxTargetSize: 100 });
     await engine.findBestDelta({ id: "target", type: 3, size: 10 } as never);
     expect(loaded).toEqual(["target", "small"]);
+  });
+});
+
+describe("GCController over an unreachable promisor (statewalker/webrun-vcs#972)", () => {
+  it("fails on a promised commit no remote sends, removing nothing behind it", async () => {
+    const ctx = await createTestRepository({ minInterval: 0 });
+    const parent = await ctx.commit({ files: { "old.txt": "only the parent has this" } });
+    const tip = await ctx.commit({ files: { "new.txt": "tip" }, parents: [parent] });
+    const oldBlob = await ctx.blob("only the parent has this");
+    // the parent is promised, and the promisor remote cannot send it
+    const commits = ctx.history.commits;
+    const history = Object.create(ctx.history, {
+      commits: {
+        value: Object.assign(Object.create(commits), {
+          load: (id: string) =>
+            id === parent ? Promise.reject(new PromisorFetchError(id)) : commits.load(id),
+        }),
+      },
+    });
+    const gc = new GCController(history);
+    await expect(gc.collectGarbage([tip])).rejects.toThrow(PromisorFetchError);
+    expect(await hasObject(ctx, oldBlob)).toBe(true);
   });
 });

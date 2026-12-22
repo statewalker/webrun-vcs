@@ -11,10 +11,12 @@ import { objectRemovalEpoch } from "../../storage/raw/object-removals.js";
 import { type CommitGraph, CommitGraphCorruptError } from "../commit-graph/commit-graph.js";
 import type { CommitGraphProvider } from "../commit-graph/commit-graph-provider.js";
 import { type GitObject, type GitObjects, objectFormatOf } from "../objects/git-objects.js";
+import { isObjectReadFailure } from "../objects/object-promisor.js";
 import {
   hasObjectOfType,
   loadTypedBytes,
   objectHeader,
+  readStoredObject,
   removeObject,
   storeObject,
 } from "../objects/typed-object-access.js";
@@ -264,14 +266,10 @@ class GitCommitStore implements Commits {
     const epoch = objectRemovalEpoch();
     // One read: the header says whether it is a commit, the same stream is decoded
     // (a has() check first would read and inflate the object twice).
-    let obj: Awaited<ReturnType<GitObjects["get"]>>;
-    try {
-      // without a promise when the object is in memory (a loaded pack window)
-      const read = this.objects.getNow ? this.objects.getNow(id) : this.objects.get(id);
-      obj = read instanceof Promise ? await read : read;
-    } catch {
-      return undefined;
-    }
+    // without a promise when the object is in memory (a loaded pack window); a promised
+    // commit no remote could send throws, never reads as the end of the history
+    const read = readStoredObject(this.objects, id);
+    const obj = read instanceof Promise ? await read : read;
     if (!obj) return undefined;
     // in memory already: decoded without another await
     const commit = obj.bytes
@@ -294,7 +292,9 @@ class GitCommitStore implements Commits {
       return await entriesToCommit(
         decodeCommitEntries({ [Symbol.asyncIterator]: () => it }, this.signatureHeader),
       );
-    } catch {
+    } catch (e) {
+      // a read failure of the content (a promised delta base, say) is no undecodable commit
+      if (isObjectReadFailure(e)) throw e;
       return undefined;
     } finally {
       await it.return?.();

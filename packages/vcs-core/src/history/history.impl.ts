@@ -14,7 +14,7 @@ import type { CommitGraphProvider } from "./commit-graph/commit-graph-provider.j
 import type { Commits } from "./commits/commits.js";
 import type { CollectReachableOptions, History, HistoryWithOperations } from "./history.js";
 import { CorruptObjectError, type GitObjects, objectFormatOf } from "./objects/git-objects.js";
-import { PromisorFetchError } from "./objects/object-promisor.js";
+import { isObjectReadFailure } from "./objects/object-promisor.js";
 import type { Refs } from "./refs/refs.js";
 import type { Tags } from "./tags/tags.js";
 import { decodeTreeEntries } from "./trees/index.js";
@@ -108,9 +108,7 @@ async function readChildIds(
   try {
     obj = await objects.get(oid);
   } catch (e) {
-    throw e instanceof CorruptObjectError || e instanceof PromisorFetchError
-      ? e
-      : corrupt(oid, "is stored but cannot be read", e);
+    throw isObjectReadFailure(e) ? e : corrupt(oid, "is stored but cannot be read", e);
   }
   const format = objectFormatOf(objects);
   if (!obj) return oid === format.emptyTreeId ? [] : undefined;
@@ -136,7 +134,7 @@ async function readChildIds(
         return [];
     }
   } catch (e) {
-    if (e instanceof CorruptObjectError) throw e;
+    if (isObjectReadFailure(e)) throw e;
     throw corrupt(oid, `is a ${obj.type} that cannot be read or decoded`, e);
   } finally {
     // Releases a blob's unread stream, or one a decoder left unfinished.
@@ -348,9 +346,7 @@ export class HistoryImpl implements History {
       try {
         commit = await this.commits.load(oid);
       } catch (e) {
-        throw e instanceof CorruptObjectError
-          ? e
-          : corrupt(oid, "is a commit that cannot be decoded", e);
+        throw isObjectReadFailure(e) ? e : corrupt(oid, "is a commit that cannot be decoded", e);
       }
       if (!commit) throw corrupt(oid, "is a commit that cannot be decoded");
       return [commit.tree, ...commit.parents];
@@ -362,9 +358,7 @@ export class HistoryImpl implements History {
         if (!tree) throw new Error("not found after has()");
         for await (const entry of tree) if (entry.mode !== GITLINK_MODE) ids.push(entry.id);
       } catch (e) {
-        throw e instanceof CorruptObjectError
-          ? e
-          : corrupt(oid, "is a tree that cannot be decoded", e);
+        throw isObjectReadFailure(e) ? e : corrupt(oid, "is a tree that cannot be decoded", e);
       }
       return ids;
     }
@@ -373,9 +367,7 @@ export class HistoryImpl implements History {
       try {
         target = (await this.tags.load(oid))?.object;
       } catch (e) {
-        throw e instanceof CorruptObjectError
-          ? e
-          : corrupt(oid, "is a tag that cannot be decoded", e);
+        throw isObjectReadFailure(e) ? e : corrupt(oid, "is a tag that cannot be decoded", e);
       }
       if (!target) throw corrupt(oid, "is a tag that cannot be decoded");
       return [target];
