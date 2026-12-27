@@ -1,5 +1,13 @@
 # @statewalker/vcs-workspace
 
+## 0.23.4
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-transport ^0.22.3 -> ^0.22.4
+
 ## 0.23.3
 
 ### Patch Changes

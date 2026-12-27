@@ -1,5 +1,13 @@
 # @statewalker/vcs-transport-httpeers
 
+## 0.20.4
+
+### Patch Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-transport ^0.22.3 -> ^0.22.4
+
 ## 0.20.3
 
 ### Patch Changes
