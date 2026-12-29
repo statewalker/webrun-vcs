@@ -16,6 +16,7 @@
 
 import type { BundleHeader, BundleRef } from "./bundle-format.js";
 import { listBundleRefs } from "./bundle-format.js";
+import type { BundleSource } from "./bundle-source.js";
 import { readBundleStream } from "./bundle-stream.js";
 import { BundleCommandBase } from "./bundle-support.js";
 import type { BundleCommandResult, BundleInput } from "./bundle-verify.js";
@@ -34,19 +35,24 @@ export interface BundleUnbundleResult extends BundleReadResult {
   packId?: string;
 }
 
+/** Whether a bundle is a source to open: a stream may have a `read` of its own (Node's `Readable`). */
+function isSource(bundle: BundleInput | BundleSource): bundle is BundleSource {
+  return !(Symbol.asyncIterator in bundle) && !(Symbol.iterator in bundle);
+}
+
 /** The setters every bundle reader takes. */
 abstract class BundleReadCommand<T> extends BundleCommandBase<T> {
-  protected input?: BundleInput;
+  protected input?: BundleInput | BundleSource;
   protected name = "<stdin>";
   protected readonly refNames: string[] = [];
 
   /**
-   * The bundle, whole or as a stream of chunks (read only up to its header for `verify` and
+   * The bundle, whole, a source (`bundleFile(files, path)`) or a stream of chunks (read only up to its header for `verify` and
    * `list-heads`, its pack streamed into index-pack for `unbundle`: never collected), and the
    * name git reports it by (its path as given; `<stdin>` for
    * `-`, the default).
    */
-  setBundle(bundle: BundleInput, name = "<stdin>"): this {
+  setBundle(bundle: BundleInput | BundleSource, name = "<stdin>"): this {
     this.checkCallable();
     this.input = bundle;
     this.name = name;
@@ -66,7 +72,7 @@ abstract class BundleReadCommand<T> extends BundleCommandBase<T> {
     if (this.input === undefined) {
       return { ok: false as const, error: "fatal: need a <file> argument\n" };
     }
-    return readBundleStream(this.input, this.name);
+    return readBundleStream(isSource(this.input) ? this.input.read() : this.input, this.name);
   }
 }
 

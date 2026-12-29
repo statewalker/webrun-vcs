@@ -411,6 +411,27 @@ describe("bundle files (#998)", () => {
     return { git, commit, history };
   }
 
+  it("verify, list-heads and unbundle take a bundle file as a source", async () => {
+    const { git, commit } = await repository();
+    await git.bundleCreate().addArgument("main").callToFile(files, "/source.bundle");
+    const target = await (stores[1] as Store).open();
+    const stdout = `${commit} refs/heads/main\n`;
+    // a Node stream has a `read` of its own, and is still read as a stream
+    for (const bundle of [
+      () => bundleFile(files, "/source.bundle"),
+      () => createReadStream(join(dir, "source.bundle")),
+    ]) {
+      const verified = await target.git.bundleVerify().setBundle(bundle(), "source.bundle").call();
+      expect(verified).toMatchObject({ exitCode: 0, stderr: "source.bundle is okay\n" });
+      const listed = await target.git.bundleListHeads().setBundle(bundle()).call();
+      expect(listed).toMatchObject({ exitCode: 0, stdout });
+      const unbundled = await target.git.bundleUnbundle().setBundle(bundle()).call();
+      expect(unbundled).toMatchObject({ exitCode: 0, stdout });
+    }
+    expect(await target.history.commits.has(commit)).toBe(true);
+    await files.remove("/source.bundle");
+  });
+
   it("callToFile replaces the file only once the bundle is complete, as git's lock file does", async () => {
     const { git, commit } = await repository();
     const path = join(dir, "kept.bundle");
