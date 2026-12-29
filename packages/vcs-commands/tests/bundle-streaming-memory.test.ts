@@ -15,7 +15,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { FileMode, type History, type ObjectId } from "@statewalker/vcs-core";
+import {
+  FileMode,
+  type History,
+  type ObjectId,
+  SMALL_HOST_MEMORY_PROFILE,
+} from "@statewalker/vcs-core";
 import { createNodeFilesApi } from "@statewalker/vcs-utils-node/files";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -276,7 +281,7 @@ describe.each(stores)(
       expect(chunks).toBeLessThan(8);
     }, 60_000);
 
-    it("fetch and pull of a bundle hold no more than the budget", async () => {
+    it("fetch and clone of a bundle hold no more than the budget", async () => {
       const target = await store.open();
       const { peak } = await peakWhile(() =>
         target.git
@@ -289,6 +294,18 @@ describe.each(stores)(
       expect((await target.history.refs.resolve("refs/heads/got"))?.objectId).toBe(commit);
       expect(await target.history.commits.has(commit)).toBe(true);
       expect(peak).toBeLessThan(STORE_HOLDS + BUDGET);
+
+      const cloned = await store.open();
+      const clone = await peakWhile(() =>
+        cloned.git
+          .clone()
+          .addBundle("big", bundleFile(outside, "/big.bundle"))
+          .setURI("big")
+          .setBare(true)
+          .call(),
+      );
+      expect((await cloned.history.refs.resolve("HEAD"))?.objectId).toBe(commit);
+      expect(clone.peak).toBeLessThan(STORE_HOLDS + BUDGET);
     }, 300_000);
 
     it("a bundle URI is downloaded to a temporary file, unbundled from it and removed", async () => {
@@ -342,6 +359,29 @@ async function serve(path: string) {
     },
   };
 }
+
+describe("a bundle file named by its path (#998)", () => {
+  it("pull reads it through the worktree's files, within the budget, into the worktree", async () => {
+    const source = await (stores[1] as Store).open();
+    const commit = await fillHistory(source.history);
+    const dir = await mkdtemp(join(root, "pull-"));
+    await mkdir(join(dir, "work"));
+    const files = createNodeFilesApi({ rootDir: dir });
+    await source.git.bundleCreate().addArgument("main").callToFile(files, "/big.bundle");
+    const { git, repository } = await Git.init()
+      .setFilesApi(files)
+      .setDirectory("work")
+      .setWorktree(true)
+      .setMemoryProfile(SMALL_HOST_MEMORY_PROFILE)
+      .call();
+    const { peak } = await peakWhile(() =>
+      git.pull().setRemote(join(dir, "big.bundle")).setRemoteBranchName("main").call(),
+    );
+    expect((await repository.refs.resolve("HEAD"))?.objectId).toBe(commit);
+    expect((await stat(join(dir, "work/blob-2.bin"))).size).toBe(BLOB_SIZE);
+    expect(peak).toBeLessThan(BUDGET);
+  }, 300_000);
+});
 
 describe("bundle files (#998)", () => {
   let dir = "";
@@ -469,8 +509,8 @@ describe("bundle files (#998)", () => {
           .setRemote("b")
           .setRefSpecs("main:refs/heads/got")
           .call();
-        const failed = fetched.messages.some(
-          (line) => /failed to download bundle|index-pack died/.test(line),
+        const failed = fetched.messages.some((line) =>
+          /failed to download bundle|index-pack died/.test(line),
         );
         expect([url, failed]).toEqual([url, url !== "/good"]);
         // git's directory of downloads: made, and empty again

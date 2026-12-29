@@ -334,7 +334,7 @@ interface PackWindow {
 }
 
 /**
- * Windows of pack files read before, most recently used last, shared by every pack opened
+ * Windows of pack files read before, most recently used last, shared by the packs of one limit
  * (bounded by `limit` bytes). A pack never changes once installed (its name is its
  * content's hash), so a window stays valid while its pack is open; reading an entry from
  * a window saves the file reads of its header and its data (git maps the pack instead).
@@ -386,7 +386,19 @@ class PackWindowCache {
   }
 }
 
-const windows = new PackWindowCache(32 * 2 ** 20);
+/** Default `MemoryProfile.packWindows`. */
+const DEFAULT_PACK_WINDOWS = 32 * 2 ** 20;
+/** The window caches, by limit: one for every pack without a profile, one per profile's limit. */
+const windowCaches = new Map<number, PackWindowCache>();
+
+function windowCacheOf(limit = DEFAULT_PACK_WINDOWS): PackWindowCache {
+  let cache = windowCaches.get(limit);
+  if (!cache) {
+    cache = new PackWindowCache(limit);
+    windowCaches.set(limit, cache);
+  }
+  return cache;
+}
 
 async function* once(b: Uint8Array): AsyncGenerator<Uint8Array> {
   yield b;
@@ -780,6 +792,108 @@ for (let c = 0; c < 6; c++) HEX_VALUE[97 + c] = 10 + c;
 /** The id being looked up, as bytes (lookups are synchronous: one buffer serves all). */
 const idKey = new Uint8Array(32);
 
+/** How a pack's entries read their bytes: one per pack, whatever the number of entries. */
+interface EntryReader {
+  files: FilesApi;
+  packPath: string;
+  /** The bytes, when the window holding them is loaded */
+  peekRange(start: number, length: number): Uint8Array | undefined;
+  readRangeAll(start: number, length: number): Promise<Uint8Array>;
+}
+
+/**
+ * An entry as `PackFile.entry` gives it. A writer keeps one per object it packs, so it is a few
+ * fields and no closure of its own (statewalker/webrun-vcs#998: closures took 1 KB per object).
+ */
+class StoredEntry implements PackedEntry {
+  readonly kind: PackedEntryKind;
+  readonly size: number;
+  readonly rawLength: number;
+  private readonly offset: number;
+  private readonly headLength: number;
+
+  constructor(
+    private readonly reader: EntryReader,
+    private readonly id: ObjectId,
+    head: EntryHead,
+    readonly baseId: ObjectId | undefined,
+    readonly crc32: number,
+  ) {
+    this.kind = head.kind as PackedEntryKind;
+    this.size = head.size;
+    this.rawLength = head.end - head.dataStart;
+    this.offset = head.offset;
+    this.headLength = head.dataStart - head.offset;
+  }
+
+  /** The whole entry's length, header included. */
+  private get span(): number {
+    return this.headLength + this.rawLength;
+  }
+
+  get data(): (() => Uint8Array | Promise<Uint8Array>) | undefined {
+    return this.span <= WINDOWED_MAX ? this.windowed : undefined;
+  }
+
+  private windowed(): Uint8Array | Promise<Uint8Array> {
+    const { offset, span, reader } = this;
+    const now = reader.peekRange(offset, span);
+    return now
+      ? this.checked(now)
+      : reader.readRangeAll(offset, span).then((bytes) => this.checked(bytes));
+  }
+
+  /** The entry's bytes from the windows, CRC-checked; its data after the header. */
+  private checked(bytes: Uint8Array): Uint8Array {
+    if (bytes.length !== this.span) throw this.truncated();
+    if (crc32Of(bytes) !== this.crc32) throw this.corrupt();
+    return bytes.subarray(this.headLength);
+  }
+
+  private truncated(): PackError {
+    return new PackError(`${this.reader.packPath}: entry at ${this.offset} truncated`);
+  }
+
+  private corrupt(): PackError {
+    return new PackError(
+      `${this.reader.packPath}: entry ${this.id} at ${this.offset} does not match its idx CRC (corrupt)`,
+    );
+  }
+
+  async *raw(): AsyncGenerator<Uint8Array> {
+    // Two passes, as JGit's copyAsIs validates before copying: the CRC of the whole entry
+    // is checked before a byte is yielded, then again while streaming (the file could
+    // change in between). Entries are compressed and usually small: those read through
+    // the windows are checked once there (`data()`).
+    const { offset, span, reader } = this;
+    if (span <= WINDOWED_MAX) {
+      yield (await this.windowed()).slice();
+      return;
+    }
+    const check = (crc: CRC32, length: number) => {
+      if (length !== span) throw this.truncated();
+      if (crc.getValue() !== this.crc32) throw this.corrupt();
+    };
+    const range = { start: offset, length: span };
+    const first = new CRC32();
+    let read = 0;
+    for await (const c of reader.files.read(reader.packPath, range)) {
+      first.update(c);
+      read += c.length;
+    }
+    check(first, read);
+    const crc = new CRC32();
+    read = 0;
+    for await (const c of reader.files.read(reader.packPath, range)) {
+      crc.update(c);
+      const from = Math.max(0, this.headLength - read);
+      if (from < c.length) yield c.subarray(from);
+      read += c.length;
+    }
+    check(crc, read);
+  }
+}
+
 /**
  * Writes the `2 * raw`-digit lowercase hex `id` into `out` as `raw` bytes (20 SHA-1, 32
  * SHA-256); false if it is not an id of that length.
@@ -1038,6 +1152,7 @@ export async function openPack(
   options: OpenPackOptions = {},
 ): Promise<PackFile> {
   const memory = options.memory ?? {};
+  const windows = windowCacheOf(memory.packWindows);
   const cache =
     options.baseCache ??
     new DeltaBaseCache(
@@ -1188,7 +1303,11 @@ export async function openPack(
     let pending = loading.get(w);
     if (!pending) {
       const from = w * WINDOW;
-      pending = readAll(files, packPath, from, Math.min(WINDOW, packLen - from));
+      // a storage may answer with a view of a larger chunk of its own: kept, the window would
+      // hold all of it, whatever the cache counts
+      pending = readAll(files, packPath, from, Math.min(WINDOW, packLen - from)).then((b) =>
+        b.buffer.byteLength > 2 * b.length ? b.slice() : b,
+      );
       const mine = pending;
       loading.set(w, mine);
       mine.then(
@@ -1769,6 +1888,7 @@ export async function openPack(
   }
 
   /** Reads the entry's bytes once (idx v1 has no CRCs): its CRC, and its zlib stream checked. */
+  const entryReader: EntryReader = { files, packPath, peekRange, readRangeAll };
   const checkEntry = async (e: EntryHead): Promise<number> => {
     const crc = new CRC32();
     for await (const c of files.read(packPath, { start: e.offset, length: e.dataStart - e.offset }))
@@ -2037,65 +2157,7 @@ export async function openPack(
         baseId = hex(t.idAt(bi));
       }
       const crc32 = t.crcOf(i) ?? (await checkEntry(e));
-      const span = e.end - offset;
-      /** The entry's bytes from the windows, CRC-checked; its data after the header. */
-      const checked = (bytes: Uint8Array): Uint8Array => {
-        if (bytes.length !== span) throw new PackError(`${packPath}: entry at ${offset} truncated`);
-        if (crc32Of(bytes) !== crc32)
-          throw new PackError(
-            `${packPath}: entry ${id} at ${offset} does not match its idx CRC (corrupt)`,
-          );
-        return bytes.subarray(e.dataStart - offset);
-      };
-      return {
-        kind: e.kind as PackedEntryKind,
-        size: e.size,
-        ...(baseId ? { baseId } : {}),
-        crc32,
-        rawLength: e.end - e.dataStart,
-        ...(span <= WINDOWED_MAX
-          ? {
-              data(): Uint8Array | Promise<Uint8Array> {
-                const now = peekRange(offset, span);
-                return now ? checked(now) : readRangeAll(offset, span).then(checked);
-              },
-            }
-          : {}),
-        async *raw() {
-          // Two passes, as JGit's copyAsIs validates before copying: the CRC of the whole entry
-          // is checked before a byte is yielded, then again while streaming (the file could
-          // change in between). Entries are compressed and usually small: those read through
-          // the windows are checked once there (`data()`).
-          if (span <= WINDOWED_MAX) {
-            const bytes = peekRange(offset, span) ?? (await readRangeAll(offset, span));
-            yield checked(bytes).slice();
-            return;
-          }
-          const check = (crc: CRC32, at: number) => {
-            if (at !== e.end) throw new PackError(`${packPath}: entry at ${offset} truncated`);
-            if (crc.getValue() !== crc32)
-              throw new PackError(
-                `${packPath}: entry ${id} at ${offset} does not match its idx CRC (corrupt)`,
-              );
-          };
-          const first = new CRC32();
-          let at = offset;
-          for await (const c of files.read(packPath, { start: offset, length: e.end - offset })) {
-            first.update(c);
-            at += c.length;
-          }
-          check(first, at);
-          const crc = new CRC32();
-          at = offset;
-          for await (const c of files.read(packPath, { start: offset, length: e.end - offset })) {
-            crc.update(c);
-            const from = Math.max(0, e.dataStart - at);
-            if (from < c.length) yield c.subarray(from);
-            at += c.length;
-          }
-          check(crc, at);
-        },
-      };
+      return new StoredEntry(entryReader, id, e, baseId, crc32);
     },
     get(id, o) {
       try {

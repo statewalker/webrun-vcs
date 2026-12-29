@@ -6,6 +6,8 @@
  * budget (the window and index-pack may hold one object over theirs, as git's do), where the
  * defaults go far over it, and the objects read back are the same.
  */
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { createInMemoryFilesApi } from "../../src/common/files/index.js";
 import type { GitObjects } from "../../src/history/objects/git-objects.js";
@@ -20,6 +22,9 @@ import {
 } from "../../src/pack/index.js";
 import { blob, memObjects } from "./history-builder.js";
 import { chunks, collect } from "./pack-builder.js";
+
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as () => void;
 
 const KiB = 1024;
 const MiB = 1024 * KiB;
@@ -98,11 +103,12 @@ describe("SMALL_HOST_MEMORY_PROFILE", () => {
     expect(p.keepOversizedBase).toBe(false);
     const sum =
       (p.deltaBaseCache ?? 0) +
+      (p.packWindows ?? 0) +
       (p.deltaWindow ?? 0) +
       (p.deltaCache ?? 0) +
       (p.resolvedBaseCache ?? 0) +
       (p.deltaStash ?? 0);
-    expect(sum).toBeLessThanOrEqual(64 * MiB);
+    expect(sum).toBeLessThanOrEqual(72 * MiB);
     expect(p.maxObjectSize).toBeLessThanOrEqual(64 * MiB);
     expect(Object.isFrozen(p)).toBe(true);
   });
@@ -226,5 +232,56 @@ describe("writePack and installPack under a memory profile", () => {
     expect(b.baseCache?.limit).toBe(2 * MiB);
     const c = await openPackSet(files, "/p");
     expect(c.baseCache?.limit).toBe(96 * MiB);
+  });
+
+  it("packWindows bounds what packs are read through, whatever chunks the storage answers with", async () => {
+    // a pack of about 4 MiB of incompressible blobs
+    const objects = memObjects();
+    const next = random(7);
+    const ids: string[] = [];
+    for (let i = 0; i < 128; i++) {
+      const data = new Uint8Array(32 * KiB);
+      for (let k = 0; k < data.length; k++) data[k] = next() * 256;
+      ids.push(await blob(objects, data));
+    }
+    const files = createInMemoryFilesApi();
+    await installPack(files, "/p", writePack(objects, ids));
+    // the storage reads 512 KiB blocks and answers with views of them (a database's rows)
+    const blocks: WeakRef<ArrayBuffer>[] = [];
+    const chunky = new Proxy(files, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (property !== "read") return typeof value === "function" ? value.bind(target) : value;
+        return async function* (path: string, range?: { start?: number; length?: number }) {
+          for await (const chunk of target.read(path, range)) {
+            if (!path.endsWith(".pack")) {
+              yield chunk;
+              continue;
+            }
+            const block = new Uint8Array(chunk.length + 512 * KiB);
+            block.set(chunk);
+            blocks.push(new WeakRef(block.buffer));
+            yield block.subarray(0, chunk.length);
+          }
+        };
+      },
+    });
+    const set = await openPackSet(chunky, "/p", {
+      memory: { packWindows: 256 * KiB, deltaBaseCache: 0, keepOversizedBase: false },
+    });
+    const read = async () => {
+      for (const id of ids) await collect((await set.get(id))?.content ?? []);
+    };
+    await read();
+    const once = blocks.length;
+    expect(once).toBeGreaterThan(32);
+    // the cache holds four windows, not the pack: a second pass reads it again
+    await read();
+    expect(blocks.length).toBeGreaterThan(once + 32);
+    // and the windows it holds are no views of the storage's blocks
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    gc();
+    gc();
+    expect(blocks.filter((b) => b.deref()).length).toBeLessThan(4);
   });
 });
