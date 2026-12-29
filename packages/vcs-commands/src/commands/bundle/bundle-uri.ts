@@ -5,7 +5,8 @@
  * unbundled into the repository, their refs written under `refs/bundles/`. The fetch that
  * follows then has them as local tips, so it asks only for what they lack.
  *
- * The engine is the host's: {@link BundleUriHost} downloads a URI, unbundles bytes and reads
+ * The engine is the host's: {@link BundleUriHost} downloads a URI (to a temporary file when it
+ * is large, removed once this is done), unbundles it and reads
  * and writes `fetch.bundleCreationToken`. {@link fetchBundleUri} and {@link fetchBundleList}
  * follow git's walk, its recursion limit, `all`/`any` modes and the `creationToken`
  * heuristic, and give git's warnings in order.
@@ -13,21 +14,27 @@
 
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 
+import { concatBytes } from "../plumbing-shared.js";
 import { parseBundleHeader } from "./bundle-format.js";
 import { BundleList, parseBundleListConfig, type RemoteBundleInfo } from "./bundle-list.js";
+import { type BundleData, type BundleSource, openBundleData } from "./bundle-source.js";
+
+/** A downloaded bundle; `dispose` removes its temporary file, if it has one. */
+export type DownloadedBundle = Uint8Array | (BundleSource & { dispose?(): Promise<void> });
 
 /** What the walk needs of the repository and the network. */
 export interface BundleUriHost {
   /**
-   * `copy_uri_to_file`: the bytes at `uri` (an `http(s)://` URL, a `file://` URL or a path),
-   * or undefined when they cannot be had (git's warning follows)
+   * `copy_uri_to_file`: what is at `uri` (an `http(s)://` URL, a `file://` URL or a path), or
+   * undefined when it cannot be had (git's warning follows). It is read more than once, then
+   * disposed of, whatever became of it
    */
-  download(uri: string): Promise<Uint8Array | undefined>;
+  download(uri: string): Promise<DownloadedBundle | undefined>;
   /**
    * `unbundle_from_file`: the bundle verified (quietly) and its pack indexed, then its refs
    * written under `refs/bundles/`; false when the header, the prerequisites or the pack fail
    */
-  unbundle(bytes: Uint8Array): Promise<boolean>;
+  unbundle(bundle: BundleData): Promise<boolean>;
   /** `fetch.bundleCreationToken` as set (undefined: unset; null: set without a value) */
   creationToken(): string | null | undefined;
   /** Stores `fetch.bundleCreationToken` in the repository's config */
@@ -49,9 +56,68 @@ export interface BundleUriHost {
 /** bundle-uri.c's `max_bundle_uri_depth`. */
 const MAX_BUNDLE_URI_DEPTH = 4;
 
+/** Largest bundle list read: anything longer that is no bundle is no list either. */
+const MAX_BUNDLE_LIST_SIZE = 16 * 1024 * 1024;
+
 /** Whether the bytes read as a bundle (`is_bundle`: the whole header parses). */
 export function isBundle(bytes: Uint8Array, objectFormat?: ObjectFormat): boolean {
   return parseBundleHeader(bytes, undefined, objectFormat).ok;
+}
+
+/** {@link isBundle} of a download, of which only the header is read. */
+async function isBundleData(data: BundleData, objectFormat?: ObjectFormat): Promise<boolean> {
+  const opened = await openBundleData(data, "<bundle>", objectFormat).catch(() => undefined);
+  return opened?.ok === true;
+}
+
+/** A download that is no bundle, collected to be read as a list; undefined when too long. */
+async function listBytes(data: BundleData): Promise<Uint8Array | undefined> {
+  if (data instanceof Uint8Array) return data;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of data.read()) {
+    size += chunk.length;
+    if (size > MAX_BUNDLE_LIST_SIZE) return undefined;
+    chunks.push(chunk);
+  }
+  return concatBytes(chunks);
+}
+
+/**
+ * Runs `run` with a host whose downloads are all disposed of afterwards, on failure too
+ * (git's `clear_bundle_list` unlinks its temporary files); one already unbundled is dropped
+ * at once.
+ */
+async function withDownloads<T>(
+  host: BundleUriHost,
+  run: (host: BundleUriHost) => Promise<T>,
+): Promise<T> {
+  const downloads = new Set<BundleSource & { dispose?(): Promise<void> }>();
+  const drop = async (data: BundleSource & { dispose?(): Promise<void> }) => {
+    if (downloads.delete(data)) await data.dispose?.().catch(() => undefined);
+  };
+  const tracked: BundleUriHost = {
+    async download(uri) {
+      const data = await host.download(uri);
+      if (data && !(data instanceof Uint8Array)) downloads.add(data);
+      return data;
+    },
+    async unbundle(data) {
+      const applied = await host.unbundle(data);
+      if (applied && !(data instanceof Uint8Array)) await drop(data);
+      return applied;
+    },
+    creationToken: () => host.creationToken(),
+    setCreationToken: (value) => host.setCreationToken(value),
+    message: (line) => host.message(line),
+    ...(host.tempFileName ? { tempFileName: () => host.tempFileName?.() ?? "<bundle list>" } : {}),
+    ...(host.objectFormat ? { objectFormat: host.objectFormat } : {}),
+  };
+  try {
+    return await run(tracked);
+  } finally {
+    for (const data of [...downloads]) await drop(data);
+  }
 }
 
 /**
@@ -72,22 +138,25 @@ async function fetchBundleUriInternal(
     host.message(`error: bundle '${bundle.id}' has no uri`);
     return false;
   }
-  const bytes = await host.download(bundle.uri);
-  if (bytes === undefined) {
+  const data = await host.download(bundle.uri);
+  if (data === undefined) {
     bundle.file = null;
     host.message(`warning: failed to download bundle from URI '${bundle.uri}'`);
     return false;
   }
-  bundle.file = bytes;
-  if (!isBundle(bytes, host.objectFormat)) {
-    const ok = await fetchBundleListInConfigFormat(host, global, bundle, bytes, depth);
+  bundle.file = data;
+  if (!(await isBundleData(data, host.objectFormat))) {
+    const bytes = await listBytes(data).catch(() => undefined);
+    const ok =
+      bytes !== undefined &&
+      (await fetchBundleListInConfigFormat(host, global, bundle, bytes, depth));
     if (!ok) {
       bundle.file = null;
       host.message(`warning: file at URI '${bundle.uri}' is not a bundle or bundle list`);
     }
     return ok;
   }
-  global.add({ id: bundle.id, file: bytes, creationToken: 0n });
+  global.add({ id: bundle.id, file: data, creationToken: 0n });
   return true;
 }
 
@@ -167,7 +236,7 @@ async function fetchBundlesByToken(host: BundleUriHost, list: BundleList): Promi
         bundle.unbundled = true;
         direction = 1;
         skipUnbundle = true;
-      } else if (!bundle.file || !isBundle(bundle.file, host.objectFormat)) {
+      } else if (!bundle.file || !(await isBundleData(bundle.file, host.objectFormat))) {
         host.message(`warning: file downloaded from '${bundle.uri}' is not a bundle`);
         break;
       }
@@ -225,9 +294,11 @@ export async function fetchBundleUri(
   const list = new BundleList();
   if (uri === "") return { ok: true, hasHeuristic: false };
   const bundle: RemoteBundleInfo = { id: "", uri, creationToken: 0n };
-  const ok = await fetchBundleUriInternal(host, bundle, 0, list);
-  if (ok) await unbundleAllBundles(host, list);
-  return { ok, hasHeuristic: list.heuristic !== undefined };
+  return withDownloads(host, async (tracked) => {
+    const ok = await fetchBundleUriInternal(tracked, bundle, 0, list);
+    if (ok) await unbundleAllBundles(tracked, list);
+    return { ok, hasHeuristic: list.heuristic !== undefined };
+  });
 }
 
 /**
@@ -235,9 +306,11 @@ export async function fetchBundleUri(
  * the `creationToken` heuristic). False where git warns `failed to fetch advertised bundles`.
  */
 export async function fetchBundleList(host: BundleUriHost, list: BundleList): Promise<boolean> {
-  if (list.heuristic === "creationToken") return fetchBundlesByToken(host, list);
-  const global = new BundleList();
-  await downloadBundleList(host, list, global, 0);
-  await unbundleAllBundles(host, global);
-  return true;
+  return withDownloads(host, async (tracked) => {
+    if (list.heuristic === "creationToken") return fetchBundlesByToken(tracked, list);
+    const global = new BundleList();
+    await downloadBundleList(tracked, list, global, 0);
+    await unbundleAllBundles(tracked, global);
+    return true;
+  });
 }

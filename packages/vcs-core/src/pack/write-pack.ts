@@ -42,7 +42,12 @@ import { DEFAULT_BIG_FILE_THRESHOLD } from "../history/blobs/index.js";
 // still available from `@statewalker/vcs-core/pack`, where it used to be defined
 export { DEFAULT_BIG_FILE_THRESHOLD };
 
-import { type GitObject, type GitObjects, objectFormatOf } from "../history/objects/git-objects.js";
+import {
+  type GitObject,
+  type GitObjects,
+  memoryProfileOf,
+  objectFormatOf,
+} from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
 import { MissingObjectError } from "./list-objects.js";
 import type { MemoryProfile, PackMemoryStats } from "./memory-profile.js";
@@ -50,7 +55,7 @@ import type { PackedEntry, PackedEntryKind } from "./pack-file.js";
 
 /** What `writePack` reads objects from. */
 export type PackObjectSource = Pick<GitObjects, "get" | "header"> &
-  Partial<Pick<GitObjects, "objectFormat">>;
+  Partial<Pick<GitObjects, "objectFormat" | "memory">>;
 
 /** An object to write: its id, or its id with what is known of it (as `listObjects` yields). */
 export type PackObjectRef =
@@ -249,8 +254,10 @@ interface Planned {
 export async function* writePack(
   objects: PackObjectSource,
   ids: readonly PackObjectRef[],
-  options: WritePackOptions = {},
+  given: WritePackOptions = {},
 ): AsyncGenerator<Uint8Array> {
+  const memory = memoryProfileOf(objects as GitObjects, given.memory);
+  const options: WritePackOptions = memory ? { ...given, memory } : given;
   const { format, ofsDelta, compressBytes, compressObject, search, onEntry, order, writeOrder } =
     await planPack(objects, ids, options);
 
@@ -556,8 +563,10 @@ export const MIN_PACK_SIZE_LIMIT = 1024 * 1024;
 export async function* writePackSplit(
   objects: PackObjectSource,
   ids: readonly PackObjectRef[],
-  options: WritePackOptions & { maxPackSize: number; spool?: PackSplitSpool },
+  given: WritePackOptions & { maxPackSize: number; spool?: PackSplitSpool },
 ): AsyncGenerator<WrittenPackPart> {
+  const memory = memoryProfileOf(objects as GitObjects, given.memory);
+  const options: typeof given = memory ? { ...given, memory } : given;
   const limit = options.maxPackSize;
   const { format, ofsDelta, compressBytes, compressObject, search, order, writeOrder } =
     await planPack(objects, ids, options);

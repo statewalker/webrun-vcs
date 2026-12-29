@@ -86,6 +86,32 @@ export interface DuplexPairOptions {
    * is gone. Default: unbounded, every write queued.
    */
   highWaterMark?: number;
+  /** The side whose reading alone is bounded (default both): the one the pack goes to. */
+  boundedReader?: "left" | "right";
+  /**
+   * What writes into a side that stopped reading do, with a bound: `reject` (default), or
+   * `discard`, which drops them and lets the writer go on to its end, as it does unbounded.
+   */
+  readerStopped?: "reject" | "discard";
+}
+
+/**
+ * What an in-process upload-pack or receive-pack may write of a pack ahead of its reader:
+ * enough that neither waits for each chunk, never the pack whole.
+ */
+const PACK_HIGH_WATER_MARK = 1024 * 1024;
+
+/**
+ * The pair between a client (left) and an in-process server (right), bounded towards the side
+ * that reads the pack; the other direction (requests, reports, messages) is queued, so neither
+ * side can wait for the other while it writes.
+ */
+export function createPackDuplexPair(packReader: "client" | "server"): [Duplex, Duplex] {
+  return createDuplexPair({
+    highWaterMark: PACK_HIGH_WATER_MARK,
+    boundedReader: packReader === "client" ? "left" : "right",
+    readerStopped: "discard",
+  });
 }
 
 /**
@@ -93,8 +119,10 @@ export interface DuplexPairOptions {
  * half-closes a side (the other one reads to its end and can still answer); `close` ends it.
  */
 export function createDuplexPair(options: DuplexPairOptions = {}): [Duplex, Duplex] {
-  const highWaterMark = options.highWaterMark;
-  const make = () => {
+  const discard = options.readerStopped === "discard";
+  const make = (side: "left" | "right") => {
+    const highWaterMark =
+      (options.boundedReader ?? side) === side ? options.highWaterMark : undefined;
     const queue: Uint8Array[] = [];
     let queued = 0;
     let ended = false;
@@ -112,7 +140,9 @@ export function createDuplexPair(options: DuplexPairOptions = {}): [Duplex, Dupl
     const push = (chunk: Uint8Array | null): Promise<void> | undefined => {
       if (chunk === null) ended = true;
       else {
-        if (abandoned) return Promise.reject(new Error("the stream's reader stopped"));
+        if (abandoned) {
+          return discard ? undefined : Promise.reject(new Error("the stream's reader stopped"));
+        }
         queue.push(chunk);
         queued += chunk.length;
       }
@@ -126,7 +156,7 @@ export function createDuplexPair(options: DuplexPairOptions = {}): [Duplex, Dupl
       abandoned = true;
       queue.length = 0;
       queued = 0;
-      release(new Error("the stream's reader stopped"));
+      release(discard ? undefined : new Error("the stream's reader stopped"));
     };
     async function* read(): AsyncGenerator<Uint8Array> {
       while (true) {
@@ -145,8 +175,8 @@ export function createDuplexPair(options: DuplexPairOptions = {}): [Duplex, Dupl
     }
     return { push, read, abandon };
   };
-  const a = make();
-  const b = make();
+  const a = make("left");
+  const b = make("right");
   let aClosed = false;
   let bClosed = false;
   const endLeft = async () => {
@@ -251,7 +281,7 @@ export async function withLocalUploadPack<T>(
   checkLocalNamespace(options.namespace, (options.protocolVersion ?? 2) === 2);
   const head = await remote.history.refs.get("HEAD").catch(() => undefined);
   const settings = serverSettingsOf(remote);
-  const [client, server] = createDuplexPair();
+  const [client, server] = createPackDuplexPair("client");
   // upload-pack's GIT_NO_LAZY_FETCH (set unless inherited): absent promisor objects are
   // refused with git's warning and death, or fetched under the client's GIT_NO_LAZY_FETCH=0
   const history = await uploadPackHistory(
@@ -970,7 +1000,7 @@ async function receiveOver<T>(
     namespace?: string;
   } = {},
 ): Promise<T> {
-  const [client, server] = createDuplexPair();
+  const [client, server] = createPackDuplexPair("server");
   const host = options.host ?? {};
   const settings = await receivePackSettingsOf(remote, hooks, receiveHooks, host);
   // receive-pack's warnings as it reads its config, on the shared stderr

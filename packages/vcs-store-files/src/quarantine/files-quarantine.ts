@@ -122,6 +122,7 @@ export async function beginFilesQuarantine(
     ...(sha1 ? {} : { objectFormat }),
     externalBase: async (id) => (await looseOnly.get(id)) ?? options.objects.get(id),
     freshenMaxAgeMs,
+    ...(options.objects.memory ? { memory: options.objects.memory } : {}),
     // the repository's pack.writeReverseIndex
     ...(options.packs.writeReverseIndex !== undefined
       ? { writeReverseIndex: options.packs.writeReverseIndex }

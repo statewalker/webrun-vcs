@@ -177,6 +177,8 @@ export interface PackSet {
   packs(): Promise<readonly PackFile[]>;
   /** Whether `install` writes `.rev` files unless told otherwise (`pack.writeReverseIndex`). */
   readonly writeReverseIndex?: boolean;
+  /** The directory of the packs and the FilesApi it is read through. */
+  readonly location?: { readonly files: FilesApi; readonly dir: string };
   /** The delta-base cache the set's packs share (its `limit`, `bytes`, `peakBytes`). */
   readonly baseCache?: DeltaBaseCache;
   /** Installs a pack with `installPack` into the directory and adds it to the set. */
@@ -224,6 +226,63 @@ export interface PackSet {
  * 25% slower through a midx, thirty packs two to three times faster.
  */
 const MIDX_LOOKUP_MIN_PACKS = 3;
+/** The pack an entry of a set was found in. */
+interface EntrySource {
+  packId: string;
+  /** Marks the pack's copy of an object corrupt: the set does not read it again */
+  markBad(id: ObjectId): void;
+}
+
+/** An entry of one of the set's packs, a failed read of which marks the copy corrupt. */
+class SetEntry implements PackedEntry {
+  // fields of its own, not getters: a wrapper of a set may spread an entry
+  readonly packId: string;
+  readonly kind: PackedEntry["kind"];
+  readonly size: number;
+  readonly baseId?: ObjectId;
+  readonly crc32: number;
+  readonly rawLength?: number;
+
+  constructor(
+    private readonly entry: PackedEntry,
+    private readonly id: ObjectId,
+    private readonly source: EntrySource,
+  ) {
+    this.packId = source.packId;
+    this.kind = entry.kind;
+    this.size = entry.size;
+    this.baseId = entry.baseId;
+    this.crc32 = entry.crc32;
+    this.rawLength = entry.rawLength;
+  }
+
+  get data(): PackedEntry["data"] {
+    return this.entry.data && this.read;
+  }
+
+  private read(): Uint8Array | Promise<Uint8Array> {
+    try {
+      const d = this.entry.data?.() as Uint8Array | Promise<Uint8Array>;
+      return d instanceof Uint8Array ? d : d.catch((e) => this.failed(e));
+    } catch (e) {
+      return this.failed(e);
+    }
+  }
+
+  async *raw(): AsyncGenerator<Uint8Array> {
+    try {
+      yield* this.entry.raw();
+    } catch (e) {
+      this.failed(e);
+    }
+  }
+
+  private failed(e: unknown): never {
+    if (e instanceof PackError) this.source.markBad(this.id);
+    throw e;
+  }
+}
+
 const EXTENSIONS = [".idx", ".pack", ".keep", ".rev", ".bitmap", ".promisor", ".mtimes"];
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -465,6 +524,7 @@ export async function openPackSet(
     if (!pending) {
       pending = openPack(files, `${dir}/${name}.pack`, `${dir}/${name}.idx`, {
         baseCache,
+        ...(options.memory ? { memory: options.memory } : {}),
         maxObjectSize,
         externalBase,
         ...(options.readReverseIndex === false ? { readReverseIndex: false } : {}),
@@ -703,6 +763,17 @@ export async function openPackSet(
     return p && !isBad(p, id) ? p : undefined;
   }
 
+  /** What the entries of one pack share ({@link SetEntry}). */
+  const sources = new WeakMap<PackFile, EntrySource>();
+  const sourceOf = (p: PackFile): EntrySource => {
+    let source = sources.get(p);
+    if (!source) {
+      source = { packId: p.packId, markBad: (id) => markBad(p, id) };
+      sources.set(p, source);
+    }
+    return source;
+  };
+
   async function findEntry(
     id: ObjectId,
     rescan: boolean,
@@ -725,36 +796,7 @@ export async function openPackSet(
         continue;
       }
       if (!stored) continue;
-      const entry = stored;
-      const data = entry.data?.bind(entry);
-      const bad = (e: unknown) => {
-        if (e instanceof PackError) markBad(p, id);
-        throw e;
-      };
-      return {
-        ...entry,
-        packId: p.packId,
-        ...(data
-          ? {
-              data() {
-                try {
-                  const d = data();
-                  return d instanceof Uint8Array ? d : d.catch(bad);
-                } catch (e) {
-                  return bad(e);
-                }
-              },
-            }
-          : {}),
-        async *raw() {
-          try {
-            yield* entry.raw();
-          } catch (e) {
-            if (e instanceof PackError) markBad(p, id);
-            throw e;
-          }
-        },
-      };
+      return new SetEntry(stored, id, sourceOf(p));
     }
     if (rescan && (await (vanished ? refresh() : rescanOnMiss()))) return findEntry(id, false);
     return undefined;
@@ -980,6 +1022,7 @@ export async function openPackSet(
       return [...packs];
     },
     writeReverseIndex: options.writeReverseIndex ?? true,
+    location: { files, dir },
     baseCache,
     async install(source, o) {
       const r = await installPack(files, dir, source, {

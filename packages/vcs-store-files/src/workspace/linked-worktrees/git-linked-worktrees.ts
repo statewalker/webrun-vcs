@@ -24,7 +24,13 @@
  */
 
 import type { FilesApi, History, ObjectId, Refs } from "@statewalker/vcs-core";
-import { createHistoryFromStores, isSymbolicRef, objectFormatOf } from "@statewalker/vcs-core";
+import {
+  createHistoryFromStores,
+  isSymbolicRef,
+  type MemoryProfile,
+  memoryProfileOf,
+  objectFormatOf,
+} from "@statewalker/vcs-core";
 import { decodeGitPath, encodeGitPath, parseGitBool } from "@statewalker/vcs-utils/encoding";
 import {
   appendByRewrite,
@@ -1103,6 +1109,7 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       gitDir: this.commonDir,
       ...(this.options.environment ? { environment: this.options.environment } : {}),
       ...(this.options.includes === undefined ? {} : { configIncludes: this.options.includes }),
+      ...memoryOf(this.history),
     });
     const reopened = await openGitLinkedWorktrees({ ...this.options, history });
     return reopened.openAdmin();
@@ -1130,6 +1137,7 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       blobs: this.history.blobs,
       trees: this.history.trees,
       ...(this.options.environment ? { environment: this.options.environment } : {}),
+      ...memoryOf(this.history),
     });
     const readFetchHead = async () => {
       const content = await readIfFile(this.files, `${this.commonDir}/FETCH_HEAD`);
@@ -1142,6 +1150,7 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       openRepository: (location, options) =>
         place.openRepository?.(location, options) ?? Promise.resolve(undefined),
       readLocalFile: (location) => place.readLocalFile?.(location) ?? Promise.resolve(undefined),
+      openLocalFile: (location) => place.openLocalFile?.(location) ?? Promise.resolve(undefined),
       readFetchHead: () => readFetchHead(),
       writeFetchHead: async (content, options) => {
         const path = `${this.commonDir}/FETCH_HEAD`;
@@ -1259,6 +1268,7 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       gitDir: this.commonDir,
       blobs: history.blobs,
       trees: history.trees,
+      ...memoryOf(history),
     });
     let config: Awaited<ReturnType<typeof createWorkingCopyConfig>> | undefined;
     const stash = createGitStashStore({
@@ -1365,4 +1375,10 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       list: (path: string) => files.list(path),
     } as unknown as GitCheckoutFilesApi;
   }
+}
+
+/** The memory profile a history's store was opened with, as an option. */
+function memoryOf(history: History): { memory?: MemoryProfile } {
+  const memory = memoryProfileOf(history);
+  return memory ? { memory } : {};
 }

@@ -34,6 +34,7 @@ import {
   inflateExactly as inflateInto,
   PACK_MAX_CHAIN as MAX_CHAIN,
   PACK_MAX_OBJECT_SIZE as MAX_OBJECT_SIZE,
+  type MemoryProfile,
   ObjectIdMismatchError,
   type ObjectTypeString,
   openPack,
@@ -109,6 +110,8 @@ export interface PackCheckOptions {
   keepBlob: (id: string) => boolean;
   /** The repository's object format (default SHA-1): ids, checksums and the hash checked */
   objectFormat?: ObjectFormat;
+  /** What the check may hold (default: no profile) */
+  memory?: MemoryProfile;
 }
 
 /** What `checkPack` found. */
@@ -187,6 +190,7 @@ export async function checkPack(
     pack = await openPack(files, packPath, idxPath, {
       idxBytes,
       ...(format === SHA1_OBJECT_FORMAT ? {} : { objectFormat: format }),
+      ...(options.memory ? { memory: options.memory } : {}),
       externalBase: externalBase
         ? async (id) => {
             const obj = await externalBase(id);

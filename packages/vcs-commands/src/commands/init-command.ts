@@ -3,6 +3,7 @@ import {
   createMemoryHistory,
   type FilesApi,
   type History,
+  type MemoryProfile,
   type PosixFilesApi,
   readFile,
 } from "@statewalker/vcs-core";
@@ -112,6 +113,7 @@ export class InitCommand {
   private worktreeEnabled = false;
   private worktreeStore?: Worktree;
   private environment?: GitHostEnvironment;
+  private memory?: MemoryProfile;
   /**
    * `--object-format`; undefined: `$GIT_DEFAULT_HASH`, `init.defaultObjectFormat`, else sha1
    * (sha256 with `breakingChanges`)
@@ -395,6 +397,23 @@ export class InitCommand {
   }
 
   /**
+   * What the repository's pack operations may hold in memory: every command run on the result
+   * that reads or writes packs (clone, fetch, push, bundles, gc, repack) follows it. Default
+   * the environment's (`GitHostEnvironment.memory`), else git's limits.
+   *
+   * @example
+   * ```typescript
+   * // a Durable Object: 128 MB
+   * await Git.init().setFilesApi(files).setMemoryProfile(SMALL_HOST_MEMORY_PROFILE).call();
+   * ```
+   */
+  setMemoryProfile(memory: MemoryProfile): this {
+    this.checkCallable();
+    this.memory = memory;
+    return this;
+  }
+
+  /**
    * Set a custom worktree store.
    *
    * Alternative to setWorktree(true) when you need custom worktree configuration.
@@ -634,6 +653,7 @@ export class InitCommand {
           defaultBranch: initialBranch,
           ...(create ? { objectFormat } : {}),
           ...(create && refFormat ? { refFormat: refFormat.format } : {}),
+          ...(this.memory ? { memory: this.memory } : {}),
           ...(this.environment ? { environment: this.environment } : {}),
         });
       history = await open(fresh);
@@ -687,7 +707,8 @@ export class InitCommand {
       objectFormat = explicitFormat ?? (await this.defaultObjectFormat(warnings));
       await chooseBranch();
       shared = this.shared ?? 0;
-      history = createMemoryHistory({ objectFormat });
+      const memory = this.memory ?? this.environment?.memory;
+      history = createMemoryHistory({ objectFormat, ...(memory ? { memory } : {}) });
       await history.initialize();
       // Set initial branch by creating symbolic ref for HEAD
       await history.refs.setSymbolic("HEAD", `refs/heads/${initialBranch}`);
@@ -732,6 +753,7 @@ export class InitCommand {
           blobs: history.blobs,
           trees: history.trees,
           gitDir: resultGitDir,
+          ...(this.memory ? { memory: this.memory } : {}),
           ...(this.environment ? { environment: this.environment } : {}),
         });
     }

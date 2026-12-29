@@ -103,7 +103,7 @@ console.log((await git.status().call()).isClean());
 | Inspection | `revParse()`, `revList()`, `describe()`, `nameRev()`, `grep()`, `lastModified()`, `forEachRef()`, `showRef()`, `lsTree()`, `lsFiles()`, `catFile()`, `checkIgnore()`, `checkAttr()`, `checkMailmap()`, `checkRefFormat()`, `formatRev()`, `repoInfo()`, `repoStructure()`, `verifyCommit()`, `var()`, `column()`, `stripspace()`, `urlParse()`, `interpretTrailers()` |
 | Plumbing | `readTree()`, `writeTree()`, `checkoutIndex()`, `updateIndex()`, `mergeIndex()`, `mergeOneFile()`, `diffTree()`, `diffIndex()`, `diffFiles()`, `diffPairs()`, `unpackObjects()`, `fastExport()`, `fastImport()`, `archive()` |
 | Remotes | `fetch()`, `fetchMultiple()`, `push()`, `pull()`, `clone()`, `lsRemote()`, `backfill()`, `archiveRemote()`, `remoteObjectInfo()`, `remoteAdd()`, `remoteRemove()`, `remoteRename()`, `remoteList()`, `remoteGetUrl()`, `remoteSetUrl()`, `remoteSetHead()`, `remoteSetBranches()`, `remoteShow()`, `remotePrune()`, `remoteUpdate()` |
-| Bundles | `bundleCreate()` (`callStream()` streams it), `bundleVerify()`, `bundleListHeads()`, `bundleUnbundle()` (take a stream); `readBundleStream()`, `writeBundleStream()` |
+| Bundles | `bundleCreate()` (`callStream()` streams it, `callToFile(files, path)` writes it), `bundleVerify()`, `bundleListHeads()`, `bundleUnbundle()` (take a stream or `bundleFile(files, path)`); `readBundleStream()`, `writeBundleStream()` |
 | Repository maintenance | `gc()`, `repack()`, `prune()`, `packRefs()`, `countObjects()`, `showIndex()`, `fsck()`, `verifyPack()`, `maintenanceRun()`, `maintenanceRegister()`, `maintenanceUnregister()`, `maintenanceStart()`, `maintenanceStop()`, `refsMigrate()` (files to reftable and back), `refsVerify()`, `refsExists()`, `refsList()`, `refsOptimize()` |
 | Configuration and hooks | `config()`, `hookRun(name?)`, `hookList(name?)`, `lfsEndpoint()`, `lfsConfig()` |
 | Static | `Git.fromWorkingCopy(wc, { transports? })`, `Git.fromWorktreeAdmin(admin)` (bare repositories, for the `worktree*()` commands and index-only plumbing), `Git.init()` |
@@ -572,6 +572,36 @@ Every command resolves names through one revision resolver, git's `get_oid`: dwi
 `fetch`, `push`, `pull`, `clone`, `lsRemote` and the other remote commands pick a transport by the URL (after `url.<base>.insteadOf` and `protocol.<name>.allow`): paths and `file://` URLs use git's local transport, served in process; a regular file holding a bundle is a bundle remote; anything else goes through the `GitTransportRegistry` of `setTransports()` or `Git.fromWorkingCopy(wc, { transports })`. `createDefaultTransports()` from `@statewalker/vcs-transport` registers smart and dumb HTTP over the global `fetch`; give it `openSocket` for `git://`, `exec` for SSH and `extExec` for `ext::`, each a host callback returning a `MessagePort` or duplex (on Node, `connectSocketPort` from `@statewalker/vcs-utils-node/files`). The client speaks protocol v0, v1 and v2 (`protocol.version`), reads `http.*` settings per URL, and handles shallow and partial clones (`setFilter`, with lazy fetches of promised objects through `installPromisorFetcher`), bundle URIs, packfile URIs, push certificates (`setSigned`) and SHA-256 repositories. A clone takes the remote's hash, as git's does: an empty destination of the other format is made again in it (`CloneResult.workingCopy`), and one that cannot reopen itself gets `CloneCommand.setReopener(format => ...)`, which submodule clones pass, so a submodule of the other hash clones too. The reference-transaction hook writes the repository's null id (64 zeros under SHA-256) for a side without an id.
 
 Received packs are imported into `workingCopy.history`. Remotes are stored as `[remote "<name>"]` entries in `WorkingCopy.config` (`.git/config` for a file-backed working copy), so `remoteAdd()` must run on the same `WorkingCopy` before `setRemote("origin")` can resolve. A name that is not configured is taken as a URL, as git takes it, so a typo shows up as a transport error.
+
+### Large repositories on small hosts
+
+A bundle is read and written piece by piece, never held whole, and a memory profile bounds what the pack code keeps:
+
+```ts
+import { bundleFile, Git } from "@statewalker/vcs-commands";
+import { SMALL_HOST_MEMORY_PROFILE } from "@statewalker/vcs-core";
+
+// create: written beside the path, moved over it once complete
+await git.bundleCreate().addArgument("--all").callToFile(files, "export/project.bundle");
+
+// clone from it, by a name of your choice
+const { git: copy } = await Git.init()
+  .setFilesApi(files)
+  .setGitDir("copy.git")
+  .setBare(true)
+  .setMemoryProfile(SMALL_HOST_MEMORY_PROFILE)
+  .call();
+await copy
+  .fetch()
+  .addBundle("project", bundleFile(files, "export/project.bundle"))
+  .setRemote("project")
+  .setRefSpecs("refs/heads/*:refs/heads/*")
+  .call();
+```
+
+`addBundle` and the bundle commands also take bytes, or any `{ read() }` that gives the bundle's chunks anew at each call. A bundle inside the repository's FilesApi can be named by its path instead.
+
+`SMALL_HOST_MEMORY_PROFILE` is for hosts with 128 MB, such as a Durable Object. Set a profile once: `setMemoryProfile` when the repository is created, `createGitFilesBackend({ files, gitDir, memory })` when it is opened, or `memory` in the host environment for every repository the host opens; `repack`, `gc`, `fsck`, `fetch`, `push` and the bundle commands follow it. It does not bound a single object that has to be held whole: a large file stored as a delta needs its base and its result in memory, up to the profile's `maxObjectSize`.
 
 ### Serving a repository
 

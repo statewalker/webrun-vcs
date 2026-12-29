@@ -33,6 +33,7 @@ import {
   type GitObjects,
   graftFileBaseDir,
   joinPath,
+  type MemoryProfile,
   type ObjectAlternates,
   openPackSet,
   type PackSet,
@@ -70,6 +71,8 @@ export interface ObjectAlternatesOptions {
    * is read unless `honorEnvironment` is false
    */
   environment?: GitHostEnvironment;
+  /** What each alternate's pack set may hold (see `OpenPackSetOptions.memory`) */
+  memory?: MemoryProfile;
   /**
    * Read `$GIT_ALTERNATE_OBJECT_DIRECTORIES` (default true). False for a repository opened as
    * another process git would start with `local_repo_env` cleared (a local remote, a served
@@ -198,6 +201,7 @@ export async function openObjectAlternates(
     const packs: PackSet = await openPackSet(files, joinPath(dir, "pack"), {
       externalBase: (id) => looseOnly.get(id),
       freshenMaxAgeMs,
+      ...(options.memory ? { memory: options.memory } : {}),
       ...(objectFormat.name === "sha1" ? {} : { objectFormat }),
     });
     const objects = withPacks(

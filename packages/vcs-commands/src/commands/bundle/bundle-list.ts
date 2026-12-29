@@ -19,6 +19,7 @@
 import { ConfigParseError, GitWorkingCopyConfig } from "@statewalker/vcs-store-files";
 
 import { relativeUrl } from "../submodule-model.js";
+import type { BundleData } from "./bundle-source.js";
 
 /** One bundle of a list (`struct remote_bundle_info`). */
 export interface RemoteBundleInfo {
@@ -28,8 +29,8 @@ export interface RemoteBundleInfo {
   uri?: string;
   /** `bundle.<id>.creationToken` (0 when unset or unparsable) */
   creationToken: bigint;
-  /** The downloaded bytes (undefined: not tried yet; null: the download failed) */
-  file?: Uint8Array | null;
+  /** The downloaded bundle (undefined: not tried yet; null: the download failed) */
+  file?: BundleData | null;
   /** Applied, or given up on (`unbundled`) */
   unbundled?: boolean;
 }

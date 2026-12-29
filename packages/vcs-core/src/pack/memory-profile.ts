@@ -13,8 +13,8 @@
  * `windowMemory`, `bigFileThreshold`, ...) wins over it, and a repository's own config
  * (`core.deltaBaseCacheLimit`, `pack.windowMemory`, ...) applies only where it is lower.
  *
- * What is not covered: the 32 MiB window cache all packs read through (fixed), and an object
- * that must be held whole (a commit, a tree, a delta's result) up to `maxObjectSize`.
+ * What is not covered: an object that must be held whole (a commit, a tree, a delta's result)
+ * up to `maxObjectSize`, a pack's index, and the records a listing keeps per object.
  */
 export interface MemoryProfile {
   /**
@@ -22,6 +22,11 @@ export interface MemoryProfile {
    * baseCacheBytes`, git's core.deltaBaseCacheLimit). Default 96 MiB.
    */
   deltaBaseCache?: number;
+  /**
+   * Bytes of pack files kept in the window cache packs are read through (64 KiB windows).
+   * Default 32 MiB. Packs opened with one limit share one cache of it.
+   */
+  packWindows?: number;
   /**
    * Keep the newest delta base even when it alone is over `deltaBaseCache` (git's
    * add_delta_base_cache). Default true; false drops such a base once used, so the cache never
@@ -66,11 +71,12 @@ const MiB = 2 ** 20;
 /**
  * The profile for hosts of 128 MB (Cloudflare Durable Objects): 16 MiB caches and delta
  * window, blobs over 1 MiB never delta-searched, no oversized delta base kept, objects held
- * whole up to 32 MiB. Its budgets add up to 64 MiB, leaving room for the 32 MiB pack window
- * cache and the host's own memory.
+ * whole up to 32 MiB, 8 MiB of pack windows. Its budgets add up to 72 MiB, never all used by
+ * one operation, leaving room for the listing and the host's own memory.
  */
 export const SMALL_HOST_MEMORY_PROFILE: Readonly<Required<MemoryProfile>> = Object.freeze({
   deltaBaseCache: 16 * MiB,
+  packWindows: 8 * MiB,
   keepOversizedBase: false,
   deltaWindow: 16 * MiB,
   deltaCache: 8 * MiB,

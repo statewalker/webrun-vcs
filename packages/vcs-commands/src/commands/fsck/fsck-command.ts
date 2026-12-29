@@ -1514,6 +1514,7 @@ class FsckRun {
     if (!this.opened.has(p)) {
       const pack = await openPack(this.files as FilesApi, p.packPath, p.idxPath, {
         idxBytes: p.idxBytes,
+        ...(this.objects.memory ? { memory: this.objects.memory } : {}),
       }).catch(() => undefined);
       this.opened.set(p, pack);
     }
@@ -2323,6 +2324,7 @@ class FsckRun {
           read: { bytes: p.idxBytes, idx: p.idx },
           keepBlob: this.keepBlob,
           ...(this.sha1 ? {} : { objectFormat: this.format }),
+          ...(this.objects.memory ? { memory: this.objects.memory } : {}),
         },
       );
       if (result.failed) err = 1;

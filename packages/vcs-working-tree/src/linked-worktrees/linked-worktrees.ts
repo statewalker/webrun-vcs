@@ -58,7 +58,7 @@ export interface WorktreeAdmin {
    */
   readonly bareRepository?: Pick<
     Worktree,
-    "openRepository" | "readLocalFile" | "getFiles" | "getGitDir" | "getRoot"
+    "openRepository" | "readLocalFile" | "openLocalFile" | "getFiles" | "getGitDir" | "getRoot"
   > &
     Pick<Checkout, "readFetchHead" | "writeFetchHead">;
   /**

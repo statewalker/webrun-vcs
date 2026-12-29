@@ -37,6 +37,7 @@ export function overlayObjects(top: GitObjects, base: GitObjects): GitObjects {
   };
   return {
     ...(top.objectFormat ? { objectFormat: top.objectFormat } : {}),
+    ...(base.memory ? { memory: base.memory } : {}),
     put: async (type, size, content) => dropIfPublished(await top.put(type, size, content)),
     putUnsized: async (type, content) => dropIfPublished(await top.putUnsized(type, content)),
     async putRaw(id, raw) {

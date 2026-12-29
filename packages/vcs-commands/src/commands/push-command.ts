@@ -786,7 +786,7 @@ export class PushCommand extends TransportCommand<PushResult> {
 
     // transport_get: the remote's transport is decided (git's errors for one that cannot be
     // reached) before the refspecs are worked out
-    const resolved = this.resolveRemote(remoteUrl);
+    const resolved = await this.resolveRemote(remoteUrl);
     const defaults = { setUpstream: false };
     const refspecs = await this.buildRefSpecs(mirror, defaults, compatibility);
     const setUpstream = this.setUpstream || defaults.setUpstream;

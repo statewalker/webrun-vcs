@@ -27,6 +27,7 @@ import { bytesToHex, hexToBytes } from "@statewalker/vcs-utils/hash/utils";
 import type { ObjectId } from "../common/id/index.js";
 import {
   type GitObjects,
+  memoryProfileOf,
   ObjectIdMismatchError,
   objectFormatOf,
 } from "../history/objects/git-objects.js";
@@ -300,7 +301,7 @@ export async function unpackObjects(
   pack: AsyncIterable<Uint8Array>,
   options: UnpackObjectsOptions = {},
 ): Promise<UnpackResult> {
-  const memory = options.memory ?? {};
+  const memory = memoryProfileOf(objects as GitObjects, options.memory) ?? {};
   const maxObjectSize = options.maxObjectSize ?? memory.maxObjectSize ?? 2 ** 30;
   const bigObjectThreshold = Math.min(options.bigObjectThreshold ?? 16 * 2 ** 20, maxObjectSize);
   const cache = new DeltaBaseCache(

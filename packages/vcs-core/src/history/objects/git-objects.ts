@@ -8,6 +8,7 @@
 import { type ObjectFormat, SHA1_OBJECT_FORMAT } from "@statewalker/vcs-utils/hash";
 import type { ObjectId } from "../../common/id/index.js";
 import type { InstalledPack, InstallPackOptions } from "../../pack/index-pack.js";
+import type { MemoryProfile } from "../../pack/memory-profile.js";
 import type { PackSet } from "../../pack/pack-set.js";
 import type { ObjectPromisor } from "./object-promisor.js";
 import type { ObjectTypeString } from "./object-types.js";
@@ -59,6 +60,12 @@ export interface GitObjects {
    * Wrappers of a store pass it through.
    */
   readonly objectFormat?: ObjectFormat;
+  /**
+   * The memory profile the repository was opened with: every pack written from this store and
+   * every pack read into it stays within it, unless that operation is given a profile of its
+   * own (see `memoryProfileOf`). Wrappers of a store pass it through.
+   */
+  readonly memory?: MemoryProfile;
   /**
    * Store an object in one pass over `content`: frame, hash, deflate and stage
    * together. Memory stays bounded where the store writes as it receives (see
@@ -353,6 +360,8 @@ export interface CompatObjects {
 export interface GitObjectsOptions {
   /** The object format ids are computed and checked in (default SHA-1) */
   objectFormat?: ObjectFormat;
+  /** What the pack operations over this store may hold (default: no profile) */
+  memory?: MemoryProfile;
   /**
    * `putUnsized` keeps content up to this many bytes in memory and spools longer
    * content to the store's temporary storage. Default `DEFAULT_SPOOL_THRESHOLD`.
@@ -436,4 +445,22 @@ export function objectFormatOf(
     | undefined,
 ): ObjectFormat {
   return holder?.objectFormat ?? holder?.objects?.objectFormat ?? SHA1_OBJECT_FORMAT;
+}
+
+/**
+ * The memory profile of a store (or of anything carrying one, a `History`): what the caller
+ * gave an operation when it did, else the store's own, else none.
+ *
+ * @example
+ * ```typescript
+ * const memory = memoryProfileOf(history, options.memory);
+ * ```
+ */
+export function memoryProfileOf(
+  holder:
+    | { readonly memory?: MemoryProfile; readonly objects?: { readonly memory?: MemoryProfile } }
+    | undefined,
+  given?: MemoryProfile,
+): MemoryProfile | undefined {
+  return given ?? holder?.memory ?? holder?.objects?.memory;
 }

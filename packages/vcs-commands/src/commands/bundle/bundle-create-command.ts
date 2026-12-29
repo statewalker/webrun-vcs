@@ -21,6 +21,7 @@ import {
   parseObjectFilter,
 } from "@statewalker/vcs-core";
 import { createRepositoryFacade } from "@statewalker/vcs-transport";
+import { atomicFilesOver, type FilesApi } from "@statewalker/vcs-utils/files";
 
 import { GitApiError, RevisionError } from "../../errors/index.js";
 import { GitCommand } from "../../git-command.js";
@@ -69,9 +70,8 @@ const USAGE = [
  * empty bundle.`, exit 128).
  *
  * The version is 2 unless `setVersion(3)`, a SHA-256 repository or a filter asks for 3
- * (`@object-format=`, `@filter=`). The bundle is returned (`result.bundle`; `callStream()`
- * gives it as a stream, never held whole); writing it (git's
- * lock file, `-` for stdout) is the caller's. Progress (`--progress`, `-q`) is not printed.
+ * (`@object-format=`, `@filter=`). `callToFile()` writes it to a file and `callStream()` gives
+ * it as a stream, neither holding it; `call()` returns it whole (`result.bundle`). Progress (`--progress`, `-q`) is not printed.
  */
 export class BundleCreateCommand extends GitCommand<BundleCreateResult> {
   private version?: number;
@@ -142,7 +142,43 @@ export class BundleCreateCommand extends GitCommand<BundleCreateResult> {
     return { exitCode: 0, stdout: "", stderr, header, bundle: writeBundleStream(header, pack) };
   }
 
-  /** The bundle collected into one buffer ({@link callStream} for a stream). */
+  /**
+   * `git bundle create <file>`: the bundle written to `path` of `files` as it is made, never
+   * held. As git's lock file, it goes to `<path>.lock` first and takes the place of `path` only
+   * once complete: a failure leaves the file that was there, and no `.lock`.
+   *
+   * @example
+   * ```typescript
+   * await git.bundleCreate().addArgument("--all").callToFile(files, "backup/repo.bundle");
+   * ```
+   *
+   * @throws GitApiError another writer holds `<path>.lock` (exit 128)
+   */
+  async callToFile(files: FilesApi, path: string): Promise<BundleCreateResult> {
+    this.checkCallable();
+    const lock = `${path}.lock`;
+    if (!(await atomicFilesOver(files, "").createExclusive(lock, new Uint8Array(0)))) {
+      throw new GitApiError(`fatal: Unable to create '${lock}': File exists.`, { exitCode: 128 });
+    }
+    let moved = false;
+    try {
+      const { bundle, ...result } = await this.callStream();
+      if (!bundle) return result;
+      await files.write(lock, bundle);
+      moved = await files.move(lock, path);
+      if (!moved) {
+        throw new GitApiError(`fatal: cannot create '${path}'`, { exitCode: 128 });
+      }
+      return result;
+    } finally {
+      if (!moved) await files.remove(lock).catch(() => false);
+    }
+  }
+
+  /**
+   * The bundle collected into one buffer: for small ones ({@link callStream} for a stream,
+   * {@link callToFile} for a file).
+   */
   async call(): Promise<BundleCreateResult> {
     const streamed = await this.callStream();
     if (!streamed.bundle)

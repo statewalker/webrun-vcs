@@ -182,7 +182,9 @@ export interface GitFilesBackendOptions {
    * Limits for small hosts (`MemoryProfile`, e.g. `SMALL_HOST_MEMORY_PROFILE`): the pack set's
    * delta-base cache (capping `core.deltaBaseCacheLimit`: the lower one applies), whether it
    * keeps an oversized base, the largest object held whole, and index-pack's caches for the
-   * packs installed. Returned with the backend, so `repack({ ...backend })` and `gc` follow it.
+   * packs installed. The object store carries it (`GitObjects.memory`), so everything reading
+   * or writing packs over this backend follows it: fetch, push, clone, bundles, `repack`, `gc`.
+   * Default: the environment's (`GitHostEnvironment.memory`).
    */
   memory?: MemoryProfile;
 }
@@ -247,6 +249,7 @@ export async function createGitFilesBackend(
   options: GitFilesBackendOptions,
 ): Promise<GitFilesBackendResult> {
   const { gitDir = ".git", create = false, defaultBranch = "main" } = options;
+  const memory = options.memory ?? options.environment?.memory;
   // a `.git` or `.git/objects` the user linked elsewhere is followed, as git follows it
   const linked = await resolveLinkedGitDir(options.files, gitDir);
 
@@ -325,12 +328,8 @@ export async function createGitFilesBackend(
   const packs = await openPackSet(files, packDir, {
     externalBase: (id) => looseOnly.get(id),
     freshenMaxAgeMs,
-    baseCacheBytes: profiledLimit(
-      undefined,
-      options.memory?.deltaBaseCache,
-      packSettings.baseCacheBytes,
-    ),
-    ...(options.memory ? { memory: options.memory } : {}),
+    baseCacheBytes: profiledLimit(undefined, memory?.deltaBaseCache, packSettings.baseCacheBytes),
+    ...(memory ? { memory } : {}),
     multiPackIndex: packSettings.multiPackIndex,
     writeReverseIndex: packSettings.writeReverseIndex,
     readReverseIndex: packSettings.readReverseIndex,
@@ -347,6 +346,7 @@ export async function createGitFilesBackend(
           objectsDir,
           freshenMaxAgeMs,
           objectFormat,
+          ...(memory ? { memory } : {}),
           ...(options.environment ? { environment: options.environment } : {}),
           ...(options.alternatesFromEnvironment === false ? { honorEnvironment: false } : {}),
           ...(options.workTree !== undefined ? { workTree: options.workTree } : {}),
@@ -367,7 +367,7 @@ export async function createGitFilesBackend(
         files,
         gitDir,
         all: true,
-        ...(options.memory ? { memory: options.memory } : {}),
+        ...(memory ? { memory } : {}),
       });
       await files.remove(file);
       await alternates.refresh();
@@ -386,7 +386,10 @@ export async function createGitFilesBackend(
       })
     : undefined;
   let storedObjects: GitObjects | undefined;
-  const looseWrites = createGitObjects(skipPacked(staging, packs, alternates), { objectFormat });
+  const looseWrites = createGitObjects(skipPacked(staging, packs, alternates), {
+    objectFormat,
+    ...(memory ? { memory } : {}),
+  });
   const loose = compatMap
     ? withCompatWrites(looseWrites, {
         map: compatMap,
@@ -501,7 +504,7 @@ export async function createGitFilesBackend(
     looseStorage,
     files,
     gitDir,
-    ...(options.memory ? { memory: options.memory } : {}),
+    ...(memory ? { memory } : {}),
   };
 }
 
