@@ -6,8 +6,8 @@ import {
   type HttpCredentialHelper,
   type ProgressInfo,
 } from "@statewalker/vcs-transport";
-import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import { dirname, joinPath } from "@statewalker/vcs-utils/files";
+import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import {
   type BundleData,

@@ -542,7 +542,8 @@ export async function withRemoteUploadPack<T>(
       ...(packObjectsHook ? { packObjectsHook } : {}),
     });
   }
-  if (remote.kind === "bundle") return withBundleUploadPack(remote.remote, () => createPackDuplexPair("client"), run);
+  if (remote.kind === "bundle")
+    return withBundleUploadPack(remote.remote, () => createPackDuplexPair("client"), run);
   return withRemoteSession(remote, "git-upload-pack", options, async (session, request) => {
     const connection = await openUploadPack(session, request, {
       ...(options.gzipRequests !== undefined ? { gzipRequests: options.gzipRequests } : {}),
