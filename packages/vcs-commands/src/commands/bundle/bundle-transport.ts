@@ -18,11 +18,11 @@ import {
 
 import { TransportError } from "../../errors/index.js";
 import type { BundleHeader } from "./bundle-format.js";
-import type { OpenedBundle } from "./bundle-verify.js";
+import { packChunks, type ReadableBundle } from "./bundle-source.js";
 
-/** A bundle remote: its file read, and how to check it against the fetching repository. */
+/** A bundle remote: its header, its pack (read when a fetch wants it), and how to check it against the fetching repository. */
 export interface BundleRemote {
-  readonly bundle: OpenedBundle;
+  readonly bundle: ReadableBundle;
   /**
    * `verify_bundle` against the repository fetching (its `error:` lines on failure), run
    * before the pack is handed over
@@ -40,9 +40,6 @@ export class BundlePrerequisitesError extends TransportError {
     this.name = "BundlePrerequisitesError";
   }
 }
-
-/** Bytes per chunk the served pack is cut into. */
-const CHUNK = 64 * 1024;
 
 /**
  * Runs `run` over a connection to an upload-pack serving the bundle (protocol v0). A fetch
@@ -65,7 +62,7 @@ export async function withBundleUploadPack<T>(
         refused = verified.stderr;
         throw new Error("bundle prerequisites missing");
       }
-      for (let at = 0; at < pack.length; at += CHUNK) yield pack.subarray(at, at + CHUNK);
+      yield* packChunks(pack);
     },
     has: async (oid) => header.references.some((r) => r.id === oid),
     async *walkAncestors() {},

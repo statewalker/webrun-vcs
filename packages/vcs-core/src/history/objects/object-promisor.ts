@@ -567,6 +567,7 @@ export function withLazyFetch(objects: GitObjects, promisor: ObjectPromisor): Gi
   };
   const lazy: GitObjects = {
     ...(objects.objectFormat ? { objectFormat: objects.objectFormat } : {}),
+    ...(objects.memory ? { memory: objects.memory } : {}),
     put: (...args) => objects.put(...args),
     putUnsized: (...args) => objects.putUnsized(...args),
     putRaw: (...args) => objects.putRaw(...args),

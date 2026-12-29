@@ -33,12 +33,18 @@ import type {
 } from "@statewalker/vcs-working-tree";
 import { GitApiError, InvalidConfigError, TransportError } from "../errors/index.js";
 import { RemoteConfigStore } from "../remote-config/index.js";
+import {
+  type BundleData,
+  type BundleSource,
+  openBundleData,
+  packChunks,
+} from "./bundle/bundle-source.js";
 import { type BundleRemote, withBundleUploadPack } from "./bundle/bundle-transport.js";
-import { openBundle, verifyBundleIn } from "./bundle/bundle-verify.js";
+import { verifyBundleIn } from "./bundle/bundle-verify.js";
 import type { HookSession } from "./git-hooks.js";
 import { hostEnvironmentOf } from "./git-ident.js";
 import {
-  createDuplexPair,
+  createPackDuplexPair,
   openLocalRemote,
   type ReceivePackHost,
   withLocalReceivePack,
@@ -249,6 +255,20 @@ export async function prepareRemote(
   );
 }
 
+/**
+ * The regular file a local path names, read as a stream each time (git's `is_file`), as
+ * {@link repositoryPlaceOf} finds it; undefined when there is none.
+ */
+export async function openLocalFile(
+  place: ReturnType<typeof repositoryPlaceOf>,
+  path: string,
+): Promise<BundleSource | undefined> {
+  if (place?.openLocalFile) return place.openLocalFile(path);
+  // a worktree of another host, which only reads files whole
+  const bytes = await place?.readLocalFile?.(path);
+  return bytes ? { read: () => packChunks(bytes) } : undefined;
+}
+
 /** A resolved remote with its local repository opened ({@link prepareRemote}'s second half). */
 export async function openResolvedRemote(
   workingCopy: WorkingCopy,
@@ -271,23 +291,21 @@ export async function openBundleRemote(
   path: string,
 ): Promise<BundleRemote | undefined> {
   if (/^file:/i.test(url)) return undefined;
-  const bytes = await repositoryPlaceOf(workingCopy)
-    ?.readLocalFile?.(path)
-    .catch(() => undefined);
-  if (!bytes) return undefined;
-  return bundleRemoteOf(workingCopy, bytes, path);
+  const file = await openLocalFile(repositoryPlaceOf(workingCopy), path).catch(() => undefined);
+  if (!file) return undefined;
+  return bundleRemoteOf(workingCopy, file, path).catch(() => undefined);
 }
 
 /**
- * A bundle's bytes as a remote of `workingCopy` (the repository fetching): undefined when
- * they do not read as a bundle. `name` is how git reports it (its path as given).
+ * A bundle as a remote of `workingCopy` (the repository fetching), its header read now and
+ * its pack only when a fetch wants it: undefined when it does not read as a bundle. `name` is how git reports it (its path as given).
  */
-export function bundleRemoteOf(
+export async function bundleRemoteOf(
   workingCopy: WorkingCopy,
-  bytes: Uint8Array,
+  data: BundleData,
   name: string,
-): BundleRemote | undefined {
-  const opened = openBundle(bytes, name);
+): Promise<BundleRemote | undefined> {
+  const opened = await openBundleData(data, name);
   if (!opened.ok) return undefined;
   const history = workingCopy.history;
   return {
@@ -524,7 +542,7 @@ export async function withRemoteUploadPack<T>(
       ...(packObjectsHook ? { packObjectsHook } : {}),
     });
   }
-  if (remote.kind === "bundle") return withBundleUploadPack(remote.remote, createDuplexPair, run);
+  if (remote.kind === "bundle") return withBundleUploadPack(remote.remote, () => createPackDuplexPair("client"), run);
   return withRemoteSession(remote, "git-upload-pack", options, async (session, request) => {
     const connection = await openUploadPack(session, request, {
       ...(options.gzipRequests !== undefined ? { gzipRequests: options.gzipRequests } : {}),

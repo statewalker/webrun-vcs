@@ -4,7 +4,7 @@
  * `$GIT_OBJECT_DIRECTORY`, as a git command run in the same place would use them.
  */
 
-import type { FilesApi } from "@statewalker/vcs-core";
+import type { FilesApi, MemoryProfile } from "@statewalker/vcs-core";
 import type { WorktreeAdmin } from "@statewalker/vcs-working-tree";
 
 import { createGitFilesBackend, type GitFilesBackendResult } from "./create-git-files-backend.js";
@@ -25,6 +25,8 @@ export interface OpenRepositoryFromEnvironmentOptions extends DiscoverRepository
   files: FilesApi;
   /** Which include directives of the repository's config are followed (default git's) */
   configIncludes?: boolean | "files";
+  /** What the pack operations may hold (see `GitFilesBackendOptions.memory`) */
+  memory?: MemoryProfile;
 }
 
 /** The repository {@link openRepositoryFromEnvironment} opened. */
@@ -80,6 +82,7 @@ export async function openRepositoryFromEnvironment(
     // relative $GIT_ALTERNATE_OBJECT_DIRECTORIES entries: from where git's setup went
     workTree: setup.cwd,
     ...(environment ? { environment } : {}),
+    ...(options.memory ? { memory: options.memory } : {}),
     ...includes,
   });
   const worktrees = await openGitLinkedWorktrees({

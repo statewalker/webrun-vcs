@@ -208,6 +208,12 @@ export interface WorktreeCapabilities {
   reservedNames?: string[];
 }
 
+/** A file found by its path, read as a stream when wanted (see {@link Worktree.openLocalFile}). */
+export interface LocalFile {
+  /** The file's bytes from the start; may be called more than once */
+  read(): AsyncIterable<Uint8Array>;
+}
+
 /**
  * Worktree interface - filesystem abstraction
  *
@@ -436,6 +442,12 @@ export interface Worktree {
    * storage's root.
    */
   readLocalFile?(location: string): Promise<Uint8Array | undefined>;
+
+  /**
+   * The regular file {@link readLocalFile} finds, not read yet: `read` streams it from its
+   * start, each time it is called, so a file of any size (a bundle) is never held.
+   */
+  openLocalFile?(location: string): Promise<LocalFile | undefined>;
 
   /**
    * The repository directory of the submodule at `path`, in this worktree's FilesApi: its

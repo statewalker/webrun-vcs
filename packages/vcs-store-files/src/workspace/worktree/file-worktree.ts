@@ -24,6 +24,7 @@ import {
   isBeyondSymlinkError,
   joinPath,
   type LinkStats,
+  type MemoryProfile,
   normalizePath,
   type PosixFilesApi,
   readFile,
@@ -42,6 +43,7 @@ import type {
   IgnoreMatch,
   IgnoreMatchOptions,
   IgnoreNode,
+  LocalFile,
   NestedRepositoryState,
   NewHasher,
   OpenedRepository,
@@ -118,6 +120,11 @@ export interface FileWorktreeOptions {
    * global config files through it (its commit-graph settings among them), as git does
    */
   environment?: GitHostEnvironment;
+  /**
+   * What the pack operations of the repositories opened from here may hold (a local remote's
+   * upload-pack, a submodule). Default the environment's (`GitHostEnvironment.memory`)
+   */
+  memory?: MemoryProfile;
 }
 
 /** How many `getEntry` calls {@link FileWorktree.getEntries} keeps in flight without `lstatMany`. */
@@ -153,6 +160,7 @@ export class FileWorktree implements Worktree {
   private readonly globalExcludesFile?: string;
   private readonly newHasher: NewHasher;
   private readonly environment?: GitHostEnvironment;
+  private readonly memory?: MemoryProfile;
   private repositoryExcludesLoaded = false;
 
   constructor(options: FileWorktreeOptions) {
@@ -167,6 +175,7 @@ export class FileWorktree implements Worktree {
     // the repository's hash (a SHA-256 repository's files are named in SHA-256), from its blobs
     this.newHasher = options.newHasher ?? options.blobs?.objectFormat?.createHasher ?? createSha1;
     if (options.environment) this.environment = options.environment;
+    if (options.memory) this.memory = options.memory;
   }
 
   /**
@@ -1559,6 +1568,7 @@ export class FileWorktree implements Worktree {
       files,
       gitDir,
       ...environment,
+      ...(this.memory ? { memory: this.memory } : {}),
       alternatesFromEnvironment: false,
     });
     const staging = new FileStagingStore(files, joinPath(gitDir, "index"));
@@ -1720,6 +1730,18 @@ export class FileWorktree implements Worktree {
   }
 
   async readLocalFile(location: string): Promise<Uint8Array | undefined> {
+    const path = await this.locateLocalFile(location);
+    if (path === undefined) return undefined;
+    return readFile(this.rootFiles, path).catch(() => undefined);
+  }
+
+  async openLocalFile(location: string): Promise<LocalFile | undefined> {
+    const path = await this.locateLocalFile(location);
+    return path === undefined ? undefined : { read: () => this.rootFiles.read(path) };
+  }
+
+  /** The path in the storage of the regular file `location` names, links followed. */
+  private async locateLocalFile(location: string): Promise<string | undefined> {
     let path = this.locate(location);
     const files = this.rootFiles;
     // git's is_file (stat): links are followed, within the storage's root (ELOOP after 40)
@@ -1727,7 +1749,7 @@ export class FileWorktree implements Worktree {
       const kind = files.lstat
         ? (await files.lstat(path).catch(() => undefined))?.kind
         : (await files.stats(path).catch(() => undefined))?.kind;
-      if (kind === "file") return readFile(files, path).catch(() => undefined);
+      if (kind === "file") return path;
       if (kind !== "symlink" || !files.readlink) return undefined;
       const bytes = await files.readlink(path).catch(() => undefined);
       const target = bytes ? decodeGitPath(bytes) : undefined;
@@ -1760,6 +1782,7 @@ export class FileWorktree implements Worktree {
       files,
       gitDir: commonDir,
       ...environment,
+      ...(this.memory ? { memory: this.memory } : {}),
       ...(options.configIncludes === undefined ? {} : { configIncludes: options.configIncludes }),
       // another repository: git runs its upload-pack/receive-pack without local_repo_env
       alternatesFromEnvironment: false,

@@ -7,8 +7,10 @@ import {
   type ProgressInfo,
 } from "@statewalker/vcs-transport";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
+import { dirname, joinPath } from "@statewalker/vcs-utils/files";
 import type { WorkingCopy } from "@statewalker/vcs-working-tree";
 import {
+  type BundleData,
   type BundleUriHost,
   createBundleUriHost,
   fetchBundleUri,
@@ -23,6 +25,7 @@ import {
   bundleRemoteOf,
   httpSessionSettings,
   localLazyFetchOf,
+  openLocalFile,
   openResolvedRemote,
   type PreparedRemote,
   prepareRemote,
@@ -299,58 +302,61 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
    * and opens a local remote's repository (`resolveRemote`): git's errors for a transport
    * `protocol.allow` refuses, a URL nothing here reaches, a path holding no repository.
    */
-  protected prepareRemote(url: string): Promise<PreparedRemote> {
-    return this.givenBundle(url) ?? prepareRemote(this._workingCopy, url, this.getTransports());
+  protected async prepareRemote(url: string): Promise<PreparedRemote> {
+    return (
+      (await this.givenBundle(url)) ?? prepareRemote(this._workingCopy, url, this.getTransports())
+    );
   }
 
   /**
-   * The remote at `url` is this bundle (git's bundle transport, for hosts without files, or
-   * bytes already in memory): fetch, clone, pull and ls-remote of `url` read it as they read
+   * The remote at `url` is this bundle (git's bundle transport, for a bundle no path of the
+   * repository's files names): its bytes, or a source that can be opened again, such as a file
+   * of another FilesApi ({@link bundleFile}), which is streamed and never held. fetch, clone, pull and ls-remote of `url` read it as they read
    * a bundle file at a path, with git's checks (prerequisites, a filtered bundle's clone
-   * refused). Bytes that do not read as a bundle leave `url` to its usual transport.
+   * refused). What does not read as a bundle leaves `url` to its usual transport.
    *
    * @example
    * ```ts
    * await git.fetch().addBundle("repo.bundle", bytes).setRemote("repo.bundle").call();
+   * // a large one: read from its file as the fetch goes, more than once
+   * await git.fetch().addBundle("big", bundleFile(files, "in/big.bundle")).setRemote("big").call();
    * ```
    */
-  addBundle(url: string, bundle: Uint8Array): this {
+  addBundle(url: string, bundle: BundleData): this {
     this.checkCallable();
     this.bundles.set(url, bundle);
     return this;
   }
 
   /** Bundles given by {@link addBundle}, by URL */
-  protected readonly bundles = new Map<string, Uint8Array>();
+  protected readonly bundles = new Map<string, BundleData>();
 
-  /** Whether {@link addBundle} gave bytes for `url` that read as a bundle */
-  protected hasGivenBundle(url: string): boolean {
-    const bytes = this.bundles.get(url);
-    return bytes !== undefined && bundleRemoteOf(this._workingCopy, bytes, url) !== undefined;
+  /** Whether what {@link addBundle} gave for `url` reads as a bundle */
+  protected async hasGivenBundle(url: string): Promise<boolean> {
+    return (await this.givenBundle(url)) !== undefined;
   }
 
   /** The bundle {@link addBundle} gave for `url`, as a prepared remote */
-  private givenBundle(url: string): Promise<PreparedRemote> | undefined {
-    const bytes = this.bundles.get(url);
-    if (!bytes) return undefined;
-    const remote = bundleRemoteOf(this._workingCopy, bytes, url);
-    return remote ? Promise.resolve({ kind: "bundle", url, path: url, remote }) : undefined;
+  private async givenBundle(url: string): Promise<PreparedRemote | undefined> {
+    const bundle = this.bundles.get(url);
+    if (!bundle) return undefined;
+    const remote = await bundleRemoteOf(this._workingCopy, bundle, url);
+    return remote ? { kind: "bundle", url, path: url, remote } : undefined;
   }
 
   /**
    * {@link prepareRemote} without opening a local repository: the transport is decided (and
    * refused in git's words) now, the repository opened later by {@link openRemote}.
    */
-  protected resolveRemote(url: string): ResolvedRemote {
-    if (this.hasGivenBundle(url)) return { kind: "local", url, path: url };
+  protected async resolveRemote(url: string): Promise<ResolvedRemote> {
+    if (await this.hasGivenBundle(url)) return { kind: "local", url, path: url };
     return resolveRemote(url, remoteContextOf(this._workingCopy, this.getTransports()));
   }
 
   /** Opens the local repository of a remote {@link resolveRemote} resolved. */
-  protected openRemote(resolved: ResolvedRemote): Promise<PreparedRemote> {
-    const given = this.givenBundle(resolved.url);
-    if (given) return given;
-    return openResolvedRemote(this._workingCopy, resolved);
+  protected async openRemote(resolved: ResolvedRemote): Promise<PreparedRemote> {
+    const given = await this.givenBundle(resolved.url);
+    return given ?? openResolvedRemote(this._workingCopy, resolved);
   }
 
   /** How this command talks to a remote: its credentials, headers, timeout, `protocol.version`. */
@@ -402,7 +408,7 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
   protected configureChild<C extends TransportCommand<unknown>>(child: C): C {
     child.shareHooksOf(this);
     child.setTransports(this.getTransports());
-    for (const [url, bytes] of this.bundles) child.addBundle(url, bytes);
+    for (const [url, bundle] of this.bundles) child.addBundle(url, bundle);
     if (this.credentials) child.setCredentials(this.credentials);
     if (this.headers) child.setHeaders(this.headers);
     if (this.timeout) child.setTimeout(this.timeout);
@@ -461,6 +467,13 @@ export abstract class TransportCommand<T> extends GitCommand<T> {
       reflogLine: (m) => this.reflogLine(m),
       compatibility: options.compatibility,
       readLocalFile: async (path) => worktree?.readLocalFile?.(path),
+      openLocalFile: (path) => openLocalFile(worktree, path),
+      // odb_mkstemp's `<objects>/bundles`
+      downloadDirectory: async () => {
+        // git's `<objects>/bundles`, beside the packs' directory
+        const at = this._workingCopy.history.packs?.location;
+        return at ? { files: at.files, dir: joinPath(dirname(at.dir), "bundles") } : undefined;
+      },
       ...(options.remoteUrl !== undefined ? { remoteUrl: options.remoteUrl } : {}),
       ...(this.credentials ? { credentials: this.credentials } : {}),
       ...(this.headers ? { headers: this.headers } : {}),

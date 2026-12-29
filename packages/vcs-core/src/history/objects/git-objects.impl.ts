@@ -508,6 +508,7 @@ export function createGitObjects(
 
   const objects: GitObjects = {
     objectFormat,
+    ...(options.memory ? { memory: options.memory } : {}),
     put,
 
     async putUnsized(type, content) {

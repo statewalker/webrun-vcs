@@ -8,8 +8,8 @@ import { createRepositoryFacade } from "@statewalker/vcs-transport";
 
 import { GitCommand } from "../../git-command.js";
 import type { BundleHeader } from "./bundle-format.js";
-import type { StreamedBundle } from "./bundle-stream.js";
-import { type OpenedBundle, type VerifyBundleOptions, verifyBundleIn } from "./bundle-verify.js";
+import { packChunks, type ReadableBundle } from "./bundle-source.js";
+import { type VerifyBundleOptions, verifyBundleIn } from "./bundle-verify.js";
 
 /** The commands reading a bundle against the repository. */
 export abstract class BundleCommandBase<T> extends GitCommand<T> {
@@ -37,24 +37,17 @@ export abstract class BundleCommandBase<T> extends GitCommand<T> {
    * promisor pack (`--promisor=from-bundle`).
    */
   protected async unbundleInto(
-    bundle: OpenedBundle | Pick<StreamedBundle, "header" | "pack">,
+    bundle: ReadableBundle,
     options: VerifyBundleOptions = {},
   ): Promise<{ ok: boolean; stderr: string; packId?: string }> {
     const verified = await this.verifyBundle(bundle.header, options);
     if (!verified.ok) return { ok: false, stderr: verified.stderr };
     const history = historyWithoutLazyFetch(this._workingCopy.history);
     const facade = createRepositoryFacade({ history });
-    const pack = bundle.pack;
-    // index-pack reads the pack as it comes (spooled to the store, indexed from there)
-    const stream: AsyncIterable<Uint8Array> =
-      pack instanceof Uint8Array
-        ? (async function* () {
-            yield pack;
-          })()
-        : pack;
     let imported: { packId?: string };
     try {
-      imported = await facade.importPack(stream, { keepPack: true });
+      // index-pack reads the pack as it comes (spooled to the store, indexed from there)
+      imported = await facade.importPack(packChunks(bundle.pack), { keepPack: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const fatal = message.startsWith("fatal: ") ? message : `fatal: ${message}`;

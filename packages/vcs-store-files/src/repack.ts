@@ -35,6 +35,7 @@ import {
   createGitObjects,
   joinPath,
   loadMultiPackIndex,
+  memoryProfileOf,
   objectFormatOf,
   objectsWithoutLazyFetch,
   type PackFile,
@@ -599,7 +600,12 @@ export async function snapshotPacks(packs: PackSet): Promise<PackSnapshot> {
 export async function repack(input: RepackOptions): Promise<RepackResult | null> {
   // one lstat-cache view for the run (see gc): its reads and unlinks check the objects
   // directory's components once
-  const options: RepackOptions = { ...input, files: lstatCachedFiles(input.files) };
+  const memory = memoryProfileOf(input.objects, input.memory);
+  const options: RepackOptions = {
+    ...input,
+    files: lstatCachedFiles(input.files),
+    ...(memory ? { memory } : {}),
+  };
   assertObjectsAtGitDir(options.gitDir ?? ".git", "repack", options.objects, options.packs);
   // 2.43 has no --write-midx=incremental (refused before anything is written)
   if (options.writeMidx === "incremental" && options.compatibility === "2.43")

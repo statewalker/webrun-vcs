@@ -22,6 +22,7 @@ import type {
 } from "../backend/history-backend-factory.js";
 import { MemoryDeltaApi } from "../backend/memory-storage-backend.js";
 import type { BackendCapabilities } from "../backend/storage-backend.js";
+import type { MemoryProfile } from "../pack/memory-profile.js";
 import type { PackSet } from "../pack/pack-set.js";
 import { DefaultSerializationApi } from "../serialization/serialization-api.impl.js";
 import { rawStorageStaging } from "../storage/adapters/staging-blob-store.js";
@@ -190,12 +191,14 @@ export function createHistoryFromComponents(config: HistoryComponentsConfig): Hi
  * await history.close();
  * ```
  */
-export function createMemoryHistory(options: { objectFormat?: ObjectFormat } = {}): History {
+export function createMemoryHistory(
+  options: { objectFormat?: ObjectFormat; memory?: MemoryProfile } = {},
+): History {
   const objectStorage = new MemoryRawStorage();
-  const objects = createGitObjects(
-    rawStorageStaging(objectStorage),
-    options.objectFormat ? { objectFormat: options.objectFormat } : {},
-  );
+  const objects = createGitObjects(rawStorageStaging(objectStorage), {
+    ...(options.objectFormat ? { objectFormat: options.objectFormat } : {}),
+    ...(options.memory ? { memory: options.memory } : {}),
+  });
   return createHistoryFromComponents({
     objects,
     refs: { type: "memory" },

@@ -10,6 +10,7 @@ import {
   graftFileBaseDir,
   graftFileReader,
   joinPath,
+  memoryProfileOf,
   objectsWithoutLazyFetch,
   packNameOf,
   sweepPackTemporaries,
@@ -21,7 +22,7 @@ import type { GitHostEnvironment } from "@statewalker/vcs-working-tree";
 import { assertAlternatesReadable } from "./alternates/index.js";
 import { readCommitGraphSettings, writeCommitGraph } from "./commit-graph.js";
 import { objectLinks, recentPackedObjects } from "./cruft-pack.js";
-import { withLooseObjectCache } from "./gc-object-cache.js";
+import { GC_OBJECT_CACHE_BYTES, withLooseObjectCache } from "./gc-object-cache.js";
 import { lstatCachedFiles } from "./lstat-cached-files.js";
 import { looseFileNamePattern, objectIdPattern, packFilePattern } from "./object-names.js";
 import { configBool, parseConfigSize } from "./pack/delta-base-cache-limit.js";
@@ -343,7 +344,9 @@ export interface StorageCount {
  * if (!result.skipped) console.log(`Pruned ${result.removedObjects}, kept ${result.keptRecentObjects} recent`);
  * ```
  */
-export async function gc(options: GcOptions): Promise<GcResult> {
+export async function gc(input: GcOptions): Promise<GcResult> {
+  const memory = memoryProfileOf(input.objects ?? input.history.objects, input.memory);
+  const options: GcOptions = memory ? { ...input, memory } : input;
   const { history, files, gitDir = ".git", dryRun = false } = options;
   assertObjectsAtGitDir(
     gitDir,
@@ -521,7 +524,9 @@ async function collect(options: GcOptions): Promise<GcResult> {
     if (OBJECT_ID.test(key)) looseBefore.push(key);
   }
   // from here on each loose object is read once: the walk, the repack and the prune share it
-  const objects = withLooseObjectCache(storeObjects, new Set(looseBefore));
+  const objects = withLooseObjectCache(storeObjects, new Set(looseBefore), {
+    budgetBytes: Math.min(GC_OBJECT_CACHE_BYTES, options.memory?.deltaBaseCache ?? Infinity),
+  });
 
   // The packs a repack may replace, then what is reachable (a pack installed during the walk
   // is not in the snapshot, so it is never removed). A ref that cannot be read throws here,

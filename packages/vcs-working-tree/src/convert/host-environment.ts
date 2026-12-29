@@ -6,10 +6,17 @@
  * `@statewalker/vcs-utils-node`).
  */
 
+import type { MemoryProfile } from "@statewalker/vcs-core";
 import type { FilesApi, LinkStats } from "@statewalker/vcs-utils/files";
 
 /** The user's environment, as a host provides it. */
 export interface GitHostEnvironment {
+  /**
+   * What a pack operation may hold in memory on this host (`SMALL_HOST_MEMORY_PROFILE` for one
+   * of 128 MB): every repository opened with this environment follows it, the local remotes and
+   * submodules it opens too, unless opened with a `memory` of its own. Absent: git's limits.
+   */
+  memory?: MemoryProfile;
   /** Reads a file of the host by its path (as the paths below name it); undefined when absent */
   readFile(path: string): Promise<Uint8Array | undefined>;
   /**

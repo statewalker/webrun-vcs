@@ -19,13 +19,21 @@ import {
   type HttpCredentialHelper,
   ReceivedObjects,
   type ReceivedObjectsFsck,
+  readableStreamToAsyncIterable,
   SmartHttpClient,
 } from "@statewalker/vcs-transport";
+import { type FilesApi, spill, sweepSpills } from "@statewalker/vcs-utils/files";
 import type { ObjectFormat } from "@statewalker/vcs-utils/hash";
 
 import type { WorkingCopy } from "../../types.js";
-import type { BundleUriHost } from "./bundle-uri.js";
-import { openBundle, verifyBundleIn } from "./bundle-verify.js";
+import { type BundleSource, openBundleData, packChunks } from "./bundle-source.js";
+import type { BundleUriHost, DownloadedBundle } from "./bundle-uri.js";
+import { verifyBundleIn } from "./bundle-verify.js";
+
+/** git's `<objects>/bundles/tmp_uri_XXXXXX`: how downloads are named. */
+const DOWNLOAD_PREFIX = "tmp_uri_";
+/** A download this old was left by a process that died: removed before the next one. */
+const STALE_DOWNLOAD_MS = 24 * 60 * 60 * 1000;
 
 /** What {@link createBundleUriHost} works with. */
 export interface BundleUriHostOptions {
@@ -43,6 +51,13 @@ export interface BundleUriHostOptions {
   compatibility?: "2.43" | "2.56";
   /** A local path's bytes (relative paths as the clone resolves its source) */
   readLocalFile(path: string): Promise<Uint8Array | undefined>;
+  /** A local path's file, read as a stream: used in place of `readLocalFile` when given */
+  openLocalFile?(path: string): Promise<BundleSource | undefined>;
+  /**
+   * Where a downloaded bundle larger than 1 MiB is written until it is unbundled
+   * (`<objects>/bundles`); without it a download is held in memory
+   */
+  downloadDirectory?(): Promise<{ files: FilesApi; dir: string } | undefined>;
   /** HTTP: the remote's URL; static credentials and headers go only to its origin */
   remoteUrl?: string;
   credentials?: Credentials;
@@ -87,11 +102,14 @@ export function createBundleUriHost(options: BundleUriHostOptions): BundleUriHos
       if (/^https?:/.test(uri)) return downloadHttp(options, uri);
       // copy_uri_to_file: `file://` dropped, anything else copied as a path
       const path = uri.startsWith("file://") ? uri.slice("file://".length) : uri;
-      return options.readLocalFile(path).catch(() => undefined);
+      const file = options.openLocalFile
+        ? options.openLocalFile(path)
+        : options.readLocalFile(path);
+      return file.catch(() => undefined);
     },
-    async unbundle(bytes) {
-      const opened = openBundle(bytes, "<bundle>", objectFormat);
-      if (!opened.ok) return false;
+    async unbundle(bundle) {
+      const opened = await openBundleData(bundle, "<bundle>", objectFormat).catch(() => undefined);
+      if (!opened?.ok) return false;
       const { header, pack } = opened.bundle;
       const objects = historyWithoutLazyFetch(history);
       const verified = await verifyBundleIn(
@@ -113,16 +131,11 @@ export function createBundleUriHost(options: BundleUriHostOptions): BundleUriHos
           // index-pack --fsck-objects: the objects checked in a quarantine (no links: a bundle
           // has prerequisites), which a refusal discards
           const received = new ReceivedObjects(objectFormat.rawLength);
-          const { quarantine, ...imported } = await facade.importPack(
-            (async function* () {
-              yield pack;
-            })(),
-            {
-              keepPack: true,
-              quarantine: true,
-              onObject: (id, type, entry) => received.add(id, type, entry),
-            },
-          );
+          const { quarantine, ...imported } = await facade.importPack(packChunks(pack), {
+            keepPack: true,
+            quarantine: true,
+            onObject: (id, type, entry) => received.add(id, type, entry),
+          });
           let committed = false;
           try {
             const checked = await checkReceivedPack(quarantine?.repository ?? facade, received, {
@@ -141,12 +154,7 @@ export function createBundleUriHost(options: BundleUriHostOptions): BundleUriHos
           }
           packId = imported.packId;
         } else {
-          const imported = await facade.importPack(
-            (async function* () {
-              yield pack;
-            })(),
-            { keepPack: true },
-          );
+          const imported = await facade.importPack(packChunks(pack), { keepPack: true });
           packId = imported.packId;
         }
       } catch (error) {
@@ -204,7 +212,7 @@ export function createBundleUriHost(options: BundleUriHostOptions): BundleUriHos
 async function downloadHttp(
   options: BundleUriHostOptions,
   uri: string,
-): Promise<Uint8Array | undefined> {
+): Promise<DownloadedBundle | undefined> {
   if (/[ \n]/.test(uri)) {
     options.message(`error: bundle-uri: URI is malformed: '${uri}'`);
     return undefined;
@@ -229,7 +237,18 @@ async function downloadHttp(
       await response.body?.cancel().catch(() => undefined);
       return undefined;
     }
-    return new Uint8Array(await response.arrayBuffer());
+    if (!response.body) return new Uint8Array(0);
+    const place = await options.downloadDirectory?.();
+    if (place) {
+      await sweepSpills(place.files, place.dir, {
+        olderThanMs: STALE_DOWNLOAD_MS,
+        prefix: DOWNLOAD_PREFIX,
+      }).catch(() => 0);
+    }
+    return await spill(readableStreamToAsyncIterable(response.body), {
+      ...place,
+      prefix: DOWNLOAD_PREFIX,
+    });
   } catch {
     return undefined;
   }

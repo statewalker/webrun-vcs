@@ -6,7 +6,11 @@
  */
 import type { ProgressMonitor } from "@statewalker/vcs-utils";
 import type { ObjectId } from "../common/id/index.js";
-import type { GitObjects, ObjectQuarantine } from "../history/objects/git-objects.js";
+import {
+  type GitObjects,
+  memoryProfileOf,
+  type ObjectQuarantine,
+} from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
 import type { InstalledPack, InstallPackOptions } from "./index-pack.js";
 import { ObjectTooLargeError } from "./index-pack.js";
@@ -136,7 +140,8 @@ export async function importPack(
     return { ...result, quarantined: false };
   }
   const unpackLimit = options.unpackLimit ?? DEFAULT_UNPACK_LIMIT;
-  const maxObjectSize = options.maxObjectSize ?? options.memory?.maxObjectSize ?? 2 ** 30;
+  const memory = memoryProfileOf(objects as GitObjects, options.memory);
+  const maxObjectSize = options.maxObjectSize ?? memory?.maxObjectSize ?? 2 ** 30;
   const it = pack[Symbol.asyncIterator]();
   const head: Uint8Array[] = [];
   let seen = 0;

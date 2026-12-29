@@ -38,6 +38,7 @@ import {
   joinPath,
   listObjects,
   loadMultiPackIndex,
+  memoryProfileOf,
   objectFormatOf,
   packNameOf,
   parseCommitHeader,
@@ -287,7 +288,9 @@ async function followWalk(
  * await repack({ ...backend, all: false, geometric: 2 }); // git repack --geometric=2 -d
  * ```
  */
-export async function geometricRepack(options: RepackOptions): Promise<RepackResult | null> {
+export async function geometricRepack(input: RepackOptions): Promise<RepackResult | null> {
+  const memory = memoryProfileOf(input.objects, input.memory);
+  const options: RepackOptions = memory ? { ...input, memory } : input;
   const { files, packs, looseStorage, objects } = options;
   const factor = options.geometric as number;
   if (options.all === true || options.cruft || options.unpackUnreachable)

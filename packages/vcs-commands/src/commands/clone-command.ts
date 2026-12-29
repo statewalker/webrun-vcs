@@ -78,7 +78,7 @@ import {
 } from "./promisor-remote-reply.js";
 import { reflogMessages } from "./reflog-messages.js";
 import { isValidRemoteName } from "./remote-command.js";
-import { withRemoteUploadPack } from "./remote-transport.js";
+import { openLocalFile, withRemoteUploadPack } from "./remote-transport.js";
 import { clientSessionIdOf } from "./session-id.js";
 import { SparseCheckoutCommand } from "./sparse-checkout-command.js";
 import { SparseUnpack } from "./sparse-checkout-support.js";
@@ -1004,14 +1004,14 @@ export class CloneCommand extends TransportCommand<CloneResult> {
     // get_repo_path: then a regular file, `<path>.bundle` first (a bundle: the transport reads
     // it there, remote.<name>.url keeps the path as given)
     let bundleFile: string | undefined;
-    const givenBundle = this.hasGivenBundle(uri);
+    const givenBundle = await this.hasGivenBundle(uri);
     if (givenBundle) {
       // a bundle given as bytes (addBundle): its URL as given
       bundleFile = uri;
     } else if (!isRepositoryPath) {
       for (const suffix of [".bundle", ""]) {
-        const bytes = await worktree?.readLocalFile?.(`${uri}${suffix}`).catch(() => undefined);
-        if (bytes) {
+        const file = await openLocalFile(worktree, `${uri}${suffix}`).catch(() => undefined);
+        if (file) {
           bundleFile = absolutePathOf(worktree, `${uri}${suffix}`);
           break;
         }

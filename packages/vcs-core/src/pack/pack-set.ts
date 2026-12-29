@@ -177,6 +177,8 @@ export interface PackSet {
   packs(): Promise<readonly PackFile[]>;
   /** Whether `install` writes `.rev` files unless told otherwise (`pack.writeReverseIndex`). */
   readonly writeReverseIndex?: boolean;
+  /** The directory of the packs and the FilesApi it is read through. */
+  readonly location?: { readonly files: FilesApi; readonly dir: string };
   /** The delta-base cache the set's packs share (its `limit`, `bytes`, `peakBytes`). */
   readonly baseCache?: DeltaBaseCache;
   /** Installs a pack with `installPack` into the directory and adds it to the set. */
@@ -980,6 +982,7 @@ export async function openPackSet(
       return [...packs];
     },
     writeReverseIndex: options.writeReverseIndex ?? true,
+    location: { files, dir },
     baseCache,
     async install(source, o) {
       const r = await installPack(files, dir, source, {
