@@ -17,6 +17,14 @@ export interface GitHostEnvironment {
    * submodules it opens too, unless opened with a `memory` of its own. Absent: git's limits.
    */
   memory?: MemoryProfile;
+  /**
+   * How many files a checkout, reset, merge or clone may be writing at once (default 1, as git
+   * without `checkout.workers`). For a host whose storage answers slowly but takes several
+   * requests: writing a small file is then mostly waiting. Files over 1 MiB and symbolic links
+   * are still written alone, so what is held stays bounded. Filter drivers may be called for
+   * several files at once. When a write fails, files later in the plan may already be written.
+   */
+  checkoutWorkers?: number;
   /** Reads a file of the host by its path (as the paths below name it); undefined when absent */
   readFile(path: string): Promise<Uint8Array | undefined>;
   /**

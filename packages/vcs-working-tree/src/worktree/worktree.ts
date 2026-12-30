@@ -227,6 +227,12 @@ export interface Worktree {
   readonly capabilities?: WorktreeCapabilities;
 
   /**
+   * How many {@link writeContent} calls of different paths may overlap in a checkout
+   * (`GitHostEnvironment.checkoutWorkers`). Undefined means one.
+   */
+  readonly checkoutWorkers?: number;
+
+  /**
    * Probes whether the storage folds case (`core.ignorecase`) and Unicode composition
    * (`core.precomposeunicode`), as `git init` does. Absent, or both false, for storage that
    * folds neither (memory).
