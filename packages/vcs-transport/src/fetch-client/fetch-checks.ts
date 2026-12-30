@@ -106,6 +106,12 @@ export class ReceivedObjects {
     return this.find(raw, at) >= 0;
   }
 
+  /** The type code of the id at `raw[at..at+w)` (1 commit, 2 tree, 3 blob, 4 tag), 0 when absent. */
+  typeOfRaw(raw: Uint8Array, at: number): number {
+    const i = this.find(raw, at);
+    return i < 0 ? 0 : (this.types[i] as number);
+  }
+
   /** How many of the received objects are commits, trees or tags. */
   get nonBlobs(): number {
     let n = 0;
@@ -233,12 +239,19 @@ class RawIdSet {
 
   /** Adds the id at `raw[at..at+w)`; false when it was there already. */
   add(raw: Uint8Array, at: number): boolean {
+    const before = this.n;
+    this.place(raw, at);
+    return this.n > before;
+  }
+
+  /** Adds the id at `raw[at..at+w)` when it is not there yet: its place in insertion order. */
+  place(raw: Uint8Array, at: number): number {
     const mask = this.slots.length - 1;
     let s = idHash(raw, at) & mask;
     for (; ; s = (s + 1) & mask) {
       const v = this.slots[s] as number;
       if (v === 0) break;
-      if (sameId(this.ids, (v - 1) * this.w, raw, at, this.w)) return false;
+      if (sameId(this.ids, (v - 1) * this.w, raw, at, this.w)) return v - 1;
     }
     if (this.n * this.w === this.ids.length) {
       const ids = new Uint8Array(this.ids.length * 2);
@@ -258,7 +271,7 @@ class RawIdSet {
     } else {
       this.slots[s] = this.n;
     }
-    return true;
+    return this.n - 1;
   }
 
   /** Calls `fn` with each id (the shared array and its offset), in insertion order. */
@@ -322,6 +335,10 @@ export class ReceivedLinks {
   private readonly reported: RawIdSet;
   private readonly scratch: Uint8Array;
   private shallow: ReadonlySet<string> | undefined;
+  /** What each link was named as, by its place in `links`: a bit per type code */
+  private kinds = new Uint8Array(256);
+  /** An object whose links could not all be read */
+  private unreadable = false;
 
   /**
    * `shallow` gives the shallow commits index-pack is given, asked once the first commit comes;
@@ -348,18 +365,23 @@ export class ReceivedLinks {
     if (type === "commit") {
       let at = 0;
       if (startsWith(content, at, "tree ") && parseHexId(content, at + 5, this.scratch)) {
-        this.links.add(this.scratch, 0);
+        this.link(this.scratch, 0, TREE);
         at += 5 + 2 * this.w + 1;
-      }
+      } else this.unreadable = true;
       this.shallow ??= this.shallowOf();
       if (this.shallow.has(id)) return;
       while (startsWith(content, at, "parent ") && parseHexId(content, at + 7, this.scratch)) {
-        this.links.add(this.scratch, 0);
+        this.link(this.scratch, 0, COMMIT);
         at += 7 + 2 * this.w + 1;
       }
     } else if (type === "tag") {
-      if (startsWith(content, 0, "object ") && parseHexId(content, 7, this.scratch))
-        this.links.add(this.scratch, 0);
+      if (startsWith(content, 0, "object ") && parseHexId(content, 7, this.scratch)) {
+        const named = (["commit", "tree", "blob", "tag"] as const).find((name) =>
+          startsWith(content, 7 + 2 * this.w, `\ntype ${name}\n`),
+        );
+        if (!named) this.unreadable = true;
+        this.link(this.scratch, 0, named ? TYPE_CODES[named] : 0);
+      } else this.unreadable = true;
     } else {
       let at = 0;
       while (at < content.length) {
@@ -370,16 +392,103 @@ export class ReceivedLinks {
         }
         while (at < content.length && content[at] !== 0) at++;
         at++;
-        if (at + this.w > content.length) break;
-        if ((mode & 0o170000) !== 0o160000) this.links.add(content, at); // gitlinks: not followed
+        if (at + this.w > content.length) {
+          this.unreadable = true;
+          break;
+        }
+        const kind = mode & 0o170000;
+        // gitlinks: not followed
+        if (kind !== 0o160000) this.link(content, at, kind === 0o040000 ? TREE : BLOB);
         at += this.w;
       }
     }
   }
 
+  private link(raw: Uint8Array, at: number, type: number): void {
+    const i = this.links.place(raw, at);
+    if (i >= this.kinds.length) {
+      const kinds = new Uint8Array(this.kinds.length * 2);
+      kinds.set(this.kinds);
+      this.kinds = kinds;
+    }
+    this.kinds[i] = (this.kinds[i] as number) | (1 << type);
+  }
+
+  /**
+   * Whether every object the received ones name is among `received`, and of the type it is
+   * named as: whatever one of them reaches is then here. False when an object was not
+   * reported, or not all of its links could be read.
+   */
+  within(received: ReceivedObjects): boolean {
+    if (this.unreadable || this.reportedCount < received.nonBlobs) return false;
+    let whole = true;
+    let i = 0;
+    this.links.forEach((raw, at) => {
+      if (whole && 1 << received.typeOfRaw(raw, at) !== this.kinds[i]) whole = false;
+      i++;
+    });
+    return whole;
+  }
+
   /** Calls `fn` with each linked id */
   forEach(fn: (raw: Uint8Array, at: number) => void): void {
     this.links.forEach(fn);
+  }
+}
+
+const COMMIT = 1;
+const TREE = 2;
+const BLOB = 3;
+
+/**
+ * What a pack brought, gathered while it is imported, for {@link connectivityErrors} to answer
+ * from instead of reading the pack again:
+ *
+ * ```ts
+ * const received = new ReceivedPack({ rawLength: format.rawLength, shallow });
+ * const { quarantine } = await repository.importPack(pack, {
+ *   keepPack: true, quarantine: true, onObject: received.onObject, onContent: received.onContent,
+ * });
+ * const errors = await connectivityErrors(quarantine.repository, tips, { known, shallow, received });
+ * ```
+ */
+export class ReceivedPack {
+  private readonly objects: ReceivedObjects;
+  private readonly links: ReceivedLinks;
+  private whole: boolean | undefined;
+
+  constructor(
+    options: {
+      /** The raw width of the repository's ids (default 20, SHA-1; 32 for SHA-256) */
+      rawLength?: number;
+      /** The shallow commits, whose parents are not followed (asked for at the first commit) */
+      shallow?: ReadonlySet<string> | (() => ReadonlySet<string>);
+    } = {},
+  ) {
+    const { rawLength = 20, shallow = new Set<string>() } = options;
+    this.objects = new ReceivedObjects(rawLength);
+    this.links = new ReceivedLinks(
+      typeof shallow === "function" ? shallow : () => shallow,
+      rawLength,
+    );
+  }
+
+  /** The import's `onObject`. */
+  readonly onObject = (id: string, type: GitObjectTypeName, entry: PackEntryInfo): void => {
+    this.whole = undefined;
+    this.objects.add(id, type, entry);
+  };
+
+  /** The import's `onContent`. */
+  readonly onContent = (id: string, type: GitObjectTypeName, content: Uint8Array): void => {
+    this.whole = undefined;
+    this.links.add(id, type, content);
+  };
+
+  /** Whether `id` came with the pack, and with it everything it reaches. */
+  connects(id: string): boolean {
+    this.whole ??= this.links.within(this.objects);
+    return this.whole && this.objects.has(id);
   }
 }
 
@@ -676,6 +785,11 @@ export interface ConnectivityCheckOptions {
   deepening?: boolean;
   /** The trees and blobs a partial clone's filter left out ({@link filterPromises}) */
   promised?: PromisedKinds;
+  /**
+   * What the import of the pack being checked gathered: the tips it brought with everything
+   * they reach are connected, and nothing of them is read. The others are walked.
+   */
+  received?: ReceivedPack;
 }
 
 /**
@@ -733,7 +847,7 @@ export async function connectivityErrors(
   tips: Iterable<string>,
   options: ConnectivityCheckOptions,
 ): Promise<string[] | undefined> {
-  const list = [...new Set(tips)];
+  const list = [...new Set(tips)].filter((tip) => !options.received?.connects(tip));
   if (list.length === 0) return undefined;
   const known = options.deepening ? [] : [...new Set(options.known)];
   const conn = new PushConnectivity(repository, known, {

@@ -857,3 +857,46 @@ describe("writePack: small entries deflated synchronously (statewalker/webrun-vc
     await expect(write(lying, [{ id }])).rejects.toThrow(/shorter than its size/);
   });
 });
+
+describe("writePack: storedOrder (statewalker/webrun-vcs#1001)", () => {
+  it("writes stored objects as they lie in the pack, after the others, bases first", async () => {
+    const files = createInMemoryFilesApi();
+    const objects = memObjects();
+    const contents = Array.from({ length: 6 }, (_, i) => enc.encode(`object number ${i}\n`));
+    for (const c of [...contents, A, B]) await blob(objects, c);
+    await installPack(
+      files,
+      "/pack",
+      chunks(
+        pack([
+          ...contents.map((data) => ({ kind: 3, data })),
+          { kind: 3, data: A },
+          { kind: 6, baseIdx: 6, data: dAB },
+        ]),
+      ),
+    );
+    const packs = await openPackSet(files, "/pack");
+    const loose = await blob(objects, "in no pack\n");
+    const stored = [...contents.map((c) => oidOf("blob", c)), Aid, Bid];
+    const asked = [Bid, ...stored.slice(0, 6).reverse(), Aid, loose];
+
+    const listed = await write(
+      objects,
+      asked.map((id) => ({ id })),
+      { packs },
+    );
+    expect(listed.entries.map((e) => e.id).filter((id) => id !== Aid && id !== Bid)).toEqual(
+      asked.filter((id) => id !== Aid && id !== Bid),
+    );
+    const ordered = await write(
+      objects,
+      asked.map((id) => ({ id })),
+      {
+        packs,
+        storedOrder: true,
+      },
+    );
+    expect(ordered.entries.map((e) => e.id)).toEqual([loose, ...stored]);
+    await checkUnpacks(ordered.bytes, objects);
+  });
+});

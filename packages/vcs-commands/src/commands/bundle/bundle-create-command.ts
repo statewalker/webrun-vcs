@@ -212,11 +212,13 @@ export class BundleCreateCommand extends GitCommand<BundleCreateResult> {
       }
       return value;
     };
+    let counted = false;
     const maxCount = (value: string) => {
       if (!/^-?\d+$/.test(value)) {
         throw new GitApiError(`fatal: '${value}': not an integer`, { exitCode: 128 });
       }
       revList.setMaxCount(Number.parseInt(value, 10));
+      counted = true;
     };
     const date = (value: string) => approxidateCareful(value).timestamp;
     let sinceTime: number | undefined;
@@ -327,6 +329,17 @@ export class BundleCreateCommand extends GitCommand<BundleCreateResult> {
         throw new RevisionError(error.revision, unknownRevisionMessage(error.revision));
       }
       throw error;
+    }
+    // the whole history of every branch: the walk below and pack-objects' read every commit and
+    // tree, which the packs give in one read of them each
+    if (
+      (args.includes("--all") || args.includes("--branches")) &&
+      !entries.some((e) => e.exclude) &&
+      sinceTime === undefined &&
+      untilTime === undefined &&
+      !counted
+    ) {
+      await this._workingCopy.history.packs?.preload?.();
     }
     if (unrecognized !== undefined) {
       return { failed: `error: unrecognized argument: ${unrecognized}\n` };

@@ -26,6 +26,7 @@ import {
   installPack,
   PackError,
 } from "./index-pack.js";
+import { DEFAULT_PACK_WINDOWS } from "./kept-entries.js";
 import type { MemoryProfile } from "./memory-profile.js";
 import {
   badPackIntId,
@@ -46,6 +47,7 @@ import {
   type PackedEntry,
   type PackFile,
   packNameOf,
+  type RawEntryOptions,
   type ResolvedObject,
 } from "./pack-file.js";
 import { runSteps, runStepsAsync, type Steps } from "./run-steps.js";
@@ -162,6 +164,19 @@ export interface PackSet {
    */
   entry(id: ObjectId): Promise<(PackedEntry & { packId: string }) | undefined>;
   /**
+   * `PackFile.preload` of the packs, in lookup order, while there is room: for a caller about
+   * to walk most of the history. Optional: a wrapper of a set may leave it out.
+   */
+  preload?(): Promise<void>;
+  /**
+   * Where the copy `entry` gives lies, from the idx alone (no read of the pack): the position of
+   * its pack in lookup order and the entry's offset in it. Undefined when no loaded pack holds a
+   * copy not found corrupt (nothing is rescanned). For callers with many entries to read, which
+   * read them in the order they are stored, as git's pack-objects does (`pack_offset_sort`).
+   * Optional: a wrapper of a set may leave it out.
+   */
+  locate?(id: ObjectId): { pack: number; offset: number } | undefined;
+  /**
    * Every packed id, once (an id is yielded by the first pack holding it). Without `packs`, the
    * directory is rescanned first (within the rate limit) and the current packs are listed; with
    * `packs` (a snapshot from `packs()`), exactly those are.
@@ -269,9 +284,9 @@ class SetEntry implements PackedEntry {
     }
   }
 
-  async *raw(): AsyncGenerator<Uint8Array> {
+  async *raw(options?: RawEntryOptions): AsyncGenerator<Uint8Array> {
     try {
-      yield* this.entry.raw();
+      yield* this.entry.raw(options);
     } catch (e) {
       this.failed(e);
     }
@@ -983,6 +998,26 @@ export async function openPackSet(
       return p?.objectType ? p.objectType(id) : undefined;
     },
     entry: (id) => findEntry(id, true),
+    async preload() {
+      // one after the other: what is left of the cache goes to the next
+      let left = (options.memory?.packWindows ?? DEFAULT_PACK_WINDOWS) * 0.875;
+      for (const p of [...packs]) left -= (await p.preload?.(left)) ?? 0;
+    },
+    locate(id) {
+      if (!isId(id)) return undefined;
+      for (let pack = 0; pack < packs.length; pack++) {
+        const p = packs[pack] as PackFile;
+        if (!holds(p, id)) continue;
+        const i = p.indexOf(id);
+        try {
+          if (i >= 0) return { pack, offset: p.offsetAt(i) };
+        } catch (e) {
+          // a corrupt offset table: `entry` reports it
+          if (!(e instanceof PackError)) throw e;
+        }
+      }
+      return undefined;
+    },
     async *list(o) {
       // an id is yielded by the first pack holding it: no set of every id
       let snapshot = o?.packs;

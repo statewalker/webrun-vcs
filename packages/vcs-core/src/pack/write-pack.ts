@@ -105,6 +105,11 @@ export type ReusableEntry = Pick<
 /** Where stored entries are looked up for reuse: a `PackSet`, or anything shaped like one. */
 export interface PackReuseSource {
   entry(id: ObjectId): Promise<ReusableEntry | undefined>;
+  /**
+   * Where the entry lies (`PackSet.locate`), known without reading it: entries are then looked
+   * up in the order they are stored, one pass over each pack
+   */
+  locate?(id: ObjectId): { pack: number; offset: number } | undefined;
 }
 
 export interface DeltaSearchOptions {
@@ -155,6 +160,15 @@ export interface WritePackOptions {
   memory?: MemoryProfile;
   /** Filled with the delta search's peaks (window, delta cache) once it ends. */
   memoryStats?: PackMemoryStats;
+  /**
+   * Write the objects `packs` holds in the order they are stored there (pack by pack, by offset),
+   * after those it does not hold: the entries copied are then read once each, one pass over a
+   * pack, as git copies them when it reuses a pack (`pack.allowPackReuse`, `write_reused_pack`).
+   * In the order of `ids`, which a pack's own seldom is, a storage that reads by large blocks reads
+   * each block many times. Bases still come before their deltas. Default false: the order of
+   * `ids`. Nothing with `islands`.
+   */
+  storedOrder?: boolean;
   /** Delta islands: reused and searched deltas stay within them, core objects first. */
   islands?: DeltaIslandRules;
   /** Called after each entry is written (for an idx: offsets and CRC-32). */
@@ -320,7 +334,8 @@ export async function* writePack(
         const bytes = data instanceof Uint8Array ? data : await data;
         emit(bytes.length >= OUT_CHUNK ? bytes.slice() : bytes);
       } else {
-        for await (const c of p.reuse.raw()) {
+        // read once: an entry that proves corrupt ends the pack before its trailer
+        for await (const c of p.reuse.raw({ singlePass: true })) {
           emit(c);
           while (full.length) yield full.shift() as Uint8Array;
         }
@@ -438,7 +453,9 @@ async function planPack(
   }
 
   if (options.packs && (reuseObjects || reuseDeltas)) {
-    for (const p of order) {
+    // headers are read in the order they are stored (git's get_object_details sorts the objects
+    // by pack_offset_sort): read in the order listed, they jump all over the pack
+    for (const p of byLocation(order, options.packs)) {
       const e = await options.packs.entry(p.id);
       if (!e) continue;
       // git turns reuse_delta off without reuse_object (`-F`), and with it the same-pack skip
@@ -495,12 +512,14 @@ async function planPack(
   }
 
   // ---- write ----
+  const { packs } = options;
+  const listed = options.storedOrder && packs && !islands ? byLocation(order, packs) : order;
   // Bases first (an OFS delta points back to its base), each object once: the order the
   // entries are written in, known before the first byte.
   const writeOrder: Planned[] = [];
   const queued = new Set<Planned>();
   const chain: Planned[] = [];
-  for (const top of order) {
+  for (const top of listed) {
     let p: Planned | undefined = top;
     while (p && !p.have && !queued.has(p)) {
       queued.add(p);
@@ -510,6 +529,24 @@ async function planPack(
     while (chain.length) writeOrder.push(chain.pop() as Planned);
   }
   return { format, ofsDelta, compressBytes, compressObject, search, onEntry, order, writeOrder };
+}
+
+/**
+ * `order` with the objects `packs` holds in the order they are stored (pack by pack, by offset),
+ * after the others, which keep theirs; `order` itself when `packs` cannot tell.
+ */
+function byLocation(order: Planned[], packs: PackReuseSource): Planned[] {
+  if (!packs.locate) return order;
+  const elsewhere: Planned[] = [];
+  const stored: { p: Planned; pack: number; offset: number }[] = [];
+  for (const p of order) {
+    const at = packs.locate(p.id);
+    if (at) stored.push({ p, pack: at.pack, offset: at.offset });
+    else elsewhere.push(p);
+  }
+  stored.sort((a, b) => a.pack - b.pack || a.offset - b.offset);
+  for (const s of stored) elsewhere.push(s.p);
+  return elsewhere;
 }
 
 /** One pack of a split (`writePackSplit`): its bytes and what it holds. */

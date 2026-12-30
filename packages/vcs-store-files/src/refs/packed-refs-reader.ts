@@ -18,11 +18,13 @@ import {
   createRef,
   type FilesApi,
   joinPath,
+  type LinkStats,
   OBJECT_ID_STRING_LENGTH,
   type ObjectId,
   PACKED_REFS,
   PACKED_REFS_HEADER,
   PACKED_REFS_PEELED,
+  type PosixFilesApi,
   type Ref,
   RefStorage,
   readFile,
@@ -317,8 +319,47 @@ export async function findPackedRef(
   refName: string,
   options: { hexLength?: number } = {},
 ): Promise<Ref | undefined> {
+  const path = joinPath(gitDir, PACKED_REFS);
+  const stats = await (files as Partial<PosixFilesApi>).lstat?.(path);
+  const cached = snapshots.get(files);
+  if (cached && stats && cached.key === snapshotKey(path, stats, options.hexLength)) {
+    return cached.refs.get(refName);
+  }
+  snapshots.delete(files);
+  const readAt = Date.now();
   const { refs } = await readPackedRefs(files, gitDir, options);
-  return refs.find((r) => r.name === refName);
+  const found = refs.find((r) => r.name === refName);
+  if (stats?.kind === "file" && stats.lastModified < readAt - SNAPSHOT_AGE) {
+    // the first entry of a name wins, as in the search above
+    const byName = new Map<string, Ref>();
+    for (const r of refs) if (!byName.has(r.name)) byName.set(r.name, r);
+    snapshots.set(files, { key: snapshotKey(path, stats, options.hexLength), refs: byName });
+  }
+  return found;
+}
+
+/**
+ * The packed-refs last looked into through each FilesApi (git's packed-refs snapshot, validated
+ * by `stat_validity_check`): looking up many refs reads the file once. A file modified less than
+ * `SNAPSHOT_AGE` milliseconds before it is read is not kept, since a second write within the
+ * storage's timestamp resolution would leave the same stat data.
+ */
+const snapshots = new WeakMap<FilesApi, { key: string; refs: Map<string, Ref> }>();
+const SNAPSHOT_AGE = 2000;
+
+function snapshotKey(path: string, s: LinkStats, hexLength: number | undefined): string {
+  return [
+    path,
+    hexLength,
+    s.kind,
+    s.size,
+    s.lastModified,
+    s.mtimeNs,
+    s.ctime,
+    s.ctimeNs,
+    s.dev,
+    s.ino,
+  ].join("\0");
 }
 
 /**

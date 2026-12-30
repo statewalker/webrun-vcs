@@ -169,9 +169,10 @@ export class DefaultSerializationApi implements SerializationApi {
         : undefined;
     // git's pack-objects reads the empty tree from its cached objects when it is not stored
     const objects = withCachedEmptyTree(this.objects);
+    const walked = bitmap ? objects : await preloadingOnLongWalk(objects, this.packs);
     // pack-objects' "Enumerating objects": no total, the objects counted as they are listed
     const enumerating = startProgress(options.progress, "Enumerating objects");
-    for await (const o of listObjects(objects, {
+    for await (const o of listObjects(walked, {
       ...(bitmap ? { bitmap } : {}),
       wants,
       haves: haveList,
@@ -189,6 +190,7 @@ export class DefaultSerializationApi implements SerializationApi {
     enumerating.stop();
     yield* writePack(objects, listed, {
       ...this.writeOptions(options),
+      storedOrder: true,
       ...(options.progress ? { progress: options.progress } : {}),
       ...(options.onEntry ? { onEntry: options.onEntry } : {}),
       ...(options.thinPack && !bitmap ? { thin: true, haves: boundary } : {}),
@@ -397,4 +399,48 @@ async function reencode(type: ObjectTypeString, data: Uint8Array): Promise<Uint8
     case "tag":
       return collectTagBytes(await parseTagFromBytes(data));
   }
+}
+
+/** The part of the packed objects a walk reads before the packs are preloaded for the rest. */
+const PRELOAD_AFTER = 1 / 32;
+/** Walks of fewer reads than this never preload. */
+const PRELOAD_MIN_READS = 256;
+
+/**
+ * `objects`, whose packs are read once in pack order (`PackSet.preload`) when a walk turns out to
+ * be long: the commits and trees it visits next then come from memory, where one by one they lie
+ * all over the packs. A walk of a few objects (a fetch by a client nearly up to date) never pays
+ * for that read.
+ */
+async function preloadingOnLongWalk<T extends Pick<GitObjects, "get"> & Partial<GitObjects>>(
+  objects: T,
+  packs: PackSet | undefined,
+): Promise<T> {
+  const preload = packs?.preload?.bind(packs);
+  if (!packs || !preload) return objects;
+  let packed = 0;
+  for (const p of await packs.packs()) packed += p.count;
+  let left = Math.max(PRELOAD_MIN_READS, Math.ceil(packed * PRELOAD_AFTER));
+  if (packed <= left) return objects;
+  const getNow = objects.getNow?.bind(objects);
+  const overrides: Partial<Pick<GitObjects, "get" | "getNow">> = {
+    async get(id, options) {
+      if (--left === 0) await preload();
+      return objects.get(id, options);
+    },
+    ...(getNow
+      ? {
+          getNow: (id, options) =>
+            --left === 0 ? preload().then(() => getNow(id, options)) : getNow(id, options),
+        }
+      : {}),
+  };
+  return new Proxy({} as T, {
+    get(_, prop) {
+      if (Object.hasOwn(overrides, prop)) return overrides[prop as "get"];
+      const value = Reflect.get(objects, prop);
+      return typeof value === "function" ? value.bind(objects) : value;
+    },
+    has: (_, prop) => Reflect.has(objects, prop),
+  });
 }

@@ -30,6 +30,7 @@ import {
   ReceivedLinks,
   ReceivedObjects,
   type ReceivedObjectsFsck,
+  ReceivedPack,
 } from "./fetch-checks.js";
 import {
   CLIENT_AGENT,
@@ -672,6 +673,8 @@ export async function fetchFromConnection(
   let promisorSought: RemoteRef[] = [];
   /** Packs that named nothing outside themselves (a clone's check skips the tips they hold) */
   const selfContained: ReceivedObjects[] = [];
+  /** What the rounds' packs brought, where the check of the refs may be answered from it */
+  const arrived: ReceivedPack[] = [];
   /** The tips fetch-pack's own check of a deepening fetch covered */
   const deepenChecked = new Set<string>();
   const packMessages: string[] = [];
@@ -753,6 +756,12 @@ export async function fetchFromConnection(
     // the objects' links, read while the import holds them (index-pack's fsck_walk)
     const receivedLinks =
       received && links ? new ReceivedLinks(grafts, formatOf(repository).rawLength) : undefined;
+    // a pack likely to hold all its history (a bundle, a first fetch): its links are gathered
+    // as it comes, so that the check of the refs needs no second reading of it
+    const whole =
+      !receivedLinks && !filter && !bundleFilter && (options.bundle || localTips.size === 0)
+        ? new ReceivedPack({ rawLength: formatOf(repository).rawLength, shallow: grafts })
+        : undefined;
     // a promisor pack's outgoing links (index-pack --promisor's repack_local_links)
     const outgoing = filter || bundleFilter ? new Set<string>() : undefined;
     if (options.negotiationAlgorithm === "skipping" && !parsedCommits) {
@@ -814,11 +823,14 @@ export async function fetchFromConnection(
           // checked before anything sees them: a refused pack leaves no object behind
           ...(received
             ? { quarantine: true, onObject: (id, type, entry) => received.add(id, type, entry) }
-            : {}),
-          ...(receivedLinks || outgoing
+            : whole
+              ? { onObject: whole.onObject }
+              : {}),
+          ...(receivedLinks || outgoing || whole
             ? {
                 onContent: (id, type, content) => {
                   receivedLinks?.add(id, type, content);
+                  whole?.onContent(id, type, content);
                   if (outgoing) for (const l of outgoingLinks(type, content)) outgoing.add(l);
                 },
               }
@@ -900,6 +912,7 @@ export async function fetchFromConnection(
       // a refused pack (or any failure before the commit) leaves no object behind
       if (!committed) await quarantine?.discard().catch(() => {});
     }
+    if (whole && uris.length === 0) arrived.push(whole);
     // fetch-pack's http-fetch of each packfile URI, after the pack, before the checks of the
     // refs (a dry run stores them too, as git's fetch_refs)
     for (const entry of uris) {
@@ -1460,6 +1473,7 @@ export async function fetchFromConnection(
     for (const p of candidates) {
       if (deepenChecked.has(p.oid)) continue;
       if (options.cloning && selfContained.some((pack) => pack.has(p.oid))) continue;
+      if (arrived.some((pack) => pack.connects(p.oid))) continue;
       tips.push(p.oid);
     }
     for (const oid of backfillMissing) if (!tips.includes(oid)) tips.push(oid);
