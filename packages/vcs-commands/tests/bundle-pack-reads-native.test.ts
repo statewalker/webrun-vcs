@@ -121,6 +121,7 @@ describeGit("a bundle's pack is read about once or twice", () => {
       .setMemoryProfile({ packWindows: 2 ** 20 })
       .call();
     const { bundle } = await git.bundleCreate().addArgument("--branches").callStream();
+    if (!bundle) throw new Error("no bundle");
     await files.write("/ours.bundle", bundle);
     const size = statSync(join(home, "ours.bundle")).size;
     expect(size).toBeGreaterThan(20 * BLOCK);
