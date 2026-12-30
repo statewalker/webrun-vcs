@@ -1,13 +1,15 @@
 /**
  * index-pack over FilesApi, after git's builtin/index-pack.c:
  *
- *   0. the incoming stream is stored as `<packDir>/tmp_pack_*` (refused at its first 12 bytes if it
- *      is not a pack, bounded by `maxPackSize`);
- *   1. one sequential pass: entry headers, delta bases, every zlib stream inflated once (stopping
- *      past the declared size), CRC-32 per entry, ids of non-delta objects, the trailer;
- *   2. deltas resolved depth first from each base, through a byte-bounded base cache; entries are
- *      re-read through a few small windows over the stored pack (one storage read serves many),
- *      the deltas kept from phase 1 within `deltaStashBytes` not re-read at all;
+ *   1. one sequential pass over the incoming stream while it is stored as `<packDir>/tmp_pack_*`
+ *      (refused at its first 12 bytes if it is not a pack, bounded by `maxPackSize`): entry
+ *      headers, delta bases, every zlib stream inflated once (stopping past the declared size),
+ *      CRC-32 per entry, ids of non-delta objects, the trailer; an OFS_DELTA whose base is still
+ *      among the recent contents (`RecentContents`, within `baseCacheBytes`) is resolved at once,
+ *      which most are, since git writes a base just before its deltas;
+ *   2. the deltas left resolved depth first from each base, through a byte-bounded base cache;
+ *      entries are re-read through a few small windows over the stored pack (one storage read
+ *      serves many), the deltas kept from phase 1 within `deltaStashBytes` not re-read at all;
  *   3. thin packs (`externalBase` given, git's `--fix-thin`): every REF_DELTA still unresolved,
  *      in pack order, has its base looked up once, verified (its content must hash to the id),
  *      appended as a whole object and its subtree resolved; the pack is then rewritten with the
@@ -18,7 +20,12 @@
  * Durable Object. Any failure removes every temporary.
  */
 
-import { type ProgressMonitor, type ProgressTask, startProgress } from "@statewalker/vcs-utils";
+import {
+  OrderedMap,
+  type ProgressMonitor,
+  type ProgressTask,
+  startProgress,
+} from "@statewalker/vcs-utils";
 import {
   CompressionError,
   compressBlockPako,
@@ -88,7 +95,10 @@ export interface InstallPackOptions {
   maxObjectSize?: number;
   /** Largest pack accepted, enforced while it is stored (git's `receive.maxInputSize`). Default: none. */
   maxPackSize?: number;
-  /** Bytes of resolved bases kept while resolving deltas; evicted bases are re-derived. Default 32 MiB. */
+  /**
+   * Bytes of contents kept to resolve deltas with, first while the pack arrives, then while the
+   * deltas left are resolved; evicted bases are re-derived. Default 32 MiB.
+   */
   baseCacheBytes?: number;
   /** Size of each window phase 2 reads the stored pack through. Default 64 KiB. */
   windowBytes?: number;
@@ -317,7 +327,8 @@ function cmpOid(a: Uint8Array, ai: number, b: Uint8Array, bi: number, raw: numbe
 }
 
 /**
- * Sequential reader over a stored file: tracks position, the pack hash and the entry CRC.
+ * Sequential reader over a pack without its trailer: tracks position, the pack hash and the
+ * entry CRC.
  * Consumed bytes reach the CRC and the hash in runs (`account`, before the CRC or the hash is
  * read and before the chunk is replaced), not byte by byte: an entry header is a few bytes,
  * and a hash update per byte costs more than the entry's own inflate.
@@ -329,15 +340,9 @@ class SequentialReader {
   private at = 0;
   /** `chunk[mark, at)` is consumed but not yet in the CRC and the hash */
   private mark = 0;
-  /** the stream position of `chunk[mark]` */
-  private markPos = 0;
   private readonly it: AsyncIterator<Uint8Array>;
   private readonly hasher: Hasher;
-  constructor(
-    source: AsyncIterable<Uint8Array>,
-    private readonly hashedLength: number,
-    format: ObjectFormat,
-  ) {
+  constructor(source: AsyncIterable<Uint8Array>, format: ObjectFormat) {
     this.it = source[Symbol.asyncIterator]();
     this.hasher = format.createUnsafeHasher();
   }
@@ -346,9 +351,7 @@ class SequentialReader {
     if (this.at <= this.mark) return;
     const bytes = this.chunk.subarray(this.mark, this.at);
     this.crc.update(bytes);
-    const room = this.hashedLength - this.markPos;
-    if (room > 0) this.hasher.update(room >= bytes.length ? bytes : bytes.subarray(0, room));
-    this.markPos += bytes.length;
+    this.hasher.update(bytes);
     this.mark = this.at;
   }
   /** Starts the CRC of an entry. */
@@ -361,7 +364,7 @@ class SequentialReader {
     this.account();
     return this.crc.getValue();
   }
-  /** The hash of the first `hashedLength` bytes (all of them consumed). */
+  /** The hash of the bytes consumed. */
   digest(): Uint8Array {
     this.account();
     return this.hasher.digest();
@@ -434,9 +437,6 @@ class SequentialReader {
       if (r.done) return;
     }
   }
-  async atEnd(): Promise<boolean> {
-    return !(await this.fill());
-  }
   async close(): Promise<void> {
     await this.it.return?.();
   }
@@ -444,8 +444,9 @@ class SequentialReader {
 
 /**
  * Inflated delta data kept from phase 1 (`deltaStashBytes`), in slabs: one offset per entry,
- * the length being the entry's size. Deltas past the budget, or larger than a slab, are not
- * kept (phase 2 reads them again).
+ * the length being the entry's size. Deltas past the budget are not kept (phase 2 reads them
+ * again), nor the large ones, each of which would push out hundreds of small ones: a small
+ * delta costs as much to go back for as a large one.
  */
 class DeltaStash {
   private static readonly SLAB = 2 ** 20;
@@ -453,8 +454,10 @@ class DeltaStash {
   private used = DeltaStash.SLAB; // in the last slab
   private at: Int32Array = new Int32Array(0); // slab * SLAB + offset + 1, 0 none
   private left: number;
+  private readonly largest: number;
   constructor(budget: number) {
     this.left = budget;
+    this.largest = Math.min(DeltaStash.SLAB, Math.max(2 ** 14, Math.floor(budget / 512)));
   }
   /** bytes of the slabs allocated (`PackMemoryStats.deltaStashPeakBytes`) */
   get allocatedBytes(): number {
@@ -462,7 +465,7 @@ class DeltaStash {
   }
   /** Room for the data of entry `i` (`size` bytes), or undefined when it is not kept. */
   reserve(i: number, size: number): Uint8Array | undefined {
-    if (size === 0 || size > DeltaStash.SLAB || size > this.left) return undefined;
+    if (size === 0 || size > this.largest || size > this.left) return undefined;
     if (i >= this.at.length) {
       const grown = new Int32Array(Math.max(4096, this.at.length * 2, i + 1));
       grown.set(this.at);
@@ -499,37 +502,242 @@ class DeltaStash {
   }
 }
 
-/** Phase 1: one pass over the stored pack. */
-async function parse(
+/**
+ * Hands chunks to a consumer one at a time: `give` settles once the consumer is done with the
+ * chunk (it asks for the next one, or stopped), so the producer may reuse it.
+ */
+class Handoff implements AsyncIterable<Uint8Array> {
+  private chunk: Uint8Array | undefined;
+  private over = false;
+  private error: { reason: unknown } | undefined;
+  private wake: (() => void) | undefined;
+  private taken: (() => void) | undefined;
+  /** False once the consumer stopped: what is given goes nowhere. */
+  wanted = true;
+  give(chunk: Uint8Array): Promise<void> {
+    if (!this.wanted) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.chunk = chunk;
+      this.taken = resolve;
+      this.signal();
+    });
+  }
+  end(): void {
+    this.over = true;
+    this.signal();
+  }
+  fail(reason: unknown): void {
+    if (this.over) return;
+    this.error = { reason };
+    this.end();
+  }
+  private signal(): void {
+    const wake = this.wake;
+    this.wake = undefined;
+    wake?.();
+  }
+  private release(): void {
+    const taken = this.taken;
+    this.taken = undefined;
+    taken?.();
+  }
+  stop(): void {
+    this.wanted = false;
+    this.release();
+  }
+  async *[Symbol.asyncIterator](): AsyncGenerator<Uint8Array> {
+    try {
+      for (;;) {
+        while (!this.chunk && !this.over) {
+          await new Promise<void>((resolve) => {
+            this.wake = resolve;
+          });
+        }
+        if (this.error) throw this.error.reason;
+        const chunk = this.chunk;
+        if (!chunk) return;
+        this.chunk = undefined;
+        yield chunk;
+        this.release();
+      }
+    } finally {
+      this.stop();
+    }
+  }
+}
+
+/** What the parser learns first, for a refusal worded by the whole pack's length. */
+interface PackHeader {
+  /** objects the header declares */
+  count?: number;
+}
+
+/** A pack parsed to its last declared entry. */
+interface ParsedEntries<T> {
+  /** where the last entry ends */
+  end: number;
+  /** the hex hash of the bytes up to there */
+  digest: string;
+  result: T;
+}
+
+/** The chunks a pack is parsed and stored in: gathered up to this size from smaller ones. */
+const SPOOL_CHUNK = 2 ** 17;
+
+/**
+ * Stores the pack at `path` and parses it as it goes by (phase 1): the stored pack is not read
+ * back. The parser gets the pack without its trailer, the last bytes of the stream. A pack it
+ * refuses is still read to its end (not stored any further), so that a sender is not cut off
+ * and a failing or oversized stream is reported as such.
+ */
+async function spoolAndParse<T>(
   files: FilesApi,
   path: string,
-  packLen: number,
-  maxObjectSize: number,
-  stash: DeltaStash,
+  source: AsyncIterable<Uint8Array>,
   format: ObjectFormat,
-  onContent?: ObjectContentCallback,
-  progress?: { monitor?: ProgressMonitor; title: string },
-) {
-  if (packLen < 12 + format.rawLength) throw new PackError("pack too short");
-  const pool = createInflaterPool();
-  const r = new SequentialReader(files.read(path), packLen - format.rawLength, format);
+  parse: (pack: AsyncIterable<Uint8Array>, header: PackHeader) => Promise<ParsedEntries<T>>,
+): Promise<T & { packLen: number; packId: string }> {
+  const raw = format.rawLength;
+  const feed = new Handoff();
+  let refused: { reason: unknown } | undefined;
+  const header: PackHeader = {};
+  const parsing = parse(feed, header).then(
+    (parsed) => {
+      feed.stop();
+      return parsed;
+    },
+    (reason) => {
+      refused = { reason };
+      feed.stop();
+      return undefined;
+    },
+  );
+  let packLen = 0;
+  // `buf` holds `carry` bytes already stored that the parser has not seen (they may be the
+  // trailer), then the bytes gathered since
+  let buf = new Uint8Array(raw + SPOOL_CHUNK);
+  let carry = 0;
+  let fill = 0;
+  let ended = false;
+  async function* spool(): AsyncGenerator<Uint8Array> {
+    async function* flush(): AsyncGenerator<Uint8Array> {
+      const parsed = Math.max(0, fill - raw);
+      if (parsed > 0) await feed.give(buf.subarray(0, parsed));
+      if (!refused) {
+        const stored = buf.slice(carry, fill);
+        buf.copyWithin(0, parsed, fill);
+        yield stored;
+      } else buf.copyWithin(0, parsed, fill);
+      carry = fill - parsed;
+      fill = carry;
+    }
+    for await (const chunk of source) {
+      packLen += chunk.length;
+      for (let at = 0; at < chunk.length; ) {
+        const n = Math.min(chunk.length - at, buf.length - fill);
+        buf.set(chunk.subarray(at, at + n), fill);
+        fill += n;
+        at += n;
+        if (fill === buf.length) yield* flush();
+      }
+    }
+    if (fill > carry) yield* flush();
+    ended = true;
+    feed.end();
+  }
   try {
-    return await parseWith(r, pool, packLen, maxObjectSize, stash, format, onContent, progress);
+    await files.write(path, spool());
+    if (!ended) throw new PackError("pack was not stored");
+  } catch (reason) {
+    feed.fail(reason);
+    await parsing;
+    throw reason;
+  }
+  const parsed = await parsing;
+  const trailer = hex(buf.subarray(0, carry));
+  buf = new Uint8Array(0);
+  if (packLen < 12 + raw) throw new PackError("pack too short");
+  if ((header.count ?? 0) > Math.floor((packLen - 12 - raw) / MIN_ENTRY)) {
+    throw new PackError(
+      `pack declares ${header.count} entries, more than its ${packLen} bytes can hold (truncated?)`,
+    );
+  }
+  if (!parsed) throw (refused as unknown as { reason: unknown }).reason;
+  const { end, digest, result } = parsed;
+  if (end !== packLen - raw) {
+    throw new PackError(
+      `${packLen - raw - end} bytes after the last entry (junk after the pack, or a wrong count)`,
+    );
+  }
+  if (trailer !== digest)
+    throw new PackError(`pack checksum mismatch: trailer ${trailer}, content ${digest}`);
+  return { ...result, packLen, packId: trailer };
+}
+/**
+ * The contents most recently met while a pack is parsed, at most `limit` bytes, by entry: the
+ * bases of the deltas that follow. git's writer puts a base right before the deltas made
+ * against it, so most deltas find theirs here and need no second look at the pack.
+ */
+class RecentContents {
+  private readonly contents = new OrderedMap<number, Uint8Array>();
+  private held = 0;
+  peakHeld = 0;
+  /** contents over this are not kept: one of them would push out hundreds of others */
+  readonly largest: number;
+  constructor(private readonly limit: number) {
+    this.largest = Math.floor(limit / 4);
+  }
+  /** The content of entry `i`, now the most recent. */
+  get(i: number): Uint8Array | undefined {
+    return this.contents.touch(i);
+  }
+  add(i: number, content: Uint8Array): void {
+    const size = content.length + OBJECT_OVERHEAD;
+    if (size > this.largest) return;
+    while (this.held + size > this.limit) {
+      this.held -= (this.contents.oldestValue()?.length ?? 0) + OBJECT_OVERHEAD;
+      this.contents.deleteOldest();
+    }
+    this.contents.set(i, content);
+    this.held += size;
+    if (this.held > this.peakHeld) this.peakHeld = this.held;
+  }
+  release(): void {
+    this.contents.clear();
+    this.held = 0;
+  }
+}
+
+/** Phase 1: one pass over the pack without its trailer, as it is stored. */
+async function parse(
+  source: AsyncIterable<Uint8Array>,
+  declared: PackHeader,
+  options: ParseOptions,
+): Promise<ParsedEntries<{ t: Entries; pool: InflaterPool; resolved: number }>> {
+  const pool = createInflaterPool();
+  const r = new SequentialReader(source, options.format);
+  try {
+    return await parseWith(r, declared, pool, options);
   } finally {
     await r.close();
   }
 }
 
+interface ParseOptions {
+  maxObjectSize: number;
+  stash: DeltaStash;
+  recent: RecentContents;
+  format: ObjectFormat;
+  onContent?: ObjectContentCallback;
+  progress?: { monitor?: ProgressMonitor; title: string };
+}
+
 async function parseWith(
   r: SequentialReader,
+  declared: PackHeader,
   pool: InflaterPool,
-  packLen: number,
-  maxObjectSize: number,
-  stash: DeltaStash,
-  format: ObjectFormat,
-  onContent?: ObjectContentCallback,
-  progress?: { monitor?: ProgressMonitor; title: string },
-) {
+  { maxObjectSize, stash, recent, format, onContent, progress }: ParseOptions,
+): Promise<ParsedEntries<{ t: Entries; pool: InflaterPool; resolved: number }>> {
   const raw = format.rawLength;
   const head = await r.bytes(12);
   if (String.fromCharCode(...head.subarray(0, 4)) !== "PACK")
@@ -538,28 +746,19 @@ async function parseWith(
   const version = view.getUint32(4);
   const count = view.getUint32(8);
   if (version !== 2 && version !== 3) throw new PackError(`unsupported pack version ${version}`);
-  // before allocating per-entry state: the pack must be able to hold what its header declares
-  if (count > Math.floor((packLen - 12 - raw) / MIN_ENTRY)) {
-    throw new PackError(
-      `pack declares ${count} entries, more than its ${packLen} bytes can hold (truncated?)`,
-    );
-  }
+  declared.count = count;
   // Tables start small and grow (capped at the declared count) as entries are parsed:
-  // a header can claim up to (size - 32) / 9 entries, and only parsed entries earn memory.
+  // a header can claim any number of entries, and only parsed entries earn memory.
   const t = new Entries(Math.min(count, 4096), format);
   const scratch = new Scratch();
+  let resolved = 0;
   const parsing = startProgress(progress?.monitor, progress?.title ?? "", count);
   for (let i = 0; i < count; i++) {
     if (i === t.cap) {
-      // grow towards the count the bytes parsed so far predict (average entry size, +6%), but
-      // by 1.25×–2× only: a garbage tail cannot make the prediction allocate for it
-      const predicted = Math.ceil(((i * (packLen - 32)) / Math.max(1, r.pos - 12)) * 1.06);
-      const next = Math.min(t.cap * 2, Math.max(Math.ceil(t.cap * 1.25), predicted));
-      t.growTo(Math.min(count, next));
+      t.growTo(Math.min(count, t.cap * 2));
     }
     r.resetCrc();
     const offset = r.pos;
-    if (offset >= packLen - raw) throw new PackError(`entry ${i} starts inside the trailer`);
     let b = r.byteNow();
     if (b < 0) b = await r.byte();
     const kind = (b >> 4) & 7;
@@ -611,13 +810,18 @@ async function parseWith(
     const header = typeName ? objectHeaderBytes(typeName, size) : undefined;
     let objHash: Hasher | undefined;
     let oid: Uint8Array | undefined;
-    // a commit, tree or tag sent whole is kept while it inflates, for `onContent`
-    const content =
-      onContent && typeName && typeName !== "blob"
+    // the base of a delta that can be resolved now
+    const baseAt = t.base[i] as number;
+    const base = baseAt >= 0 && size <= WHOLE_INFLATE_MAX ? recent.get(baseAt) : undefined;
+    // an object sent whole is kept while it inflates as the base of the deltas to come, and a
+    // commit, tree or tag for `onContent`
+    const content = typeName
+      ? size + OBJECT_OVERHEAD <= recent.largest || (onContent && typeName !== "blob")
         ? allocBytes(size)
-        : typeName
-          ? undefined
-          : stash.reserve(i, size); // a delta's data, kept for phase 2
+        : undefined
+      : base
+        ? scratch.take(size) // applied below
+        : stash.reserve(i, size); // a delta's data, kept for phase 2
     // in one pass when the whole stream is in the chunk at hand (most entries are small), else
     // streamed as it arrives
     const whole = size <= WHOLE_INFLATE_MAX ? (content ?? scratch.take(size)) : undefined;
@@ -653,27 +857,36 @@ async function parseWith(
     if (header) {
       t.oid.set(oid ?? (objHash as Hasher).digest(), i * raw);
       t.type[i] = kind;
-      if (content && onContent && typeName) {
-        onContent(t.idOf(i), typeName as ObjectTypeString, content);
+      if (content) {
+        if (onContent && typeName !== "blob") {
+          onContent(t.idOf(i), typeName as ObjectTypeString, content);
+        }
+        recent.add(i, content);
+      }
+    } else if (base && content) {
+      const type = t.type[baseAt] as number;
+      const name = TYPE_NAMES[type] as ObjectTypeString;
+      let data: Uint8Array | undefined;
+      try {
+        data = applyGitDelta(base, content, maxObjectSize, allocBytes);
+      } catch (err) {
+        if (!(err instanceof DeltaError)) throw err;
+        // reported by phase 2, once the pack is known to be whole
+        stash.reserve(i, size)?.set(content);
+      }
+      if (data) {
+        t.type[i] = type;
+        t.oid.set(objectId(name, data, format), i * raw);
+        resolved++;
+        if (onContent && name !== "blob") onContent(t.idOf(i), name, data);
+        recent.add(i, data);
       }
     }
     parsing.update(i + 1);
   }
   parsing.stop();
   t.n = count;
-  if (r.pos !== packLen - raw) {
-    throw new PackError(
-      r.pos < packLen - raw
-        ? `${packLen - raw - r.pos} bytes after the last entry (junk after the pack, or a wrong count)`
-        : "the last entry runs into the trailer",
-    );
-  }
-  const expected = hex(r.digest());
-  const trailer = hex(await r.bytes(raw));
-  if (trailer !== expected)
-    throw new PackError(`pack checksum mismatch: trailer ${trailer}, content ${expected}`);
-  if (!(await r.atEnd())) throw new PackError("bytes after the pack trailer");
-  return { t, packId: trailer, pool };
+  return { end: r.pos, digest: hex(r.digest()), result: { t, pool, resolved } };
 }
 
 /**
@@ -834,6 +1047,8 @@ class Resolver {
   private sOfs = new Int32Array(64); // next OFS child to take, -1 none
   private sRef = new Int32Array(64); // next REF child position in `refs` (counting down)
   private sRefLo = new Int32Array(64); // first REF child position
+  /** Resolved entries with an unresolved delta somewhere below them, not gone through yet */
+  private readonly below: Uint8Array;
   private readonly contents: (Uint8Array | null)[] = [];
   private depth = 0;
   private evictFrom = 0; // levels below this hold no content
@@ -868,6 +1083,13 @@ class Resolver {
     for (let i = 0; i < n; i++) if (t.kind[i] === REF_DELTA) refs[k++] = i;
     refs.sort((a, b) => cmpOid(t.refOid, a, t.refOid, b, t.raw) || a - b);
     this.refs = refs;
+    // an entry's offset base comes before it, so one pass from the end sees every subtree
+    this.below = new Uint8Array(n);
+    for (let i = n - 1; i >= 0; i--) {
+      if (!t.type[i]) continue;
+      if (!this.below[i] && this.hasWork(i)) this.below[i] = 1;
+      if (this.below[i] && t.kind[i] === OFS_DELTA) this.below[t.base[i] as number] = 1;
+    }
   }
   /** Distinct base ids of the REF_DELTAs still unresolved (an upper bound on appended bases). */
   distinctUnresolvedBases(): number {
@@ -902,6 +1124,17 @@ class Resolver {
   private hasChildren(i: number): boolean {
     const [lo, hi] = this.refRange(i);
     return hi > lo || (i < this.ofsHead.length && (this.ofsHead[i] as number) >= 0);
+  }
+  /** Whether a delta made against entry `i` is still unresolved. */
+  private hasWork(i: number): boolean {
+    const t = this.t;
+    const [lo, hi] = this.refRange(i);
+    for (let k = lo; k < hi; k++) if (!t.type[this.refs[k] as number]) return true;
+    if (i >= this.ofsHead.length) return false;
+    for (let c = this.ofsHead[i] as number; c >= 0; c = this.ofsNext[c] as number) {
+      if (!t.type[c]) return true;
+    }
+    return false;
   }
   private hasMore(d: number): boolean {
     return (this.sRef[d] as number) >= (this.sRefLo[d] as number) || (this.sOfs[d] as number) >= 0;
@@ -1010,11 +1243,16 @@ class Resolver {
     }
     return content;
   }
-  /** Resolves every delta below the whole object `root` (content given, or loaded). */
+  /**
+   * Resolves every delta left below the resolved entry `root` (content given, or derived), going
+   * down through the deltas resolved while the pack arrived: each is derived once, from the base
+   * at hand, however many deltas hang along a chain.
+   */
   async resolveFrom(root: number, content?: Uint8Array): Promise<void> {
     const t = this.t;
-    if (!this.hasChildren(root)) return;
-    this.push(root, t.type[root] as number, content ?? (await this.load(root)));
+    if (!(root < this.below.length ? this.below[root] : this.hasWork(root))) return;
+    if (root < this.below.length) this.below[root] = 0;
+    this.push(root, t.type[root] as number, content ?? (await this.derive(root)));
     while (this.depth) {
       const d = this.depth - 1;
       const child = this.nextChild(d);
@@ -1025,7 +1263,11 @@ class Resolver {
       // Reachable again through a second base with the same id (a duplicate object). git 2.43
       // refuses such packs ("already resolved (duplicate base)"); later git accepts them and
       // so do we: the delta resolves to the same object.
-      if (t.type[child]) continue;
+      const resolved = t.type[child] !== 0;
+      if (resolved) {
+        if (!this.below[child]) continue;
+        this.below[child] = 0;
+      }
       let base = this.contents[d] ?? null;
       if (!base) {
         base = await this.derive(this.sI[d] as number);
@@ -1034,6 +1276,12 @@ class Resolver {
       }
       const type = this.sType[d] as number;
       const result = this.patch(base, await this.load(child), t.offset[child] as number);
+      if (resolved) {
+        // resolved as the pack arrived: only gone through to what is left below it
+        if (!this.hasMore(d)) this.pop();
+        this.push(child, type, result);
+        continue;
+      }
       t.type[child] = type;
       t.base[child] = this.sI[d] as number;
       t.oid.set(objectId(TYPE_NAMES[type] as ObjectTypeString, result, t.format), child * t.raw);
@@ -1390,22 +1638,31 @@ export async function installPack(
   const win = new WindowReader(files, windowBytes, windowCount);
   let appended: AppendedStore | undefined;
   try {
-    await files.write(tmpPack, guardedPack(source, maxPackSize));
-    const stats = await files.stats(tmpPack);
-    if (stats?.kind !== "file" || stats.size === undefined)
-      throw new PackError("pack was not stored");
-    const packLen = stats.size;
-    const parsed = await parse(
+    const recent = new RecentContents(baseCacheBytes);
+    const parsed = await spoolAndParse(
       files,
       tmpPack,
-      packLen,
-      maxObjectSize,
-      stash,
+      guardedPack(source, maxPackSize),
       format,
-      options.onContent,
-      { monitor: options.progress, title: options.progressTitle ?? "Receiving objects" },
+      (pack, header) =>
+        parse(pack, header, {
+          maxObjectSize,
+          stash,
+          recent,
+          format,
+          onContent: options.onContent,
+          progress: {
+            monitor: options.progress,
+            title: options.progressTitle ?? "Receiving objects",
+          },
+        }),
     );
-    const t = parsed.t;
+    const { t, packLen } = parsed;
+    const recentPeak = recent.peakHeld;
+    recent.release();
+    const stats = await files.stats(tmpPack);
+    if (stats?.kind !== "file" || stats.size !== packLen)
+      throw new PackError("pack was not stored");
     // threaded_second_pass: "Resolving deltas" over the pack's deltas
     let deltas = 0;
     for (let i = 0; i < t.n; i++) if (t.kind[i] === OFS_DELTA || t.kind[i] === REF_DELTA) deltas++;
@@ -1414,6 +1671,7 @@ export async function installPack(
       "Resolving deltas",
       deltas,
     );
+    if (parsed.resolved > 0) resolving.update(parsed.resolved);
     const received = t.n;
     const dataEnd = packLen - format.rawLength;
     appended = new AppendedStore(files, `${dir}/tmp_thin_${id}_`, dataEnd);
@@ -1436,14 +1694,16 @@ export async function installPack(
         resolving,
       },
     );
-    for (let i = 0; i < received; i++)
-      if (t.type[i] && t.kind[i] !== OFS_DELTA && t.kind[i] !== REF_DELTA)
+    for (let i = 0; i < received; i++) {
+      if (t.type[i] && t.kind[i] !== OFS_DELTA && t.kind[i] !== REF_DELTA) {
         await resolver.resolveFrom(i);
+      }
+    }
     if (options.externalBase)
       await completeThin(t, resolver, options.externalBase, store, maxObjectSize);
     resolving.stop();
     if (options.memoryStats) {
-      options.memoryStats.resolvedBasePeakBytes = resolver.peakHeld;
+      options.memoryStats.resolvedBasePeakBytes = Math.max(recentPeak, resolver.peakHeld);
       options.memoryStats.deltaStashPeakBytes = stash.allocatedBytes;
     }
     store.release();

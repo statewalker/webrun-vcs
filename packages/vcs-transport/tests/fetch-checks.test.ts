@@ -17,6 +17,7 @@ import {
   FetchCheckError,
   ReceivedLinks,
   ReceivedObjects,
+  ReceivedPack,
   type RepositoryFacade,
   type TreeEntryInfo,
 } from "../src/index.js";
@@ -398,5 +399,101 @@ describe("checkReceivedPack: fsck reads only the blobs it looks at", () => {
     });
     expect(loaded).toEqual([TREE]);
     expect(checked).toEqual([TREE]);
+  });
+});
+
+describe("ReceivedPack: connectivity from what the import read (statewalker/webrun-vcs#1001)", () => {
+  const enc = new TextEncoder();
+  const raw = (hex: string) =>
+    Uint8Array.from(hex.match(/../g) ?? [], (x) => Number.parseInt(x, 16));
+  const treeBytes = (entries: [string, string, string][]) => {
+    const parts = entries.flatMap(([mode, name, to]) => [enc.encode(`${mode} ${name}\0`), raw(to)]);
+    return Uint8Array.from(parts.flatMap((p) => [...p]));
+  };
+  const commitBytes = (tree: string, parents: string[] = []) =>
+    enc.encode(`tree ${tree}\n${parents.map((p) => `parent ${p}\n`).join("")}\nmessage\n`);
+  const TAG = id("a", 1);
+
+  /** A pack of a tag, two commits, a tree and a blob; `change` edits what is reported. */
+  function receive(
+    change: Partial<Record<string, Uint8Array | null>> = {},
+    options: { shallow?: ReadonlySet<string> } = {},
+  ) {
+    const received = new ReceivedPack(options);
+    const objects: [string, "commit" | "tree" | "blob" | "tag", Uint8Array][] = [
+      [TAG, "tag", enc.encode(`object ${id("c", 2)}\ntype commit\ntag v1\n\n`)],
+      [id("c", 2), "commit", commitBytes(TREE, [id("c", 1)])],
+      [id("c", 1), "commit", commitBytes(TREE)],
+      [
+        TREE,
+        "tree",
+        treeBytes([
+          ["100644", "a", BLOB],
+          ["160000", "sub", id("d", 9)],
+        ]),
+      ],
+      [BLOB, "blob", enc.encode("a\n")],
+    ];
+    objects.forEach(([oid, type, content], index) => {
+      const own = oid in change ? change[oid] : content;
+      if (own === null) return; // not in the pack
+      if (type !== "blob") received.onContent(oid, type, own as Uint8Array);
+      received.onObject(oid, type, { index, delta: false });
+    });
+    return received;
+  }
+
+  it("answers for the tips of a pack that names nothing outside itself, reading nothing", async () => {
+    const received = receive();
+    const nothing = facadeOf(new Map());
+    const has = async () => {
+      throw new Error("read");
+    };
+    const facade = { ...nothing.facade, has, getObjectType: has as never };
+    const tips = [TAG, id("c", 2), id("c", 1), TREE, BLOB];
+    expect(
+      await connectivityErrors(facade, tips, { known: [], shallow: new Set(), received }),
+    ).toBeUndefined();
+    expect(nothing.reads.commits).toBe(0);
+  });
+
+  it("leaves other tips to the walk", async () => {
+    const { facade } = facadeOf(new Map());
+    const options = { known: [], shallow: new Set<string>(), received: receive() };
+    expect(await connectivityErrors(facade, [TAG, id("c", 7)], options)).toEqual([
+      `fatal: bad object ${id("c", 7)}`,
+    ]);
+  });
+
+  it("connects nothing when a named object is missing, of another type, or unreadable", () => {
+    const tip = id("c", 2);
+    expect(receive().connects(tip)).toBe(true);
+    const cases: Partial<Record<string, Uint8Array | null>>[] = [
+      { [BLOB]: null },
+      { [TREE]: null },
+      { [id("c", 1)]: null },
+      { [TREE]: treeBytes([["40000", "a", BLOB]]) }, // the blob named as a tree
+      { [TREE]: treeBytes([["100644", "a", id("c", 1)]]) }, // a commit named as a file
+      { [TREE]: treeBytes([["100644", "a", BLOB]]).subarray(0, 20) },
+      { [id("c", 1)]: enc.encode("no tree here\n") },
+      // what git dies on reading: "bad parents in commit", "malformed mode in tree entry"
+      { [id("c", 1)]: enc.encode(`tree ${TREE}\nparent zzz\n\n`) },
+      { [id("c", 1)]: enc.encode(`tree ${TREE}\nparent ${id("c", 1).slice(1)}\n\n`) },
+      {
+        [id("c", 2)]: enc.encode(`tree ${TREE}\nparent ${id("c", 1)}x\nparent ${id("d", 9)}\n\n`),
+      },
+      { [id("c", 1)]: enc.encode(`tree ${TREE}x\n\n`) },
+      { [TREE]: treeBytes([["zz", "a", BLOB]]) },
+      { [TREE]: treeBytes([["", "a", BLOB]]) },
+      { [TREE]: treeBytes([["100644", "", BLOB]]) },
+      { [TAG]: enc.encode(`object ${id("c", 2)}\ntype tree\ntag v1\n\n`) },
+      { [TAG]: enc.encode(`object ${id("c", 2)}\n\n`) },
+    ];
+    for (const change of cases) expect(receive(change).connects(tip)).toBe(false);
+  });
+
+  it("follows no parent of a shallow commit", () => {
+    const shallow = new Set([id("c", 2)]);
+    expect(receive({ [id("c", 1)]: null }, { shallow }).connects(id("c", 2))).toBe(true);
   });
 });

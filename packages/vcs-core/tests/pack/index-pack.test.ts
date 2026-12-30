@@ -357,8 +357,8 @@ describe("installPack: delta resolution memory", () => {
     const kept = await run(2 ** 20);
     const evicted = await run(1);
     expect(evicted.idx).toEqual(kept.idx);
-    // phase 1 is one read; with the cache, each of the 5 entries is loaded once
-    expect(kept.reads).toBe(1 + 5);
+    // the pack is parsed as it arrives; with the cache, each of the 5 entries is loaded once
+    expect(kept.reads).toBe(5);
     expect(evicted.reads).toBeGreaterThan(kept.reads);
   });
 
@@ -367,7 +367,7 @@ describe("installPack: delta resolution memory", () => {
     let prev = A;
     for (let i = 0; i < 100; i++) {
       const next = extend(prev, `+${i}`);
-      entries.push({ kind: 6, baseIdx: i, data: next.d });
+      entries.push({ kind: 7, baseOid: oidOf("blob", prev), data: next.d });
       prev = next.data;
     }
     const bytes = pack(entries);
@@ -378,8 +378,8 @@ describe("installPack: delta resolution memory", () => {
       windowCount: 1,
       deltaStashBytes: 0,
     });
-    // the phase-1 pass, then window refills: far fewer than the 101 entry loads
-    expect(counter.reads).toBeGreaterThan(2);
+    // window refills: far fewer than the 101 entry loads
+    expect(counter.reads).toBeGreaterThan(1);
     expect(counter.reads).toBeLessThan(20);
     expect(Math.max(...counter.lengths)).toBeLessThanOrEqual(1024);
   });
@@ -629,9 +629,12 @@ describe("installPack: storage failures and the final renames", () => {
           throw Object.assign(new Error("EIO: disk gone"), { code: "EIO" });
         })(),
     });
-    const err = await installPack(files, PACK_DIR, chunks(pack([{ kind: 3, data: A }]))).catch(
-      (e) => e,
-    );
+    // a delta named by its base's id sends the second phase back to the stored pack
+    const bytes = pack([
+      { kind: 3, data: A },
+      { kind: 7, baseOid: Aid, data: dAB },
+    ]);
+    const err = await installPack(files, PACK_DIR, chunks(bytes)).catch((e) => e);
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(PackError);
     expect((err as { code?: string }).code).toBe("EIO");
@@ -651,12 +654,13 @@ describe("installPack: storage failures and the final renames", () => {
 });
 
 describe("installPack: deltas kept from phase 1 (deltaStashBytes)", () => {
+  // named by id: only the second phase finds the bases of REF_DELTAs
   const chain = () => {
     const entries: Entry[] = [{ kind: 3, data: A }];
     let prev = A;
     for (let i = 0; i < 100; i++) {
       const next = extend(prev, `+${i}`);
-      entries.push({ kind: 6, baseIdx: i, data: next.d });
+      entries.push({ kind: 7, baseOid: oidOf("blob", prev), data: next.d });
       prev = next.data;
     }
     return pack(entries);
@@ -676,17 +680,17 @@ describe("installPack: deltas kept from phase 1 (deltaStashBytes)", () => {
     const kept = await run();
     const reread = await run(0);
     expect(kept.idx).toEqual(reread.idx);
-    // the phase-1 pass and the base: no delta is read again
-    expect(kept.reads).toBe(2);
-    expect(reread.reads).toBe(2 + 100);
+    // the base alone: no delta is read again
+    expect(kept.reads).toBe(1);
+    expect(reread.reads).toBe(1 + 100);
   });
 
   it("re-reads the deltas past the budget", async () => {
     const files = createInMemoryFilesApi();
     const counter = countingReads(files);
     await installPack(files, PACK_DIR, chunks(chain()), { windowBytes: 1, deltaStashBytes: 200 });
-    expect(counter.reads).toBeGreaterThan(2);
-    expect(counter.reads).toBeLessThan(2 + 100);
+    expect(counter.reads).toBeGreaterThan(1);
+    expect(counter.reads).toBeLessThan(1 + 100);
   });
 });
 
@@ -767,5 +771,154 @@ describe("installPack: entries inflated whole or streamed, by how the stored pac
       }
       expect(messages.size).toBe(1);
     }
+  });
+});
+
+describe("installPack: one pass over an arriving pack", () => {
+  /** Bytes zlib cannot shrink, the same for a seed. */
+  const noise = (size: number, seed: number) => {
+    const out = new Uint8Array(size);
+    let x = seed * 2654435761 + 1;
+    for (let i = 0; i < size; i++) {
+      x = (Math.imul(x, 1103515245) + 12345) >>> 0;
+      out[i] = x >>> 16;
+    }
+    return out;
+  };
+  /** Families of a base and its OFS_DELTAs, over several of the chunks a pack is stored in. */
+  const families = (count = 12, size = 40_000) => {
+    const entries: Entry[] = [];
+    const contents: Uint8Array[] = [];
+    for (let f = 0; f < count; f++) {
+      const base = noise(size, f + 1);
+      const at = entries.length;
+      entries.push({ kind: 3, data: base });
+      const one = extend(base, `one of ${f}`);
+      entries.push({ kind: 6, baseIdx: at, data: one.d });
+      const two = extend(one.data, `two of ${f}`);
+      entries.push({ kind: 6, baseIdx: at + 1, data: two.d });
+      contents.push(base, one.data, two.data);
+    }
+    return { bytes: pack(entries), ids: contents.map((c) => oidOf("blob", c)) };
+  };
+  const run = async (bytes: Uint8Array, chunk: number, options = {}) => {
+    const files = createInMemoryFilesApi();
+    const counter = countingReads(files);
+    const memoryStats: { resolvedBasePeakBytes?: number } = {};
+    const r = await installPack(files, PACK_DIR, chunks(bytes, chunk), { ...options, memoryStats });
+    return {
+      reads: counter.reads,
+      peak: memoryStats.resolvedBasePeakBytes ?? 0,
+      idx: await readIdx(files, r.packId),
+      stored: await collect(files.read(`${PACK_DIR}/pack-${r.packId}.pack`)),
+      ids: [...(await idxEntries(files, r.packId)).keys()].sort(),
+    };
+  };
+
+  it("resolves deltas after their base without reading the stored pack", async () => {
+    const { bytes, ids } = families();
+    for (const chunk of [997, 65_536, bytes.length]) {
+      const r = await run(bytes, chunk);
+      expect(r.reads).toBe(0);
+      expect(r.ids).toEqual([...ids].sort());
+      expect(r.stored.length).toBe(bytes.length);
+      expect(oidOf("blob", r.stored)).toBe(oidOf("blob", bytes));
+    }
+  });
+
+  it("keeps the recent contents within baseCacheBytes, reading back what it let go", async () => {
+    const { bytes } = families();
+    const all = await run(bytes, 65_536);
+    const few = await run(bytes, 65_536, { baseCacheBytes: 200_000 });
+    expect(few.peak).toBeLessThanOrEqual(200_000);
+    expect(few.idx).toEqual(all.idx);
+    // no content fits a quarter of this one: every delta is left to the second phase
+    const none = await run(bytes, 65_536, { baseCacheBytes: 1 });
+    expect(none.reads).toBeGreaterThan(0);
+    expect(none.idx).toEqual(all.idx);
+  });
+
+  it("goes down a chain once, however many deltas by id hang along it", async () => {
+    // each link is resolved as it arrives, the delta by id made against it is not
+    const LINKS = 400;
+    const links: Entry[] = [{ kind: 3, data: noise(300, 5) }];
+    const byId: Entry[] = [];
+    let data = links[0]?.data as Uint8Array;
+    for (let i = 0; i < LINKS; i++) {
+      const next = extend(data, `${i % 10}`);
+      links.push({ kind: 6, baseIdx: i, data: next.d });
+      data = next.data;
+      byId.push({ kind: 7, baseOid: oidOf("blob", data), data: extend(data, `leaf ${i}`).d });
+    }
+    // nothing stashed and small windows: a delta read again is a read of the file
+    const r = await run(pack([...links, ...byId]), 65_536, {
+      deltaStashBytes: 0,
+      windowBytes: 64,
+      windowCount: 1,
+    });
+    expect(r.ids).toHaveLength(2 * LINKS + 1);
+    expect(r.reads).toBeLessThan(8 * LINKS);
+  });
+
+  it("goes on below a delta resolved early, by id and past the cache", async () => {
+    // the deltas by id come after a delta that is resolved at once
+    const base = noise(1000, 7);
+    const one = extend(base, "one");
+    const two = extend(one.data, "two");
+    const three = extend(two.data, "three");
+    const bytes = pack([
+      { kind: 3, data: base },
+      { kind: 6, baseIdx: 0, data: one.d },
+      { kind: 7, baseOid: oidOf("blob", one.data), data: two.d },
+      { kind: 6, baseIdx: 2, data: three.d },
+    ]);
+    const ids = [base, one.data, two.data, three.data].map((c) => oidOf("blob", c)).sort();
+    for (const options of [{}, { deltaStashBytes: 0 }, { baseCacheBytes: 1 }]) {
+      expect((await run(bytes, 100, options)).ids).toEqual(ids);
+    }
+  });
+
+  it("refuses a bad delta with the second phase's words, and reads a refused pack to its end", async () => {
+    const good = families();
+    const bad = pack([
+      { kind: 3, data: A },
+      { kind: 6, baseIdx: 0, data: delta(A.length + 1, 3, copyAll(3)) },
+    ]);
+    const err = await installPack(createInMemoryFilesApi(), PACK_DIR, chunks(bad)).catch((e) => e);
+    expect(err).toBeInstanceOf(PackError);
+    expect(err.message).toMatch(/^delta at \d+: /);
+
+    const damaged = good.bytes.slice();
+    damaged[1000] = (damaged[1000] as number) ^ 0xff;
+    let pulled = 0;
+    async function* source() {
+      for await (const c of chunks(damaged, 10_000)) {
+        pulled += c.length;
+        yield c;
+      }
+    }
+    const files = createInMemoryFilesApi();
+    await expect(installPack(files, PACK_DIR, source())).rejects.toBeInstanceOf(PackError);
+    expect(pulled).toBe(damaged.length);
+    expect(await listed(files)).toEqual([]);
+  });
+
+  it("passes a failing source or write through, leaving nothing", async () => {
+    const { bytes } = families();
+    async function* failing() {
+      yield bytes.subarray(0, 300_000);
+      throw new Error("connection lost");
+    }
+    const files = createInMemoryFilesApi();
+    await expect(installPack(files, PACK_DIR, failing())).rejects.toThrow("connection lost");
+    expect(await listed(files)).toEqual([]);
+
+    const write = files.write.bind(files);
+    files.write = async (path, content) => {
+      if (!path.includes("tmp_pack_")) return write(path, content);
+      for await (const _ of content) throw new Error("disk full");
+    };
+    await expect(installPack(files, PACK_DIR, chunks(bytes, 10_000))).rejects.toThrow("disk full");
+    expect(await listed(files)).toEqual([]);
   });
 });

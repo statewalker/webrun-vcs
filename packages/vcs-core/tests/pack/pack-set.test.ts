@@ -1619,3 +1619,140 @@ describe("review of P4.36: cruft packs", () => {
     expect(await set.freshen(Aid)).toBe(true);
   });
 });
+
+describe("one read of a pack in pack order (statewalker/webrun-vcs#1001)", () => {
+  /** Bytes zlib cannot shrink, the same for a seed. */
+  const noise = (size: number, seed: number) => {
+    const out = new Uint8Array(size);
+    let x = Math.imul(seed, 0x9e3779b1) | 1;
+    for (let i = 0; i < size; i++) {
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      out[i] = x >>> 0;
+    }
+    return out;
+  };
+  /** `files` recording the ranges read of packs. */
+  function recording(files: FilesApi) {
+    const reads: { start: number; length: number }[] = [];
+    const read = files.read.bind(files);
+    files.read = (path, o) => {
+      if (path.endsWith(".pack")) reads.push({ start: o?.start ?? 0, length: o?.length ?? -1 });
+      return read(path, o);
+    };
+    return reads;
+  }
+  /** Commits (and a delta on each) between blobs of 100 KB. */
+  async function interleaved(count = 20) {
+    const entries: Entry[] = [];
+    const ids: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const text = enc.encode(`tree ${fakeId(i)}\n\ncommit ${i} ${"words ".repeat(20)}`);
+      const next = extend(text, `and ${i}`);
+      ids.push(oidOf("commit", text), oidOf("commit", next.data));
+      entries.push({ kind: 3, data: noise(100_000, i + 1) });
+      entries.push({ kind: 1, data: text });
+      entries.push({ kind: 6, baseIdx: entries.length - 1, data: next.d });
+    }
+    const files = createInMemoryFilesApi();
+    const { packId } = await install(files, entries);
+    return { files, packId, ids, entries };
+  }
+
+  it("preload: commits and headers then come from memory, in any order", async () => {
+    const { files, packId, ids, entries } = await interleaved();
+    const p = await openPack(files, paths(packId).pack, paths(packId).idx, {
+      memory: { packWindows: 256 * 1024 },
+    });
+    const reads = recording(files);
+    expect(await p.preload?.()).toBeGreaterThan(0);
+    expect(reads.length).toBe(1);
+    for (const id of [...ids].reverse()) {
+      const o = await p.get(id);
+      expect(o?.type).toBe("commit");
+      expect(oidOf("commit", await content(o))).toBe(id);
+    }
+    for (const e of entries.filter((x) => x.kind === 3)) {
+      expect(await p.header?.(oidOf("blob", e.data))).toEqual({ type: "blob", size: 100_000 });
+    }
+    expect(reads.length).toBe(1);
+    // held already: not read again
+    await p.preload?.();
+    expect(reads.length).toBe(1);
+  });
+
+  it("preload: what does not fit is read as before, and other windows push it out", async () => {
+    const { files, packId, ids, entries } = await interleaved();
+    const p = await openPack(files, paths(packId).pack, paths(packId).idx, {
+      memory: { packWindows: 1 },
+    });
+    expect(await p.preload?.()).toBe(0);
+    expect(oidOf("commit", await content(await p.get(ids[7] as string)))).toBe(ids[7]);
+
+    const small = await openPack(files, paths(packId).pack, paths(packId).idx, {
+      memory: { packWindows: 192 * 1024 },
+    });
+    expect(await small.preload?.()).toBeGreaterThan(0);
+    for (const e of entries.filter((x) => x.kind === 3)) {
+      const id = oidOf("blob", e.data);
+      expect(oidOf("blob", await content(await small.get(id)))).toBe(id);
+    }
+    for (const id of ids) expect(oidOf("commit", await content(await small.get(id)))).toBe(id);
+  });
+
+  it("preload: a damaged commit is refused by its read, not before", async () => {
+    const { files, packId, ids } = await interleaved(4);
+    const { pack: path, idx } = paths(packId);
+    const whole = await openPack(files, path, idx);
+    const at = { offset: whole.offsetAt(whole.indexOf(ids[2] as string)) };
+    await files.write(path, [flipAt(await collect(files.read(path)), at.offset + 12)]);
+    const p = await openPack(files, path, idx);
+    expect(await p.preload?.()).toBeGreaterThan(0);
+    await expect(p.get(ids[2] as string).then(content)).rejects.toThrow();
+    expect(oidOf("commit", await content(await p.get(ids[4] as string)))).toBe(ids[4]);
+  });
+
+  it("raw({ singlePass }): a long entry is read once; a corrupt one never ends", async () => {
+    const files = createInMemoryFilesApi();
+    const big = noise(400_000, 99);
+    const { packId } = await install(files, [{ kind: 3, data: big }]);
+    const id = oidOf("blob", big);
+    const twice = await (await openPackSet(files, PACK_DIR)).entry(id);
+    const reads = recording(files);
+    const checked = await collect(twice?.raw() ?? []);
+    expect(reads.length).toBe(2);
+    const once = await collect(twice?.raw({ singlePass: true }) ?? []);
+    expect(reads.length).toBe(3);
+    expect(oidOf("blob", once)).toBe(oidOf("blob", checked));
+
+    const { pack: path } = paths(packId);
+    const bytes = await collect(files.read(path));
+    await files.write(path, [flipAt(bytes, bytes.length - 100)]);
+    const damaged = await (await openPackSet(files, PACK_DIR)).entry(id);
+    let given = 0;
+    await expect(
+      (async () => {
+        for await (const c of damaged?.raw({ singlePass: true }) ?? []) given += c.length;
+      })(),
+    ).rejects.toBeInstanceOf(PackError);
+    expect(given).toBeLessThan(once.length);
+  });
+
+  it("locate: where an entry lies, without reading the pack", async () => {
+    const files = createInMemoryFilesApi();
+    await install(files, [
+      { kind: 3, data: A },
+      { kind: 3, data: B },
+    ]);
+    const set = await openPackSet(files, PACK_DIR);
+    const reads = recording(files);
+    const a = set.locate?.(Aid);
+    const b = set.locate?.(Bid);
+    expect(a).toEqual({ pack: 0, offset: 12 });
+    expect(b?.offset).toBeGreaterThan(12);
+    expect(set.locate?.(Cid)).toBeUndefined();
+    expect(set.locate?.("no id")).toBeUndefined();
+    expect(reads.length).toBe(0);
+  });
+});

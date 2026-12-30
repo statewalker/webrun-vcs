@@ -56,6 +56,7 @@ import type { ObjectId } from "../common/id/index.js";
 import { type GitObject, ObjectIdMismatchError } from "../history/objects/git-objects.js";
 import type { ObjectTypeString } from "../history/objects/object-types.js";
 import { PackError } from "./index-pack.js";
+import { DEFAULT_PACK_WINDOWS, type KeptEntries, keepEntries } from "./kept-entries.js";
 import type { MemoryProfile } from "./memory-profile.js";
 import {
   parseReverseIndex,
@@ -65,6 +66,12 @@ import {
 
 /** Pack entry kinds: 1–4 whole objects (commit, tree, blob, tag), 6 OFS_DELTA, 7 REF_DELTA. */
 export type PackedEntryKind = 1 | 2 | 3 | 4 | 6 | 7;
+
+/** How `PackedEntry.raw` reads an entry. */
+export interface RawEntryOptions {
+  /** Read a long entry once, checking its CRC while it streams. Default false. */
+  singlePass?: boolean;
+}
 
 /** An object's entry as stored in a pack, for reuse when writing another pack. */
 export interface PackedEntry {
@@ -85,9 +92,12 @@ export interface PackedEntry {
    * The entry's compressed data (its zlib stream, without the entry header). The CRC of the
    * whole entry is checked in a first pass, before any byte is yielded (a mismatch throws
    * `PackError` from the first `next()`), and again while streaming, in case the file changed.
-   * This reads the entry twice, which doubles the I/O for large reused entries.
+   * This reads the entry twice, which doubles the I/O for large reused entries: with
+   * `singlePass` a long entry is read once, its CRC checked as it streams and its last chunk held
+   * back until the CRC matched (an entry given to its end is sound; a corrupt one ends with the
+   * `PackError` after some of its bytes). For a writer whose output is dropped on any error.
    */
-  raw(): AsyncIterable<Uint8Array>;
+  raw(options?: RawEntryOptions): AsyncIterable<Uint8Array>;
   /**
    * The bytes `raw()` yields, in one piece, for an entry short enough to be read through the
    * pack's windows (the CRC of the whole entry checked first, as `raw()` does): without a
@@ -251,6 +261,16 @@ export interface PackFile extends Pack {
   header?(id: ObjectId): Promise<{ type: ObjectTypeString; size: number } | undefined>;
   /** `header`'s type alone: a delta's size is not read. */
   objectType?(id: ObjectId): Promise<ObjectTypeString | undefined>;
+  /**
+   * For a caller about to walk most of the history in the pack: reads the pack once, in pack
+   * order, and keeps the entries' headers and the small commits, trees and tags (as they are stored),
+   * which the reads that follow take from memory. They are held in the window cache, within
+   * `limit` bytes of it (default: seven eighths of its limit), and go as any window once others
+   * are read. Entries over 1 MiB are not read through. Resolves to the bytes held for this pack
+   * (0: a pack with more entries than the limit has room for, or one that cannot be read, whose
+   * errors are left to the reads).
+   */
+  preload?(limit?: number): Promise<number>;
   /** Drops this pack's objects from the base cache. */
   close(): void;
   /**
@@ -323,12 +343,18 @@ async function readAll(
 
 /** Bytes of a pack read and kept at a time (JGit's WindowCache windows). */
 const WINDOW = 64 * 1024;
+/** The index of the window that holds a pack's kept entries (`PackFile.preload`). */
+const KEPT = -1;
 /** Ranges longer than this are read from the file as they stream, never kept. */
 const WINDOWED_MAX = 4 * WINDOW;
 
 /** A window of a pack held by the cache, and the pack's map of windows that lists it. */
 interface PackWindow {
   readonly bytes: Uint8Array;
+  /** the entries of the pack kept by `preload`, held as one more window (`KEPT`) */
+  readonly kept?: KeptEntries;
+  /** the bytes it counts for */
+  readonly size: number;
   readonly owner: Map<number, PackWindow>;
   readonly index: number;
 }
@@ -344,7 +370,7 @@ interface PackWindow {
 class PackWindowCache {
   private readonly lru = new Set<PackWindow>();
   private held = 0;
-  constructor(private readonly limit: number) {}
+  constructor(readonly limit: number) {}
 
   /** the most recently used window (reads mostly stay in one window: no reordering then) */
   private last: PackWindow | undefined;
@@ -358,14 +384,14 @@ class PackWindowCache {
   }
 
   /** Adds a loaded window to `owner` (replacing one with the same index), evicting the oldest. */
-  add(owner: Map<number, PackWindow>, index: number, bytes: Uint8Array): void {
+  add(owner: Map<number, PackWindow>, index: number, bytes: Uint8Array, kept?: KeptEntries): void {
     const old = owner.get(index);
     if (old) this.remove(old);
-    const w: PackWindow = { bytes, owner, index };
+    const w: PackWindow = { bytes, owner, index, size: kept?.bytes ?? bytes.length, kept };
     owner.set(index, w);
     this.lru.add(w);
     this.last = w;
-    this.held += bytes.length;
+    this.held += w.size;
     for (const x of this.lru) {
       if (this.held <= this.limit) break;
       this.remove(x);
@@ -375,7 +401,7 @@ class PackWindowCache {
   private remove(w: PackWindow): void {
     if (!this.lru.delete(w)) return;
     if (this.last === w) this.last = undefined;
-    this.held -= w.bytes.length;
+    this.held -= w.size;
     if (w.owner.get(w.index) === w) w.owner.delete(w.index);
   }
 
@@ -386,8 +412,6 @@ class PackWindowCache {
   }
 }
 
-/** Default `MemoryProfile.packWindows`. */
-const DEFAULT_PACK_WINDOWS = 32 * 2 ** 20;
 /** The window caches, by limit: one for every pack without a profile, one per profile's limit. */
 const windowCaches = new Map<number, PackWindowCache>();
 
@@ -860,11 +884,11 @@ class StoredEntry implements PackedEntry {
     );
   }
 
-  async *raw(): AsyncGenerator<Uint8Array> {
+  async *raw(options: RawEntryOptions = {}): AsyncGenerator<Uint8Array> {
     // Two passes, as JGit's copyAsIs validates before copying: the CRC of the whole entry
     // is checked before a byte is yielded, then again while streaming (the file could
     // change in between). Entries are compressed and usually small: those read through
-    // the windows are checked once there (`data()`).
+    // the windows are checked once there (`data()`). `singlePass` leaves the first pass out.
     const { offset, span, reader } = this;
     if (span <= WINDOWED_MAX) {
       yield (await this.windowed()).slice();
@@ -875,22 +899,26 @@ class StoredEntry implements PackedEntry {
       if (crc.getValue() !== this.crc32) throw this.corrupt();
     };
     const range = { start: offset, length: span };
-    const first = new CRC32();
     let read = 0;
-    for await (const c of reader.files.read(reader.packPath, range)) {
-      first.update(c);
-      read += c.length;
+    if (!options.singlePass) {
+      const first = new CRC32();
+      for await (const c of reader.files.read(reader.packPath, range)) {
+        first.update(c);
+        read += c.length;
+      }
+      check(first, read);
+      read = 0;
     }
-    check(first, read);
     const crc = new CRC32();
-    read = 0;
     for await (const c of reader.files.read(reader.packPath, range)) {
       crc.update(c);
       const from = Math.max(0, this.headLength - read);
-      if (from < c.length) yield c.subarray(from);
       read += c.length;
+      // checked before the chunk that completes the entry is given
+      if (read >= span) check(crc, read);
+      if (from < c.length) yield c.subarray(from);
     }
-    check(crc, read);
+    if (read < span) throw this.truncated();
   }
 }
 
@@ -1325,6 +1353,48 @@ export async function openPack(
   };
   let closed = false;
 
+  /** What `preload` kept, while the window cache holds it. */
+  const keptNow = (): KeptEntries | undefined => {
+    const w = loaded.get(KEPT);
+    if (!w) return undefined;
+    windows.touch(w);
+    return w.kept;
+  };
+  /** The bytes kept of the entry at `offset`: all of it when `whole`, else its header at least. */
+  const keptEntry = (offset: number, whole: boolean): Uint8Array | undefined => {
+    const kept = keptNow();
+    if (!kept) return undefined;
+    const k = searchRev(offset, false);
+    if (k >= n || (sorted as Float64Array)[k] !== offset) return undefined;
+    const bytes = kept.get(k);
+    const end = k + 1 < n ? ((sorted as Float64Array)[k + 1] as number) : packLen - raw;
+    return bytes && (!whole || bytes.length === end - offset) ? bytes : undefined;
+  };
+  let preloading: Promise<number> | undefined;
+  const preload = (limit = windows.limit * 0.875): Promise<number> => {
+    preloading ??= (async () => {
+      const had = keptNow();
+      if (had) return had.bytes;
+      try {
+        const kept = await keepEntries(
+          (start, length) => files.read(packPath, { start, length }),
+          revIndex(),
+          packLen - raw,
+          headMax,
+          Math.min(limit, windows.limit * 0.875),
+        );
+        if (!kept || closed) return 0;
+        windows.add(loaded, KEPT, EMPTY, kept);
+        return kept.bytes;
+      } catch {
+        return 0; // the reads that follow report it
+      }
+    })().finally(() => {
+      preloading = undefined;
+    });
+    return preloading;
+  };
+
   /** The pack's bytes [start, start + length) from cached windows; long ranges streamed. */
   async function* readRange(start: number, length: number): AsyncGenerator<Uint8Array> {
     if (length > WINDOWED_MAX) {
@@ -1445,18 +1515,20 @@ export async function openPack(
   const readHead = async (offset: number): Promise<EntryHead> => {
     const end = entryEnd(offset);
     const n = Math.min(headMax, end - offset);
-    return parseHead(offset, end, peekRange(offset, n) ?? (await readRangeAll(offset, n)));
+    const bytes = keptEntry(offset, false) ?? peekRange(offset, n);
+    return parseHead(offset, end, bytes ?? (await readRangeAll(offset, n)));
   };
 
   /** `readHead` when the header's bytes are in a loaded window, else undefined. */
   const headNow = (offset: number): EntryHead | undefined => {
     const end = entryEnd(offset);
-    const bytes = peekRange(offset, Math.min(headMax, end - offset));
+    const bytes = keptEntry(offset, false) ?? peekRange(offset, Math.min(headMax, end - offset));
     return bytes ? parseHead(offset, end, bytes) : undefined;
   };
 
   /** The header, its window loaded first (one read per window, as entries are read). */
   const headLoaded = async (offset: number): Promise<EntryHead> => {
+    if (keptEntry(offset, false)) return readHead(offset);
     await loadWindow(Math.floor(offset / WINDOW));
     return headNow(offset) ?? readHead(offset);
   };
@@ -1526,6 +1598,8 @@ export async function openPack(
   const loadEntry = (offset: number): LoadedEntry | Promise<LoadedEntry> => {
     if (offset < 12 || offset >= packLen - raw)
       throw new PackError(`${packPath}: bad entry offset ${offset}`);
+    const own = keptEntry(offset, true);
+    if (own) return withData(offset, offset + own.length, own);
     const w = Math.floor(offset / WINDOW);
     const bytes = peekWindow(w);
     if (bytes) return openEntry(offset, w, bytes);
@@ -2125,6 +2199,7 @@ export async function openPack(
         throw e;
       }
     },
+    preload,
     close: () => {
       cached.drop();
       closed = true;

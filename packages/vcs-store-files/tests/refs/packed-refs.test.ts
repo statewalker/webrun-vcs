@@ -7,7 +7,7 @@
 import { createInMemoryFilesApi, createRef, RefStorage } from "@statewalker/vcs-core";
 import { readText } from "@statewalker/vcs-utils/files";
 import { describe, expect, it } from "vitest";
-import { parsePackedRefs } from "../../src/refs/packed-refs-reader.js";
+import { findPackedRef, parsePackedRefs } from "../../src/refs/packed-refs-reader.js";
 import { writePackedRefs } from "../../src/refs/packed-refs-writer.js";
 
 describe("parsePackedRefs", () => {
@@ -206,5 +206,56 @@ describe("writePackedRefs", () => {
       "refs/heads/b",
       "refs/tags/é",
     ]);
+  });
+});
+
+describe("findPackedRef: the file read once for many refs (statewalker/webrun-vcs#1001)", () => {
+  const line = (digit: string, name: string) => `${digit.repeat(40)} ${name}\n`;
+  const text = `# pack-refs with: peeled fully-peeled sorted \n${line("a", "refs/heads/a")}${line("b", "refs/heads/b")}`;
+
+  /** An in-memory FilesApi with `lstat`, whose clock the test sets, counting packed-refs reads. */
+  function filesAt(modified: { at: number }) {
+    const files = createInMemoryFilesApi();
+    const read = files.read.bind(files);
+    const counter = { reads: 0 };
+    const wrapped = Object.assign(files, {
+      read: ((path, o) => {
+        if (path.endsWith("packed-refs")) counter.reads++;
+        return read(path, o);
+      }) as typeof files.read,
+      lstat: async (path: string) => {
+        const s = await files.stats(path);
+        return s && { kind: s.kind, size: s.size ?? 0, lastModified: modified.at };
+      },
+    });
+    return { files: wrapped, counter };
+  }
+
+  it("reads it again only once it changed", async () => {
+    const modified = { at: Date.now() - 60_000 };
+    const { files, counter } = filesAt(modified);
+    await files.write("/.git/packed-refs", [new TextEncoder().encode(text)]);
+    expect((await findPackedRef(files, "/.git", "refs/heads/a"))?.objectId).toBe("a".repeat(40));
+    expect((await findPackedRef(files, "/.git", "refs/heads/b"))?.objectId).toBe("b".repeat(40));
+    expect(await findPackedRef(files, "/.git", "refs/heads/c")).toBeUndefined();
+    expect(counter.reads).toBe(1);
+
+    await files.write("/.git/packed-refs", [
+      new TextEncoder().encode(text.replace(/a{40}/, "c".repeat(40))),
+    ]);
+    modified.at += 1000;
+    expect((await findPackedRef(files, "/.git", "refs/heads/a"))?.objectId).toBe("c".repeat(40));
+    expect(counter.reads).toBe(2);
+  });
+
+  it("does not trust a file written a moment ago", async () => {
+    const { files, counter } = filesAt({ at: Date.now() });
+    await files.write("/.git/packed-refs", [new TextEncoder().encode(text)]);
+    await findPackedRef(files, "/.git", "refs/heads/a");
+    await files.write("/.git/packed-refs", [
+      new TextEncoder().encode(text.replace(/a{40}/, "c".repeat(40))),
+    ]);
+    expect((await findPackedRef(files, "/.git", "refs/heads/a"))?.objectId).toBe("c".repeat(40));
+    expect(counter.reads).toBe(2);
   });
 });
