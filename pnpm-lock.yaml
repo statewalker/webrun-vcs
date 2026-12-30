@@ -28,8 +28,8 @@ catalogs:
       specifier: ^1.63.0
       version: 1.63.0
     '@statewalker/httpeers-access':
-      specifier: ^0.1.5
-      version: 0.1.5
+      specifier: ^0.2.0
+      version: 0.2.0
     '@statewalker/httpeers-core':
       specifier: ^0.1.4
       version: 0.1.4
@@ -61,26 +61,26 @@ catalogs:
       specifier: ^0.3.0
       version: 0.3.0
     '@statewalker/webrun-http-streams':
-      specifier: ^0.8.0
-      version: 0.8.2
+      specifier: ^0.9.0
+      version: 0.9.0
     '@statewalker/webrun-msgpack':
-      specifier: ^0.14.0
-      version: 0.14.2
+      specifier: ^0.17.0
+      version: 0.17.0
     '@statewalker/webrun-rpc':
-      specifier: ^0.15.0
-      version: 0.15.2
+      specifier: ^0.18.0
+      version: 0.18.0
     '@statewalker/webrun-storage':
       specifier: ^0.3.0
       version: 0.3.0
     '@statewalker/webrun-streams':
-      specifier: ^0.6.0
-      version: 0.6.2
+      specifier: ^0.7.0
+      version: 0.7.0
     '@statewalker/webrun-streams-livekit':
-      specifier: ^0.5.0
-      version: 0.5.2
+      specifier: ^0.6.0
+      version: 0.6.0
     '@statewalker/webrun-streams-signaling':
-      specifier: ^0.5.0
-      version: 0.5.2
+      specifier: ^0.6.0
+      version: 0.6.0
     '@types/node':
       specifier: ^26.6.4
       version: 26.6.4
@@ -431,16 +431,16 @@ importers:
         version: link:../../../packages/vcs-working-tree
       '@statewalker/webrun-msgpack':
         specifier: 'catalog:'
-        version: 0.14.2
+        version: 0.17.0
       '@statewalker/webrun-rpc':
         specifier: 'catalog:'
-        version: 0.15.2
+        version: 0.18.0
       '@statewalker/webrun-streams':
         specifier: 'catalog:'
-        version: 0.6.2
+        version: 0.7.0
       '@statewalker/webrun-streams-livekit':
         specifier: 'catalog:'
-        version: 0.5.2(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))
+        version: 0.6.0(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))
       livekit-client:
         specifier: 'catalog:'
         version: 2.22.3(@types/dom-mediacapture-record@1.0.22)
@@ -529,16 +529,16 @@ importers:
         version: 0.12.1
       '@statewalker/webrun-msgpack':
         specifier: 'catalog:'
-        version: 0.14.2
+        version: 0.17.0
       '@statewalker/webrun-rpc':
         specifier: 'catalog:'
-        version: 0.15.2
+        version: 0.18.0
       '@statewalker/webrun-streams':
         specifier: 'catalog:'
-        version: 0.6.2
+        version: 0.7.0
       '@statewalker/webrun-streams-signaling':
         specifier: 'catalog:'
-        version: 0.5.2(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))
+        version: 0.6.0(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -903,7 +903,7 @@ importers:
         version: link:../vcs-working-tree
       '@statewalker/webrun-rpc':
         specifier: 'catalog:'
-        version: 0.15.2
+        version: 0.18.0
     devDependencies:
       '@statewalker/vcs-store-kv':
         specifier: workspace:^
@@ -1284,13 +1284,13 @@ importers:
         version: link:../vcs-utils
       '@statewalker/webrun-http-streams':
         specifier: 'catalog:'
-        version: 0.8.2
+        version: 0.9.0
       '@statewalker/webrun-rpc':
         specifier: 'catalog:'
-        version: 0.15.2
+        version: 0.18.0
       '@statewalker/webrun-streams':
         specifier: 'catalog:'
-        version: 0.6.2
+        version: 0.7.0
     devDependencies:
       '@statewalker/vcs-store-files':
         specifier: workspace:^
@@ -1343,7 +1343,7 @@ importers:
     dependencies:
       '@statewalker/httpeers-access':
         specifier: 'catalog:'
-        version: 0.1.5
+        version: 0.2.0
       '@statewalker/httpeers-core':
         specifier: 'catalog:'
         version: 0.1.4
@@ -1361,10 +1361,10 @@ importers:
         version: link:../vcs-utils
       '@statewalker/webrun-http-streams':
         specifier: 'catalog:'
-        version: 0.8.2
+        version: 0.9.0
       '@statewalker/webrun-streams':
         specifier: 'catalog:'
-        version: 0.6.2
+        version: 0.7.0
     devDependencies:
       '@statewalker/vcs-commands':
         specifier: workspace:^
@@ -1395,7 +1395,7 @@ importers:
         version: 0.3.0
       '@statewalker/webrun-http-streams':
         specifier: 'catalog:'
-        version: 0.8.2
+        version: 0.9.0
     devDependencies:
       '@statewalker/vcs-utils-node':
         specifier: workspace:^
@@ -1435,10 +1435,10 @@ importers:
         version: 0.4.0
       '@statewalker/webrun-http-streams':
         specifier: 'catalog:'
-        version: 0.8.2
+        version: 0.9.0
       '@statewalker/webrun-streams':
         specifier: 'catalog:'
-        version: 0.6.2
+        version: 0.7.0
     devDependencies:
       '@statewalker/webrun-files-mem':
         specifier: 'catalog:'
@@ -1509,7 +1509,7 @@ importers:
         version: 0.12.1
       '@statewalker/webrun-rpc':
         specifier: 'catalog:'
-        version: 0.15.2
+        version: 0.18.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -1575,7 +1575,7 @@ importers:
     devDependencies:
       '@statewalker/httpeers-access':
         specifier: 'catalog:'
-        version: 0.1.5
+        version: 0.2.0
       '@statewalker/vcs-transport-httpeers':
         specifier: workspace:^
         version: link:../vcs-transport-httpeers
@@ -2176,24 +2176,28 @@ packages:
     engines: {node: '>=14.21.3'}
     cpu: [arm64]
     os: [linux]
+    libc: [musl]
 
   '@biomejs/cli-linux-arm64@2.5.15':
     resolution: {integrity: sha512-XaG7P7eeSLYETD3K9grfB0mQmpLQZjygdbsxekWBJAg4am79fGAtRpfRyNnTvXB2fZFNnJZG3nXm7HBat0+VUw==}
     engines: {node: '>=14.21.3'}
     cpu: [arm64]
     os: [linux]
+    libc: [glibc]
 
   '@biomejs/cli-linux-x64-musl@2.5.15':
     resolution: {integrity: sha512-IlxUcyxilVGPsE008x13pWdkTbU3nQpP2i9b5UrbOYj6goBkKsRX1XB7yJLcV+O1H9LBchIIm4adOaVLZBX0ZQ==}
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [linux]
+    libc: [musl]
 
   '@biomejs/cli-linux-x64@2.5.15':
     resolution: {integrity: sha512-xE4iEW/3LqlYj9GFgGrFsFSH51dEEpUbYWBfeOv0q87WkUDxK2o/HhreSb7qMJqck70RVM6Lg96hgedcAYcOkA==}
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [linux]
+    libc: [glibc]
 
   '@biomejs/cli-win32-arm64@2.5.15':
     resolution: {integrity: sha512-2kPKzhNlm8C+Ru3GcO0Me2ODkCBLrVOUNuyi84RJyWDVKAA4+Kjj3jMjL938lF6BRfvltC4vB2nPY9SvN51Ovg==}
@@ -2536,6 +2540,7 @@ packages:
     engines: {node: ^22.20 || ^24.12 || >=25}
     cpu: [x64]
     os: [linux]
+    libc: [glibc]
 
   '@napi-rs/wasm-runtime@1.2.6':
     resolution: {integrity: sha512-mRyDmEw9/fCDXCGfL1sbgIw/GUK0PVxRW4YwgPN61F3LQ+fSyoBFarJVzgGyhF6kRzEQZ0FejDqm4WLXSeqQmw==}
@@ -2647,72 +2652,84 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [arm64]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-arm64-gnu@1.2.19':
     resolution: {integrity: sha512-pm/apFMBnSbFb3O6nG5pHO1iqHhZrjGDFEjSm+ot9J17XXPvH9L90y5h+jgfHCE+Qdlsvy8qKEcU4VKxgjD+vA==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [arm64]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-arm64-musl@1.2.12':
     resolution: {integrity: sha512-5YK1I9SqDkbPgc1IA8BgDl34suqUS2q0KWnBrirm0E51YjOs6eo6dV6jbQfNE/argHRSvd0QUGgtpIoYx+WWpw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [arm64]
     os: [linux]
+    libc: [musl]
 
   '@rolldown/binding-linux-arm64-musl@1.2.19':
     resolution: {integrity: sha512-K1SmQp3FFichn8oqrNIwvFoZ5wcvjC7goBzpaMNvLf9FZc+QB/QvLmnpJZgAAGHiD980tP8FZZnXk2K94rvlxg==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [arm64]
     os: [linux]
+    libc: [musl]
 
   '@rolldown/binding-linux-ppc64-gnu@1.2.12':
     resolution: {integrity: sha512-Rkcrmp7eFRg74yL5fXEU91JEWbdEPLevWwGtXpmhbjlD1StScbWTmO94Bhly+Mo+ketKYkdmM1vNUKeWSlx8cQ==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [ppc64]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-ppc64-gnu@1.2.19':
     resolution: {integrity: sha512-I0xwD57jP/3A7+5UPZin2w8Y7XHEmEM5zqpYZOcQ45MlNW6tUJUziymV3yRr7rL4vwyfEcRsRksC4a7Kc08p5Q==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [ppc64]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-s390x-gnu@1.2.12':
     resolution: {integrity: sha512-qvK4DuAsQc2BSjlx+Xr+IzOIvvxbGZqxFwdWfG6F518Erj0GGISyQbJ6pIappnOxlNPzNHvo/L0BwB30GZ+zVw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [s390x]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-s390x-gnu@1.2.19':
     resolution: {integrity: sha512-BrtEHT24SNXj9HiXqy+s/kXiSiQGt6EKCPUlRirAoIioVxKGnbXBUEkbZASAei7iZJB0/Ynm+0JP00Ipx7AnSw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [s390x]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-x64-gnu@1.2.12':
     resolution: {integrity: sha512-Q9uLBO53Xd4QIq1WOycVQyPP1O4HhraEV2qqb3uTrnVw6QZih9duY4vNXOivL1xoUS1/z+W8eF4NMfl2a8Sdjw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [x64]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-x64-gnu@1.2.19':
     resolution: {integrity: sha512-rm75/9DkHKeU2WnA8w4X94WGYgLlDCFCfkQC+4bguVJmC/jvDRv2B+2wLOYhyE0fVuv7//Ckk39OoOufyCu76Q==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [x64]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-x64-musl@1.2.12':
     resolution: {integrity: sha512-3IBxWFMjbOZskDPKv8Lf9BCnahlKuHthWkYnyIxOH/QcJrFcS4EmcenthApkwr/5+nEqZlLzeYbxeMaX7A5u4g==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [x64]
     os: [linux]
+    libc: [musl]
 
   '@rolldown/binding-linux-x64-musl@1.2.19':
     resolution: {integrity: sha512-irh/4+iYFM4GAzpluDErgjz89bj6NDtqqMAG/6O1LG38Ed3NpyebzCpcVNkFW8uhy+/3/BocUvnXDR33CXWe9A==}
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [x64]
     os: [linux]
+    libc: [musl]
 
   '@rolldown/binding-openharmony-arm64@1.2.12':
     resolution: {integrity: sha512-xtX61xg4LKPkPWilZU1ynKClz5Gj4bf74LML4r3eVLWumKnGjoEr1OSHQhMdbBDoYTi+yjrujvpZe2pUnqCrrA==}
@@ -2841,66 +2858,79 @@ packages:
     resolution: {integrity: sha512-J/6xhutJPtFyIkmHdf4olOdHHKH5kOJNumojdWn+Elv5ICEYTVOa362Vw27TxsK0BLzb1le3EDlO3UbvFK1lnQ==}
     cpu: [arm]
     os: [linux]
+    libc: [glibc]
 
   '@rollup/rollup-linux-arm-musleabihf@4.64.0':
     resolution: {integrity: sha512-G4L/Nnx59d2LvDoV/P4S5lZ7oVLT6hodOHMacqjiq2LL2gts86KbkEBTYL53+fBt0odhf7XPIbIATGoYiJctxg==}
     cpu: [arm]
     os: [linux]
+    libc: [musl]
 
   '@rollup/rollup-linux-arm64-gnu@4.64.0':
     resolution: {integrity: sha512-zF16pvJDEUksGYRbfnXne7pdklAyj2XDmJeYKgP93oq0cUyX9Y8O7lUo1R+IY1GagP/YBvCEDCe7eEcAKpw//g==}
     cpu: [arm64]
     os: [linux]
+    libc: [glibc]
 
   '@rollup/rollup-linux-arm64-musl@4.64.0':
     resolution: {integrity: sha512-nIggWn8n+w12+R5lsV+PYYoUY8vuObxPAQqJI7WES+9v0qspYuAHoZMfYM0yLxlipasT5BY9ht5W8t5c/rSCkg==}
     cpu: [arm64]
     os: [linux]
+    libc: [musl]
 
   '@rollup/rollup-linux-loong64-gnu@4.64.0':
     resolution: {integrity: sha512-WLOTiHPzszP0dxIMsHpFeDSOSB5I49Mj8K4+yKE3H1X/D0JRG5XZ5jrctJLMjnUc/LUzaKiwq6EHWNJ8pup8PA==}
     cpu: [loong64]
     os: [linux]
+    libc: [glibc]
 
   '@rollup/rollup-linux-loong64-musl@4.64.0':
     resolution: {integrity: sha512-35RK9aRhh7g7Pmeu5gQ01aCvrhXzj9LoBE6xtUcEH1ns+nyTaSzxSpADmBQINu4QiTDGvmQYwo1j5hlg1rRXFw==}
     cpu: [loong64]
     os: [linux]
+    libc: [musl]
 
   '@rollup/rollup-linux-ppc64-gnu@4.64.0':
     resolution: {integrity: sha512-RqTfnpoTjuWfPAmqK5p2edt2AMCDJWm6oTn7sKfmyx+6tRga0ip05SJ977o6udTcIiDeF/CJMUfkaN4gtWt6Aw==}
     cpu: [ppc64]
     os: [linux]
+    libc: [glibc]
 
   '@rollup/rollup-linux-ppc64-musl@4.64.0':
     resolution: {integrity: sha512-RQjZPigjxFvFZDijG6rjlSXxhRaTf9zLYVpGK+lVcga64oMqP1GbgVqCb46eHTTceSIgp89Ja0y5aPe3GFBYHg==}
     cpu: [ppc64]
     os: [linux]
+    libc: [musl]
 
   '@rollup/rollup-linux-riscv64-gnu@4.64.0':
     resolution: {integrity: sha512-tjL58mgQcTRnDRpeky+Sth1MKQeYi2Ct6r3Luq9E5aTSjnM/i/JbozqZkKqp9thM5+oDSZxo+05f9kdQedfTGA==}
     cpu: [riscv64]
     os: [linux]
+    libc: [glibc]
 
   '@rollup/rollup-linux-riscv64-musl@4.64.0':
     resolution: {integrity: sha512-ictoRyVaoZ8C67myHef+8hhCa6IplXJJ/xUCkVCxziV4zxMZh+jvhkhGsPBLqj1S72fnqD0QH5zL4lcaa4X7DQ==}
     cpu: [riscv64]
     os: [linux]
+    libc: [musl]
 
   '@rollup/rollup-linux-s390x-gnu@4.64.0':
     resolution: {integrity: sha512-8aVvZ2hfr9RLFzBQkQNmYeHLDja8fLeQAmLt757zdKN/B+8L809KlLJKctQjS22wZotptV8G6o7fVPuAs8S1tQ==}
     cpu: [s390x]
     os: [linux]
+    libc: [glibc]
 
   '@rollup/rollup-linux-x64-gnu@4.64.0':
     resolution: {integrity: sha512-2dEF8GAcDKwshUfydD+GhosppNyBzhVUHkdFF3CXd3FpOkzj/RZzF5aoEtzklujklT5qFVRU2GK/cFeLaTNKVg==}
     cpu: [x64]
     os: [linux]
+    libc: [glibc]
 
   '@rollup/rollup-linux-x64-musl@4.64.0':
     resolution: {integrity: sha512-3XHTvoo2hKkh0MiOfS7SkhHjMaaWF7P4F3drocZZaho/Z8w7h/jpnuBHm91BOQLfvrKHs1yR+zir4E8RI3XzTQ==}
     cpu: [x64]
     os: [linux]
+    libc: [musl]
 
   '@rollup/rollup-openbsd-x64@4.64.0':
     resolution: {integrity: sha512-HKtkzodL4a3KFWDXDoO61cRynAWTR3LnAE0oGtfG9lcNFpNuVYUFOByxDgNqEvic9rvaQbAj+SFwTEWDptRaIw==}
@@ -2932,8 +2962,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@statewalker/httpeers-access@0.1.5':
-    resolution: {integrity: sha512-2bhBckKxGVFfxHVGkxHQcMJIg1VyBQdDa98y4gvLPMRY8bZjbzXZwyUvU5EUnAWjzWVnEdMYvPDEujR8SqnibA==}
+  '@statewalker/httpeers-access@0.2.0':
+    resolution: {integrity: sha512-SCnBx6AHLAfrUohGs7nEG1iVOIfHDiD9HOjljEG8k1H+hHpfUmleIsZ9xeeBUJh+osf7mbtyxu6GCgKULpX4Sw==}
 
   '@statewalker/httpeers-core@0.1.4':
     resolution: {integrity: sha512-PsZBkw4nem/JECkbNuzJfroH4M+N1Ohgz3LpwCyAkJcBkUrwtp1H4L9RrfvFe7OHKGjsR+sjhxLTGfjcF5BISA==}
@@ -2941,8 +2971,8 @@ packages:
   '@statewalker/utils@0.4.2':
     resolution: {integrity: sha512-5qf1NTYmEPfXLXdHJ3NKr83aCtQYxRQIVGFsqP0hOUVyBjXWxzzcjTCg3HMk05NHdznWFNDs5A97WySayt9bwA==}
 
-  '@statewalker/webrun-biscuit@0.2.3':
-    resolution: {integrity: sha512-OgdQqAzzmDI2OQd8Mt1pWlEkAbshIbql0lbRitBqCVAZG0zuGtAS+K2qSoTEczdDGWUrAH+hm/cD9UdoDOXfJA==}
+  '@statewalker/webrun-biscuit@0.3.1':
+    resolution: {integrity: sha512-IVmGlnCWoCZKT7nMggUP2rCzkIyekPaOKbqGLx9DcOQERck7hRpiTe9dZSupgraPDgWtyYtGxRHpJUoaYv5i3g==}
 
   '@statewalker/webrun-content-store@0.3.0':
     resolution: {integrity: sha512-rcepRgn25atLduPkvmW8YtGsEWlt8/3/Trc+LtFexi4XS1CbtAIbvVmVW9aVqSLQLHwjPg2CwASWzfKwM3PkIA==}
@@ -2968,28 +2998,28 @@ packages:
   '@statewalker/webrun-files@0.12.1':
     resolution: {integrity: sha512-jkAoRQe51GoaqM/kPD80b1khWeAKbIbaqS8Q5f7jhQxKd6QZg3dCIyGKes7BphvRYb2re0bDbbelHl8i2s59Fw==}
 
-  '@statewalker/webrun-http-streams@0.8.2':
-    resolution: {integrity: sha512-bCEmDUSmXJmduNsn6eLj0Yv7HmfBNpNR3DUqA2Zndtd4Ct+WYVWlcxtblTQXH/eBRDoekRj8xyR1sJo5O3SRYw==}
+  '@statewalker/webrun-http-streams@0.9.0':
+    resolution: {integrity: sha512-CuXH5b4PSJ3PlLgxU5Zhkf70ZqTc8KIZP4jwFGmUndQhgYzhNsFoSgomE7qk/oOOGsQn8cUpra0hwgb5biE+QQ==}
 
   '@statewalker/webrun-merge@0.3.0':
     resolution: {integrity: sha512-a7n4SV0gBxbyALlDBpWab/ZXSqTuThJJ96CWHzYEzQYMkuUSqKezEzYDHoCyzfxDIjZILgluXxQIMy0Cqa02cg==}
 
-  '@statewalker/webrun-msgpack@0.14.2':
-    resolution: {integrity: sha512-5n5eRYVtEVK7L4Mm/xM5MkCUH4fbpOf0gVdirSGDXvl/YaI+UciglqcIlP1x9jtEd+a5HUW4RMaXddxtRsyjRg==}
+  '@statewalker/webrun-msgpack@0.17.0':
+    resolution: {integrity: sha512-sX0vutaPKJ7kdOy6f5DvR6MqYbvtIT8R6+Ay6oso+okPZjMAyvHZ8qykurKz4oQ+LytffPv7Mli9f8XtSMi/JQ==}
 
-  '@statewalker/webrun-rpc@0.15.2':
-    resolution: {integrity: sha512-BfgZKmF5bdGpulZ1BSizM3R52m7Zq2iQR3/Iehc2wk37nqyGoeUmu76gbRaF9fBniADDnjqGSKekVISgKy/d4A==}
+  '@statewalker/webrun-rpc@0.18.0':
+    resolution: {integrity: sha512-uGpHWzkI3QcmLxuVKS2NMWZLUYxbHggvr1h1Qj6d/S9qJoUKfnKx4qY/fLes6MVJ+ZdYoNePMVqrFB7ifsLF1A==}
 
   '@statewalker/webrun-storage@0.3.0':
     resolution: {integrity: sha512-wesw3JZy4CAe3iaZESPAPPlfqhQOZ4gN2OGeD0jG9gU+6a+LU+mg0xN3HmDaM0ZBKUWDrVP+1BPEJnASgGvJHQ==}
 
-  '@statewalker/webrun-streams-livekit@0.5.2':
-    resolution: {integrity: sha512-QGc432/UH/pbR/9oJgMTbz0nlvMrwL+6BrLpEGAj5wgdx5io9cldh+d/eXIPR8XSz9DTFO25maKUXZcseuMNKQ==}
+  '@statewalker/webrun-streams-livekit@0.6.0':
+    resolution: {integrity: sha512-cRm+yq640Rb3lAhViWWoEoXbLL/S1wIGkNqIKCM4LUWUJtFJHPLt6Cks/+v9kVZDCDoEJe/pfMGbgjjiw7tKQw==}
     peerDependencies:
       livekit-client: ^2.18.3
 
-  '@statewalker/webrun-streams-signaling@0.5.2':
-    resolution: {integrity: sha512-GMaTf9LOd7TKsZOlEARb8WljX0QOvP4Kv+7GaXOPIobeszYfKVr3kDdlMzwcyA0NZ9HjPzuUqokSAa5hW24MVw==}
+  '@statewalker/webrun-streams-signaling@0.6.0':
+    resolution: {integrity: sha512-yMSSBIoXjT6qI1To8DNgBaeaagjk173RpHzuvM2OICqVJnGhmk+w/ozzUGa/FQ94J+cvJjHEmb1eI2MAWpmSxQ==}
     peerDependencies:
       livekit-client: ^2.18.3
     peerDependenciesMeta:
@@ -2998,6 +3028,9 @@ packages:
 
   '@statewalker/webrun-streams@0.6.2':
     resolution: {integrity: sha512-MF3gqrjPi5wdgvgtWHd4IuTgjPr0vEU23Mugf4pL+nw3ufYFT58HgT8o86bPAyuvtM8KcDavyCE24iBhjqiMjg==}
+
+  '@statewalker/webrun-streams@0.7.0':
+    resolution: {integrity: sha512-+EDRDhE5i41m1ZQmuY0jZDUxyaL7XxYOuTW8/B+tlKEZnf8p6r4VuobGS6m/Qidr+ElonXrDlAPRe21DoH9LBA==}
 
   '@trickfilm400/rollup-plugin-off-main-thread@3.0.0-pre1':
     resolution: {integrity: sha512-/67zpWDBLV+oYAEL682s1ktXL0HgqX76f6gaVGkGnVZlBbm1zd0v4Bz8MFF2GGhoX9rvfq3KSQHubFHwa6w6/Q==}
@@ -3924,24 +3957,28 @@ packages:
     engines: {node: '>= 12.0.0'}
     cpu: [arm64]
     os: [linux]
+    libc: [glibc]
 
   lightningcss-linux-arm64-musl@1.33.0:
     resolution: {integrity: sha512-yiO5ROMuYQgXbC60yjZU5CYSFZGKXL0HFATXt9mHJn1+zW55oCtMI9NfcVhYLMFDL7gV7oBPon/EmMMGg2OvtQ==}
     engines: {node: '>= 12.0.0'}
     cpu: [arm64]
     os: [linux]
+    libc: [musl]
 
   lightningcss-linux-x64-gnu@1.33.0:
     resolution: {integrity: sha512-ar+Ju7LmcN0Jo4FpL4hpFybwNG9/3A/Br5KW2n2jyODg3MEZXaDYADdemoNS+BDNfMgKvylJLj4S5tyRActuAg==}
     engines: {node: '>= 12.0.0'}
     cpu: [x64]
     os: [linux]
+    libc: [glibc]
 
   lightningcss-linux-x64-musl@1.33.0:
     resolution: {integrity: sha512-RYiYbkokw0trfKqqzfF55lginwEPrD3OJDfTuJzFs1MK6iFnDenaz1fqLLtX4ITG3OktJQXOeTaw1awrBAlZPw==}
     engines: {node: '>= 12.0.0'}
     cpu: [x64]
     os: [linux]
+    libc: [musl]
 
   lightningcss-win32-arm64-msvc@1.33.0:
     resolution: {integrity: sha512-1K+MPfLSFVpphzpdbfkhlWk6wBrTObBzS2T6db10PNOZgR9GoVsAWzwNyuhUYYbTp23j+4RrncfujZ4uAzXvwA==}
@@ -6027,17 +6064,17 @@ snapshots:
   '@rollup/rollup-win32-x64-msvc@4.64.0':
     optional: true
 
-  '@statewalker/httpeers-access@0.1.5':
+  '@statewalker/httpeers-access@0.2.0':
     dependencies:
       '@statewalker/httpeers-core': 0.1.4
-      '@statewalker/webrun-biscuit': 0.2.3
+      '@statewalker/webrun-biscuit': 0.3.1
       multiformats: 14.0.5
 
   '@statewalker/httpeers-core@0.1.4': {}
 
   '@statewalker/utils@0.4.2': {}
 
-  '@statewalker/webrun-biscuit@0.2.3':
+  '@statewalker/webrun-biscuit@0.3.1':
     dependencies:
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
@@ -6076,38 +6113,40 @@ snapshots:
 
   '@statewalker/webrun-files@0.12.1': {}
 
-  '@statewalker/webrun-http-streams@0.8.2':
+  '@statewalker/webrun-http-streams@0.9.0':
     dependencies:
-      '@statewalker/webrun-streams': 0.6.2
+      '@statewalker/webrun-streams': 0.7.0
 
   '@statewalker/webrun-merge@0.3.0':
     dependencies:
       '@statewalker/webrun-files': 0.12.1
 
-  '@statewalker/webrun-msgpack@0.14.2':
+  '@statewalker/webrun-msgpack@0.17.0':
     dependencies:
-      '@statewalker/webrun-rpc': 0.15.2
+      '@statewalker/webrun-rpc': 0.18.0
 
-  '@statewalker/webrun-rpc@0.15.2':
+  '@statewalker/webrun-rpc@0.18.0':
     dependencies:
-      '@statewalker/webrun-streams': 0.6.2
+      '@statewalker/webrun-streams': 0.7.0
 
   '@statewalker/webrun-storage@0.3.0':
     dependencies:
       '@statewalker/webrun-files': 0.12.1
 
-  '@statewalker/webrun-streams-livekit@0.5.2(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))':
+  '@statewalker/webrun-streams-livekit@0.6.0(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))':
     dependencies:
-      '@statewalker/webrun-streams': 0.6.2
+      '@statewalker/webrun-streams': 0.7.0
       livekit-client: 2.22.3(@types/dom-mediacapture-record@1.0.22)
 
-  '@statewalker/webrun-streams-signaling@0.5.2(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))':
+  '@statewalker/webrun-streams-signaling@0.6.0(livekit-client@2.22.3(@types/dom-mediacapture-record@1.0.22))':
     dependencies:
-      '@statewalker/webrun-streams': 0.6.2
+      '@statewalker/webrun-streams': 0.7.0
     optionalDependencies:
       livekit-client: 2.22.3(@types/dom-mediacapture-record@1.0.22)
 
   '@statewalker/webrun-streams@0.6.2': {}
+
+  '@statewalker/webrun-streams@0.7.0': {}
 
   '@trickfilm400/rollup-plugin-off-main-thread@3.0.0-pre1':
     dependencies:
