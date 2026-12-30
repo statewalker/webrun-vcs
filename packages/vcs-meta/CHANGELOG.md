@@ -1,5 +1,20 @@
 # @statewalker/vcs-meta
 
+## 0.5.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-commands crosses a breaking line
+  - @statewalker/vcs-working-tree crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [db95ceb]
+  - @statewalker/vcs-working-tree@0.22.0
+  - @statewalker/vcs-commands@0.25.0
+
 ## 0.4.0
 
 ### Minor Changes
