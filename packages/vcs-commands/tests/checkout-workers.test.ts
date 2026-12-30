@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Blobs, FileMode, type FilesApi } from "@statewalker/vcs-core";
+import { createGitFilesBackend, openGitLinkedWorktrees } from "@statewalker/vcs-store-files";
 import {
   createNodeFilesApi,
   createNodeGitHostEnvironment,
@@ -184,6 +185,27 @@ describe("reset --hard and checkout with checkoutWorkers", () => {
     }
     Object.assign(slow, { on: true, most: 0 });
     await git.reset().setMode(ResetMode.HARD).call();
+    expect(tree(dir)).toEqual(before);
+    expect(slow.most).toBe(8);
+
+    // the repository opened again, as a host opens an existing one
+    for (let d = 0; d < 6; d++) await inner.remove(`/d${d}`);
+    const files = wrap(inner);
+    const hostEnvironment = { ...environment, checkoutWorkers: 8 };
+    const { history } = await createGitFilesBackend({
+      files,
+      gitDir: ".git",
+      environment: hostEnvironment,
+    });
+    const worktrees = await openGitLinkedWorktrees({
+      files,
+      gitDir: ".git",
+      history,
+      environment: hostEnvironment,
+    });
+    slow.most = 0;
+    const opened = Git.fromWorkingCopy(await worktrees.openCurrent());
+    await opened.reset().setMode(ResetMode.HARD).call();
     expect(tree(dir)).toEqual(before);
     expect(slow.most).toBe(8);
   });

@@ -120,6 +120,9 @@ export interface FileWorktreeOptions {
    * global config files through it (its commit-graph settings among them), as git does
    */
   environment?: GitHostEnvironment;
+
+  /** `GitHostEnvironment.checkoutWorkers` for a worktree given no environment (default its own) */
+  checkoutWorkers?: number;
   /**
    * What the pack operations of the repositories opened from here may hold (a local remote's
    * upload-pack, a submodule). Default the environment's (`GitHostEnvironment.memory`)
@@ -160,6 +163,7 @@ export class FileWorktree implements Worktree {
   private readonly globalExcludesFile?: string;
   private readonly newHasher: NewHasher;
   private readonly environment?: GitHostEnvironment;
+  private readonly workers?: number;
   private readonly memory?: MemoryProfile;
   private repositoryExcludesLoaded = false;
 
@@ -176,11 +180,12 @@ export class FileWorktree implements Worktree {
     this.newHasher = options.newHasher ?? options.blobs?.objectFormat?.createHasher ?? createSha1;
     if (options.environment) this.environment = options.environment;
     if (options.memory) this.memory = options.memory;
+    if (options.checkoutWorkers !== undefined) this.workers = options.checkoutWorkers;
   }
 
   /** `GitHostEnvironment.checkoutWorkers` */
   get checkoutWorkers(): number | undefined {
-    return this.environment?.checkoutWorkers;
+    return this.workers ?? this.environment?.checkoutWorkers;
   }
 
   /**

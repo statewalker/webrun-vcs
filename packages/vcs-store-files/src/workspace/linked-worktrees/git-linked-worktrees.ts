@@ -1262,6 +1262,7 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       files: this.checkoutFiles(),
       gitDir,
     });
+    const workers = this.options.environment?.checkoutWorkers;
     const worktree = createFileWorktree({
       files: this.files,
       rootPath: root,
@@ -1269,6 +1270,7 @@ export class GitLinkedWorktrees implements LinkedWorktrees {
       blobs: history.blobs,
       trees: history.trees,
       ...memoryOf(history),
+      ...(workers === undefined ? {} : { checkoutWorkers: workers }),
     });
     let config: Awaited<ReturnType<typeof createWorkingCopyConfig>> | undefined;
     const stash = createGitStashStore({
