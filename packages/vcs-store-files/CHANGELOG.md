@@ -1,5 +1,33 @@
 # @statewalker/vcs-store-files
 
+## 0.21.0
+
+### Minor Changes
+
+- fefbd24: Large bundles and packs work in bounded memory over the FilesApi. A bundle given by its path is read
+  from the storage piece by piece by clone, fetch, pull and ls-remote; `addBundle` and the bundle
+  commands take a source that is opened again when needed (`bundleFile(files, path)`) besides bytes;
+  bundle URIs are downloaded to a temporary file; `bundleCreate().callToFile(files, path)` writes a
+  file that is replaced only once complete. A memory profile is set once, with
+  `Git.init().setMemoryProfile()`, `createGitFilesBackend({ memory })` or `GitHostEnvironment.memory`,
+  and every command follows it, with a new limit for the windows packs are read through
+  (`packWindows`). Packed objects take about 1 KB less memory each while a pack is written.
+
+### Patch Changes
+
+- 4a35635: Bundles and other packs are made and imported with far fewer reads of the stored pack, which matters
+  where the storage unpacks a block for each read. An export copies entries in the order the pack holds
+  them, each once, after one read that keeps the headers, commits and trees within the pack window
+  budget (`PackSet.preload`, `PackSet.locate`, `WritePackOptions.storedOrder`,
+  `PackedEntry.raw({ singlePass })`). An import indexes the pack while it is stored and resolves most
+  deltas as they arrive. `ReceivedPack`, given to `importPack` and then to `connectivityErrors`, answers
+  the connectivity check of a self-contained pack without walking it; a fetch of a bundle or into an
+  empty repository uses it. Looking up many refs reads `packed-refs` once.
+- Updated dependencies [fefbd24]
+- Updated dependencies [4a35635]
+  - @statewalker/vcs-core@0.20.0
+  - @statewalker/vcs-working-tree@0.21.0
+
 ## 0.20.2
 
 ### Patch Changes

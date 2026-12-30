@@ -1,5 +1,23 @@
 # @statewalker/vcs-workspace
 
+## 0.24.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-working-tree crosses a breaking line
+  - @statewalker/vcs-core crosses a breaking line
+  - @statewalker/vcs-transport crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [fefbd24]
+- Updated dependencies [4a35635]
+  - @statewalker/vcs-core@0.20.0
+  - @statewalker/vcs-working-tree@0.21.0
+  - @statewalker/vcs-transport@0.23.0
+
 ## 0.23.4
 
 ### Patch Changes
