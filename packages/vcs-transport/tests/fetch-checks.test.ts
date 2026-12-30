@@ -476,6 +476,16 @@ describe("ReceivedPack: connectivity from what the import read (statewalker/webr
       { [TREE]: treeBytes([["100644", "a", id("c", 1)]]) }, // a commit named as a file
       { [TREE]: treeBytes([["100644", "a", BLOB]]).subarray(0, 20) },
       { [id("c", 1)]: enc.encode("no tree here\n") },
+      // what git dies on reading: "bad parents in commit", "malformed mode in tree entry"
+      { [id("c", 1)]: enc.encode(`tree ${TREE}\nparent zzz\n\n`) },
+      { [id("c", 1)]: enc.encode(`tree ${TREE}\nparent ${id("c", 1).slice(1)}\n\n`) },
+      {
+        [id("c", 2)]: enc.encode(`tree ${TREE}\nparent ${id("c", 1)}x\nparent ${id("d", 9)}\n\n`),
+      },
+      { [id("c", 1)]: enc.encode(`tree ${TREE}x\n\n`) },
+      { [TREE]: treeBytes([["zz", "a", BLOB]]) },
+      { [TREE]: treeBytes([["", "a", BLOB]]) },
+      { [TREE]: treeBytes([["100644", "", BLOB]]) },
       { [TAG]: enc.encode(`object ${id("c", 2)}\ntype tree\ntag v1\n\n`) },
       { [TAG]: enc.encode(`object ${id("c", 2)}\n\n`) },
     ];

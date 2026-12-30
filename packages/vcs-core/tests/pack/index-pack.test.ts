@@ -838,6 +838,28 @@ describe("installPack: one pass over an arriving pack", () => {
     expect(none.idx).toEqual(all.idx);
   });
 
+  it("goes down a chain once, however many deltas by id hang along it", async () => {
+    // each link is resolved as it arrives, the delta by id made against it is not
+    const LINKS = 400;
+    const links: Entry[] = [{ kind: 3, data: noise(300, 5) }];
+    const byId: Entry[] = [];
+    let data = links[0]?.data as Uint8Array;
+    for (let i = 0; i < LINKS; i++) {
+      const next = extend(data, `${i % 10}`);
+      links.push({ kind: 6, baseIdx: i, data: next.d });
+      data = next.data;
+      byId.push({ kind: 7, baseOid: oidOf("blob", data), data: extend(data, `leaf ${i}`).d });
+    }
+    // nothing stashed and small windows: a delta read again is a read of the file
+    const r = await run(pack([...links, ...byId]), 65_536, {
+      deltaStashBytes: 0,
+      windowBytes: 64,
+      windowCount: 1,
+    });
+    expect(r.ids).toHaveLength(2 * LINKS + 1);
+    expect(r.reads).toBeLessThan(8 * LINKS);
+  });
+
   it("goes on below a delta resolved early, by id and past the cache", async () => {
     // the deltas by id come after a delta that is resolved at once
     const base = noise(1000, 7);

@@ -1047,6 +1047,8 @@ class Resolver {
   private sOfs = new Int32Array(64); // next OFS child to take, -1 none
   private sRef = new Int32Array(64); // next REF child position in `refs` (counting down)
   private sRefLo = new Int32Array(64); // first REF child position
+  /** Resolved entries with an unresolved delta somewhere below them, not gone through yet */
+  private readonly below: Uint8Array;
   private readonly contents: (Uint8Array | null)[] = [];
   private depth = 0;
   private evictFrom = 0; // levels below this hold no content
@@ -1081,6 +1083,13 @@ class Resolver {
     for (let i = 0; i < n; i++) if (t.kind[i] === REF_DELTA) refs[k++] = i;
     refs.sort((a, b) => cmpOid(t.refOid, a, t.refOid, b, t.raw) || a - b);
     this.refs = refs;
+    // an entry's offset base comes before it, so one pass from the end sees every subtree
+    this.below = new Uint8Array(n);
+    for (let i = n - 1; i >= 0; i--) {
+      if (!t.type[i]) continue;
+      if (!this.below[i] && this.hasWork(i)) this.below[i] = 1;
+      if (this.below[i] && t.kind[i] === OFS_DELTA) this.below[t.base[i] as number] = 1;
+    }
   }
   /** Distinct base ids of the REF_DELTAs still unresolved (an upper bound on appended bases). */
   distinctUnresolvedBases(): number {
@@ -1234,10 +1243,15 @@ class Resolver {
     }
     return content;
   }
-  /** Resolves every delta left below the resolved entry `root` (content given, or derived). */
+  /**
+   * Resolves every delta left below the resolved entry `root` (content given, or derived), going
+   * down through the deltas resolved while the pack arrived: each is derived once, from the base
+   * at hand, however many deltas hang along a chain.
+   */
   async resolveFrom(root: number, content?: Uint8Array): Promise<void> {
     const t = this.t;
-    if (!this.hasWork(root)) return;
+    if (!(root < this.below.length ? this.below[root] : this.hasWork(root))) return;
+    if (root < this.below.length) this.below[root] = 0;
     this.push(root, t.type[root] as number, content ?? (await this.derive(root)));
     while (this.depth) {
       const d = this.depth - 1;
@@ -1249,7 +1263,11 @@ class Resolver {
       // Reachable again through a second base with the same id (a duplicate object). git 2.43
       // refuses such packs ("already resolved (duplicate base)"); later git accepts them and
       // so do we: the delta resolves to the same object.
-      if (t.type[child]) continue;
+      const resolved = t.type[child] !== 0;
+      if (resolved) {
+        if (!this.below[child]) continue;
+        this.below[child] = 0;
+      }
       let base = this.contents[d] ?? null;
       if (!base) {
         base = await this.derive(this.sI[d] as number);
@@ -1258,6 +1276,12 @@ class Resolver {
       }
       const type = this.sType[d] as number;
       const result = this.patch(base, await this.load(child), t.offset[child] as number);
+      if (resolved) {
+        // resolved as the pack arrived: only gone through to what is left below it
+        if (!this.hasMore(d)) this.pop();
+        this.push(child, type, result);
+        continue;
+      }
       t.type[child] = type;
       t.base[child] = this.sI[d] as number;
       t.oid.set(objectId(TYPE_NAMES[type] as ObjectTypeString, result, t.format), child * t.raw);
@@ -1670,7 +1694,11 @@ export async function installPack(
         resolving,
       },
     );
-    for (let i = 0; i < received; i++) if (t.type[i]) await resolver.resolveFrom(i);
+    for (let i = 0; i < received; i++) {
+      if (t.type[i] && t.kind[i] !== OFS_DELTA && t.kind[i] !== REF_DELTA) {
+        await resolver.resolveFrom(i);
+      }
+    }
     if (options.externalBase)
       await completeThin(t, resolver, options.externalBase, store, maxObjectSize);
     resolving.stop();

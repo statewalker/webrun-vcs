@@ -363,15 +363,21 @@ export class ReceivedLinks {
     if (type === "blob" || !parseHexIdString(id, this.scratch)) return;
     if (!this.reported.add(this.scratch, 0)) return; // a duplicate entry
     if (type === "commit") {
+      const idLine = (at: number) =>
+        parseHexId(content, at, this.scratch) && content[at + 2 * this.w] === 10;
       let at = 0;
       if (startsWith(content, at, "tree ") && parseHexId(content, at + 5, this.scratch)) {
         this.link(this.scratch, 0, TREE);
+        if (!idLine(at + 5)) this.unreadable = true;
         at += 5 + 2 * this.w + 1;
       } else this.unreadable = true;
       this.shallow ??= this.shallowOf();
-      if (this.shallow.has(id)) return;
-      while (startsWith(content, at, "parent ") && parseHexId(content, at + 7, this.scratch)) {
-        this.link(this.scratch, 0, COMMIT);
+      const follow = !this.shallow.has(id);
+      while (startsWith(content, at, "parent ")) {
+        // git's "bad parents in commit"
+        if (!idLine(at + 7)) this.unreadable = true;
+        if (!parseHexId(content, at + 7, this.scratch)) break;
+        if (follow) this.link(this.scratch, 0, COMMIT);
         at += 7 + 2 * this.w + 1;
       }
     } else if (type === "tag") {
@@ -386,11 +392,19 @@ export class ReceivedLinks {
       let at = 0;
       while (at < content.length) {
         let mode = 0;
+        const start = at;
         while (at < content.length && content[at] !== 32) {
-          mode = mode * 8 + ((content[at] as number) - 48);
+          const digit = (content[at] as number) - 48;
+          // git's "malformed mode in tree entry"
+          if (digit < 0 || digit > 7) this.unreadable = true;
+          mode = mode * 8 + digit;
           at++;
         }
+        if (at === start) this.unreadable = true;
+        const name = at + 1;
         while (at < content.length && content[at] !== 0) at++;
+        // git's "empty filename in tree entry"
+        if (at <= name) this.unreadable = true;
         at++;
         if (at + this.w > content.length) {
           this.unreadable = true;
