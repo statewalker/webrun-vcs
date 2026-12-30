@@ -1,5 +1,18 @@
 # @statewalker/vcs-workspace
 
+## 0.25.0
+
+### Minor Changes
+
+- Release of the changes since the last published version:
+  
+  - @statewalker/vcs-working-tree crosses a breaking line
+
+### Patch Changes
+
+- Updated dependencies [db95ceb]
+  - @statewalker/vcs-working-tree@0.22.0
+
 ## 0.24.0
 
 ### Minor Changes

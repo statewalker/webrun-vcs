@@ -1,5 +1,21 @@
 # @statewalker/vcs-commands
 
+## 0.25.0
+
+### Minor Changes
+
+- db95ceb: A checkout, reset, merge or clone can write several files at once: `GitHostEnvironment.checkoutWorkers`
+  (default 1, as before) says how many, for hosts whose storage answers slowly but takes several requests.
+  Links and files over 1 MiB are still written alone, so what is held stays bounded.
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies [db95ceb]
+  - @statewalker/vcs-store-mem@0.22.0
+  - @statewalker/vcs-working-tree@0.22.0
+  - @statewalker/vcs-store-files@0.22.0
+
 ## 0.24.0
 
 ### Minor Changes
