@@ -292,6 +292,27 @@ export async function writeTreeRestorePlan(
   await (worktree.batch ? worktree.batch(run) : run());
 }
 
+type BlobContent = NonNullable<Awaited<ReturnType<Blobs["load"]>>>;
+
+/** A file larger than this is written with no other: what overlapping writes hold is bounded. */
+const ALONE_ABOVE = 1024 * 1024;
+
+/**
+ * How many files of `plan` may be written at once: the worktree's `checkoutWorkers`, but one
+ * where the order shows: attributes read from the worktree being written, or two paths a
+ * storage may take for one (the last written stays).
+ */
+function checkoutWorkersOf(
+  worktree: Worktree,
+  plan: TreeRestorePlan,
+  options: TreeWriteOptions,
+): number {
+  const workers = Math.max(1, Math.floor(worktree.checkoutWorkers ?? 1) || 1);
+  if (workers === 1 || options.attributes === false || plan.collided.length > 0) return 1;
+  const folded = new Set(plan.entries.map((e) => e.path.normalize("NFC").toLowerCase()));
+  return folded.size === plan.entries.length ? workers : 1;
+}
+
 async function writePlan(
   worktree: Worktree,
   blobs: Blobs,
@@ -313,12 +334,7 @@ async function writePlan(
   if (blobs.prefetch && plan.entries.length > 0) {
     await blobs.prefetch(plan.entries.map((e) => e.objectId));
   }
-  for (const { path, objectId, mode } of plan.entries) {
-    const content = await blobs.load(objectId);
-    if (!content) {
-      throw new Error(`${operation} cannot restore ${path}: blob ${objectId} is missing`);
-    }
-
+  const write = async ({ path, objectId, mode }: RestoreEntry, content: BlobContent) => {
     // without symlinks (core.symlinks=false) a link is a file holding its target
     const written =
       mode === FileMode.SYMLINK && options.symlinks === false ? FileMode.REGULAR_FILE : mode;
@@ -334,7 +350,43 @@ async function writePlan(
       metadata: { ...options.metadata, blob: objectId },
     });
     options.progress?.tick();
+  };
+
+  const workers = checkoutWorkersOf(worktree, plan, options);
+  const writing = new Set<Promise<void>>();
+  // the first failure in the plan's order, as writing one by one would meet it
+  let failed: { at: number; error: unknown } | undefined;
+  const fail = (at: number, error: unknown) => {
+    if (!failed || at < failed.at) failed = { at, error };
+  };
+  for (const [at, entry] of plan.entries.entries()) {
+    // blobs are read one after the other, whatever overlaps the writes
+    let content: BlobContent | undefined;
+    let alone = workers === 1;
+    try {
+      alone ||= entry.mode === FileMode.SYMLINK || (await blobs.size(entry.objectId)) > ALONE_ABOVE;
+      if (alone) await Promise.all(writing);
+      if (failed) break;
+      content = await blobs.load(entry.objectId);
+      if (!content) {
+        throw new Error(
+          `${operation} cannot restore ${entry.path}: blob ${entry.objectId} is missing`,
+        );
+      }
+    } catch (error) {
+      fail(at, error);
+      break;
+    }
+    const task: Promise<void> = write(entry, content)
+      .catch((error: unknown) => fail(at, error))
+      .finally(() => writing.delete(task));
+    writing.add(task);
+    if (alone) await task;
+    else if (writing.size >= workers) await Promise.race(writing);
+    if (failed) break;
   }
+  await Promise.all(writing);
+  if (failed) throw failed.error;
   // a submodule is an empty directory, as git checks out an unpopulated one
   if (options.gitlinks) {
     for (const { path } of plan.gitlinks) {

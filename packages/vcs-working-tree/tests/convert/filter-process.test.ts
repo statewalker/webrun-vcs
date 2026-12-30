@@ -222,6 +222,21 @@ describe("FilterProcessPool", () => {
     ]);
   });
 
+  it("filters files given at once one after the other, restarting a process that died", async () => {
+    const fake = fakeFilter({
+      answer: (f) =>
+        f.pathname === "die.r" ? ["die"] : ["status=success\n", "flush", "ok", "flush", "flush"],
+    });
+    const pool = new FilterProcessPool(() => fake.start);
+    const release = pool.hold();
+    const paths = ["a.r", "b.r", "die.r", "c.r", "d.r"];
+    const results = await Promise.all(paths.map((p) => pool.apply(request("smudge", p, "x"))));
+    await release();
+    expect(results.map((r) => r && dec.decode(r))).toEqual(["ok", "ok", undefined, "ok", "ok"]);
+    expect(fake.starts()).toBe(2);
+    expect(fake.log.filter((l) => l.startsWith("IN"))).toEqual(paths.map((p) => `IN: smudge ${p}`));
+  });
+
   it("splits content into packets of at most 65516 bytes", async () => {
     let packets = 0;
     const fake = fakeFilter({

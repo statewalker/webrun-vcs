@@ -161,8 +161,6 @@ interface FilterProcess {
   stderrDecoder: TextDecoder;
   /** Where its stderr lines go */
   warn: (line: string) => void;
-  /** The exchange in progress: one file at a time, as git's single thread talks to it */
-  queue: Promise<unknown>;
 }
 
 /** What one file's filtering is told. */
@@ -183,6 +181,8 @@ export interface FilterProcessRequest {
  */
 export class FilterProcessPool {
   private readonly processes = new Map<string, FilterProcess>();
+  /** The last file given to each command: one at a time, as git's single thread talks to it */
+  private readonly turns = new Map<string, Promise<unknown>>();
   private holds = 0;
 
   /** @param starter What starts a process now (none: a process cannot start) */
@@ -210,10 +210,10 @@ export class FilterProcessPool {
 
   /** Shuts every process down (sub-process.c's `subprocess_exit_handler`). */
   async stopAll(): Promise<void> {
+    await Promise.all(this.turns.values());
     const all = [...this.processes.values()];
     this.processes.clear();
     for (const entry of all) {
-      await entry.queue.catch(() => {});
       await entry.process.closeStdin().catch(() => {});
       entry.process.closeStdout();
       await this.finish(entry);
@@ -262,14 +262,18 @@ export class FilterProcessPool {
    * @throws FilterProcessDiedError where git dies talking to the filter
    */
   async apply(request: FilterProcessRequest): Promise<Uint8Array | undefined> {
-    let entry = this.processes.get(request.command);
-    if (!entry) {
-      entry = await this.startProcess(request.command, request.warn);
-      if (!entry) return undefined;
-    }
-    const current = entry;
-    const run = current.queue.then(() => this.exchange(current, request));
-    current.queue = run.catch(() => {});
+    const { command } = request;
+    // the process is looked up at the file's turn: the file before may have started or lost it
+    const run = (this.turns.get(command) ?? Promise.resolve()).then(async () => {
+      const entry = this.processes.get(command) ?? (await this.startProcess(command, request.warn));
+      return entry && this.exchange(entry, request);
+    });
+    const turn: Promise<unknown> = run
+      .catch(() => {})
+      .finally(() => {
+        if (this.turns.get(command) === turn) this.turns.delete(command);
+      });
+    this.turns.set(command, turn);
     return run;
   }
 
@@ -306,7 +310,6 @@ export class FilterProcessPool {
       stderr: "",
       stderrDecoder: new TextDecoder(),
       warn,
-      queue: Promise.resolve(),
     };
     holder.entry = entry;
     let failure: string | undefined;

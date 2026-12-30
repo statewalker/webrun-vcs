@@ -178,6 +178,11 @@ export class FileWorktree implements Worktree {
     if (options.memory) this.memory = options.memory;
   }
 
+  /** `GitHostEnvironment.checkoutWorkers` */
+  get checkoutWorkers(): number | undefined {
+    return this.environment?.checkoutWorkers;
+  }
+
   /**
    * Executables where the FilesApi can chmod and lstat (to read the bit back), symlinks
    * where it can make, lstat and read links (so they are never followed).
@@ -278,6 +283,8 @@ export class FileWorktree implements Worktree {
   private pendingChanges?: { modified: Set<string>; deleted: Set<string> };
   /** Batches in progress */
   private operationDepth = 0;
+  /** The last {@link replaceLeadingPath} running */
+  private replacing: Promise<void> = Promise.resolve();
   private readonly modifiedListeners = new Set<
     (modified: readonly string[], deleted: readonly string[]) => void
   >();
@@ -958,10 +965,12 @@ export class FileWorktree implements Worktree {
     content: AsyncIterable<Uint8Array> | Iterable<Uint8Array> | Uint8Array,
     options?: WorktreeWriteOptions,
   ): Promise<void> {
-    if (!this.files.refusesBeyondLinks || options?.replaceInTheWay) {
-      await this.checkLeadingPath(path, options?.replaceInTheWay === true);
-    }
     const fullPath = joinPath(this.rootPath, path);
+    if (options?.replaceInTheWay) {
+      await this.replaceLeadingPath(path, options.createParents !== false);
+    } else if (!this.files.refusesBeyondLinks) {
+      await this.checkLeadingPath(path);
+    }
     const existing = await this.kindOf(fullPath);
 
     // Check if file exists and overwrite is false
@@ -992,8 +1001,8 @@ export class FileWorktree implements Worktree {
       if (await this.kindOf(fullPath)) throw new Error(`Cannot replace ${path}`);
     }
 
-    // Create parent directories if needed
-    if (options?.createParents !== false) {
+    // Create parent directories if needed (replaceLeadingPath has made them already)
+    if (options?.createParents !== false && !options?.replaceInTheWay) {
       const parentPath = this.getParentPath(fullPath);
       if (parentPath) {
         try {
@@ -2123,6 +2132,28 @@ export class FileWorktree implements Worktree {
     } catch {
       return true;
     }
+  }
+
+  /**
+   * {@link checkLeadingPath} with `replace`, then the directory made: one path at a time, or
+   * two files written at once below a file in the way would each unlink it, the second one
+   * taking the directory the first has just made there.
+   */
+  private async replaceLeadingPath(path: string, createParents: boolean): Promise<void> {
+    const parent = this.getParentPath(joinPath(this.rootPath, path));
+    // a directory already there (reached through no link) needs neither, nor waits
+    const ready = async () =>
+      !(await this.hasLinkOrFileLeading(path)) &&
+      (!parent || (await this.kindOf(parent)) === "directory");
+    if (await ready()) return;
+    const run = this.replacing.then(async () => {
+      // the path before may have made it
+      if (await ready()) return;
+      await this.checkLeadingPath(path, true);
+      if (parent && createParents) await this.files.mkdir(parent).catch(() => {});
+    });
+    this.replacing = run.catch(() => {});
+    return run;
   }
 
   /**
